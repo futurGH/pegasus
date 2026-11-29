@@ -156,10 +156,6 @@ let refresh db token =
   post_token db
     [("grant_type", `String "refresh_token"); ("refresh_token", `String token)]
 
-let claim token name =
-  let _, claims = Result.get_ok (Jwt.decode_jwt token) in
-  claims |> member name
-
 let rewrite token replacements =
   let _, claims = Result.get_ok (Jwt.decode_jwt token) in
   let fields =
