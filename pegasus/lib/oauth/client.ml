@@ -17,7 +17,8 @@ let validate_redirect_uri ~client_id ~application_type uri =
       ()
   | Some "http"
     when host = Some "127.0.0.1" || host = Some "localhost"
-         || host = Some "[::1]" ->
+         (* uri gives an ipv6 literal's host without its brackets *)
+         || host = Some "::1" || host = Some "[::1]" ->
       ()
   | Some scheme when String.contains scheme '.' ->
       let expected =
