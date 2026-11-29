@@ -38,11 +38,53 @@ let oauth_redirect_url redirect_uri response_mode params =
       | Some fragment ->
           base ^ "#" ^ fragment )
 
+let no_store = [("Cache-Control", "no-store")]
+
 let oauth_redirect req redirect_uri response_mode params =
-  Dream.redirect
-    ~headers:[("Cache-Control", "no-store")]
-    req
+  Dream.redirect ~headers:no_store req
     (oauth_redirect_url redirect_uri response_mode params)
+
+let code_params (req : par_request) code =
+  [("iss", Env.host_endpoint); ("state", req.state); ("code", code)]
+
+let denied_params (req : par_request) =
+  [ ("iss", Env.host_endpoint)
+  ; ("state", req.state)
+  ; ("error", "access_denied")
+  ; ("error_description", "Unable to authorize user.") ]
+
+(* The consent page posts with fetch, asks for JSON, and then navigates with
+   location.replace to [hop], a same-origin url that 303s to the client, the
+   same way the reference PDS does. On iOS, a navigation WebKit counts as
+   user-initiated (a 303 answering a tapped form post, or a script navigation
+   within a second of the tap) can be handed to whatever app claims the
+   redirect_uri as a universal link instead of being loaded, and the client's
+   server never receives the code. The page waits for the tap's gesture to
+   expire before navigating; see OauthAuthorizePage. Plain form posts (no JS)
+   still get a 303 straight to [url]. *)
+let wants_json req =
+  match Dream.header req "Accept" with
+  | None ->
+      false
+  | Some accept ->
+      String.split_on_char ',' accept
+      |> List.exists (fun media_type ->
+          String.trim media_type
+          |> String.starts_with ~prefix:"application/json" )
+
+let consent_response req ~hop url =
+  if wants_json req then
+    Dream.json ~headers:no_store
+      (Yojson.Safe.to_string (`Assoc [("redirect", `String hop)]))
+  else Dream.redirect ~headers:no_store req url
+
+let redirect_path = "/oauth/authorize/redirect"
+
+let redirect_hop params =
+  Uri.make ~path:redirect_path
+    ~query:(List.map (fun (k, v) -> (k, [v])) params)
+    ()
+  |> Uri.to_string
 
 let get_handler =
   Xrpc.handler (fun ctx ->
@@ -240,11 +282,13 @@ let post_handler =
                               Errors.invalid_request "code not for this request"
                             else
                               let redirect () =
-                                oauth_redirect ctx.req req.redirect_uri
-                                  req.response_mode
-                                  [ ("iss", Env.host_endpoint)
-                                  ; ("state", req.state)
-                                  ; ("code", code) ]
+                                consent_response ctx.req
+                                  ~hop:
+                                    (redirect_hop
+                                       [ ("request_uri", request_uri)
+                                       ; ("code", code) ] )
+                                  (oauth_redirect_url req.redirect_uri
+                                     req.response_mode (code_params req code) )
                               in
                               match code_rec.authorized_by with
                               | Some authorized_did when authorized_did = did ->
@@ -268,14 +312,62 @@ let post_handler =
                             [ ("client_id", [req_record.client_id])
                             ; ("request_uri", [request_uri]) ]
                           ()
-                        |> Uri.to_string |> Dream.redirect ctx.req
+                        |> Uri.to_string
+                        |> fun url -> consent_response ctx.req ~hop:url url
                     else
-                      oauth_redirect ctx.req req.redirect_uri req.response_mode
-                        [ ("iss", Env.host_endpoint)
-                        ; ("state", req.state)
-                        ; ("error", "access_denied")
-                        ; ("error_description", "Unable to authorize user.") ] )
+                      consent_response ctx.req
+                        ~hop:
+                          (redirect_hop
+                             [ ("request_uri", request_uri)
+                             ; ("error", "access_denied") ] )
+                        (oauth_redirect_url req.redirect_uri req.response_mode
+                           (denied_params req) ) )
           | _ ->
               Errors.invalid_request "invalid request" )
+      | _ ->
+          Errors.invalid_request "invalid request" )
+
+(* where the consent page's script sends the browser after the consent post;
+   303s to the client (see consent_response). the destination is rebuilt from
+   the stored request and an already-authorized code, never taken from the
+   query, so this can't be used as an open redirect. *)
+let redirect_handler =
+  Xrpc.handler (fun ctx ->
+      let prefix = Constants.request_uri_prefix in
+      match Dream.query ctx.req "request_uri" with
+      | Some request_uri when String.starts_with ~prefix request_uri -> (
+          let request_id =
+            String.sub request_uri (String.length prefix)
+              (String.length request_uri - String.length prefix)
+          in
+          match%lwt Queries.get_par_request ctx.db request_id with
+          | None ->
+              Errors.invalid_request "request not found"
+          | Some req_record -> (
+            match
+              Yojson.Safe.from_string req_record.request_data
+              |> par_request_of_yojson
+            with
+            | Error _ ->
+                Errors.invalid_request "invalid par request"
+            | Ok req -> (
+              match
+                (Dream.query ctx.req "code", Dream.query ctx.req "error")
+              with
+              | Some code, None -> (
+                match%lwt Queries.get_auth_code ctx.db code with
+                | Some code_rec
+                  when code_rec.request_id = request_id
+                       && Option.is_some code_rec.authorized_by
+                       && Util.Time.now_ms () <= code_rec.expires_at ->
+                    oauth_redirect ctx.req req.redirect_uri req.response_mode
+                      (code_params req code)
+                | _ ->
+                    Errors.invalid_request "invalid code" )
+              | None, Some "access_denied" ->
+                  oauth_redirect ctx.req req.redirect_uri req.response_mode
+                    (denied_params req)
+              | _ ->
+                  Errors.invalid_request "invalid request" ) ) )
       | _ ->
           Errors.invalid_request "invalid request" )

@@ -10,6 +10,11 @@ module type Template = sig
   val make : ?key:string -> < props : props > Js.t -> React.element
 end
 
+(* /public is served with max-age=86400, which browsers and any CDN in front of
+   the PDS honour, so a deploy could keep serving the old client for a day.
+   the server sets this at startup to a URL carrying a hash of the bundle. *)
+let client_script = ref "/public/client.js"
+
 let render_page ?status ?title (type props)
     (template : (module Template with type props = props)) ~props =
   let module Template = (val template : Template with type props = props) in
@@ -25,8 +30,8 @@ let render_page ?status ?title (type props)
       [%lwt
         let html, subscribe =
           ReactServerDOM.render_html ~skipRoot:false
-            ~bootstrapScriptContent:page_data
-            ~bootstrapScripts:["/public/client.js"] page
+            ~bootstrapScriptContent:page_data ~bootstrapScripts:[!client_script]
+            page
         in
         [%lwt
           let () = Dream.write stream html in

@@ -26,6 +26,9 @@ let handlers =
   ; (post, "/oauth/par", Api.Oauth_.Par.post_handler)
   ; (get, "/oauth/authorize", Api.Oauth_.Authorize.get_handler)
   ; (post, "/oauth/authorize", Api.Oauth_.Authorize.post_handler)
+  ; ( get
+    , Api.Oauth_.Authorize.redirect_path
+    , Api.Oauth_.Authorize.redirect_handler )
   ; (options, "/oauth/token", Xrpc.handler (fun _ -> Dream.empty `No_Content))
   ; (post, "/oauth/token", Api.Oauth_.Token.post_handler)
   ; (* account ui *)
@@ -265,6 +268,15 @@ let public_loader _root path _request =
 
 let static_routes =
   [Dream.get "/public/**" (Dream.static ~loader:public_loader "")]
+
+let () =
+  match Public.read "client.js" with
+  | Some js ->
+      Util.Html.client_script :=
+        "/public/client.js?v="
+        ^ String.sub (Digest.to_hex (Digest.string js)) 0 12
+  | None ->
+      ()
 
 let serve () =
   Printexc.record_backtrace true ;

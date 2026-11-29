@@ -909,9 +909,96 @@ let[@react.component] make
         Option.value logo_uri ~default:("https://" ^ host ^ "/favicon.ico") )
   in
   let submitted_ref = useRef false in
-  let handle_submit e =
-    if submitted_ref.current then Event.Form.preventDefault e
-    else submitted_ref.current <- true
+  let fallback_url, set_fallback_url = useState (fun () -> None) in
+  let handle_submit =
+    [%browser_only
+      fun e ->
+        if submitted_ref.current then Event.Form.preventDefault e
+        else begin
+          submitted_ref.current <- true ;
+          (* Submit with fetch, then location.replace to the same-origin url the
+             server returns, which 303s to the client. A navigation that WebKit
+             counts as user-initiated may be handed to whatever app claims an
+             https redirect_uri as a universal link instead of loading it, and
+             the client's server never sees the code. WebKit carries the tap's
+             gesture through fetch (up to 10s) and into timers that fire
+             within 1s of the tap, so the navigation has to happen more than 1s
+             after the tap; see UserGestureToken in WebKit's
+             UserGestureIndicator.h. Falls back to a normal form post whenever
+             this path can't be taken or fails. *)
+          let submit : Event.Form.t -> (string -> unit) -> unit =
+            [%mel.raw
+              {|
+              function (event, onFallbackUrl) {
+                var tappedAt = Date.now();
+                var form = event.currentTarget;
+                var submitter = event.nativeEvent && event.nativeEvent.submitter;
+                if (!submitter || !submitter.name || !window.fetch) return;
+                event.preventDefault();
+                // the buttons are named "action", which shadows form.action, so
+                // use attributes and the prototype rather than form properties
+                var postNatively = function () {
+                  var input = document.createElement("input");
+                  input.type = "hidden";
+                  input.name = submitter.name;
+                  input.value = submitter.value;
+                  form.appendChild(input);
+                  form.setAttribute("method", "post");
+                  HTMLFormElement.prototype.submit.call(form);
+                };
+                var request;
+                try {
+                  var body = new URLSearchParams(new FormData(form));
+                  body.set(submitter.name, submitter.value);
+                  // the form has no action attribute: it posts to this page
+                  request = fetch(window.location.href, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {
+                      "Accept": "application/json",
+                      "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    body: body.toString()
+                  });
+                } catch (e) {
+                  postNatively();
+                  return;
+                }
+                request
+                  .then(function (res) {
+                    if (!res.ok) throw new Error("consent failed: " + res.status);
+                    return res.json();
+                  })
+                  .then(function (json) {
+                    if (typeof json.redirect !== "string") throw new Error("no redirect");
+                    // at least 1.5s after the tap so the gesture has expired,
+                    // and at least 500ms after the response, which the
+                    // reference PDS also waits (bluesky-social/atproto#5077)
+                    var wait = Math.max(500, 1500 - (Date.now() - tappedAt));
+                    setTimeout(function () {
+                      window.location.replace(json.redirect);
+                      setTimeout(function () { onFallbackUrl(json.redirect); }, 1000);
+                    }, wait);
+                  })
+                  .catch(postNatively);
+              }
+            |}]
+          in
+          submit e (fun url -> set_fallback_url (fun _ -> Some url))
+        end]
+  in
+  (* a tap on the fallback link is a gesture too, so navigate after it expires *)
+  let handle_continue =
+    [%browser_only
+      fun e ->
+        Event.Mouse.preventDefault e ;
+        let go : string -> unit =
+          [%mel.raw
+            {| function (url) {
+                 setTimeout(function () { window.location.replace(url); }, 1100);
+               } |}]
+        in
+        match fallback_url with Some url -> go url | None -> ()]
   in
   <form
     className="w-full h-auto max-w-lg px-4 sm:px-0 py-16 my-auto"
@@ -957,4 +1044,17 @@ let[@react.component] make
         (string "authorize")
       </Button>
     </div>
+    ( match fallback_url with
+      | Some url ->
+          <p className="w-full text-mist-100 mt-4">
+            (string "Not redirected? ")
+            <a
+              href=url
+              onClick=handle_continue
+              className="text-mana-100 underline hover:no-underline">
+              (string "continue")
+            </a>
+          </p>
+      | None ->
+          null )
   </form>
