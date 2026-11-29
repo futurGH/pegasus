@@ -1,4 +1,4 @@
-(version 0.7.0)
+(version 0.8.1)
 
 (build
  (all_platforms
@@ -13,6 +13,6 @@
 
 (source
  (fetch
-  (url https://github.com/savonet/ocaml-ssl/archive/refs/tags/v0.7.0.tar.gz)
+  (url https://github.com/savonet/ocaml-ssl/archive/refs/tags/v0.8.1.tar.gz)
   (checksum
-   sha512=969c4d64828449a49bdef26ca5f8faa72d2fe2a2304ccbf589a3ff097c2bf8ae9eb83ae1c90216f6b4d6f359e462ea47e0106a7386e26848d14910138fcb07f8)))
+   sha512=32afe3029f523b4854a132ca3f70869f6a2d68e669e82e24bba35e54c8fae3468c6674190daa6d1526f643f22786e80f2f1e45442662679dcd7d3ac3cee609c0)))
