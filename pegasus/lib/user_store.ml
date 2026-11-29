@@ -649,6 +649,22 @@ let get_commit t : (Cid.t * signed_commit) option Lwt.t =
            |> Result.get_ok ) )
        commit
 
+(* like get_blocks, but also finds the current signed commit, which lives in
+   repo_commit rather than the mst block table; used to serve sync.getBlocks *)
+let get_repo_blocks t cids : Block_map.with_missing Lwt.t =
+  match%lwt Util.Sqlite.use_pool t.db Queries.get_commit with
+  | Some (commit_cid, commit_data) when List.exists (Cid.equal commit_cid) cids
+    ->
+      let%lwt ({blocks; missing} : Block_map.with_missing) =
+        get_blocks t
+          (List.filter (fun cid -> not (Cid.equal cid commit_cid)) cids)
+      in
+      Lwt.return
+        ( {blocks= Block_map.set commit_cid commit_data blocks; missing}
+          : Block_map.with_missing )
+  | _ ->
+      get_blocks t cids
+
 let put_commit t commit : (Cid.t, exn) Lwt_result.t =
   let data = commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson in
   let cid = Cid.create Dcbor data in

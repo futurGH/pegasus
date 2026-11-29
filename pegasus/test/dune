@@ -6,7 +6,8 @@
   test_oauth_redirect
   test_oauth_client
   test_migration_util
-  test_oauth_sessions)
+  test_oauth_sessions
+  test_sync_blocks)
  (package pegasus)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)
  (preprocess
