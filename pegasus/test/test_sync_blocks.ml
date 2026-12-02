@@ -5,7 +5,9 @@ module Block_map = Mist.Storage.Block_map
 let did = "did:plc:syncblockstest"
 
 let cid_testable =
-  testable (fun fmt cid -> Format.pp_print_string fmt (Cid.to_string cid)) Cid.equal
+  testable
+    (fun fmt cid -> Format.pp_print_string fmt (Cid.to_string cid))
+    Cid.equal
 
 let with_store f () =
   let path = Filename.temp_file "pegasus-sync-blocks-test" ".db" in
@@ -39,13 +41,17 @@ let seed store =
     ; prev= None
     ; signature= Bytes.make 64 '\x01' }
   in
-  let%lwt commit_cid = User_store.put_commit store commit |> Lwt_result.get_exn in
+  let%lwt commit_cid =
+    User_store.put_commit store commit |> Lwt_result.get_exn
+  in
   Lwt.return (mst_cid, commit_cid)
 
 let test_commit_block_is_served =
   with_store (fun store ->
       let%lwt _, commit_cid = seed store in
-      let%lwt {blocks; missing} = User_store.get_repo_blocks store [commit_cid] in
+      let%lwt {blocks; missing} =
+        User_store.get_repo_blocks store [commit_cid]
+      in
       check (list cid_testable) "nothing missing" [] missing ;
       ( match Block_map.get commit_cid blocks with
       | None ->
@@ -82,6 +88,57 @@ let test_unknown_block_still_missing =
         (Block_map.has commit_cid blocks) ;
       Lwt.return_unit )
 
+let put_profile store =
+  let record =
+    Repository.Lex.repo_record_of_yojson
+      (`Assoc
+         [ ("$type", `String "app.bsky.actor.profile")
+         ; ("displayName", `String "sync blocks test") ] )
+    |> Result.get_ok
+  in
+  User_store.put_record store (`LexMap record) "app.bsky.actor.profile/self"
+
+let test_record_block_is_served =
+  with_store (fun store ->
+      let%lwt _ = seed store in
+      let%lwt record_cid, _ = put_profile store in
+      let%lwt {blocks; missing} =
+        User_store.get_repo_blocks store [record_cid]
+      in
+      check (list cid_testable) "nothing missing" [] missing ;
+      ( match Block_map.get record_cid blocks with
+      | None ->
+          fail "record block not returned"
+      | Some data ->
+          check cid_testable "record block hashes to the record cid" record_cid
+            (Cid.create Dcbor data) ) ;
+      Lwt.return_unit )
+
+let test_commit_mst_and_record_blocks_together =
+  with_store (fun store ->
+      let%lwt mst_cid, commit_cid = seed store in
+      let%lwt record_cid, _ = put_profile store in
+      let%lwt {blocks; missing} =
+        User_store.get_repo_blocks store [commit_cid; mst_cid; record_cid]
+      in
+      check (list cid_testable) "nothing missing" [] missing ;
+      check (list cid_testable) "all three blocks returned"
+        (List.sort Cid.compare [commit_cid; mst_cid; record_cid])
+        (Block_map.keys blocks |> List.sort Cid.compare) ;
+      Lwt.return_unit )
+
+let test_deleted_record_not_served =
+  with_store (fun store ->
+      let%lwt _ = seed store in
+      let%lwt record_cid, _ = put_profile store in
+      let%lwt () =
+        User_store.delete_record store "app.bsky.actor.profile/self"
+      in
+      let%lwt {missing; _} = User_store.get_repo_blocks store [record_cid] in
+      check (list cid_testable) "deleted record reported missing" [record_cid]
+        missing ;
+      Lwt.return_unit )
+
 let () =
   run "sync blocks"
     [ ( "get_repo_blocks"
@@ -90,4 +147,9 @@ let () =
         ; test_case "serves commit and mst blocks together" `Quick
             test_commit_and_mst_blocks_together
         ; test_case "still reports unknown blocks missing" `Quick
-            test_unknown_block_still_missing ] ) ]
+            test_unknown_block_still_missing
+        ; test_case "serves record blocks" `Quick test_record_block_is_served
+        ; test_case "serves commit, mst and record blocks together" `Quick
+            test_commit_mst_and_record_blocks_together
+        ; test_case "doesn't serve deleted records" `Quick
+            test_deleted_record_not_served ] ) ]

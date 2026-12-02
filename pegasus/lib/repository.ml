@@ -215,6 +215,10 @@ let put_initial_commit t : (Cid.t * signed_commit) Lwt.t =
   let%lwt {root; _} = Mst.create_empty t.db |> Lwt_result.get_exn in
   put_commit t root
 
+let record_with_type collection (value : Lex.repo_record) : Lex.repo_record =
+  if String_map.mem "$type" value then value
+  else String_map.add "$type" (`String collection) value
+
 let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
     : write_result Lwt.t =
   let open Sequencer.Types in
@@ -256,12 +260,10 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
               | None ->
                   Lwt.return ()
             in
-            let record_with_type : Lex.repo_record =
-              if String_map.mem "$type" value then value
-              else String_map.add "$type" (`String collection) value
-            in
             let%lwt cid, block =
-              User_store.put_record t.db (`LexMap record_with_type) path
+              User_store.put_record t.db
+                (`LexMap (record_with_type collection value))
+                path
             in
             added_leaves := Block_map.set cid block !added_leaves ;
             commit_ops_rev :=
@@ -313,12 +315,10 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
               | None ->
                   []
             in
-            let record_with_type : Lex.repo_record =
-              if String_map.mem "$type" value then value
-              else String_map.add "$type" (`String collection) value
-            in
             let%lwt new_cid, new_block =
-              User_store.put_record t.db (`LexMap record_with_type) path
+              User_store.put_record t.db
+                (`LexMap (record_with_type collection value))
+                path
             in
             added_leaves := Block_map.set new_cid new_block !added_leaves ;
             commit_ops_rev :=
