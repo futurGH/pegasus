@@ -4,6 +4,43 @@ let calc_key_did ctx = Some (Auth.get_authed_did_exn ctx.Xrpc.auth)
 
 let calc_points_put _ctx = 2
 
+type plan = Unchanged of Cid.t | Write of Repository.repo_write
+
+let plan ~collection ~rkey ~(value : Repository.Lex.repo_record)
+    ~(existing : Cid.t option) ~(swap_record : Cid.t option)
+    ~(swap_commit : Cid.t option) ~(current_commit : Cid.t option) : plan =
+  let new_cid, _ =
+    Repository.Lex.to_cbor_block
+      (`LexMap (Repository.record_with_type collection value))
+  in
+  let matches expected actual =
+    match expected with None -> true | Some e -> Cid.equal e actual
+  in
+  match existing with
+  | Some existing_cid
+    when Cid.equal existing_cid new_cid
+         && matches swap_record existing_cid
+         && Option.fold ~none:(swap_commit = None) ~some:(matches swap_commit)
+              current_commit ->
+      Unchanged existing_cid
+  | _ -> (
+    match (swap_record, existing) with
+    | Some _, _ | None, Some _ ->
+        Write
+          (Update
+             { type'= Repository.Write_op.update
+             ; collection
+             ; rkey
+             ; value
+             ; swap_record } )
+    | None, None ->
+        Write
+          (Create
+             { type'= Repository.Write_op.create
+             ; collection
+             ; rkey= Some rkey
+             ; value } ) )
+
 let handler =
   Xrpc.handler ~auth:Authorization
     ~rate_limits:
@@ -38,37 +75,46 @@ let handler =
             Lwt.return "unknown"
       in
       let%lwt repo = Repository.load did in
-      let write : Repository.repo_write =
-        match input.swap_record with
-        | Some swap_record ->
-            Update
-              { type'= Repository.Write_op.update
-              ; collection= input.collection
-              ; rkey= input.rkey
-              ; value=
-                  Result.get_ok
-                  @@ Repository.Lex.repo_record_of_yojson input.record
-              ; swap_record= Some (Cid.as_cid swap_record) }
-        | None ->
-            Create
-              { type'= Repository.Write_op.create
-              ; collection= input.collection
-              ; rkey= Some input.rkey
-              ; value=
-                  Result.get_ok
-                  @@ Repository.Lex.repo_record_of_yojson input.record }
+      let value =
+        Result.get_ok @@ Repository.Lex.repo_record_of_yojson input.record
       in
-      let%lwt {commit= commit_cid, {rev; _}; results} =
-        Repository.apply_writes repo [write]
-          (Option.map Cid.as_cid input.swap_commit)
+      let path = input.collection ^ "/" ^ input.rkey in
+      let swap_record = Option.map Cid.as_cid input.swap_record in
+      let swap_commit = Option.map Cid.as_cid input.swap_commit in
+      let%lwt existing = User_store.get_record_cid repo.db path in
+      let respond ~uri ~cid ~commit =
+        (* an omitted commit is left out rather than sent as null *)
+        let fields =
+          match
+            output_to_yojson
+              { uri
+              ; cid= Cid.to_string cid
+              ; commit
+              ; validation_status= Some validation_status }
+          with
+          | `Assoc fields ->
+              List.filter (fun (k, v) -> not (k = "commit" && v = `Null)) fields
+          | _ ->
+              []
+        in
+        Dream.json @@ Yojson.Safe.to_string (`Assoc fields)
       in
-      match List.hd results with
-      | Create {uri; cid; _} | Update {uri; cid; _} ->
-          Dream.json @@ Yojson.Safe.to_string
-          @@ output_to_yojson
-               { uri
-               ; cid= Cid.to_string cid
-               ; commit= Some {cid= Cid.to_string commit_cid; rev}
-               ; validation_status= Some validation_status }
-      | _ ->
-          Errors.invalid_request "unexpected delete result" )
+      match
+        plan ~collection:input.collection ~rkey:input.rkey ~value ~existing
+          ~swap_record ~swap_commit
+          ~current_commit:(Option.map fst repo.commit)
+      with
+      | Unchanged existing_cid ->
+          respond
+            ~uri:(Format.sprintf "at://%s/%s" did path)
+            ~cid:existing_cid ~commit:None
+      | Write write -> (
+          let%lwt {commit= commit_cid, {rev; _}; results} =
+            Repository.apply_writes repo [write] swap_commit
+          in
+          match List.hd results with
+          | Create {uri; cid; _} | Update {uri; cid; _} ->
+              respond ~uri ~cid
+                ~commit:(Some {cid= Cid.to_string commit_cid; rev})
+          | _ ->
+              Errors.invalid_request "unexpected delete result" ) )
