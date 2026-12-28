@@ -185,6 +185,38 @@ let test_adds_above_leftover_empty_node () =
   let%lwt () = check "empty right, added before" ~added:low ~raw:on_right in
   Lwt.return_ok ()
 
+(* consumers can't load a proof that contains an empty node *)
+let test_leaves_leftover_empty_node_out_of_proof () =
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let persist store raw =
+    let bytes = Dag_cbor.encode (Mst.encode_node_raw raw) in
+    let cid = Cid.create Dcbor bytes in
+    let%lwt _ = Storage.Memory_blockstore.put_block store cid bytes in
+    Lwt.return cid
+  in
+  let key = find_key ~layer:2 ~after:"" in
+  let check name raw =
+    let store = Storage.Memory_blockstore.create () in
+    let%lwt empty = persist store {l= None; e= []} in
+    let%lwt root = persist store (raw empty) in
+    let mst = Mem_mst.create store root in
+    let%lwt proof = Mem_mst.proof_for_keys mst root [key] in
+    Alcotest.(check (list string))
+      name
+      [Cid.to_string root]
+      (List.map
+         (fun (cid, _) -> Cid.to_string cid)
+         (Storage.Block_map.entries proof) ) ;
+    Lwt.return_unit
+  in
+  let entry t : Mst.entry_raw = {p= 0; k= Bytes.of_string key; v= cid1; t} in
+  let%lwt () = check "on the left" (fun c -> {l= Some c; e= [entry None]}) in
+  let%lwt () = check "on the right" (fun c -> {l= None; e= [entry (Some c)]}) in
+  Lwt.return_ok ()
+
 (* losing track of a block mustn't turn into losing the records below it *)
 let test_missing_node_is_an_error () =
   let cid1 =
@@ -1057,6 +1089,8 @@ let () =
               run_test test_trims_empty_nodes_on_delete )
         ; test_case "adds above a leftover empty node" `Quick (fun () ->
               run_test test_adds_above_leftover_empty_node )
+        ; test_case "leaves a leftover empty node out of proofs" `Quick
+            (fun () -> run_test test_leaves_leftover_empty_node_out_of_proof )
         ; test_case "missing node is an error" `Quick (fun () ->
               run_test test_missing_node_is_an_error )
         ; test_case "insertion splits two layers down" `Quick (fun () ->

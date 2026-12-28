@@ -809,7 +809,9 @@ struct
       let rec add_edge side = function
         | Some (Tree cid) -> (
           match%lwt get_node_cached cid with
-          | None ->
+          (* consumers reject proofs with empty nodes in them, which can be left over from older
+             versions *)
+          | None | Some (_, []) ->
               Lwt.return_unit
           | Some (bytes, seq) ->
               add_block cid bytes ;
