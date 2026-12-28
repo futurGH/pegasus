@@ -1,4 +1,4 @@
-type account_attr = Email | Repo
+type account_attr = Email | Repo | Status
 
 type account_action = Read | Manage
 
@@ -79,22 +79,10 @@ type scope =
   | Space of space_permission
   | Include of include_scope
 
-let is_valid_nsid s =
-  let segments = String.split_on_char '.' s in
-  let valid_segment seg =
-    String.length seg > 0
-    && String.for_all
-         (fun c ->
-           (c >= 'a' && c <= 'z')
-           || (c >= 'A' && c <= 'Z')
-           || (c >= '0' && c <= '9')
-           || c = '-' )
-         seg
-  in
-  List.length segments >= 3 && List.for_all valid_segment segments
-
 let is_valid_did s =
   match String.split_on_char ':' s with
+  | _ when String.length s > 2048 ->
+      false
   | "did" :: method_ :: (_ :: _ as id) ->
       String.length method_ > 0
       && String.for_all (fun c -> c >= 'a' && c <= 'z') method_
@@ -143,11 +131,48 @@ let parse_params s =
         | None ->
             (Uri.pct_decode pair, "") )
 
+let ( let* ) = Option.bind
+
 let get_all_params key params =
   List.filter_map (fun (k, v) -> if k = key then Some v else None) params
 
-let get_single_param key params =
-  match get_all_params key params with [v] -> Some v | _ -> None
+(* a scope with an unknown or invalid parameter is rejected as a whole. dropping
+   only the bad part could leave a broader grant than was asked for, since
+   omitted parameters have defaults *)
+let only_params known params =
+  if List.for_all (fun (k, _) -> List.mem k known) params then Some () else None
+
+(* a parameter that can also be given before the question mark, but not both *)
+let main_param key positional params =
+  match (positional, get_all_params key params) with
+  | Some value, [] ->
+      Some [value]
+  | None, (_ :: _ as values) ->
+      Some values
+  | _ ->
+      None
+
+let parse_all parse values =
+  let parsed = List.filter_map parse values in
+  if List.compare_lengths parsed values = 0 then
+    Some (List.sort_uniq compare parsed)
+  else None
+
+let single_param key ~default parse params =
+  match get_all_params key params with
+  | [] ->
+      default
+  | [value] ->
+      parse value
+  | _ ->
+      None
+
+let multi_param key ~default parse params =
+  match get_all_params key params with
+  | [] ->
+      Some default
+  | values ->
+      parse_all parse values
 
 let parse_scope_syntax s =
   let qmark_idx = String.index_opt s '?' in
@@ -190,6 +215,8 @@ let parse_account_attr = function
       Some Email
   | "repo" ->
       Some Repo
+  | "status" ->
+      Some Status
   | _ ->
       None
 
@@ -202,17 +229,16 @@ let parse_account_action = function
       None
 
 let parse_account_permission positional params =
-  let attr = positional |> Option.map parse_account_attr |> Option.join in
-  let action_strs = get_all_params "action" params in
-  let actions =
-    if action_strs = [] then [Read]
-    else List.filter_map parse_account_action action_strs
+  let* () = only_params ["attr"; "action"] params in
+  let* attrs = main_param "attr" positional params in
+  let* attr =
+    match attrs with [attr] -> parse_account_attr attr | _ -> None
   in
-  match (actions, attr) with
-  | _action :: _, Some attr ->
-      Some {attr; actions}
-  | _ ->
-      None
+  let* actions =
+    multi_param "action" ~default:[Read] parse_account_action params
+  in
+  (* manage includes read *)
+  Some {attr; actions= (if List.mem Manage actions then [Manage] else actions)}
 
 let parse_identity_attr = function
   | "handle" ->
@@ -222,11 +248,14 @@ let parse_identity_attr = function
   | _ ->
       None
 
-let parse_identity_permission positional _params =
-  positional
-  |> Option.map parse_identity_attr
-  |> Option.join
-  |> Option.map (fun attr -> {attr})
+let parse_identity_permission positional params =
+  let* () = only_params ["attr"] params in
+  let* attrs = main_param "attr" positional params in
+  match attrs with
+  | [attr] ->
+      Option.map (fun attr -> {attr}) (parse_identity_attr attr)
+  | _ ->
+      None
 
 let parse_repo_action = function
   | "create" ->
@@ -242,47 +271,49 @@ let all_repo_actions = [Create; Update; Delete]
 
 let parse_repo_collection s =
   if s = "*" then Some All
-  else if is_valid_nsid s then Some (Collection s)
+  else if Util.Syntax.is_nsid s then Some (Collection s)
   else None
 
 let parse_repo_permission positional params =
-  (* duplicate positional and query parameters not allowed *)
-  let has_collection_param = get_all_params "collection" params <> [] in
-  if positional <> None && has_collection_param then None
-  else
-    let collection_strs =
-      match positional with
-      | Some p ->
-          [p]
-      | None ->
-          get_all_params "collection" params
-    in
-    if collection_strs = [] then None
-    else
-      let collections = List.filter_map parse_repo_collection collection_strs in
-      if collections = [] then None
-      else
-        let action_strs = get_all_params "action" params in
-        let actions =
-          if action_strs = [] then all_repo_actions
-          else List.filter_map parse_repo_action action_strs
-        in
-        if actions = [] then None else Some {collections; actions}
+  let* () = only_params ["collection"; "action"] params in
+  (* sessions from before actions were written separately have them in a
+     comma-separated list *)
+  let params =
+    List.concat_map
+      (function
+        | "action", actions ->
+            String.split_on_char ',' actions
+            |> List.map (fun action -> ("action", action))
+        | param ->
+            [param] )
+      params
+  in
+  let* collections = main_param "collection" positional params in
+  let* collections = parse_all parse_repo_collection collections in
+  let* actions =
+    multi_param "action" ~default:all_repo_actions parse_repo_action params
+  in
+  let collections = if List.mem All collections then [All] else collections in
+  Some {collections; actions}
 
 let parse_rpc_lxm s =
   if s = "*" then Some AnyLxm
-  else if is_valid_nsid s then Some (Lxm s)
+  else if Util.Syntax.is_nsid s then Some (Lxm s)
   else None
 
 let is_valid_atproto_audience s =
-  let parts = String.split_on_char '#' s in
-  match parts with
-  | [did] | [did; _] -> (
-    match String.split_on_char ':' did with
-    | "did" :: method_ :: _ when String.length method_ > 0 ->
-        true
-    | _ ->
-        false )
+  match String.split_on_char '#' s with
+  | [did] ->
+      is_valid_did did
+  | [did; service] ->
+      is_valid_did did && service <> ""
+      && String.for_all
+           (function
+             | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | '~' | '-' ->
+                 true
+             | _ ->
+                 false )
+           service
   | _ ->
       false
 
@@ -292,65 +323,52 @@ let parse_rpc_aud s =
   else None
 
 let parse_rpc_permission positional params =
-  (* duplicate positional and query parameters not allowed *)
-  let has_lxm_param = get_all_params "lxm" params <> [] in
-  if positional <> None && has_lxm_param then None
-  else
-    let lxm_strs =
-      match positional with
-      | Some p ->
-          [p]
-      | None ->
-          get_all_params "lxm" params
-    in
-    if lxm_strs = [] then None
-    else
-      let lxms = List.filter_map parse_rpc_lxm lxm_strs in
-      if lxms = [] then None
-      else
-        match get_single_param "aud" params with
-        | None ->
-            None (* aud is required *)
-        | Some aud_str -> (
-          match parse_rpc_aud aud_str with
-          | None ->
-              None
-          | Some aud ->
-              (* rpc:*?aud=* is forbidden *)
-              if aud = AnyAud && List.mem AnyLxm lxms then None
-              else Some {lxm= lxms; aud} )
+  let* () = only_params ["lxm"; "aud"] params in
+  let* lxm = main_param "lxm" positional params in
+  let* lxm = parse_all parse_rpc_lxm lxm in
+  let lxm = if List.mem AnyLxm lxm then [AnyLxm] else lxm in
+  (* aud is required *)
+  let* aud = single_param "aud" ~default:None parse_rpc_aud params in
+  (* rpc:*?aud=* is forbidden *)
+  if aud = AnyAud && lxm = [AnyLxm] then None else Some {lxm; aud}
 
 let parse_accept_pattern s =
-  if s = "*/*" then Some AnyMime
-  else
-    match String.split_on_char '/' s with
-    | [type_; "*"] when String.length type_ > 0 ->
-        Some (TypeWildcard type_)
-    | [type_; subtype]
-      when String.length type_ > 0
-           && String.length subtype > 0
-           && (not (String.contains type_ '*'))
-           && not (String.contains subtype '*') ->
-        Some (ExactMime (type_, subtype))
-    | _ ->
-        None
+  let is_token s =
+    s <> ""
+    && String.length s <= 127
+    && String.for_all
+         (function
+           | 'a' .. 'z'
+           | '0' .. '9'
+           | '!'
+           | '#'
+           | '$'
+           | '&'
+           | '^'
+           | '_'
+           | '.'
+           | '+'
+           | '-' ->
+               true
+           | _ ->
+               false )
+         s
+  in
+  match String.split_on_char '/' (String.lowercase_ascii s) with
+  | ["*"; "*"] ->
+      Some AnyMime
+  | [type_; "*"] when is_token type_ ->
+      Some (TypeWildcard type_)
+  | [type_; subtype] when is_token type_ && is_token subtype ->
+      Some (ExactMime (type_, subtype))
+  | _ ->
+      None
 
 let parse_blob_permission positional params =
-  (* duplicate positional and query parameters not allowed *)
-  let has_accept_param = get_all_params "accept" params <> [] in
-  if positional <> None && has_accept_param then None
-  else
-    let accept_strs =
-      match positional with
-      | Some p ->
-          [p]
-      | None ->
-          get_all_params "accept" params
-    in
-    if accept_strs = [] then None
-    else
-      let accepts = List.filter_map parse_accept_pattern accept_strs in
-      if accepts = [] then None else Some {accept= accepts}
+  let* () = only_params ["accept"] params in
+  let* accept = main_param "accept" positional params in
+  let* accept = parse_all parse_accept_pattern accept in
+  Some {accept= (if List.mem AnyMime accept then [AnyMime] else accept)}
 
 let default_space_actions =
   [SpaceRead; SpaceWrite Create; SpaceWrite Update; SpaceWrite Delete]
@@ -363,52 +381,25 @@ let parse_space_action = function
   | s ->
       Option.map (fun a -> SpaceWrite a) (parse_repo_action s)
 
-(* unlike the other resources, a space scope with any unknown or invalid
-   parameter is rejected as a whole. dropping only the bad part could leave a
-   broader grant than was asked for, since omitted parameters have defaults *)
 let parse_space_permission positional params =
-  let ( let* ) = Option.bind in
-  let known =
-    ["spaceType"; "authority"; "skey"; "collection"; "action"; "manage"]
+  let* () =
+    only_params
+      ["spaceType"; "authority"; "skey"; "collection"; "action"; "manage"]
+      params
   in
-  let single key ~default parse =
-    match get_all_params key params with
-    | [] ->
-        default
-    | [v] ->
-        parse v
-    | _ ->
-        None
-  in
-  let multi key ~default parse =
-    match get_all_params key params with
-    | [] ->
-        Some default
-    | values ->
-        let parsed = List.filter_map parse values in
-        if List.compare_lengths parsed values = 0 then
-          Some (List.sort_uniq compare parsed)
-        else None
-  in
-  let parse_type = function
-    | "*" ->
+  let* space_types = main_param "spaceType" positional params in
+  let* space_type =
+    match space_types with
+    | ["*"] ->
         Some AnySpaceType
-    | s when is_valid_nsid s ->
-        Some (SpaceType s)
+    | [nsid] when Util.Syntax.is_nsid nsid ->
+        Some (SpaceType nsid)
     | _ ->
         None
   in
-  if List.exists (fun (k, _) -> not (List.mem k known)) params then None
-  else
-    let* space_type =
-      match (positional, get_all_params "spaceType" params) with
-      | Some s, [] | None, [s] ->
-          parse_type s
-      | _ ->
-          None
-    in
-    let* authority =
-      single "authority" ~default:(Some SelfAuthority) (function
+  let* authority =
+    single_param "authority" ~default:(Some SelfAuthority)
+      (function
         | "self" ->
             Some SelfAuthority
         | "*" ->
@@ -417,157 +408,45 @@ let parse_space_permission positional params =
             Some (Authority s)
         | _ ->
             None )
-    in
-    let* skey =
-      single "skey" ~default:(Some AnySpaceKey) (function
+      params
+  in
+  let* skey =
+    single_param "skey" ~default:(Some AnySpaceKey)
+      (function
         | "*" ->
             Some AnySpaceKey
         | s when is_valid_space_key s ->
             Some (SpaceKey s)
         | _ ->
             None )
-    in
-    let* collections = multi "collection" ~default:[] parse_repo_collection in
-    let collections =
-      if collections = [] then DeclaredCollections
-      else if List.mem All collections then SpaceCollections [All]
-      else SpaceCollections collections
-    in
-    let* actions =
-      multi "action" ~default:default_space_actions parse_space_action
-    in
-    let* manage = multi "manage" ~default:[] parse_repo_action in
-    Some {space_type; authority; skey; collections; actions; manage}
-
-let show_space_action = function
-  | SpaceReadSelf ->
-      "read_self"
-  | SpaceRead ->
-      "read"
-  | SpaceWrite action ->
-      show_repo_action action
-
-let show_repo_collection = function All -> "*" | Collection c -> c
-
-let space_permission_to_string perm =
-  let params =
-    ( match perm.authority with
-      | SelfAuthority ->
-          []
-      | AnyAuthority ->
-          [("authority", "*")]
-      | Authority did ->
-          [("authority", did)] )
-    @ ( match perm.skey with
-      | AnySpaceKey ->
-          []
-      | SpaceKey skey ->
-          [("skey", skey)] )
-    @ ( match perm.collections with
-      | DeclaredCollections ->
-          []
-      | SpaceCollections collections ->
-          List.map (fun c -> ("collection", show_repo_collection c)) collections
-      )
-    @ ( if perm.actions = default_space_actions then []
-        else List.map (fun a -> ("action", show_space_action a)) perm.actions )
-    @ List.map (fun a -> ("manage", show_repo_action a)) perm.manage
+      params
   in
-  let space_type =
-    match perm.space_type with AnySpaceType -> "*" | SpaceType t -> t
+  let* collections =
+    multi_param "collection" ~default:[] parse_repo_collection params
   in
-  "space:" ^ space_type
-  ^
-  if params = [] then ""
-  else
-    "?"
-    ^ String.concat "&"
-        (List.map (fun (k, v) -> k ^ "=" ^ Uri.pct_encode v) params)
-
-(* explain a space grant in plain words, one line per kind of access.
-   [authority_name] is how to refer to the authority if it's a specific did *)
-let describe_space_permission ?authority_name perm =
-  let where =
-    ( match perm.authority with
-      | SelfAuthority ->
-          "your own spaces"
-      | AnyAuthority ->
-          "any of your spaces, including ones hosted by others"
-      | Authority did ->
-          "spaces hosted by " ^ Option.value authority_name ~default:did )
-    ^
-    match perm.skey with
-    | AnySpaceKey ->
-        ""
-    | SpaceKey skey ->
-        Printf.sprintf " (only \"%s\")" skey
+  let collections =
+    if collections = [] then DeclaredCollections
+    else if List.mem All collections then SpaceCollections [All]
+    else SpaceCollections collections
   in
-  let show_actions actions =
-    String.concat ", " (List.map show_repo_action actions)
-    |> String.capitalize_ascii
+  let* actions =
+    multi_param "action" ~default:default_space_actions parse_space_action
+      params
   in
-  let read =
-    if List.mem SpaceRead perm.actions then ["Read everything in " ^ where]
-    else if List.mem SpaceReadSelf perm.actions then
-      ["Read only your own records in " ^ where]
-    else []
-  in
-  let write =
-    let actions =
-      List.filter_map
-        (function SpaceWrite a -> Some a | _ -> None)
-        perm.actions
-    in
-    let what =
-      match (perm.collections, perm.space_type) with
-      | SpaceCollections collections, _ when List.mem All collections ->
-          Some "any of your records"
-      | SpaceCollections collections, _ ->
-          Some
-            ( "your "
-            ^ String.concat ", " (List.map show_repo_collection collections)
-            ^ " records" )
-      | DeclaredCollections, SpaceType _ ->
-          Some "the records this kind of space uses"
-      | DeclaredCollections, AnySpaceType ->
-          None
-    in
-    match (actions, what) with
-    | [], _ | _, None ->
-        []
-    | _, Some what ->
-        [Printf.sprintf "%s %s in %s" (show_actions actions) what where]
-  in
-  let manage =
-    match perm.manage with
-    | [] ->
-        []
-    | actions ->
-        [Printf.sprintf "%s the spaces themselves" (show_actions actions)]
-  in
-  read @ write @ manage
-
-let resolve_space_authority ~did perm =
-  match perm.authority with
-  | SelfAuthority ->
-      {perm with authority= Authority did}
-  | _ ->
-      perm
+  let* manage = multi_param "manage" ~default:[] parse_repo_action params in
+  Some {space_type; authority; skey; collections; actions; manage}
 
 let parse_include_scope positional params =
-  match positional with
-  | None ->
+  let* () = only_params ["nsid"; "aud"] params in
+  let* nsids = main_param "nsid" positional params in
+  match (nsids, get_all_params "aud" params) with
+  | [nsid], [] when Util.Syntax.is_nsid nsid ->
+      Some {nsid; aud= None}
+  | [nsid], [aud] when Util.Syntax.is_nsid nsid && is_valid_atproto_audience aud
+    ->
+      Some {nsid; aud= Some aud}
+  | _ ->
       None
-  | Some nsid -> (
-      if not (is_valid_nsid nsid) then None
-      else
-        let aud = get_single_param "aud" params in
-        (* validate aud if present *)
-        match aud with
-        | Some a when not (is_valid_atproto_audience a) ->
-            None
-        | _ ->
-            Some {nsid; aud} )
 
 let parse_static_scope = function
   | "atproto" ->
@@ -619,6 +498,142 @@ let parse_scopes s =
     String.split_on_char ' ' s
     |> List.filter (fun s -> s <> "")
     |> List.filter_map parse_scope
+
+let show_space_action = function
+  | SpaceReadSelf ->
+      "read_self"
+  | SpaceRead ->
+      "read"
+  | SpaceWrite action ->
+      show_repo_action action
+
+let show_repo_collection = function All -> "*" | Collection c -> c
+
+let show_accept_pattern = function
+  | AnyMime ->
+      "*/*"
+  | TypeWildcard type_ ->
+      type_ ^ "/*"
+  | ExactMime (type_, subtype) ->
+      type_ ^ "/" ^ subtype
+
+(* encode everything but the characters the reference implementation leaves as
+   they are *)
+let encode_value s =
+  let buffer = Buffer.create (String.length s) in
+  String.iter
+    (function
+      | ( 'a' .. 'z'
+        | 'A' .. 'Z'
+        | '0' .. '9'
+        | '-'
+        | '_'
+        | '.'
+        | '~'
+        | '*'
+        | ':'
+        | '/'
+        | ','
+        | '@'
+        | '+' ) as c ->
+          Buffer.add_char buffer c
+      | c ->
+          Buffer.add_string buffer (Printf.sprintf "%%%02X" (Char.code c)) )
+    s ;
+  Buffer.contents buffer
+
+(* the shortest way to write a scope; parse_scope reads the same scope back *)
+let scope_to_string scope =
+  let write prefix (key, values) params =
+    let positional, params =
+      match values with
+      | [value] ->
+          (":" ^ encode_value value, params)
+      | _ ->
+          ("", List.map (fun value -> (key, value)) values @ params)
+    in
+    let query =
+      String.concat "&"
+        (List.map (fun (k, v) -> k ^ "=" ^ encode_value v) params)
+    in
+    prefix ^ positional ^ if query = "" then "" else "?" ^ query
+  in
+  let list key show values = List.map (fun v -> (key, show v)) values in
+  match scope with
+  | Static Atproto ->
+      "atproto"
+  | Static TransitionEmail ->
+      "transition:email"
+  | Static TransitionGeneric ->
+      "transition:generic"
+  | Static TransitionChatBsky ->
+      "transition:chat.bsky"
+  | Account {attr; actions} ->
+      let attr =
+        match attr with Email -> "email" | Repo -> "repo" | Status -> "status"
+      in
+      write "account" ("attr", [attr])
+        (if actions = [Manage] then [("action", "manage")] else [])
+  | Identity {attr} ->
+      let attr = match attr with Handle -> "handle" | Any -> "*" in
+      write "identity" ("attr", [attr]) []
+  | Repo {collections; actions} ->
+      write "repo"
+        ("collection", List.map show_repo_collection collections)
+        ( if actions = all_repo_actions then []
+          else list "action" show_repo_action actions )
+  | Rpc {lxm; aud} ->
+      let lxm = List.map (function AnyLxm -> "*" | Lxm nsid -> nsid) lxm in
+      let aud = match aud with AnyAud -> "*" | Aud aud -> aud in
+      write "rpc" ("lxm", lxm) [("aud", aud)]
+  | Blob {accept} ->
+      write "blob" ("accept", List.map show_accept_pattern accept) []
+  | Space {space_type; authority; skey; collections; actions; manage} ->
+      let space_type =
+        match space_type with AnySpaceType -> "*" | SpaceType nsid -> nsid
+      in
+      write "space"
+        ("spaceType", [space_type])
+        ( ( match authority with
+            | SelfAuthority ->
+                []
+            | AnyAuthority ->
+                [("authority", "*")]
+            | Authority did ->
+                [("authority", did)] )
+        @ (match skey with AnySpaceKey -> [] | SpaceKey key -> [("skey", key)])
+        @ ( match collections with
+          | DeclaredCollections ->
+              []
+          | SpaceCollections collections ->
+              list "collection" show_repo_collection collections )
+        @ ( if actions = default_space_actions then []
+            else list "action" show_space_action actions )
+        @ list "manage" show_repo_action manage )
+  | Include {nsid; aud} ->
+      write "include" ("nsid", [nsid])
+        (Option.fold ~none:[] ~some:(fun aud -> [("aud", aud)]) aud)
+
+(* sorted, without duplicates. a scope that would be read back as anything else
+   is left out *)
+let scopes_to_string scopes =
+  List.filter_map
+    (fun scope ->
+      let s = scope_to_string scope in
+      if parse_scope s = Some scope then Some s else None )
+    scopes
+  |> List.sort_uniq String.compare
+  |> String.concat " "
+
+(* an authority of "self" is the user granting the scope *)
+let resolve_self ~did scopes =
+  List.map
+    (function
+      | Space ({authority= SelfAuthority; _} as perm) ->
+          Space {perm with authority= Authority did}
+      | scope ->
+          scope )
+    scopes
 
 type account_match = {attr: account_attr; action: account_action}
 
@@ -798,214 +813,98 @@ module Transition = struct
     if has_transition_generic scopes then true else allows_repo scopes opts
 
   let allows_rpc scopes (opts : rpc_match) =
-    if opts.lxm = "*" && has_transition_generic scopes then true
-    else if
-      (not (String.starts_with opts.lxm ~prefix:"chat.bsky."))
-      && has_transition_generic scopes
-    then true
-    else if
-      String.starts_with opts.lxm ~prefix:"chat.bsky."
-      && has_transition_chat_bsky scopes
-    then true
+    (* some servers ignore case in method names *)
+    let is_chat =
+      String.starts_with ~prefix:"chat.bsky." (String.lowercase_ascii opts.lxm)
+    in
+    if is_chat && has_transition_chat_bsky scopes then true
+    else if (not is_chat) && has_transition_generic scopes then true
     else allows_rpc scopes opts
 end
 
-(* convert a permission from permission set to scope string *)
-let permission_to_scope ~include_aud (perm : Lexicon_resolver.permission) =
-  match perm.resource with
-  | "rpc" -> (
-    match perm.lxm with
-    | None | Some [] ->
-        None
-    | Some lxms -> (
-        let aud =
-          match perm.aud with
-          | Some a ->
-              Some a
-          | None ->
-              if Option.value perm.inherit_aud ~default:false then include_aud
-              else None
+(* the values in a permission set's entry, in the form they'd have in a scope.
+   none if one of them has the wrong type *)
+let params_of_lexicon ~multi params =
+  let rec convert = function
+    | [] ->
+        Some []
+    | (key, `String value) :: rest when not (List.mem key multi) ->
+        Option.map (List.cons (key, value)) (convert rest)
+    | (key, `List (_ :: _ as values)) :: rest when List.mem key multi ->
+        let strings =
+          List.filter_map
+            (function `String s -> Some (key, s) | _ -> None)
+            values
         in
-        match aud with
-        | None ->
-            None (* rpc requires aud *)
-        | Some a ->
-            Some
-              (List.map
-                 (fun lxm ->
-                   Printf.sprintf "rpc:%s?aud=%s" lxm (Uri.pct_encode a) )
-                 lxms ) ) )
-  | "repo" -> (
-    match perm.collection with
-    | None | Some [] ->
+        if List.compare_lengths strings values = 0 then
+          Option.map (List.append strings) (convert rest)
+        else None
+    | _ ->
         None
-    | Some collections ->
-        let actions =
-          Option.value perm.action ~default:["create"; "update"; "delete"]
-        in
-        let action_str =
-          let action_set = List.sort String.compare actions in
-          let default_set = ["create"; "delete"; "update"] in
-          if action_set = default_set then ""
-          else "?action=" ^ String.concat "," actions
-        in
-        Some
-          (List.map
-             (fun coll -> Printf.sprintf "repo:%s%s" coll action_str)
-             collections ) )
-  | "blob" -> (
-    match perm.accept with
-    | None | Some [] ->
-        None
-    | Some accepts ->
-        Some (List.map (fun accept -> Printf.sprintf "blob:%s" accept) accepts)
-    )
-  | "space" -> (
-    match (perm.space_type, perm.collection, perm.action, perm.manage) with
-    | None, _, _, _
-    | Some "*", _, _, _
-    | _, Some [], _, _
-    | _, _, Some [], _
-    | _, _, _, Some [] ->
-        (* sets must name a space type, and empty lists aren't valid *)
-        None
-    | Some space_type, collection, action, manage ->
-        let single key = Option.fold ~none:[] ~some:(fun v -> [(key, v)]) in
-        let multi key =
-          Option.fold ~none:[] ~some:(List.map (fun v -> (key, v)))
-        in
-        parse_space_permission (Some space_type)
-          ( single "authority" perm.authority
-          @ single "skey" perm.skey
-          @ multi "collection" collection
-          @ multi "action" action @ multi "manage" manage )
-        |> Option.map (fun p -> [space_permission_to_string p]) )
-  | "account" | "identity" ->
-      (* account and identity permissions can't be granted via permission sets *)
-      None
-  | _ ->
-      None
+  in
+  convert params
 
-(* expand include scope to list of granular scopes,
-   validating authority for each permission nsid & applying inheritAud *)
+(* the scopes an app gets by including a permission set. entries that aren't
+   valid, or are for something the set's author isn't in charge of, are left
+   out *)
 let expand_include_scope (inc : include_scope)
     (ps : Lexicon_resolver.permission_set) =
-  let allowed_resources = ["rpc"; "repo"; "space"] in
-  ps.permissions
-  |> List.filter (fun (p : Lexicon_resolver.permission) ->
-      List.mem p.resource allowed_resources )
-  |> List.filter_map (fun (p : Lexicon_resolver.permission) ->
-      let nsids_to_check =
-        match p.resource with
-        | "rpc" ->
-            Option.value p.lxm ~default:[]
-        | "repo" ->
-            (* filter out wildcards from collection validation *)
-            Option.value p.collection ~default:[]
-            |> List.filter (fun c -> c <> "*" && is_valid_nsid c)
-        | "space" ->
-            (* collections may be under any authority *)
-            Option.to_list p.space_type
-        | _ ->
-            []
-      in
-      let all_valid =
-        List.for_all
-          (fun nsid ->
-            is_parent_authority_of ~include_nsid:inc.nsid ~permission_nsid:nsid )
-          nsids_to_check
-      in
-      if all_valid then permission_to_scope ~include_aud:inc.aud p else None )
-  |> List.flatten
-
-(* expand all scopes, resolving includes, to expanded scope string.
-   did is the granting user, whom an authority of "self" refers to *)
-let expand_scopes ~did (scopes : scope list) : string list Lwt.t =
-  let%lwt expanded =
-    Lwt_list.map_p
-      (fun scope ->
-        match scope with
-        | Include inc -> (
-          match%lwt Lexicon_resolver.resolve inc.nsid with
-          | Error e ->
-              Logs.warn (fun l ->
-                  l "failed to resolve permission set %s: %s" inc.nsid e ) ;
-              Lwt.return []
-          | Ok ps ->
-              Lwt.return
-                (List.map
-                   (fun s ->
-                     match parse_scope s with
-                     | Some (Space perm) ->
-                         space_permission_to_string
-                           (resolve_space_authority ~did perm)
-                     | _ ->
-                         s )
-                   (expand_include_scope inc ps) ) )
-        | Static Atproto ->
-            Lwt.return ["atproto"]
-        | Static TransitionEmail ->
-            Lwt.return ["transition:email"]
-        | Static TransitionGeneric ->
-            Lwt.return ["transition:generic"]
-        | Static TransitionChatBsky ->
-            Lwt.return ["transition:chat.bsky"]
-        | Account perm ->
-            let attr_str =
-              match perm.attr with Email -> "email" | Repo -> "repo"
-            in
-            let actions_str =
-              if List.mem Manage perm.actions then "?action=manage" else ""
-            in
-            Lwt.return [Printf.sprintf "account:%s%s" attr_str actions_str]
-        | Identity perm ->
-            let attr_str =
-              match perm.attr with Handle -> "handle" | Any -> "*"
-            in
-            Lwt.return [Printf.sprintf "identity:%s" attr_str]
-        | Repo perm ->
-            let colls =
-              List.map
-                (function All -> "*" | Collection c -> c)
-                perm.collections
-            in
-            let actions = List.map show_repo_action perm.actions in
-            let action_str =
-              if actions = ["create"; "update"; "delete"] then ""
-              else "?action=" ^ String.concat "," actions
-            in
-            Lwt.return
-              (List.map
-                 (fun c -> Printf.sprintf "repo:%s%s" c action_str)
-                 colls )
-        | Rpc perm ->
-            let lxms =
-              List.map (function AnyLxm -> "*" | Lxm l -> l) perm.lxm
-            in
-            let aud_str = match perm.aud with AnyAud -> "*" | Aud a -> a in
-            Lwt.return
-              (List.map
-                 (fun l ->
-                   Printf.sprintf "rpc:%s?aud=%s" l (Uri.pct_encode aud_str) )
-                 lxms )
-        | Blob perm ->
-            let accepts =
-              List.map
-                (function
-                  | AnyMime ->
-                      "*/*"
-                  | TypeWildcard t ->
-                      t ^ "/*"
-                  | ExactMime (t, s) ->
-                      t ^ "/" ^ s )
-                perm.accept
-            in
-            Lwt.return (List.map (fun a -> Printf.sprintf "blob:%s" a) accepts)
-        | Space perm ->
-            Lwt.return
-              [space_permission_to_string (resolve_space_authority ~did perm)] )
-      scopes
+  let is_allowed nsid =
+    is_parent_authority_of ~include_nsid:inc.nsid ~permission_nsid:nsid
   in
-  Lwt.return (List.flatten expanded |> List.sort_uniq String.compare)
-
-let scopes_to_string scopes = String.concat " " scopes
+  List.filter_map
+    (fun ({resource; params} : Lexicon_resolver.permission) ->
+      match resource with
+      | "repo" ->
+          let* params =
+            params_of_lexicon ~multi:["collection"; "action"] params
+          in
+          let* perm = parse_repo_permission None params in
+          if
+            List.for_all
+              (function Collection nsid -> is_allowed nsid | All -> false)
+              perm.collections
+          then Some (Repo perm)
+          else None
+      | "rpc" ->
+          (* a set can't choose the service itself, only leave it open or use
+             the one the app named *)
+          let* aud =
+            match
+              ( List.assoc_opt "aud" params
+              , List.assoc_opt "inheritAud" params
+              , inc.aud )
+            with
+            | Some (`String "*"), (None | Some (`Bool false)), _ ->
+                Some "*"
+            | None, Some (`Bool true), aud ->
+                aud
+            | _ ->
+                None
+          in
+          let* params =
+            List.filter (fun (k, _) -> k <> "aud" && k <> "inheritAud") params
+            |> params_of_lexicon ~multi:["lxm"]
+          in
+          let* perm = parse_rpc_permission None (("aud", aud) :: params) in
+          if
+            List.for_all
+              (function Lxm nsid -> is_allowed nsid | AnyLxm -> false)
+              perm.lxm
+          then Some (Rpc perm)
+          else None
+      | "space" -> (
+          let* params =
+            params_of_lexicon ~multi:["collection"; "action"; "manage"] params
+          in
+          let* perm = parse_space_permission None params in
+          (* collections may be under any authority *)
+          match perm.space_type with
+          | SpaceType nsid when is_allowed nsid ->
+              Some (Space perm)
+          | _ ->
+              None )
+      | _ ->
+          (* the other resources can't be granted by a permission set *)
+          None )
+    ps.permissions

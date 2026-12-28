@@ -1,16 +1,24 @@
-type permission =
-  { resource: string
-  ; lxm: string list option [@default None]
-  ; aud: string option [@default None]
-  ; inherit_aud: bool option [@key "inheritAud"] [@default None]
-  ; collection: string list option [@default None]
-  ; action: string list option [@default None]
-  ; accept: string list option [@default None]
-  ; space_type: string option [@key "spaceType"] [@default None]
-  ; authority: string option [@default None]
-  ; skey: string option [@default None]
-  ; manage: string list option [@default None] }
-[@@deriving yojson {strict= false}]
+(* [params] is everything else in the entry. what's allowed there depends on the
+   resource, and is up to Oauth.Scopes *)
+type permission = {resource: string; params: (string * Yojson.Safe.t) list}
+
+let permission_of_yojson = function
+  | `Assoc fields -> (
+    match List.assoc_opt "resource" fields with
+    | Some (`String resource) ->
+        let params =
+          List.filter
+            (fun (key, _) -> key <> "type" && key <> "resource")
+            fields
+        in
+        Ok {resource; params}
+    | _ ->
+        Error "permission has no resource" )
+  | _ ->
+      Error "permission isn't an object"
+
+let permission_to_yojson {resource; params} =
+  `Assoc (("resource", `String resource) :: params)
 
 type permission_set =
   { title: string option [@default None]
@@ -39,10 +47,7 @@ let dns_client = Id_resolver.Handle.dns_client
 
 (* resolve did authority for nsid *)
 let resolve_did_authority nsid =
-  let authority = Util.Syntax.nsid_authority nsid in
-  let domain =
-    authority |> String.split_on_char '.' |> List.rev |> String.concat "."
-  in
+  let domain = Util.Syntax.nsid_domain nsid in
   try%lwt
     let%lwt result =
       Dns_client_lwt.getaddrinfo dns_client Dns.Rr_map.Txt
@@ -73,21 +78,19 @@ let fetch_lexicon ~did ~nsid =
       | None ->
           Lwt.return_error "no PDS service in DID document"
       | Some pds -> (
-          let client = Hermes.make_client ~service:pds () in
-          try%lwt
-            let%lwt record =
-              Lexicons.([%xrpc get "com.atproto.repo.getRecord"])
-                ~repo:did ~collection:"com.atproto.lexicon.schema" ~rkey:nsid
-                client
-            in
-            Lwt.return_ok record.value
-          with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid)
-          ) )
+        try%lwt
+          Remote_record.fetch ~pds ~did ~collection:"com.atproto.lexicon.schema"
+            ~rkey:nsid
+          |> Lwt.map Result.ok
+        with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid) )
+      )
   with exn -> Lwt.return_error (Printexc.to_string exn)
 
 (* extract defs.main from a lexicon schema document *)
 let extract_main_def record =
   match Yojson.Safe.Util.(member "defs" record |> member "main") with
+  | exception Yojson.Safe.Util.Type_error (e, _) ->
+      Error ("lexicon parse failed: " ^ e)
   | `Null ->
       Error "lexicon has no defs.main"
   | main -> (
@@ -158,7 +161,8 @@ let resolve_schema nsid =
           let doc = Hermes_cli.Parser.parse_lexicon_doc json in
           Ttl_cache.String_cache.set schema_cache nsid doc ;
           Lwt.return_ok doc
-        with Failure e -> Lwt.return_error ("lexicon parse failed: " ^ e) ) ) )
+        with Failure e | Yojson.Safe.Util.Type_error (e, _) ->
+          Lwt.return_error ("lexicon parse failed: " ^ e) ) ) )
 
 (* resolve the declaration of a space type *)
 let resolve_space nsid :

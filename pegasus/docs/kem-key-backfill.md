@@ -6,7 +6,9 @@ Status: design only. Nothing in pegasus generates or publishes a KEM key for an 
 
 [Atproto spaces](https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data) need a second key in every account's DID document: a dedicated P-256 key, published as the `#atproto_kem` verification method. The account's PDS holds the private half and uses it to prove to syncers that space data came from the account's host.
 
-Accounts created on, or migrated to, this version of pegasus get the key automatically. It is stored in `actors.kem_key`, named in the genesis operation or in the credentials recommended during a migration, and protected by `Plc.validate_kem_key`. Accounts that already existed have `kem_key = NULL` and behave exactly as before. This document covers how to bring them up to date.
+Accounts created on this version of pegasus, or migrated to it, get the key automatically. That includes accounts returning to a server they once left: the migration page gives them a key if they don't have one. The key is stored in `actors.kem_key`, named in the genesis operation or in the credentials recommended during a migration, and protected by `Plc.validate_kem_key`. Other accounts that already existed have `kem_key = NULL` and behave exactly as before. This document covers how to bring them up to date.
+
+A new account's genesis operation is submitted before its keys are saved, as has always been the case for the signing key. If the server stops in between, the DID is orphaned and its owner has to sign up again. That's acceptable for an account that doesn't exist yet, but not for one that does.
 
 ## What can go wrong
 
@@ -14,7 +16,7 @@ Each update is a signed operation in a public, append-only log, against the iden
 
 | Failure | Consequence | Prevention |
 | --- | --- | --- |
-| A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | Commit the key to the database, and to a backup, before publishing |
+| A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | Commit the key to the database, make sure it's on disk, and back it up before publishing |
 | A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | Build the operation from the latest one, and name its CID as `prev` |
 | Another field changes by accident | The account could lose its handle, repo or recovery key | Copy every field from the latest operation; add only `atproto_kem` |
 | We update an account that has moved away | We interfere with another host's account | Check that the document still names our signing key and rotation key |
@@ -37,13 +39,13 @@ Then read the row back and use whatever it holds, so that a racing worker can't 
 
 Phase 1 has a visible effect: `getRecommendedDidCredentials` starts returning the key, so an account owner who submits the recommended credentials publishes it themselves. That's safe, because the key is already stored.
 
-Take a full backup of the main database before phase 2, and confirm that it contains the keys.
+The database runs in WAL mode with `synchronous = NORMAL`, so a power cut can undo a transaction that was already committed. Run `PRAGMA wal_checkpoint(TRUNCATE)` after phase 1, and check that it succeeded, before relying on the keys being there. Then take a full backup of the main database, and confirm that it contains the keys.
 
 ### Phase 2: publish keys
 
 For each active account, one at a time:
 
-1. Read the latest non-nullified operation, and its CID, from the PLC directory. Never use the DID document cache.
+1. Read the latest non-nullified operation, and its CID, from the PLC directory. Never use the DID document cache. The oldest accounts can have a legacy `create` operation in their log, which `Plc.get_audit_log` can't parse yet. If it's their latest one, its fields have to be converted to a regular operation first.
 2. Classify the account using the table below. Stop unless it is *publishable*.
 3. Copy the latest operation, set `verificationMethods.atproto_kem` to our key and `prev` to its CID, and sign it with the PDS rotation key.
 4. Compare the new operation with the latest one. Abort if anything differs other than `atproto_kem`, `prev` and `sig`.
@@ -96,4 +98,4 @@ If an operation damages an identity, a higher-priority rotation key can replace 
 ## Open questions
 
 - Pegasus can't yet reserve a KEM key before an account exists (`com.atproto.server.reserveKemKey`). It isn't needed for the backfill, but outside migration tools may call it.
-- Whether to block space writes for accounts whose key isn't published, or to publish on first use. Publishing on first use would spread out the load, and suits a small PDS better than a sweep.
+- How to publish the key when an account first uses a space, for accounts that a sweep missed. The same steps apply, including the checkpoint, but the user is waiting for the result.

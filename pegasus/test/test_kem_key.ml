@@ -103,7 +103,10 @@ let test_validate () =
        (with_kem kem_did_key) ) ;
   check result_unit "publishing a different key" incorrect
     (validate ~kem_key:held ~published:[signing] (with_kem other_did_key)) ;
-  check result_unit "publishing a key when none is held" incorrect
+  check result_unit "publishing a key when none is held"
+    (Error
+       "this server has no KEM key for the account, so the operation can't \
+        include atproto_kem" )
     (validate ~kem_key:None ~published:[signing] (with_kem other_did_key)) ;
   check result_unit "dropping the published key"
     (Error "operation would remove the KEM key")
@@ -159,7 +162,30 @@ let test_store db =
   in
   let%lwt stored = get_kem_key db "did:plc:old" in
   check (option string) "existing account has none" None stored ;
+  let%lwt () = Data_store.add_kem_key db ~did:"did:plc:old" ~kem_key in
+  let%lwt stored = get_kem_key db "did:plc:old" in
+  check (option string) "given one" (Some kem_key) stored ;
+  let _, _, other_kem_key, _ = new_keys () in
+  let%lwt () =
+    Data_store.add_kem_key db ~did:"did:plc:old" ~kem_key:other_kem_key
+  in
+  let%lwt stored = get_kem_key db "did:plc:old" in
+  check (option string) "never replaced" (Some kem_key) stored ;
   Lwt.return_unit
+
+let test_duplicate_keys () =
+  let parse methods services =
+    Printf.sprintf
+      {|{"type": "plc_operation", "rotationKeys": [], "alsoKnownAs": [],
+         "verificationMethods": {%s}, "services": {%s}, "prev": null,
+         "sig": ""}|}
+      methods services
+    |> Yojson.Safe.from_string |> Plc.signed_operation_of_yojson |> Result.is_ok
+  in
+  let service = {|"a": {"type": "x", "endpoint": "https://x.invalid"}|} in
+  check bool "unique" true (parse {|"a": "1", "b": "2"|} service) ;
+  check bool "methods" false (parse {|"a": "1", "a": "2"|} service) ;
+  check bool "services" false (parse {|"a": "1"|} (service ^ "," ^ service))
 
 (* stands in for the plc directory; never talks to the real one *)
 let with_fake_plc f () =
@@ -240,5 +266,6 @@ let () =
       , [ ("genesis publishes both keys", `Quick, test_genesis)
         ; ("submit genesis", `Quick, with_fake_plc test_submit_genesis)
         ; ("recommended credentials", `Quick, test_recommended_credentials)
-        ; ("validate operation", `Quick, test_validate) ] )
+        ; ("validate operation", `Quick, test_validate)
+        ; ("duplicate keys", `Quick, test_duplicate_keys) ] )
     ; ("storage", [("kem_key column", `Quick, with_db test_store)]) ]

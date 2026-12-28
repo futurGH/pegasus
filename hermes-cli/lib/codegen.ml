@@ -142,9 +142,7 @@ let gen_inline_unions nsid out properties =
         emitln out (Printf.sprintf "type %s =" type_name) ;
         List.iter
           (fun ref_str ->
-            let variant_name =
-              Naming.variant_name_in_union ~refs:refs ref_str
-            in
+            let variant_name = Naming.variant_name_in_union ~refs ref_str in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "  | %s of %s" variant_name payload_type) )
           refs ;
@@ -157,9 +155,7 @@ let gen_inline_unions nsid out properties =
         emitln out "    match json |> member \"$type\" |> to_string with" ;
         List.iter
           (fun ref_str ->
-            let variant_name =
-              Naming.variant_name_in_union ~refs:refs ref_str
-            in
+            let variant_name = Naming.variant_name_in_union ~refs ref_str in
             let full_type_uri = gen_type_uri nsid ref_str in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "    | \"%s\" ->" full_type_uri) ;
@@ -179,9 +175,7 @@ let gen_inline_unions nsid out properties =
         emitln out (Printf.sprintf "let %s_to_yojson = function" type_name) ;
         List.iter
           (fun ref_str ->
-            let variant_name =
-              Naming.variant_name_in_union ~refs:refs ref_str
-            in
+            let variant_name = Naming.variant_name_in_union ~refs ref_str in
             let full_type_uri = gen_type_uri nsid ref_str in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "  | %s v ->" variant_name) ;
@@ -256,9 +250,7 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out (Printf.sprintf "type %s =" type_name) ;
   List.iter
     (fun ref_str ->
-      let variant_name =
-        Naming.variant_name_in_union ~refs:spec.refs ref_str
-      in
+      let variant_name = Naming.variant_name_in_union ~refs:spec.refs ref_str in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "  | %s of %s" variant_name payload_type) )
     spec.refs ;
@@ -271,9 +263,7 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out "    match json |> member \"$type\" |> to_string with" ;
   List.iter
     (fun ref_str ->
-      let variant_name =
-        Naming.variant_name_in_union ~refs:spec.refs ref_str
-      in
+      let variant_name = Naming.variant_name_in_union ~refs:spec.refs ref_str in
       let full_type_uri = gen_type_uri nsid ref_str in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "    | \"%s\" ->" full_type_uri) ;
@@ -290,9 +280,7 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out (Printf.sprintf "let %s_to_yojson = function" type_name) ;
   List.iter
     (fun ref_str ->
-      let variant_name =
-        Naming.variant_name_in_union ~refs:spec.refs ref_str
-      in
+      let variant_name = Naming.variant_name_in_union ~refs:spec.refs ref_str in
       let full_type_uri = gen_type_uri nsid ref_str in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "  | %s v ->" variant_name) ;

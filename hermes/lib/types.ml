@@ -12,6 +12,15 @@ type xrpc_error_payload = {error: string; message: string option [@default None]
 
 exception Xrpc_error of {status: int; error: string; message: string option}
 
+let () =
+  Printexc.register_printer (function
+    | Xrpc_error {status; error; message} ->
+        Some
+          (Printf.sprintf "xrpc error %d %s%s" status error
+             (Option.fold ~none:"" ~some:(( ^ ) ": ") message) )
+    | _ ->
+        None )
+
 type session =
   { access_jwt: string [@key "accessJwt"]
   ; refresh_jwt: string [@key "refreshJwt"]

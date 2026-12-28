@@ -12,6 +12,10 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   let open Lwt_result.Syntax in
   let open Caqti_request.Infix in
   let open Caqti_type in
+  (* first, because the next one can already have to wait for other connections *)
+  let* _ =
+    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
+  in
   let* _ =
     Db.find (((unit ->! string) ~oneshot:true) "PRAGMA journal_mode=WAL") ()
   in
@@ -21,10 +25,21 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   let* _ =
     Db.exec (((unit ->. unit) ~oneshot:true) "PRAGMA synchronous=NORMAL") ()
   in
-  let* _ =
-    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
-  in
   Lwt.return_ok ()
+
+(* makes sure that what [f] commits survives a power cut, which synchronous=NORMAL
+   doesn't *)
+let commit_to_disk (module Db : Rapper_helper.CONNECTION) f =
+  let set_synchronous mode =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    Db.exec (((unit ->. unit) ~oneshot:true) ("PRAGMA synchronous=" ^ mode)) ()
+  in
+  let open Lwt_result.Syntax in
+  let* () = set_synchronous "FULL" in
+  let%lwt result = f (module Db : Rapper_helper.CONNECTION) in
+  let* () = set_synchronous "NORMAL" in
+  Lwt.return result
 
 (* creates an sqlite pool *)
 let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =

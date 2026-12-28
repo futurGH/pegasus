@@ -13,6 +13,7 @@ type create_account_error =
 type create_account_result = {did: string; handle: string}
 
 let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
+  let email = String.lowercase_ascii email in
   (* validate invite code if required *)
   let%lwt invite_valid =
     match invite_code with
@@ -137,6 +138,16 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
 let handler =
   Xrpc.handler (fun ctx ->
       let%lwt input = Xrpc.parse_body ctx.req input_of_yojson in
+      let%lwt () =
+        match (input.did, Auth.Verifiers.parse_bearer ctx.req) with
+        | None, _ ->
+            Lwt.return_unit
+        | Some did, Ok token ->
+            Auth.verify_did_ownership ~nsid ~did token
+        | Some did, Error _ ->
+            Errors.auth_required
+              ("missing auth to create account with did " ^ did)
+      in
       match%lwt
         create_account ~email:(Option.get input.email) ~handle:input.handle
           ~password:(Option.get input.password)

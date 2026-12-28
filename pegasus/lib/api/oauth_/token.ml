@@ -21,10 +21,10 @@ let post_handler =
                 if Util.Time.now_ms () > code_rec.expires_at then
                   Errors.invalid_request "code expired"
                 else
-                  match code_rec.authorized_by with
-                  | None ->
+                  match (code_rec.authorized_by, code_rec.scope) with
+                  | None, _ | _, None ->
                       Errors.invalid_request "code not authorized"
-                  | Some did -> (
+                  | Some did, Some scope -> (
                       let%lwt par_req =
                         Queries.get_par_request ctx.db code_rec.request_id
                       in
@@ -68,13 +68,9 @@ let post_handler =
                                 () ) ;
                             let now_ms = Util.Time.now_ms () in
                             let now_sec = now_ms / 1000 in
-                            (* expand scopes before creating token *)
-                            let%lwt expanded_scopes =
-                              let parsed = Scopes.parse_scopes orig_req.scope in
-                              let%lwt expanded =
-                                Scopes.expand_scopes ~did parsed
-                              in
-                              Lwt.return (Scopes.scopes_to_string expanded)
+                            let scope =
+                              Scopes.of_string scope |> Scopes.resolve_self ~did
+                              |> Scopes.scopes_to_string
                             in
                             let session_id = Oauth_token.next_token_id "ses-" in
                             let access_token, refresh_token =
@@ -98,7 +94,7 @@ let post_handler =
                                 ; client_id= req.client_id
                                 ; did
                                 ; dpop_jkt= proof.jkt
-                                ; scope= expanded_scopes
+                                ; scope
                                 ; created_at= now_ms
                                 ; last_refreshed_at= now_ms
                                 ; session_expires_at=
@@ -118,7 +114,7 @@ let post_handler =
                                  ; ("token_type", `String "DPoP")
                                  ; ("refresh_token", `String refresh_token.token)
                                  ; ("expires_in", `Int access_token.expires_in)
-                                 ; ("scope", `String expanded_scopes)
+                                 ; ("scope", `String scope)
                                  ; ("sub", `String did) ] ) ) ) ) )
       | "refresh_token" -> (
         match req.refresh_token with

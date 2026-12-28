@@ -1,6 +1,5 @@
 open Cohttp
 open Cohttp_lwt
-open Cohttp_lwt_unix
 open Util.Types
 
 let default_endpoint = "https://plc.directory"
@@ -10,13 +9,33 @@ type t = {did: string; rotation_key: Kleidos.key; endpoint: string}
 type service = {type': string [@key "type"]; endpoint: string}
 [@@deriving yojson {strict= false}]
 
+(* only one of two values with the same key would be read *)
+let check_unique_keys = function
+  | `Assoc fields
+    when List.compare_lengths fields
+           (List.sort_uniq String.compare (List.map fst fields))
+         <> 0 ->
+      Error "duplicate keys"
+  | _ ->
+      Ok ()
+
+type method_map = string_map
+
+let method_map_to_yojson = string_map_to_yojson
+
+let method_map_of_yojson json =
+  Result.bind (check_unique_keys json) (fun () -> string_map_of_yojson json)
+
 type service_map = (string * service) list [@@deriving yojson {strict= false}]
 
 let service_map_to_yojson map =
   `Assoc (List.map (fun (k, v) -> (k, service_to_yojson v)) map)
 
-let service_map_of_yojson = function
-  | `Assoc l ->
+let service_map_of_yojson json =
+  match (check_unique_keys json, json) with
+  | (Error _ as error), _ ->
+      error
+  | Ok (), `Assoc l ->
       Ok
         (List.map
            (fun (k, v) ->
@@ -32,7 +51,7 @@ let service_map_of_yojson = function
 
 type credentials =
   { rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map }
 [@@deriving yojson {strict= false}]
@@ -40,7 +59,7 @@ type credentials =
 type unsigned_operation_op =
   { type': string [@key "type"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map
   ; prev: string_or_null }
@@ -73,7 +92,7 @@ let unsigned_operation_of_yojson (json : Yojson.Safe.t) =
 type signed_operation_op =
   { type': string [@key "type"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map
   ; prev: string_or_null
@@ -110,7 +129,7 @@ type audit_log_operation =
   ; services: service_map
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"] }
+  ; verification_methods: method_map [@key "verificationMethods"] }
 [@@deriving yojson {strict= false}]
 
 type audit_log_entry =
@@ -156,14 +175,12 @@ let submit_operation ?(endpoint = default_endpoint) did operation :
     operation |> signed_operation_to_yojson |> Yojson.Safe.to_string
     |> Body.of_string
   in
-  let%lwt res, body = Client.post ~headers ~body endpoint in
-  match res.status with
+  let%lwt status, body = Util.Http.fetch ~timeout:30. ~headers ~body endpoint in
+  match status with
   | `OK ->
-      let%lwt () = Body.drain_body body in
       Lwt.return_ok ()
   | _ ->
-      let%lwt body_str = Body.to_string body in
-      Lwt.return_error (Http.Status.to_int res.status, body_str)
+      Lwt.return_error (Http.Status.to_int status, body)
 
 (* the verification method that publishes an account's KEM key *)
 let kem_method = "atproto_kem"
@@ -184,6 +201,10 @@ let validate_kem_key ~kem_key ~published_methods (op : signed_operation) =
   | Operation op -> (
       let held = Option.map did_key_of_multikey kem_key in
       match List.assoc_opt kem_method op.verification_methods with
+      | Some _ when held = None ->
+          Error
+            "this server has no KEM key for the account, so the operation \
+             can't include atproto_kem"
       | Some _ as key when key <> held ->
           Error "incorrect KEM key"
       | None
@@ -301,9 +322,9 @@ let get_data ?(endpoint = default_endpoint) did :
   let uri = Uri.of_string @@ Format.sprintf "%s/%s/data" endpoint did in
   let headers = Http.Header.init_with "Accept" "application/json" in
   try%lwt
-    let%lwt res, body = Util.Http.get ~headers uri in
+    let%lwt {response; body; _} = Util.Http.get ~headers uri in
     let%lwt body_str = Body.to_string body in
-    match res.status with
+    match response.status with
     | `OK ->
         Lwt.return @@ credentials_of_yojson @@ Yojson.Safe.from_string body_str
     | s ->
@@ -320,13 +341,13 @@ let get_audit_log ?endpoint did : (audit_log, string) Lwt_result.t =
          did
   in
   let headers = Http.Header.init_with "Accept" "application/json" in
-  let%lwt res, body = Util.Http.get ~headers uri in
-  match res.status with
+  let%lwt status, body =
+    Util.Http.fetch ~timeout:30. ~max_size:(10 * 1024 * 1024) ~headers uri
+  in
+  match status with
   | `OK ->
-      let%lwt body = Body.to_string body in
       Lwt.return @@ audit_log_of_yojson @@ Yojson.Safe.from_string body
   | s ->
-      let%lwt body_str = Body.to_string body in
       Lwt.return_error
       @@ Format.sprintf "error %d while fetching audit log; %s"
-           (Http.Status.to_int s) body_str
+           (Http.Status.to_int s) body

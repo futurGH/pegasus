@@ -56,154 +56,196 @@ let test_parse_include_scope () =
   | Some _ ->
       fail "expected None for invalid aud"
 
-let test_permission_to_scope () =
-  let open Pegasus.Lexicon_resolver in
-  (* rpc permission with explicit aud *)
-  let rpc_perm =
-    { resource= "rpc"
-    ; lxm= Some ["com.example.foo"; "com.example.bar"]
-    ; aud= Some "did:web:api.example.com"
-    ; inherit_aud= None
-    ; collection= None
-    ; action= None
-    ; accept= None
-    ; space_type= None
-    ; authority= None
-    ; skey= None
-    ; manage= None }
-  in
-  ( match permission_to_scope ~include_aud:None rpc_perm with
-  | Some scopes ->
-      check int "two rpc scopes" 2 (List.length scopes) ;
-      (* check that first scope starts with expected pattern *)
-      check bool "first scope valid" true
-        (String.starts_with ~prefix:"rpc:com.example.foo?aud="
-           (List.nth scopes 0) )
-  | None ->
-      fail "expected Some scopes" ) ;
-  (* rpc permission with inheritAud *)
-  let rpc_inherit =
-    { resource= "rpc"
-    ; lxm= Some ["com.example.baz"]
-    ; aud= None
-    ; inherit_aud= Some true
-    ; collection= None
-    ; action= None
-    ; accept= None
-    ; space_type= None
-    ; authority= None
-    ; skey= None
-    ; manage= None }
-  in
-  ( match
-      permission_to_scope ~include_aud:(Some "did:plc:inherited") rpc_inherit
-    with
-  | Some scopes ->
-      check int "inherited aud single scope" 1 (List.length scopes) ;
-      check bool "inherited aud scope valid" true
-        (String.starts_with ~prefix:"rpc:com.example.baz?aud="
-           (List.nth scopes 0) )
-  | None ->
-      fail "expected scopes with inherited aud" ) ;
-  (* repo permission included *)
-  let repo_perm =
-    { resource= "repo"
-    ; lxm= None
-    ; aud= None
-    ; inherit_aud= None
-    ; collection= Some ["com.example.data"]
-    ; action= Some ["create"; "update"]
-    ; accept= None
-    ; space_type= None
-    ; authority= None
-    ; skey= None
-    ; manage= None }
-  in
-  ( match permission_to_scope ~include_aud:None repo_perm with
-  | Some [scope] ->
-      check bool "repo scope" true
-        (String.starts_with ~prefix:"repo:com.example.data" scope)
-  | _ ->
-      fail "expected single repo scope" ) ;
-  (* account permission filtered out *)
-  let account_perm =
-    { resource= "account"
-    ; lxm= None
-    ; aud= None
-    ; inherit_aud= None
-    ; collection= None
-    ; action= None
-    ; accept= None
-    ; space_type= None
-    ; authority= None
-    ; skey= None
-    ; manage= None }
-  in
-  match permission_to_scope ~include_aud:None account_perm with
-  | None ->
-      ()
-  | Some _ ->
-      fail "account should be filtered"
+let strings = list test_string
 
-let test_expand_include_scope_authority () =
-  let open Pegasus.Lexicon_resolver in
-  let inc : include_scope =
-    {nsid= "com.example.app.auth"; aud= Some "did:web:api.example.com"}
+(* the scopes granted by including a permission set with these entries *)
+let expand ?(nsid = "com.example.app.auth") ?aud permissions =
+  let permissions =
+    List.map
+      (fun fields -> Printf.sprintf {|{"type": "permission", %s}|} fields)
+      permissions
+    |> String.concat ", "
   in
-  let ps =
-    { title= Some "Test"
-    ; title_lang= None
-    ; detail= None
-    ; detail_lang= None
-    ; permissions=
-        [ (* valid under com.example.app authority *)
-          { resource= "rpc"
-          ; lxm= Some ["com.example.app.login"]
-          ; aud= None
-          ; inherit_aud= Some true
-          ; collection= None
-          ; action= None
-          ; accept= None
-          ; space_type= None
-          ; authority= None
-          ; skey= None
-          ; manage= None }
-        ; (* invalid, different authority *)
-          { resource= "rpc"
-          ; lxm= Some ["org.other.thing"]
-          ; aud= None
-          ; inherit_aud= Some true
-          ; collection= None
-          ; action= None
-          ; accept= None
-          ; space_type= None
-          ; authority= None
-          ; skey= None
-          ; manage= None } ] }
+  match
+    Printf.sprintf
+      {|{"defs": {"main": {"type": "permission-set", "permissions": [%s]}}}|}
+      permissions
+    |> Yojson.Safe.from_string |> Pegasus.Lexicon_resolver.parse_permission_set
+  with
+  | Ok set ->
+      expand_include_scope {nsid; aud} set |> List.map scope_to_string
+  | Error e ->
+      fail e
+
+let test_permission_set () =
+  let service = "did:web:api.example.com#api" in
+  let expands ?nsid ?aud name expected permission =
+    check strings name expected (expand ?nsid ?aud [permission])
   in
-  let expanded = expand_include_scope inc ps in
-  check int "only valid permission expanded" 1 (List.length expanded) ;
-  (* check that we have at least one scope starting with rpc: *)
-  check bool "has rpc scope" true
-    ( List.length expanded > 0
-    && String.starts_with ~prefix:"rpc:" (List.hd expanded) )
+  expands "rpc for any service"
+    ["rpc?lxm=com.example.app.bar&lxm=com.example.app.foo&aud=*"]
+    {|"resource": "rpc", "aud": "*",
+      "lxm": ["com.example.app.foo", "com.example.app.bar"]|} ;
+  expands "rpc for the service the app named" ~aud:service
+    ["rpc:com.example.app.foo?aud=did:web:api.example.com%23api"]
+    {|"resource": "rpc", "inheritAud": true, "lxm": ["com.example.app.foo"]|} ;
+  expands "repo"
+    ["repo:com.example.app.data?action=create&action=update"]
+    {|"resource": "repo", "collection": ["com.example.app.data"],
+      "action": ["update", "create"]|} ;
+  expands "repo, every action"
+    ["repo:com.example.app.sub.data"]
+    {|"resource": "repo", "collection": ["com.example.app.sub.data"]|} ;
+  (* everything below isn't granted at all, not even in part *)
+  List.iter
+    (fun permission ->
+      check strings permission [] (expand ~aud:service [permission]) )
+    [ {|"resource": "rpc", "lxm": ["com.example.app.foo"]|}
+    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "inheritAud": false|}
+    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "aud": "did:web:evil.example#x"|}
+    ; {|"resource": "rpc", "lxm": ["*"], "inheritAud": true|}
+    ; {|"resource": "rpc", "lxm": ["com.example.app.foo", "org.other.thing"], "inheritAud": true|}
+    ; {|"resource": "rpc", "lxm": ["com.example.app.foo", 1], "inheritAud": true|}
+    ; {|"resource": "rpc", "lxm": "com.example.app.foo", "inheritAud": true|}
+    ; {|"resource": "rpc", "lxm": [], "inheritAud": true|}
+    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "inheritAud": true, "collection": ["com.example.app.x"]|}
+    ; {|"resource": "repo", "collection": ["*"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data", "*"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data", "org.other.data"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data?action=create"]|}
+    ; {|"resource": "repo", "collection": ["%2A"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data repo:*"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data"], "action": ["create", "read"]|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data"], "action": []|}
+    ; {|"resource": "repo", "collection": ["com.example.app.data"], "actions": ["create"]|}
+    ; {|"resource": "repo"|}
+    ; {|"resource": "blob", "accept": ["*/*"]|}
+    ; {|"resource": "account", "attr": "email"|}
+    ; {|"resource": "identity", "attr": "*"|}
+    ; {|"resource": "include", "nsid": "com.example.app.more"|} ] ;
+  check strings "keeps the valid entries"
+    ["repo:com.example.app.data"]
+    (expand
+       [ {|"resource": "repo", "collection": ["org.other.data"]|}
+       ; {|"resource": "repo", "collection": ["com.example.app.data"]|} ] )
+
+let test_malformed_permission_set () =
+  List.iter
+    (fun json ->
+      check bool json true
+        ( Yojson.Safe.from_string json
+        |> Pegasus.Lexicon_resolver.parse_permission_set |> Result.is_error ) )
+    [ "null"
+    ; "[]"
+    ; "\"text\""
+    ; {|{"defs": []}|}
+    ; {|{"defs": {"main": 1}}|}
+    ; {|{"defs": {"main": {"type": "space", "permissions": []}}}|}
+    ; {|{"defs": {"main": {"type": "permission-set"}}}|}
+    ; {|{"defs": {"main": {"type": "permission-set", "permissions": {}}}}|}
+    ; {|{"defs": {"main": {"type": "permission-set", "permissions": [1]}}}|}
+    ; {|{"defs": {"main": {"type": "permission-set", "permissions": [{}]}}}|} ]
+
+let test_canonical_form () =
+  List.iter
+    (fun (input, expected) ->
+      check test_string input expected (of_string input |> scopes_to_string) ;
+      check bool
+        (expected ^ " reads back the same")
+        true
+        ( List.sort_uniq compare (of_string input)
+        = List.sort_uniq compare (of_string expected) ) )
+    [ ("transition:generic atproto atproto", "atproto transition:generic")
+    ; ("account:email", "account:email")
+    ; ("account?attr=email&action=read", "account:email")
+    ; ("account:email?action=manage&action=read", "account:email?action=manage")
+    ; ("identity:*", "identity:*")
+    ; ("identity?attr=handle", "identity:handle")
+    ; ("repo:*", "repo:*")
+    ; ( "repo:com.example.x?action=delete&action=create&action=update"
+      , "repo:com.example.x" )
+    ; ( "repo:com.example.x?action=update&action=create&action=create"
+      , "repo:com.example.x?action=create&action=update" )
+      (* how these were stored by older versions *)
+    ; ( "repo:com.example.x?action=create,update"
+      , "repo:com.example.x?action=create&action=update" )
+    ; ( "repo?collection=com.example.b&collection=com.example.a"
+      , "repo?collection=com.example.a&collection=com.example.b" )
+    ; ("repo?collection=com.example.b&collection=*", "repo:*")
+    ; ( "rpc:com.example.x?aud=did:web:api.example.com%23svc"
+      , "rpc:com.example.x?aud=did:web:api.example.com%23svc" )
+    ; ("rpc?lxm=com.example.x&aud=*", "rpc:com.example.x?aud=*")
+    ; ( "rpc:*?aud=did:web:localhost%253A3000%23svc"
+      , "rpc:*?aud=did:web:localhost%253A3000%23svc" )
+    ; ("blob:*/*", "blob:*/*")
+    ; ("blob:IMAGE/svg+xml", "blob:image/svg+xml")
+    ; ( "blob?accept=video/*&accept=image/png"
+      , "blob?accept=video/*&accept=image/png" )
+    ; ("blob?accept=video/*&accept=*/*", "blob:*/*")
+    ; ( "include:com.example.app.auth?aud=did:web:api.example.com%23svc"
+      , "include:com.example.app.auth?aud=did:web:api.example.com%23svc" ) ]
+
+(* nothing here may turn into some other grant *)
+let test_rejected () =
+  List.iter
+    (fun input -> check bool input true (parse_scope input = None))
+    [ ""
+    ; "unknown"
+    ; "atproto?x=1"
+    ; "account"
+    ; "account:"
+    ; "account:password"
+    ; "account:email?action=delete"
+    ; "account:email?action=read&action=delete"
+    ; "account:email?attr=repo"
+    ; "account:email?actions=manage"
+    ; "identity"
+    ; "identity:handle?attr=*"
+    ; "identity:handle?x=1"
+    ; "repo"
+    ; "repo:"
+    ; "repo:example"
+    ; "repo:com.example.-x"
+    ; "repo:com.example.x?action="
+    ; "repo:com.example.x?action=create&action=read"
+    ; "repo:com.example.x?actions=create"
+    ; "repo:com.example.x?collection=*"
+    ; "repo:com.example.x%26action=create"
+    ; "repo:com.example.x%0A"
+    ; "repo?collection=com.example.x&collection=bad"
+    ; "rpc:com.example.x"
+    ; "rpc:*?aud=*"
+    ; "rpc?lxm=com.example.x&lxm=*&aud=*"
+    ; "rpc:com.example.x?aud=did:web:a.test&aud=did:web:b.test"
+    ; "rpc:com.example.x?aud=https://example.com"
+    ; "rpc:com.example.x?aud=did:web:a.test%26lxm=*"
+    ; "rpc:com.example.x?aud=did:web:a.test%23x%26lxm=*"
+    ; "rpc:com.example.x?aud=did:web:a.test%23x%20repo:*"
+    ; "rpc:com.example.x?aud=did:web:a.test%23x%23y"
+    ; "blob"
+    ; "blob:image"
+    ; "blob:*/png"
+    ; "blob:image/png/x"
+    ; "blob:image/" ^ String.make 128 'x'
+    ; "rpc:com.example.x?aud=did:web:" ^ String.make 2041 'x'
+    ; "blob:image/%2A%20repo:*"
+    ; "blob:image/png%3Faccept=*/*"
+    ; "blob:image/png%20repo:*"
+    ; "include"
+    ; "include:com.example.app.auth?aud=*"
+    ; "include:com.example.app.auth?scope=x" ]
 
 let parse_space s =
   match parse_scope s with Some (Space perm) -> Some perm | _ -> None
-
-let space s =
-  match parse_space s with
-  | Some perm ->
-      perm
-  | None ->
-      fail ("expected a space scope: " ^ s)
 
 let test_parse_space_scope () =
   (* (input, canonical form), cases from the reference implementation *)
   List.iter
     (fun (input, expected) ->
       check (option test_string) input (Some expected)
-        (Option.map space_permission_to_string (parse_space input)) ;
+        (Option.map
+           (fun perm -> scope_to_string (Space perm))
+           (parse_space input) ) ;
       check bool (input ^ " round trips") true
         (parse_space input = parse_space expected) )
     [ ("space:com.atmoboards.forum", "space:com.atmoboards.forum")
@@ -287,37 +329,22 @@ let test_match_space_scope () =
   no "transition:generic grants nothing"
     (allows "atproto transition:generic" ReadOwnRepo)
 
-let test_expand_space_scope () =
-  let expand s =
-    Lwt_main.run (expand_scopes ~did:"did:plc:abc" (of_string s))
+let test_resolve_self () =
+  let resolve s =
+    of_string s |> resolve_self ~did:"did:plc:abc" |> scopes_to_string
   in
-  check (list test_string) "resolves self, keeps the rest"
-    [ "atproto"
-    ; "space:com.atmoboards.forum?authority=*&action=read"
-    ; "space:com.example.bookmarks?authority=did:plc:abc" ]
-    (expand
+  check test_string "resolves self, keeps the rest"
+    "atproto space:com.atmoboards.forum?authority=*&action=read \
+     space:com.example.bookmarks?authority=did:plc:abc"
+    (resolve
        "atproto space:com.example.bookmarks \
         space:com.atmoboards.forum?authority=*&action=read" )
 
 let test_space_permission_set () =
-  let expand permission =
-    let json =
-      Printf.sprintf
-        {|{"defs": {"main": {"type": "permission-set", "permissions": [
-            {"type": "permission", "resource": "space", %s}]}}}|}
-        permission
-    in
-    match
-      Pegasus.Lexicon_resolver.parse_permission_set
-        (Yojson.Safe.from_string json)
-    with
-    | Ok ps ->
-        expand_include_scope {nsid= "com.example.calendar.auth"; aud= None} ps
-    | Error e ->
-        fail e
-  in
   let expands name expected permission =
-    check (list test_string) name expected (expand permission)
+    check strings name expected
+      (expand ~nsid:"com.example.calendar.auth"
+         [{|"resource": "space", |} ^ permission] )
   in
   expands "type only"
     ["space:com.example.calendar.group"]
@@ -332,25 +359,9 @@ let test_space_permission_set () =
   expands "any type" [] {|"spaceType": "*"|} ;
   expands "no type" [] {|"action": ["read"]|} ;
   expands "empty action list" []
-    {|"spaceType": "com.example.calendar.group", "action": []|}
-
-let test_describe_space () =
-  let describe ?authority_name s =
-    describe_space_permission ?authority_name (space s)
-  in
-  check (list test_string) "defaults"
-    [ "Read everything in your own spaces"
-    ; "Create, update, delete the records this kind of space uses in your own \
-       spaces" ]
-    (describe "space:com.example.bookmarks") ;
-  check (list test_string) "narrow grant"
-    [ "Read only your own records in spaces hosted by @a.test (only \"main\")"
-    ; "Update, delete the spaces themselves" ]
-    (describe ~authority_name:"@a.test"
-       "space:com.example.x?authority=did:plc:abc&skey=main&action=read_self&manage=update&manage=delete" ) ;
-  check (list test_string) "any type grants no writes by default"
-    ["Read everything in any of your spaces, including ones hosted by others"]
-    (describe "space:*?authority=*")
+    {|"spaceType": "com.example.calendar.group", "action": []|} ;
+  expands "unknown restriction" []
+    {|"spaceType": "com.example.calendar.group", "until": "2027-01-01"|}
 
 let () =
   run "scopes"
@@ -358,14 +369,14 @@ let () =
       , [ ("nsid_authority", `Quick, test_nsid_authority)
         ; ("is_parent_authority_of", `Quick, test_is_parent_authority) ] )
     ; ("include", [("parse_include_scope", `Quick, test_parse_include_scope)])
-    ; ( "expansion"
-      , [ ("permission_to_scope", `Quick, test_permission_to_scope)
-        ; ( "expand_include_scope_authority"
-          , `Quick
-          , test_expand_include_scope_authority ) ] )
+    ; ( "parsing"
+      , [ ("canonical form", `Quick, test_canonical_form)
+        ; ("rejected", `Quick, test_rejected)
+        ; ("permission set", `Quick, test_permission_set)
+        ; ("malformed permission set", `Quick, test_malformed_permission_set) ]
+      )
     ; ( "space"
       , [ ("parse", `Quick, test_parse_space_scope)
         ; ("match", `Quick, test_match_space_scope)
-        ; ("expand", `Quick, test_expand_space_scope)
-        ; ("permission set", `Quick, test_space_permission_set)
-        ; ("describe", `Quick, test_describe_space) ] ) ]
+        ; ("resolve self", `Quick, test_resolve_self)
+        ; ("permission set", `Quick, test_space_permission_set) ] ) ]

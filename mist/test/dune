@@ -1,8 +1,9 @@
 (tests
- (names test_mst test_tid test_util)
+ (names test_mst test_commit_proofs test_tid test_util)
  (package mist)
- (libraries ipld mist lwt lwt_ppx alcotest)
+ (libraries ipld mist lwt lwt_ppx yojson alcotest)
  (deps
-  (file %{project_root}/mist/test/sample.car))
+  (file %{project_root}/mist/test/sample.car)
+  (file %{project_root}/mist/test/commit-proof-fixtures.json))
  (preprocess
   (pps lwt_ppx)))

@@ -3,6 +3,8 @@ open Lexicons
 
 let is_private_source_address = Remote.is_private_address
 
+let create_account = Ops.create_account
+
 (* helper to serialize session with pds_uri guaranteed to be set *)
 let session_to_yojson_with_pds ~old_pds session =
   let session_with_pds =
@@ -188,7 +190,7 @@ let transition_to_plc_token_step ctx ~old_client ~old_pds ~did ~handle ~email
                     confirmation code."
                  ~error:
                    ( "Note: Could not automatically request PLC signature: " ^ e
-                   ^ ". You may need to request it manually from your old PDS."
+                   ^ " You may need to request it manually from your old PDS."
                    )
                  () )
       | Ok () ->
@@ -488,6 +490,13 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                   List.filter
                     (fun k -> not (List.mem k old_pds_keys))
                     current_keys
+                in
+                (* accounts that lived here before might not have one yet *)
+                let%lwt () =
+                  Data_store.add_kem_key ctx.db ~did:state.did
+                    ~kem_key:
+                      Kleidos.P256.(
+                        generate_keypair () |> fst |> privkey_to_multikey )
                 in
                 match%lwt
                   Data_store.get_actor_by_identifier state.did ctx.db

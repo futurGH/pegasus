@@ -126,6 +126,32 @@ module Http_backend : sig
       -> response Lwt.t
   end
 
+  exception Response_too_large of string
+
+  type exchange =
+    { response: Cohttp.Response.t
+    ; body: Cohttp_lwt.Body.t
+    ; close: unit -> unit Lwt.t }
+
+  val start :
+       ?ctx:Cohttp_lwt_unix.Net.ctx
+    -> ?idle_timeout:int
+    -> ?unread_timeout:int
+    -> ?max_header_size:int
+    -> ?max_size:int
+    -> ?body:Cohttp_lwt.Body.t
+    -> headers:Cohttp.Header.t
+    -> Cohttp.Code.meth
+    -> Uri.t
+    -> exchange Lwt.t
+  (** Makes a request over a connection of its own. The connection is closed when
+      the body has been read to its end, when [close] is called, when the server
+      keeps a read of the body waiting for [idle_timeout] seconds, or when
+      nothing reads the body for [unread_timeout] seconds. [max_header_size] and
+      [max_size] limit the number of bytes received before the body, and in
+      total. Waiting for the start of the response has no time limit; cancel the
+      promise to stop. *)
+
   module Default : S
 end
 

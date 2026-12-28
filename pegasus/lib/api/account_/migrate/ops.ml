@@ -5,30 +5,24 @@ let get_account_status = Server.CheckAccountStatus.get_account_status
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
+  let email = String.lowercase_ascii email in
   let%lwt verified =
-    match%lwt
-      Jwt.verify_service_jwt ~nsid:"com.atproto.server.createAccount" ~did
-        ~verify_sig:(fun _did pk ->
-          Lwt.return
-          @@ Jwt.verify_jwt service_auth_token
-               ~pubkey:(Kleidos.parse_multikey_str pk) )
+    try%lwt
+      Auth.verify_did_ownership ~nsid:"com.atproto.server.createAccount" ~did
         service_auth_token
-    with
-    | Ok creds ->
-        Lwt.return_ok creds
-    | Error (AuthRequired e) ->
-        Lwt.return_error @@ Errors.auth_required e
-    | Error (ExpiredToken e) ->
-        Lwt.return_error @@ Errors.invalid_request ~name:"ExpiredToken" e
-    | Error (InvalidToken e) ->
-        Lwt.return_error @@ Errors.invalid_request ~name:"InvalidToken" e
-    | Error (InternalError e) ->
-        Lwt.return_error @@ Errors.internal_error ~msg:e ()
+      |> Lwt.map Result.ok
+    with exn ->
+      Log.info (fun log ->
+          log "migration: could not verify ownership of %s: %s" did
+            (Printexc.to_string exn) ) ;
+      Lwt.return_error
+        "We couldn't confirm with your current PDS that this account is yours. \
+         Please try again in a moment."
   in
   match verified with
   | Error e ->
       Lwt.return_error e
-  | Ok _ -> (
+  | Ok () -> (
     match%lwt Data_store.get_actor_by_identifier did db with
     | Some existing when existing.deactivated_at <> None ->
         Lwt.return_error

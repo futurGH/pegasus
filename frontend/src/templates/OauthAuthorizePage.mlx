@@ -10,18 +10,52 @@ type actor = AccountSwitcher.actor =
   {did: string; handle: string; avatar_data_uri: string option [@default None]}
 [@@deriving json]
 
+(* what an app is asking for, as the server understood it. [None] stands for any
+   collection, method or service *)
+type permission =
+  | Email of {manage: bool}
+  | Identity of {full: bool}
+  | Bluesky (* everything other than chat *)
+  | Chat
+  | Repo of
+      { collection: string option [@default None]
+      ; create: bool
+      ; update: bool
+      ; delete: bool }
+  | Rpc of
+      { call: string option [@default None]
+      ; service: string option [@default None] }
+  | Upload of string (* mimetype *)
+  | Other of string (* in plain words *)
+[@@deriving json]
+
 type permission_set_display =
   { nsid: string
   ; title: string option [@default None]
   ; detail: string option [@default None]
-  ; expanded_scopes: string list }
+  ; described_by: string option
+        [@default None] (* whose words the title and detail are *)
+  ; permissions: permission list }
+[@@deriving json]
+
+type space_access =
+  {text: string; collections: string list; note: string option [@default None]}
 [@@deriving json]
 
 type space_display =
   { name: string
   ; space_type: string option [@default None]
-  ; details: string list
-  ; broad: bool }
+  ; named_by: string option [@default None]
+  ; access: space_access list
+  ; warning: string option [@default None] }
+[@@deriving json]
+
+type request =
+  | Asks_for of
+      { permissions: permission list
+      ; permission_sets: permission_set_display list
+      ; spaces: space_display list }
+  | Refused of string (* why it can't be authorized *)
 [@@deriving json]
 
 type props =
@@ -30,887 +64,697 @@ type props =
   ; logo_uri: string option [@default None]
   ; current_user: actor
   ; logged_in_users: actor list
-  ; scopes: string list
-  ; permission_sets: permission_set_display list [@default []]
-  ; spaces: space_display list [@default []]
+  ; request: request
   ; code: string
   ; request_uri: string
   ; csrf_token: string }
 [@@deriving json]
 
-module ScopesTable = struct
-  type repo_action = Create | Update | Delete
+module Section = struct
+  let[@react.component] make ~icon ~title ?(subtitle = null) ~children () =
+    <div className="flex items-start gap-3 p-3 rounded-lg">
+      <div
+        className="flex-shrink-0 w-8 h-8 flex items-center justify-center \
+                   rounded-full bg-mist-20/50 text-mist-80">
+        icon
+      </div>
+      <div className="flex-1 min-w-0">
+        <h2 className="font-serif text-mana-100 wrap-anywhere">
+          <bdi>(string title)</bdi>
+        </h2>
+        subtitle
+        children
+      </div>
+    </div>
+end
 
-  type parsed_repo_scope = {collections: string list; actions: repo_action list}
+module Summary = struct
+  let[@react.component] make ~text () =
+    <div className="text-sm text-mist-100 wrap-anywhere">(string text)</div>
+end
 
-  type parsed_rpc_scope = {lxm: string; aud: string}
+module StringMap = Map.Make (String)
 
-  type parsed_scope =
-    | Email of [`Read | `Manage]
-    | Identity of [`Handle | `Full]
-    | Repo of parsed_repo_scope
-    | Rpc of parsed_rpc_scope
-    | Blob of string list (* mimetypes *)
-    | Bluesky (* transition:generic or app.bsky.* *)
-    | Chat (* transition:chat.bsky or chat.bsky.* *)
-    | Atproto
-    | PermissionSet of
-        { nsid: string
-        ; title: string option
-        ; detail: string option
-        ; expanded_scopes: string list (* raw scope strings for display *) }
-    | Unknown of string
+let to_elements list = list |> Array.of_list |> array
 
-  let parse_scope scope =
-    if scope = "atproto" then Atproto
-    else if scope = "transition:generic" then Bluesky
-    else if scope = "transition:chat.bsky" then Chat
-    else if scope = "transition:email" then Email `Read
-    else if
-      String.starts_with ~prefix:"account:" scope
-      || String.starts_with ~prefix:"account?" scope
-    then
-      let has_positional = String.starts_with ~prefix:"account:" scope in
-      let rest =
-        String.sub scope 8 (String.length scope - 8)
-      in
-      let parts = String.split_on_char '?' rest in
-      let positional_attr =
-        if has_positional then
-          match parts with a :: _ when a <> "" -> Some a | _ -> None
-        else None
-      in
-      let query_str =
-        if has_positional then
-          if List.length parts > 1 then Some (List.nth parts 1) else None
-        else if rest <> "" then Some rest
-        else None
-      in
-      let parse_query_params qs =
-        String.split_on_char '&' qs
-        |> List.filter_map (fun pair ->
-            match String.split_on_char '=' pair with
-            | [k; v] ->
-                Some (k, v)
-            | _ ->
-                None )
-      in
-      let params =
-        Option.map parse_query_params query_str |> Option.value ~default:[]
-      in
-      let attr =
-        match positional_attr with
-        | Some a ->
-            a
-        | None ->
-            List.find_map
-              (fun (k, v) -> if k = "attr" then Some v else None)
-              params
-            |> Option.value ~default:""
-      in
-      let action =
-        List.find_map
-          (fun (k, v) -> if k = "action" then Some v else None)
-          params
-        |> Option.value ~default:"read"
-      in
-      if attr = "email" then
-        if action = "manage" then Email `Manage else Email `Read
-      else Unknown scope (* repo and other attrs not displayed specially *)
-    else if
-      String.starts_with ~prefix:"identity:" scope
-      || String.starts_with ~prefix:"identity?" scope
-    then
-      (* attrs are "handle" or "*" *)
-      let has_positional = String.starts_with ~prefix:"identity:" scope in
-      let rest = String.sub scope 9 (String.length scope - 9) in
-      let parts = String.split_on_char '?' rest in
-      let positional_attr =
-        if has_positional then
-          match parts with a :: _ when a <> "" -> Some a | _ -> None
-        else None
-      in
-      let attr =
-        match positional_attr with
-        | Some a ->
-            a
-        | None ->
-            let params =
-              if has_positional then
-                if List.length parts > 1 then List.nth parts 1 else ""
-              else rest
-            in
-            String.split_on_char '&' params
-            |> List.find_map (fun pair ->
-                match String.split_on_char '=' pair with
-                | [k; v] when k = "attr" ->
-                    Some v
-                | _ ->
-                    None )
-            |> Option.value ~default:"handle"
-      in
-      if attr = "*" then Identity `Full else Identity `Handle
-    else if
-      String.starts_with ~prefix:"repo:" scope
-      || String.starts_with ~prefix:"repo?" scope
-    then
-      let has_positional = String.starts_with ~prefix:"repo:" scope in
-      let rest = String.sub scope 5 (String.length scope - 5) in
-      let parts = String.split_on_char '?' rest in
-      let positional_coll =
-        if has_positional then
-          match parts with coll :: _ when coll <> "" -> Some coll | _ -> None
-        else None
-      in
-      let query_str =
-        if has_positional then
-          if List.length parts > 1 then Some (List.nth parts 1) else None
-        else if
-          (* for repo?... format, rest starts with the query string *)
-          rest <> ""
-        then Some rest
-        else None
-      in
-      let parse_query_params qs =
-        String.split_on_char '&' qs
-        |> List.filter_map (fun pair ->
-            match String.split_on_char '=' pair with
-            | [k; v] ->
-                Some (k, v)
-            | _ ->
-                None )
-      in
-      let params =
-        Option.map parse_query_params query_str |> Option.value ~default:[]
-      in
-      let collection =
-        match positional_coll with
-        | Some c ->
-            [c]
-        | None -> (
-            List.filter_map
-              (fun (k, v) -> if k = "collection" then Some v else None)
-              params
-            |> function [] -> ["*"] | cols -> cols )
-      in
-      let actions =
-        let action_strs =
-          List.filter_map
-            (fun (k, v) -> if k = "action" then Some v else None)
-            params
-          |> List.concat_map (String.split_on_char ',')
-        in
-        if action_strs = [] then [Create; Update; Delete]
-        else
-          List.filter_map
-            (fun a ->
-              match a with
-              | "create" ->
-                  Some Create
-              | "update" ->
-                  Some Update
-              | "delete" ->
-                  Some Delete
-              | _ ->
-                  None )
-            action_strs
-          |> function [] -> [Create; Update; Delete] | l -> l
-      in
+(* an nsid that wraps between its parts, if it has to *)
+module Nsid = struct
+  let[@react.component] make ~nsid () =
+    <span className="wrap-anywhere">
+      ( String.split_on_char '.' nsid
+      |> List.mapi (fun i part ->
+          <span key=(string_of_int i)>
+            (string (if i = 0 then part else "." ^ part)) <wbr />
+          </span> )
+      |> to_elements )
+    </span>
+end
+
+(* a long list is folded, so that the buttons below it aren't hard to find. the
+   summary has to say everything that matters about what's folded *)
+module Fold = struct
+  let max_rows = 20
+
+  let[@react.component] make ~summary ~children () =
+    <details className="mt-1">
+      <summary
+        className="w-fit text-sm text-mana-100 underline cursor-pointer \
+                   rounded wrap-anywhere hover:no-underline \
+                   focus-visible:outline-2 focus-visible:outline-mana-100">
+        (string summary)
+      </summary>
+      children
+    </details>
+end
+
+let rec join_words ?(conjunction = "and") = function
+  | [] ->
+      ""
+  | [word] ->
+      word
+  | [a; b] ->
+      Printf.sprintf "%s %s %s" a conjunction b
+  | word :: rest ->
+      word ^ ", " ^ join_words ~conjunction rest
+
+module RepoTable = struct
+  type actions = {create: bool; update: bool; delete: bool}
+
+  let nothing = {create= false; update= false; delete= false}
+
+  let union a b =
+    { create= a.create || b.create
+    ; update= a.update || b.update
+    ; delete= a.delete || b.delete }
+
+  (* what's allowed in every collection, and in each one *)
+  let collect permissions =
+    List.fold_left
+      (fun (any, by_collection) permission ->
+        match permission with
+        | Repo {collection= None; create; update; delete} ->
+            (union any {create; update; delete}, by_collection)
+        | Repo {collection= Some collection; create; update; delete} ->
+            ( any
+            , StringMap.update collection
+                (fun actions ->
+                  Some
+                    (union
+                       (Option.value actions ~default:nothing)
+                       {create; update; delete} ) )
+                by_collection )
+        | _ ->
+            (any, by_collection) )
+      (nothing, StringMap.empty) permissions
+
+  let has_full_access permissions =
+    let any, _ = collect permissions in
+    any.create && any.update && any.delete
+
+  (* each row's actions, for the collections that [shows] accepts *)
+  let rows ~shows permissions =
+    let any, by_collection = collect permissions in
+    (if any = nothing then [] else [(None, any)])
+    @ List.map
+        (fun (collection, actions) -> (Some collection, union any actions))
+        (StringMap.bindings by_collection)
+    |> List.filter (fun (collection, _) -> shows collection)
+
+  let table rows =
+    let cell allowed =
+      <td className="text-center">
+        ( if allowed then
+            <span className="text-mana-100">(string {js|✓|js})</span>
+          else null )
+      </td>
+    in
+    <table className="w-full mt-2 text-xs">
+      <thead>
+        <tr className="text-mist-100">
+          <th className="text-left font-normal pb-1">(string "Collection")</th>
+          <th className="text-center font-normal pb-1 w-12">
+            (string "Create")
+          </th>
+          <th className="text-center font-normal pb-1 w-12">
+            (string "Update")
+          </th>
+          <th className="text-center font-normal pb-1 w-12">
+            (string "Delete")
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        ( rows
+        |> List.map (fun (collection, actions) ->
+            <tr
+              key=(Option.value collection ~default:"*")
+              className="text-mist-100">
+              <td className="py-0.5 font-medium">
+                ( match collection with
+                | Some nsid ->
+                    <Nsid nsid />
+                | None ->
+                    string "Any collection" )
+              </td>
+              (cell actions.create)
+              (cell actions.update)
+              (cell actions.delete)
+            </tr> )
+        |> to_elements )
+      </tbody>
+    </table>
+
+  let summarize rows =
+    let all =
+      List.fold_left (fun all (_, actions) -> union all actions) nothing rows
+    in
+    [(all.create, "create"); (all.update, "update"); (all.delete, "delete")]
+    |> List.filter_map (fun (allowed, verb) ->
+        if allowed then Some verb else None )
+    |> join_words ~conjunction:"or"
+    |> Printf.sprintf "Show all %d collections it can %s records in"
+         (List.length rows)
+
+  let[@react.component] make ~permissions ?(shows = fun _ -> true) () =
+    let rows = rows ~shows permissions in
+    let any, others =
+      List.partition (fun (collection, _) -> collection = None) rows
+    in
+    if List.length others <= Fold.max_rows then table rows
+    else
+      <React.Fragment>
+        (if any = [] then null else table any)
+        <Fold summary=(summarize others)>(table others)</Fold>
+      </React.Fragment>
+end
+
+(* permissions for bluesky's own data and services, which are described in
+   more familiar words *)
+module Bluesky_permissions = struct
+  let is_app nsid =
+    String.starts_with ~prefix:"app.bsky." (String.lowercase_ascii nsid)
+
+  let is_chat nsid =
+    String.starts_with ~prefix:"chat.bsky." (String.lowercase_ascii nsid)
+
+  (* a method that's allowed with any service is allowed with bluesky's *)
+  let is_rpc ~host ~is_method = function
+    | Rpc {call= None; service= None} ->
+        false
+    | Rpc {call; service} ->
+        Option.fold service ~none:true ~some:(fun service ->
+            List.hd (String.split_on_char '#' (String.lowercase_ascii service))
+            = "did:web:" ^ host )
+        && Option.fold call ~none:true ~some:is_method
+    | _ ->
+        false
+
+  let is_app_rpc = is_rpc ~host:"api.bsky.app" ~is_method:is_app
+
+  let is_chat_rpc = is_rpc ~host:"api.bsky.chat" ~is_method:is_chat
+
+  let is_app_collection = Option.fold ~none:false ~some:is_app
+
+  let known_collections =
+    [ ("app.bsky.actor.profile", "profile")
+    ; ("app.bsky.feed.post", "posts")
+    ; ("app.bsky.feed.repost", "reposts")
+    ; ("app.bsky.feed.like", "likes")
+    ; ("app.bsky.graph.follow", "follows")
+    ; ("app.bsky.graph.block", "blocks") ]
+
+  (* the tables have the details *)
+  let describe permissions =
+    let collections =
+      List.filter_map
+        (function
+          | Repo {collection= Some nsid; _} when is_app nsid ->
+              Some nsid
+          | _ ->
+              None )
+        permissions
+    in
+    let calls, other_calls =
+      List.filter_map
+        (function
+          | Rpc {call; service} as rpc when is_app_rpc rpc ->
+              Some (Option.map String.lowercase_ascii call, service)
+          | _ ->
+              None )
+        permissions
+      |> List.partition (fun (_, service) ->
+          Option.fold service ~none:true
+            ~some:(String.ends_with ~suffix:"#bsky_appview") )
+    in
+    (* only the appview has preferences *)
+    let can_call call =
+      List.exists (fun (call', _) -> call' = None || call' = Some call) calls
+    in
+    let known =
+      List.filter_map
+        (fun (nsid, name) ->
+          if List.mem nsid collections then Some name else None )
+        known_collections
+    in
+    let has_others =
+      List.exists
+        (fun nsid -> not (List.mem_assoc nsid known_collections))
+        collections
+    in
+    let changes =
+      if collections = [] then []
+      else
+        [ "Make changes to your "
+          ^ join_words
+              ( known
+              @
+              if not has_others then []
+              else if known = [] then ["Bluesky data"]
+              else ["other Bluesky data"] ) ]
+    in
+    let get_preferences = "app.bsky.actor.getpreferences" in
+    let put_preferences = "app.bsky.actor.putpreferences" in
+    let preferences =
+      match (can_call get_preferences, can_call put_preferences) with
+      | true, true ->
+          ["See and change your private preferences"]
+      | true, false ->
+          ["See your private preferences"]
+      | false, true ->
+          ["Change your private preferences"]
+      | false, false ->
+          []
+    in
+    let others =
       if
-        List.exists
-          (fun c ->
-            String.starts_with ~prefix:"app.bsky." c
-            || String.starts_with ~prefix:"chat.bsky." c )
-          collection
-      then
-        if
+        other_calls <> []
+        || List.exists
+             (fun (call, _) ->
+               call <> Some get_preferences && call <> Some put_preferences )
+             calls
+      then ["Use Bluesky on your behalf"]
+      else []
+    in
+    changes @ preferences @ others
+
+  let describe_chat permissions =
+    let only_reads = function
+      | Rpc {call= Some nsid; _} ->
+          let name =
+            List.hd (List.rev (String.split_on_char '.' nsid))
+            |> String.lowercase_ascii
+          in
           List.exists
-            (fun c -> String.starts_with ~prefix:"chat.bsky." c)
-            collection
-        then Chat
-        else Bluesky
-      else Repo {collections= collection; actions}
-    else if
-      String.starts_with ~prefix:"rpc:" scope
-      || String.starts_with ~prefix:"rpc?" scope
-    then
-      let has_positional = String.starts_with ~prefix:"rpc:" scope in
-      let rest = String.sub scope 4 (String.length scope - 4) in
-      let parts = String.split_on_char '?' rest in
-      let positional_lxm =
-        if has_positional then
-          match parts with l :: _ when l <> "" -> Some l | _ -> None
-        else None
-      in
-      let query_str =
-        if has_positional then
-          if List.length parts > 1 then Some (List.nth parts 1) else None
-        else if rest <> "" then Some rest
-        else None
-      in
-      let parse_query_params qs =
-        String.split_on_char '&' qs
-        |> List.filter_map (fun pair ->
-            match String.split_on_char '=' pair with
-            | [k; v] ->
-                Some (k, v)
-            | _ ->
-                None )
-      in
-      let params =
-        Option.map parse_query_params query_str |> Option.value ~default:[]
-      in
-      let lxm =
-        match positional_lxm with
-        | Some l ->
-            l
+            (fun prefix -> String.starts_with ~prefix name)
+            ["get"; "list"]
+      | _ ->
+          false
+    in
+    if List.for_all only_reads (List.filter is_chat_rpc permissions) then
+      "Read your messages"
+    else "Read and send messages"
+end
+
+module RpcTable = struct
+  let collect permissions =
+    List.filter_map
+      (function Rpc {call; service} -> Some (service, call) | _ -> None)
+      permissions
+    |> List.sort_uniq compare
+
+  let show_service service =
+    let host prefix =
+      if String.starts_with ~prefix service then
+        let host =
+          String.sub service (String.length prefix)
+            (String.length service - String.length prefix)
+        in
+        match String.index_opt host '#' with
+        | Some i ->
+            Some (String.sub host 0 i)
         | None ->
-            List.find_map
-              (fun (k, v) -> if k = "lxm" then Some v else None)
-              params
-            |> Option.value ~default:"*"
-      in
-      let aud =
-        List.find_map (fun (k, v) -> if k = "aud" then Some v else None) params
-        |> Option.value ~default:"*"
-      in
-      if String.starts_with ~prefix:"app.bsky." lxm then Bluesky
-      else if String.starts_with ~prefix:"chat.bsky." lxm then Chat
-      else Rpc {lxm; aud}
-    else if
-      String.starts_with ~prefix:"blob:" scope
-      || String.starts_with ~prefix:"blob?" scope
-    then
-      let has_positional = String.starts_with ~prefix:"blob:" scope in
-      let rest = String.sub scope 5 (String.length scope - 5) in
-      let mimetypes =
-        if has_positional then [rest]
-        else
-          String.split_on_char '&' rest
-          |> List.filter_map (fun pair ->
-              match String.split_on_char '=' pair with
-              | [k; v] when k = "accept" ->
-                  Some v
-              | _ ->
-                  None )
-      in
-      Blob (if mimetypes = [] then ["*/*"] else mimetypes)
-    else Unknown scope
-
-  (* parse repo scope string without converting app.bsky/chat.bsky to Bluesky/Chat *)
-  let parse_repo_scope_raw scope =
-    if
-      String.starts_with ~prefix:"repo:" scope
-      || String.starts_with ~prefix:"repo?" scope
-    then
-      let has_positional = String.starts_with ~prefix:"repo:" scope in
-      let rest = String.sub scope 5 (String.length scope - 5) in
-      let parts = String.split_on_char '?' rest in
-      let positional_coll =
-        if has_positional then
-          match parts with coll :: _ when coll <> "" -> Some coll | _ -> None
-        else None
-      in
-      let query_str =
-        if has_positional then
-          if List.length parts > 1 then Some (List.nth parts 1) else None
-        else if rest <> "" then Some rest
-        else None
-      in
-      let parse_query_params qs =
-        String.split_on_char '&' qs
-        |> List.filter_map (fun pair ->
-            match String.split_on_char '=' pair with
-            | [k; v] ->
-                Some (k, v)
-            | _ ->
-                None )
-      in
-      let params =
-        Option.map parse_query_params query_str |> Option.value ~default:[]
-      in
-      let collection =
-        match positional_coll with
-        | Some c ->
-            [c]
-        | None -> (
-            List.filter_map
-              (fun (k, v) -> if k = "collection" then Some v else None)
-              params
-            |> function [] -> ["*"] | cols -> cols )
-      in
-      let actions =
-        let action_strs =
-          List.filter_map
-            (fun (k, v) -> if k = "action" then Some v else None)
-            params
-          |> List.concat_map (String.split_on_char ',')
-        in
-        if action_strs = [] then [Create; Update; Delete]
-        else
-          List.filter_map
-            (fun a ->
-              match a with
-              | "create" ->
-                  Some Create
-              | "update" ->
-                  Some Update
-              | "delete" ->
-                  Some Delete
-              | _ ->
-                  None )
-            action_strs
-          |> function [] -> [Create; Update; Delete] | l -> l
-      in
-      Some {collections= collection; actions}
-    else None
-
-  type collection_actions = {create: bool; update: bool; delete: bool}
-
-  module StringMap = Map.Make (String)
-
-  let build_collection_actions_map repos =
-    List.fold_left
-      (fun acc r ->
-        List.fold_left
-          (fun acc coll ->
-            let existing =
-              StringMap.find_opt coll acc
-              |> Option.value
-                   ~default:{create= false; update= false; delete= false}
-            in
-            let updated =
-              { create= existing.create || List.mem Create r.actions
-              ; update= existing.update || List.mem Update r.actions
-              ; delete= existing.delete || List.mem Delete r.actions }
-            in
-            StringMap.add coll updated acc )
-          acc r.collections )
-      StringMap.empty repos
-
-  let build_aud_lxms_map rpcs =
-    List.fold_left
-      (fun acc r ->
-        let existing =
-          StringMap.find_opt r.aud acc |> Option.value ~default:[]
-        in
-        let lxms =
-          if List.mem r.lxm existing then existing else r.lxm :: existing
-        in
-        StringMap.add r.aud lxms acc )
-      StringMap.empty rpcs
-
-  let merge_parsed_scopes scopes =
-    let email = ref None in
-    let identity = ref None in
-    let repos = ref [] in
-    let rpcs = ref [] in
-    let blobs = ref [] in
-    let has_bluesky = ref false in
-    let has_chat = ref false in
-    let unknowns = ref [] in
-    List.iter
-      (fun scope ->
-        match parse_scope scope with
-        | Email `Manage ->
-            email := Some `Manage
-        | Email `Read ->
-            if !email = None then email := Some `Read
-        | Identity `Full ->
-            identity := Some `Full
-        | Identity `Handle ->
-            if !identity = None then identity := Some `Handle
-        | Repo r ->
-            repos := r :: !repos
-        | Rpc r ->
-            rpcs := r :: !rpcs
-        | Blob mimes ->
-            blobs := mimes @ !blobs
-        | Bluesky ->
-            has_bluesky := true
-        | Chat ->
-            has_chat := true
-        | Atproto ->
-            ()
-        | PermissionSet _ ->
-            ()
-        | Unknown s ->
-            unknowns := s :: !unknowns )
-      scopes ;
-    ( !email
-    , !identity
-    , !repos
-    , !rpcs
-    , !blobs
-    , !has_bluesky
-    , !has_chat
-    , !unknowns )
-
-  let[@react.component] make ~scopes ?(permission_sets = []) ?(spaces = []) () =
-    let email, identity, repos, rpcs, blobs, has_bluesky, has_chat, unknowns =
-      merge_parsed_scopes scopes
+            Some host
+      else None
     in
-    let ps_displays =
-      List.map
-        (fun (ps : permission_set_display) ->
-          PermissionSet
-            { nsid= ps.nsid
-            ; title= ps.title
-            ; detail= ps.detail
-            ; expanded_scopes= ps.expanded_scopes } )
-        permission_sets
+    match host "did:web:" with
+    | Some "api.bsky.app" ->
+        "Bluesky services"
+    | Some "api.bsky.chat" ->
+        "Bluesky chat services"
+    | Some domain ->
+        "Service by " ^ domain
+    | None ->
+        service
+
+  let table rows =
+    <table className="w-full mt-2 text-xs">
+      <thead>
+        <tr className="text-mist-100">
+          <th className="text-left font-normal pb-1">(string "Method")</th>
+          <th className="text-left font-normal pb-1 pl-2">
+            (string "Service")
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        ( rows
+        |> List.mapi (fun i (service, call) ->
+            <tr key=(string_of_int i) className="text-mist-100">
+              <td className="py-0.5 font-medium">
+                ( match call with
+                | Some nsid ->
+                    <Nsid nsid />
+                | None ->
+                    string "Any method" )
+              </td>
+              <td className="py-0.5 pl-2 wrap-anywhere">
+                ( match service with
+                | None ->
+                    <span className="font-medium">(string "Any service")</span>
+                | Some service ->
+                    <span title=service>(string (show_service service))</span>
+                )
+              </td>
+            </tr> )
+        |> to_elements )
+      </tbody>
+    </table>
+
+  let summarize ~what rows =
+    let count list = List.length (List.sort_uniq compare list) in
+    let services = List.map fst rows in
+    let with_ =
+      if List.mem None services then "any service"
+      else
+        match List.sort_uniq compare (List.filter_map Fun.id services) with
+        | [service] ->
+            show_service service
+        | services ->
+            Printf.sprintf "%d services" (List.length services)
     in
-    <div className="w-full mt-3 space-y-1">
+    Printf.sprintf "Show all %d %s it can use with %s"
+      (count (List.map snd rows))
+      what with_
+
+  let[@react.component] make ~permissions () =
+    let any, others =
+      List.partition (fun (_, call) -> call = None) (collect permissions)
+    in
+    let chat, others =
+      List.partition
+        (fun (_, call) ->
+          Option.fold call ~none:false ~some:Bluesky_permissions.is_chat )
+        others
+    in
+    let is_long rows = List.length rows > Fold.max_rows in
+    let folded, shown =
+      List.partition
+        (fun (_, rows) -> is_long rows)
+        [("chat methods", chat); ("methods", others)]
+    in
+    let rows = any @ List.concat_map snd shown in
+    <React.Fragment>
+      (if rows = [] then null else table rows)
+      ( folded
+      |> List.map (fun (what, rows) ->
+          <Fold key=what summary=(summarize ~what rows)>(table rows)</Fold> )
+      |> to_elements )
+    </React.Fragment>
+end
+
+(* and the types to list below it *)
+let describe_uploads types =
+  let word = function
+    | "image/*" ->
+        Some "images"
+    | "video/*" ->
+        Some "videos"
+    | "audio/*" ->
+        Some "audio"
+    | _ ->
+        None
+  in
+  if List.mem "*/*" types then ("Upload any files", [])
+  else
+    let words = List.filter_map word types in
+    if List.compare_lengths words types = 0 then
+      ("Upload " ^ join_words words, [])
+    else if List.length types <= Fold.max_rows then
+      ("Upload files of these types: " ^ String.concat ", " types, [])
+    else
+      let others = List.length types - List.length words in
+      ( "Upload "
+        ^ join_words
+            ( words
+            @ [ Printf.sprintf "files of %d %stypes" others
+                  (if words = [] then "" else "other ") ] )
+      , types )
+
+module Permissions = struct
+  (* [allows_chat] is whether anything that the app asks for does *)
+  let[@react.component] make ~permissions ~allows_chat () =
+    let has permission = List.mem permission permissions in
+    let email =
+      if has (Email {manage= true}) then
+        Some "Read and update your account's email address"
+      else if has (Email {manage= false}) then
+        Some "Read your account's email address"
+      else None
+    in
+    let identity =
+      if has (Identity {full= true}) then
+        Some
+          "Manage your full identity including your @handle, with the ability \
+           to move your account to another PDS or permanently lock you out of \
+           your account."
+      else if has (Identity {full= false}) then Some "Change your @handle"
+      else None
+    in
+    let uploads =
+      List.filter_map
+        (function Upload mime -> Some mime | _ -> None)
+        permissions
+      |> List.sort_uniq String.compare
+    in
+    let upload_summary, upload_types = describe_uploads uploads in
+    let others =
+      List.filter_map
+        (function Other text -> Some text | _ -> None)
+        permissions
+    in
+    let open Bluesky_permissions in
+    let full_access = RepoTable.has_full_access permissions in
+    let bluesky_rpcs = List.filter is_app_rpc permissions in
+    let chat_rpcs = List.filter is_chat_rpc permissions in
+    let chat_rows =
+      if not (has Chat) then chat_rpcs
+      else
+        List.filter
+          (function Rpc {call= None; _} -> true | _ -> false)
+          chat_rpcs
+    in
+    let any_rpc = has (Rpc {call= None; service= None}) in
+    (* the ones that aren't covered by another section, or by [any_rpc], which
+       is for methods other than chat *)
+    let other_rpcs =
+      List.filter
+        (function
+          | Rpc {call= None; service= None} ->
+              false
+          | Rpc {call; _} as rpc ->
+              (not (is_chat_rpc rpc))
+              &&
+              if any_rpc then
+                (not (has Chat)) && Option.fold call ~none:true ~some:is_chat
+              else not (is_app_rpc rpc)
+          | _ ->
+              false )
+        permissions
+    in
+    let bluesky =
+      describe (if full_access then bluesky_rpcs else permissions)
+    in
+    let has_repo shows = RepoTable.rows ~shows permissions <> [] in
+    let is_other_collection collection = not (is_app_collection collection) in
+    <div className="space-y-1">
       ( match email with
-      | Some level ->
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <MailIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">(string "email")</div>
-              <div className="text-sm text-mist-100">
-                (string
-                   ( if level = `Manage then
-                       "Read and update your account's email address"
-                     else "Read your account's email address" ) )
-              </div>
-            </div>
-          </div>
+      | Some text ->
+          <Section icon=(<MailIcon className="w-4 h-4" />) title="email">
+            <Summary text />
+          </Section>
       | None ->
           null )
       ( match identity with
-      | Some level ->
-          <div className="flex items-start gap-3 p-3">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <AtIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string "identity")
-              </div>
-              <div className="text-sm text-mist-100">
-                (string
-                   ( if level = `Full then
-                       "Manage your full identity including your @handle, with \
-                        the ability to move your account to another PDS or \
-                        permanently lock you out of your account."
-                     else "Change your @handle" ) )
-              </div>
-            </div>
-          </div>
+      | Some text ->
+          <Section icon=(<AtIcon className="w-4 h-4" />) title="identity">
+            <Summary text />
+          </Section>
       | None ->
           null )
-      ( if has_bluesky then
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <BlueskyIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">(string "bluesky")</div>
-              <div className="text-sm text-mist-100">
-                (string "Manage your profile, posts, likes and follows")
-              </div>
-            </div>
-          </div>
+      ( if has Bluesky then
+          <Section icon=(<BlueskyIcon className="w-4 h-4" />) title="bluesky">
+            <Summary
+              text="Manage your profile, posts, likes and follows, and see and \
+                    change your private preferences"
+            />
+          </Section>
+        else if bluesky <> [] then
+          <Section icon=(<BlueskyIcon className="w-4 h-4" />) title="bluesky">
+            ( bluesky
+            |> List.map (fun text -> <Summary key=text text />)
+            |> to_elements )
+            ( if (not full_access) && has_repo is_app_collection then
+                <RepoTable permissions shows=is_app_collection />
+              else null )
+            ( if bluesky_rpcs <> [] then <RpcTable permissions=bluesky_rpcs />
+              else null )
+          </Section>
         else null )
-      ( if has_chat then
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <MessageIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">(string "chat")</div>
-              <div className="text-sm text-mist-100">
-                (string "Read and send messages")
-              </div>
-            </div>
-          </div>
+      ( if has Chat || chat_rpcs <> [] then
+          <Section icon=(<MessageIcon className="w-4 h-4" />) title="chat">
+            <Summary
+              text=( if has Chat then "Read and send messages"
+                     else describe_chat permissions )
+            />
+            (if chat_rows = [] then null else <RpcTable permissions=chat_rows />)
+          </Section>
         else null )
-      ( if List.length repos > 0 then
-          let coll_actions_map = build_collection_actions_map repos in
-          let coll_actions_list =
-            StringMap.bindings coll_actions_map
-            |> List.sort (fun (a, _) (b, _) -> String.compare a b)
-          in
-          let star_actions = StringMap.find_opt "*" coll_actions_map in
-          let has_full_access =
-            match star_actions with
-            | Some a ->
-                a.create && a.update && a.delete
-            | None ->
-                false
-          in
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <FolderGitIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string "repository")
-              </div>
-              <div className="text-sm text-mist-100">
-                (string
-                   ( if has_full_access then
+      ( if has_repo is_other_collection then
+          <Section
+            icon=(<FolderGitIcon className="w-4 h-4" />) title="repository">
+            <Summary
+              text=( if not full_access then "Publish changes to your repository"
+                     else if has Bluesky then
                        "Create, update, and delete any public record"
-                     else "Publish changes to your repository" ) )
-              </div>
-              ( if not has_full_access then
-                  <table className="w-full mt-2 text-xs">
-                    <thead>
-                      <tr className="text-mist-80">
-                        <th className="text-left font-normal pb-1">
-                          (string "Collection")
-                        </th>
-                        <th className="text-center font-normal pb-1 w-16">
-                          (string "Create")
-                        </th>
-                        <th className="text-center font-normal pb-1 w-16">
-                          (string "Update")
-                        </th>
-                        <th className="text-center font-normal pb-1 w-16">
-                          (string "Delete")
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ( coll_actions_list
-                      |> List.map (fun (coll, actions) ->
-                          let star_create =
-                            Option.map (fun a -> a.create) star_actions
-                            |> Option.value ~default:false
-                          in
-                          let star_update =
-                            Option.map (fun a -> a.update) star_actions
-                            |> Option.value ~default:false
-                          in
-                          let star_delete =
-                            Option.map (fun a -> a.delete) star_actions
-                            |> Option.value ~default:false
-                          in
-                          <tr key=coll className="text-mist-100">
-                            <td className="py-0.5">
-                              <span className="font-medium">
-                                (string
-                                   ( if coll = "*" then "Any collection"
-                                     else coll ) )
-                              </span>
-                            </td>
-                            <td className="text-center">
-                              ( if star_create || actions.create then
-                                  <span className="text-mana-100">
-                                    (string {js|✓|js})
-                                  </span>
-                                else null )
-                            </td>
-                            <td className="text-center">
-                              ( if star_update || actions.update then
-                                  <span className="text-mana-100">
-                                    (string {js|✓|js})
-                                  </span>
-                                else null )
-                            </td>
-                            <td className="text-center">
-                              ( if star_delete || actions.delete then
-                                  <span className="text-mana-100">
-                                    (string {js|✓|js})
-                                  </span>
-                                else null )
-                            </td>
-                          </tr> )
-                      |> Array.of_list |> array )
-                    </tbody>
-                  </table>
+                     else
+                       "Create, update, and delete any public record, \
+                        including your Bluesky posts" )
+            />
+            ( if full_access then null
+              else <RepoTable permissions shows=is_other_collection /> )
+          </Section>
+        else null )
+      ( if any_rpc || other_rpcs <> [] then
+          <Section
+            icon=(<UsersRoundIcon className="w-4 h-4" />) title="authenticate">
+            <Summary
+              text=( if not any_rpc then "Perform actions on your behalf"
+                     else if allows_chat then
+                       "Perform actions on your behalf with any service"
+                     else
+                       "Perform actions on your behalf with any service, \
+                        except Bluesky chat" )
+            />
+            ( if other_rpcs = [] then null
+              else <RpcTable permissions=other_rpcs /> )
+          </Section>
+        else null )
+      ( if uploads <> [] then
+          <Section
+            icon=(<UploadIcon className="w-4 h-4" />) title="file upload">
+            <Summary text=upload_summary />
+            ( if upload_types = [] then null
+              else
+                <Fold
+                  summary=(Printf.sprintf "Show all %d types"
+                             (List.length upload_types) )>
+                  <Summary text=(String.concat ", " upload_types) />
+                </Fold> )
+          </Section>
+        else null )
+      ( if others <> [] then
+          <Section
+            icon=(<BoxesIcon className="w-4 h-4" />) title="other permissions">
+            ( others
+            |> List.sort_uniq String.compare
+            |> List.map (fun text -> <Summary key=text text />)
+            |> to_elements )
+          </Section>
+        else null )
+    </div>
+end
+
+module PermissionSet = struct
+  let[@react.component] make ~(set : permission_set_display) () =
+    let has_repo =
+      List.exists (function Repo _ -> true | _ -> false) set.permissions
+    in
+    let has_rpc =
+      List.exists (function Rpc _ -> true | _ -> false) set.permissions
+    in
+    <Section
+      icon=(<BoxesIcon className="w-4 h-4" />)
+      title=(Option.value set.title ~default:set.nsid)
+      subtitle=( match set.described_by with
+               | Some domain ->
+                   <div className="text-xs text-mist-100 wrap-anywhere">
+                     <Nsid nsid=set.nsid />
+                     (string ({js| · described by |js} ^ domain))
+                   </div>
+               | None ->
+                   null )>
+      ( match set.detail with
+      | Some detail ->
+          <Summary text=detail />
+      | None ->
+          null )
+      (if has_repo then <RepoTable permissions=set.permissions /> else null)
+      (if has_rpc then <RpcTable permissions=set.permissions /> else null)
+    </Section>
+end
+
+module Space = struct
+  let[@react.component] make ~(space : space_display) () =
+    let subtitle =
+      match space.space_type with
+      | Some nsid ->
+          <div className="text-xs text-mist-100 wrap-anywhere">
+            <Nsid nsid />
+            ( match space.named_by with
+            | Some domain ->
+                string ({js| · name chosen by |js} ^ domain)
+            | None ->
+                null )
+          </div>
+      | None ->
+          null
+    in
+    <Section
+      icon=(<UsersRoundIcon className="w-4 h-4" />) title=space.name subtitle>
+      <ul className="text-sm text-mist-100 space-y-1.5 mt-1">
+        ( space.access
+        |> List.mapi (fun i (access : space_access) ->
+            <li key=(string_of_int i) className="wrap-anywhere">
+              (string access.text)
+              ( if access.collections <> [] then
+                  <ul className="text-xs text-mist-100 mt-0.5">
+                    ( access.collections
+                    |> List.map (fun collection ->
+                        <li key=collection><Nsid nsid=collection /></li> )
+                    |> to_elements )
+                  </ul>
                 else null )
-            </div>
-          </div>
-        else null )
-      ( if List.length rpcs > 0 then
-          let aud_lxms_map = build_aud_lxms_map rpcs in
-          let aud_lxms_list =
-            StringMap.bindings aud_lxms_map
-            |> List.map (fun (aud, lxms) ->
-                let sorted_lxms =
-                  if List.mem "*" lxms then ["*"]
-                  else List.sort String.compare lxms
-                in
-                (aud, sorted_lxms) )
-            |> List.sort (fun (a, _) (b, _) -> String.compare a b)
-          in
-          let has_full_access =
-            List.exists
-              (fun (aud, lxms) -> aud = "*" && List.mem "*" lxms)
-              aud_lxms_list
-          in
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <UsersRoundIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string "authenticate")
-              </div>
-              <div className="text-sm text-mist-100">
-                (string
-                   ( if has_full_access then
-                       "Act on your behalf towards any service"
-                     else "Perform actions on your behalf" ) )
-              </div>
-              ( if not has_full_access then
-                  <table className="w-full mt-2 text-xs">
-                    <thead>
-                      <tr className="text-mist-80">
-                        <th className="text-left font-normal pb-1">
-                          (string "Method")
-                        </th>
-                        <th className="text-left font-normal pb-1">
-                          (string "Service")
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ( aud_lxms_list
-                      |> List.concat_map (fun (aud, lxms) ->
-                          let render_aud () =
-                            if aud = "*" then
-                              <span className="text-mist-100 font-medium">
-                                (string "Any service")
-                              </span>
-                            else if
-                              String.starts_with ~prefix:"did:web:api.bsky.app#"
-                                aud
-                            then
-                              <span className="text-mist-100" title=aud>
-                                (string "Bluesky services")
-                              </span>
-                            else if
-                              String.starts_with
-                                ~prefix:"did:web:api.bsky.chat#" aud
-                            then
-                              <span className="text-mist-100" title=aud>
-                                (string "Bluesky chat services")
-                              </span>
-                            else if
-                              String.starts_with ~prefix:"did:web:" aud
-                              && String.contains aud '#'
-                            then
-                              let domain =
-                                String.sub aud 8 (String.index aud '#' - 8)
-                              in
-                              <span className="text-mist-100" title=aud>
-                                (string ("Service by " ^ domain))
-                              </span>
-                            else
-                              <span className="text-mist-100">
-                                (string aud)
-                              </span>
-                          in
-                          List.map
-                            (fun lxm ->
-                              <tr key=(aud ^ lxm) className="text-mist-100">
-                                <td className="py-0.5">
-                                  <span className="text-mist-100 font-medium">
-                                    (string
-                                       (if lxm = "*" then "Any method" else lxm) )
-                                  </span>
-                                </td>
-                                <td className="py-0.5">(render_aud ())</td>
-                              </tr> )
-                            lxms )
-                      |> Array.of_list |> array )
-                    </tbody>
-                  </table>
-                else null )
-            </div>
-          </div>
-        else null )
-      ( if List.length blobs > 0 then
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <UploadIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string "file upload")
-              </div>
-              <div className="text-sm text-mist-100">
-                (string
-                   ( if List.mem "*/*" blobs then "Upload any files"
-                     else "Upload files to your repository" ) )
-              </div>
-            </div>
-          </div>
-        else null )
-      ( spaces
-      |> List.mapi (fun i space ->
-          <div
-            key=(string_of_int i) className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <UsersRoundIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string space.name)
-              </div>
-              ( match space.space_type with
-              | Some nsid ->
-                  <div className="text-xs text-mist-80 break-all">
-                    (string nsid)
+              ( match access.note with
+              | Some note ->
+                  <div className="text-xs text-mist-100 mt-0.5">
+                    (string note)
                   </div>
               | None ->
                   null )
-              <div className="text-sm text-mist-100">
-                ( space.details
-                |> List.map (fun s ->
-                    <span key=s className="block break-words">(string s)</span> )
-                |> Array.of_list |> array )
-              </div>
-              ( if space.broad then
-                  <div className="text-sm text-phoenix-100 mt-1">
-                    (string
-                       "This covers every private space you're part of. Only \
-                        continue if you fully trust this app." )
-                  </div>
-                else null )
-            </div>
-          </div> )
-      |> Array.of_list |> array )
-      ( if List.length unknowns > 0 then
-          <div className="flex items-start gap-3 p-3 rounded-lg">
-            <div
-              className="flex-shrink-0 w-8 h-8 flex items-center \
-                         justify-center rounded-full bg-mist-20/50 \
-                         text-mist-80">
-              <BoxesIcon className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-serif text-mana-100">
-                (string "other permissions")
-              </div>
-              <div className="text-sm text-mist-100">
-                ( unknowns
-                |> List.map (fun s ->
-                    <span key=s className="block">(string s)</span> )
-                |> Array.of_list |> array )
-              </div>
-            </div>
+            </li> )
+        |> to_elements )
+      </ul>
+      ( match space.warning with
+      | Some warning ->
+          <div
+            className="flex items-start gap-2 mt-2 text-sm font-medium \
+                       text-phoenix-200">
+            <CircleAlertIcon className="w-4 h-4 mt-0.5 flex-shrink-0" />
+            <span className="min-w-0 wrap-anywhere">(string warning)</span>
           </div>
-        else null )
-      (* permission sets *)
-      ( List.map
-          (fun ps ->
-            match ps with
-            | PermissionSet {nsid; title; detail; expanded_scopes} ->
-                let repos =
-                  List.filter_map parse_repo_scope_raw expanded_scopes
-                in
-                let coll_actions_map = build_collection_actions_map repos in
-                let coll_actions_list =
-                  StringMap.bindings coll_actions_map
-                  |> List.sort (fun (a, _) (b, _) -> String.compare a b)
-                in
-                <div key=nsid className="flex items-start gap-3 p-3 rounded-lg">
-                  <div
-                    className="flex-shrink-0 w-8 h-8 flex items-center \
-                               justify-center rounded-full bg-mist-20/50 \
-                               text-mist-80">
-                    <BoxesIcon className="w-4 h-4" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="font-serif text-mana-100">
-                      (string (Option.value title ~default:nsid))
-                    </div>
-                    ( match detail with
-                    | Some d ->
-                        <div className="text-sm text-mist-100">(string d)</div>
-                    | None ->
-                        null )
-                    ( if List.length coll_actions_list > 0 then
-                        <table className="w-full mt-2 text-xs">
-                          <thead>
-                            <tr className="text-mist-80">
-                              <th className="text-left font-normal pb-1">
-                                (string "Collection")
-                              </th>
-                              <th className="text-center font-normal pb-1 w-16">
-                                (string "Create")
-                              </th>
-                              <th className="text-center font-normal pb-1 w-16">
-                                (string "Update")
-                              </th>
-                              <th className="text-center font-normal pb-1 w-16">
-                                (string "Delete")
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            ( coll_actions_list
-                            |> List.map (fun (coll, actions) ->
-                                <tr key=coll className="text-mist-100">
-                                  <td className="py-0.5">
-                                    <span className="font-medium">
-                                      (string
-                                         ( if coll = "*" then "Any collection"
-                                           else coll ) )
-                                    </span>
-                                  </td>
-                                  <td className="text-center">
-                                    ( if actions.create then
-                                        <span className="text-mana-100">
-                                          (string {js|✓|js})
-                                        </span>
-                                      else null )
-                                  </td>
-                                  <td className="text-center">
-                                    ( if actions.update then
-                                        <span className="text-mana-100">
-                                          (string {js|✓|js})
-                                        </span>
-                                      else null )
-                                  </td>
-                                  <td className="text-center">
-                                    ( if actions.delete then
-                                        <span className="text-mana-100">
-                                          (string {js|✓|js})
-                                        </span>
-                                      else null )
-                                  </td>
-                                </tr> )
-                            |> Array.of_list |> array )
-                          </tbody>
-                        </table>
-                      else null )
-                  </div>
-                </div>
-            | _ ->
-                null )
-          ps_displays
-      |> Array.of_list |> React.array )
-    </div>
+      | None ->
+          null )
+    </Section>
 end
 
 let[@react.component] make
@@ -920,26 +764,27 @@ let[@react.component] make
        ; logo_uri
        ; current_user
        ; logged_in_users
-       ; scopes
-       ; permission_sets
-       ; spaces
+       ; request
        ; code
        ; request_uri
        ; csrf_token } :
         props ) () =
   let host, path = client_url in
+  let can_authorize =
+    match request with Asks_for _ -> true | Refused _ -> false
+  in
   let rendered_name =
     match client_name with
     | Some client_name ->
         <span className="text-mana-100 font-serif">
-          (string client_name)
+          <bdi>(string client_name)</bdi>
           <span className="font-sans">(string (" (" ^ host ^ ")"))</span>
         </span>
     | None when String.length path = 0 ->
         <span className="text-mana-100 font-serif">(string host)</span>
     | None ->
         <span className="text-mana-100 font-serif">
-          (string host) <span className="text-mana-40">(string path)</span>
+          (string host) <span className="text-mist-80">(string path)</span>
         </span>
   in
   let query_string =
@@ -954,7 +799,9 @@ let[@react.component] make
     useState (fun () ->
         Option.value logo_uri ~default:("https://" ^ host ^ "/favicon.ico") )
   in
+  let switching, set_switching = useState (fun () -> false) in
   let submitted_ref = useRef false in
+  let submit_error, set_submit_error = useState (fun () -> None) in
   let fallback_url, set_fallback_url = useState (fun () -> None) in
   let handle_submit =
     [%browser_only
@@ -962,6 +809,7 @@ let[@react.component] make
         if submitted_ref.current then Event.Form.preventDefault e
         else begin
           submitted_ref.current <- true ;
+          set_submit_error (fun _ -> None) ;
           (* Submit with fetch, then location.replace to the same-origin url the
              server returns, which 303s to the client. A navigation that WebKit
              counts as user-initiated may be handed to whatever app claims an
@@ -971,11 +819,13 @@ let[@react.component] make
              within 1s of the tap, so the navigation has to happen more than 1s
              after the tap; see UserGestureToken in WebKit's
              UserGestureIndicator.h. Falls back to a normal form post whenever
-             this path can't be taken or fails. *)
-          let submit : Event.Form.t -> (string -> unit) -> unit =
+             this path can't be taken or fails, other than when the server says
+             no. *)
+          let submit :
+              Event.Form.t -> (string -> unit) -> (string -> unit) -> unit =
             [%mel.raw
               {|
-              function (event, onFallbackUrl) {
+              function (event, onFallbackUrl, onError) {
                 var tappedAt = Date.now();
                 var form = event.currentTarget;
                 var submitter = event.nativeEvent && event.nativeEvent.submitter;
@@ -1012,10 +862,18 @@ let[@react.component] make
                 }
                 request
                   .then(function (res) {
-                    if (!res.ok) throw new Error("consent failed: " + res.status);
+                    if (!res.ok) {
+                      return res.json()
+                        .catch(function () { return {}; })
+                        .then(function (json) {
+                          onError(typeof json.message === "string" ? json.message : "");
+                          return null;
+                        });
+                    }
                     return res.json();
                   })
                   .then(function (json) {
+                    if (json === null) return;
                     if (typeof json.redirect !== "string") throw new Error("no redirect");
                     // at least 1.5s after the tap so the gesture has expired,
                     // and at least 500ms after the response, which the
@@ -1030,7 +888,15 @@ let[@react.component] make
               }
             |}]
           in
-          submit e (fun url -> set_fallback_url (fun _ -> Some url))
+          submit e
+            (fun url -> set_fallback_url (fun _ -> Some url))
+            (fun message ->
+              submitted_ref.current <- false ;
+              set_submit_error (fun _ ->
+                  Some
+                    ( if message = "" then
+                        "Something went wrong. Try again in a moment."
+                      else message ) ) )
         end]
   in
   (* a tap on the fallback link is a gesture too, so navigate after it expires *)
@@ -1049,27 +915,78 @@ let[@react.component] make
   <form
     className="w-full h-auto max-w-lg px-4 sm:px-0 py-16 my-auto"
     onSubmit=handle_submit>
-    <h1 className="text-2xl font-serif text-mana-200 mb-2">
+    <h1 className="text-2xl font-serif text-mana-200 mb-2 wrap-anywhere">
       (string ("authorizing " ^ host))
     </h1>
-    <span className="w-full inline text-mist-100">
+    <span className="w-full inline text-mist-100 wrap-anywhere">
       (string "You're signing into ")
       ( if favicon_url <> "" then
           <img
             src=favicon_url
             className="w-4 h-4 inline ml-0.5 mr-1 -mt-0.5"
-            onError=(fun _ -> set_favicon_url (fun _ -> "")) />
+            onError=(fun _ -> set_favicon_url (fun _ -> ""))
+          />
         else null )
       rendered_name
       (string " as ")
-      <AccountSwitcher current_user logged_in_users add_account_url inline=true
+      <AccountSwitcher
+        current_user
+        logged_in_users
+        add_account_url
+        inline=true
+        onSwitching=(fun switching -> set_switching (fun _ -> switching))
       />
-      (string " and granting it the following permissions:")
+      ( match request with
+      | Asks_for {permissions= []; permission_sets= []; spaces= []} ->
+          string
+            " so that it knows who you are. It won't be able to change \
+             anything."
+      | Asks_for _ ->
+          string " and granting it the following permissions:"
+      | Refused _ ->
+          null )
     </span>
-    <ScopesTable scopes permission_sets spaces />
+    ( match request with
+    | Refused reason ->
+        <div
+          role="alert"
+          className="flex items-start gap-2 mt-6 text-sm text-phoenix-200">
+          <CircleAlertIcon className="w-4 h-4 mt-0.5 flex-shrink-0" />
+          <span>(string reason)</span>
+        </div>
+    | Asks_for {permissions; permission_sets; spaces} ->
+        let allows_chat =
+          permissions
+          @ List.concat_map
+              (fun (set : permission_set_display) -> set.permissions)
+              permission_sets
+          |> List.exists (fun permission ->
+              permission = Chat || Bluesky_permissions.is_chat_rpc permission )
+        in
+        <div className="w-full mt-3 space-y-1">
+          <Permissions permissions allows_chat />
+          ( permission_sets
+          |> List.mapi (fun i set ->
+              <PermissionSet key=(string_of_int i) set /> )
+          |> to_elements )
+          ( spaces
+          |> List.mapi (fun i space -> <Space key=(string_of_int i) space />)
+          |> to_elements )
+        </div> )
+    ( match submit_error with
+    | Some error ->
+        <div
+          role="alert"
+          className="flex items-start gap-2 mt-6 text-sm text-phoenix-200">
+          <CircleAlertIcon className="w-4 h-4 mt-0.5 flex-shrink-0" />
+          <span className="min-w-0 wrap-anywhere">(string error)</span>
+        </div>
+    | None ->
+        null )
     <div className="w-full flex flex-row items-center justify-between mt-6">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
       <input type_="hidden" name="code" value=code />
+      <input type_="hidden" name="did" value=current_user.did />
       <input type_="hidden" name="request_uri" value=request_uri />
       <Button
         kind=`Secondary
@@ -1077,30 +994,34 @@ let[@react.component] make
         formMethod="post"
         name="action"
         value="deny"
+        disabled=switching
         className="grow basis-1/3 min-w-0">
-        (string "cancel")
+        (string (if can_authorize then "cancel" else "back to app"))
       </Button>
-      <Button
-        kind=`Primary
-        type_="submit"
-        formMethod="post"
-        name="action"
-        value="allow"
-        className="grow basis-2/3 min-w-0 max-w-2xs">
-        (string "authorize")
-      </Button>
+      ( if can_authorize then
+          <Button
+            kind=`Primary
+            type_="submit"
+            formMethod="post"
+            name="action"
+            value="allow"
+            disabled=switching
+            className="grow basis-2/3 min-w-0 max-w-2xs">
+            (string "authorize")
+          </Button>
+        else null )
     </div>
     ( match fallback_url with
-      | Some url ->
-          <p className="w-full text-mist-100 mt-4">
-            (string "Not redirected? ")
-            <a
-              href=url
-              onClick=handle_continue
-              className="text-mana-100 underline hover:no-underline">
-              (string "continue")
-            </a>
-          </p>
-      | None ->
-          null )
+    | Some url ->
+        <p className="w-full text-mist-100 mt-4">
+          (string "Not redirected? ")
+          <a
+            href=url
+            onClick=handle_continue
+            className="text-mana-100 underline hover:no-underline">
+            (string "continue")
+          </a>
+        </p>
+    | None ->
+        null )
   </form>

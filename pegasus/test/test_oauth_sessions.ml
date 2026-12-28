@@ -123,6 +123,8 @@ let issue db scope =
       ; authorized_at= Some now
       ; authorized_ip= None
       ; authorized_user_agent= None
+      ; scope= Some scope
+      ; shown_to= Some did
       ; expires_at= now + 60000
       ; used= false }
   in
