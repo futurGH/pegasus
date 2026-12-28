@@ -108,6 +108,12 @@ let allows_email_read credentials =
   | _ ->
       true
 
+(* for actions that can't be delegated to an app *)
+let assert_not_oauth credentials =
+  if is_oauth credentials then
+    Errors.auth_required ~name:"InsufficientScope"
+      "apps can't do this for you; use your account page on this server instead"
+
 let assert_rpc_scope credentials ~lxm ~aud =
   match credentials with
   | OAuth {scopes; _} ->
@@ -116,6 +122,46 @@ let assert_rpc_scope credentials ~lxm ~aud =
           ("scope doesn't allow rpc call to " ^ lxm)
   | _ ->
       ()
+
+(* the appview that preferences are stored on behalf of. they need the same
+   permission as proxying a request to it would *)
+let preferences_appview = "did:web:api.bsky.app#bsky_appview"
+
+let assert_preferences_scope credentials ~lxm =
+  assert_rpc_scope credentials ~lxm ~aud:preferences_appview
+
+(* other appviews keep their own preferences *)
+let is_for_other_appview req =
+  match Dream.header req "atproto-proxy" with
+  | Some service ->
+      service <> preferences_appview
+  | None ->
+      false
+
+(* account management methods must be called directly by the user; they can't be
+   proxied or authorized using a service token. some servers ignore case in
+   method names *)
+let is_protected_method nsid =
+  match String.lowercase_ascii nsid with
+  | "com.atproto.admin.sendemail"
+  | "com.atproto.identity.requestplcoperationsignature"
+  | "com.atproto.identity.signplcoperation"
+  | "com.atproto.identity.updatehandle"
+  | "com.atproto.server.activateaccount"
+  | "com.atproto.server.confirmemail"
+  | "com.atproto.server.createapppassword"
+  | "com.atproto.server.deactivateaccount"
+  | "com.atproto.server.getaccountinvitecodes"
+  | "com.atproto.server.getsession"
+  | "com.atproto.server.listapppasswords"
+  | "com.atproto.server.requestaccountdelete"
+  | "com.atproto.server.requestemailconfirmation"
+  | "com.atproto.server.requestemailupdate"
+  | "com.atproto.server.revokeapppassword"
+  | "com.atproto.server.updateemail" ->
+      true
+  | _ ->
+      false
 
 let get_authed_did_exn = function
   | Access {did} | OAuth {did; _} ->
@@ -155,6 +201,27 @@ let get_session_info identifier db =
         Some (actor.email_2fa_enabled = 1 || actor.totp_verified_at <> None)
     ; active
     ; status }
+
+(* for accounts that don't exist here yet; raises unless the token was issued
+   by [did] for this method *)
+let verify_did_ownership ~nsid ~did token =
+  match%lwt
+    Jwt.verify_service_jwt ~nsid ~did
+      ~verify_sig:(fun _did pk ->
+        Lwt.return
+        @@ Jwt.verify_jwt token ~pubkey:(Kleidos.parse_multikey_str pk) )
+      token
+  with
+  | Ok _ ->
+      Lwt.return_unit
+  | Error (AuthRequired e) ->
+      Errors.auth_required e
+  | Error (ExpiredToken e) ->
+      Errors.invalid_request ~name:"ExpiredToken" e
+  | Error (InvalidToken e) ->
+      Errors.invalid_request ~name:"InvalidToken" e
+  | Error (InternalError e) ->
+      Errors.internal_error ~msg:e ()
 
 module Verifiers = struct
   open struct
@@ -466,9 +533,7 @@ module Verifiers = struct
     | Some ("Basic" :: _) ->
         admin ctx
     | Some ("Bearer" :: _) ->
-        (* Check if it's a service auth token (has lxm claim) *)
-        if is_service_auth_token ctx.req then user_service_auth ctx
-        else bearer ctx
+        bearer ctx
     | Some ("DPoP" :: _) ->
         oauth ctx
     | _ -> (
@@ -479,6 +544,13 @@ module Verifiers = struct
           Lwt.return_error
           @@ Errors.auth_required ~name:"InvalidToken"
                "unexpected authorization type" )
+
+  (* a service token carries none of the scopes of the app that requested it, so
+     only use this for methods other services need to call on a user's behalf *)
+  let authorization_or_service_auth : verifier =
+   fun ctx ->
+    if is_service_auth_token ctx.req then user_service_auth ctx
+    else authorization ctx
 
   let any : verifier =
    fun ctx ->
@@ -494,6 +566,7 @@ module Verifiers = struct
     | Refresh
     | Session
     | Authorization
+    | AuthorizationOrServiceAuth
     | Any
 
   let of_t = function
@@ -513,6 +586,8 @@ module Verifiers = struct
         session
     | Authorization ->
         authorization
+    | AuthorizationOrServiceAuth ->
+        authorization_or_service_auth
     | Any ->
         any
 end

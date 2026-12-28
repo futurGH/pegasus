@@ -2,6 +2,7 @@
  (names
   test_sequencer
   test_scopes
+  test_consent
   test_record_validator
   test_oauth_redirect
   test_oauth_client
@@ -9,7 +10,9 @@
   test_migration_util
   test_oauth_sessions
   test_sync_blocks
-  test_put_record)
+  test_put_record
+  test_kem_key
+  test_access_control)
  (package pegasus)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)
  (preprocess

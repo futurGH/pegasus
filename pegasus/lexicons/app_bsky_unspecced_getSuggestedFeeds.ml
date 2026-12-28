@@ -13,6 +13,7 @@ module Main = struct
   type output =
   {
     feeds: App_bsky_feed_defs.generator_view list;
+    rec_id_str: string option [@key "recIdStr"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 

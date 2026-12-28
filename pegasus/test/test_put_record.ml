@@ -131,6 +131,8 @@ let with_repo f () =
            Data_store.create_actor db ~did ~handle:"put-record-test.invalid"
              ~email:"test@example.invalid" ~password:"test-only"
              ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+             ~kem_key:
+               Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
          let%lwt repo = Repository.load did in
          let%lwt _ = Repository.put_initial_commit repo in

@@ -334,7 +334,7 @@ let rec validate_value ctx (td : Types.type_def) (json : Yojson.Safe.t) :
       Lwt.return_unit
   | Record spec ->
       validate_object ctx spec.record json
-  | Query _ | Procedure _ | Subscription _ | PermissionSet _ ->
+  | Query _ | Procedure _ | Subscription _ | PermissionSet _ | Space _ ->
       fail "lexicon type %s is not a valid record payload"
         ( match td with
         | Query _ ->
@@ -345,6 +345,8 @@ let rec validate_value ctx (td : Types.type_def) (json : Yojson.Safe.t) :
             "subscription"
         | PermissionSet _ ->
             "permission-set"
+        | Space _ ->
+            "space"
         | _ ->
             "other" )
 

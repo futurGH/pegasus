@@ -7,14 +7,17 @@ let handler =
       if not (String.starts_with ~prefix:"did:plc:" did) then
         Errors.invalid_request "this method is only for did:plc identities" ;
       let%lwt input = Xrpc.parse_body req input_of_yojson in
+      let purpose = Auth_code.Sign_plc_operation in
       match%lwt Data_store.get_actor_by_identifier did db with
       | None ->
           Errors.internal_error ~msg:"actor not found" ()
-      | Some actor -> (
-        match (actor.auth_code, actor.auth_code_expires_at) with
-        | auth_code, Some auth_expires_at
-          when input.token = auth_code && Util.Time.now_ms () < auth_expires_at
-          -> (
+      | Some _ -> (
+        match%lwt
+          Auth_code.check ~purpose
+            ~code:(Option.value input.token ~default:"")
+            ~did db
+        with
+        | Ok () -> (
           match%lwt Plc.get_audit_log did with
           | Ok log ->
               let latest = Mist.Util.last log |> Option.get in
@@ -52,12 +55,12 @@ let handler =
                 Plc.sign_operation Env.rotation_key unsigned_op
                 |> Plc.signed_operation_to_yojson
               in
-              let%lwt () = Data_store.clear_auth_code ~did db in
+              let%lwt () = Auth_code.clear ~purpose ~did db in
               output_to_yojson {operation= signed_op}
               |> Yojson.Safe.to_string |> Dream.json ~status:`OK
           | Error err ->
               Errors.internal_error ~msg:("failed to get audit log: " ^ err) ()
           )
-        | _ ->
+        | Error _ ->
             Errors.invalid_request ~name:"InvalidToken"
               "token expired or invalid" ) )

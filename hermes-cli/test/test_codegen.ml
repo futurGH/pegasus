@@ -427,6 +427,70 @@ let test_gen_string_known_values () =
     (contains code "type status = string") ;
   check bool "contains status_of_yojson" true (contains code "status_of_yojson")
 
+(* union refs that end in the same name need distinct constructors *)
+let test_gen_union_name_collision () =
+  let refs =
+    [ "com.example.personalspace.policy"
+    ; "com.example.memberspace.policy"
+    ; "com.example.other#thing" ]
+  in
+  let doc =
+    make_lexicon "com.example.test"
+      [ make_def "main"
+          (Lexicon_types.Union {refs; closed= None; description= None}) ]
+  in
+  let code = Codegen.gen_lexicon_module doc in
+  check bool "first" true (contains code "| PersonalspacePolicy of") ;
+  check bool "second" true (contains code "| MemberspacePolicy of") ;
+  check bool "unambiguous names stay short" true (contains code "| Thing of")
+
+(* refs to a named array definition need a type to point at *)
+let test_gen_named_array () =
+  let doc =
+    make_lexicon "com.example.test"
+      [ make_def "tags"
+          (Lexicon_types.Array
+             { items=
+                 String
+                   { format= None
+                   ; min_length= None
+                   ; max_length= None
+                   ; min_graphemes= None
+                   ; max_graphemes= None
+                   ; known_values= None
+                   ; enum= None
+                   ; const= None
+                   ; default= None
+                   ; description= None }
+             ; min_length= None
+             ; max_length= None
+             ; description= None } ) ]
+  in
+  check bool "contains alias" true
+    (contains (Codegen.gen_lexicon_module doc) "type tags = string list")
+
+(* test generating space module *)
+let test_gen_space () =
+  let doc =
+    make_lexicon "com.atmoboards.forum"
+      [ make_def "main"
+          (Lexicon_types.Space
+             { key= "any"
+             ; title= Some "Forum \"beta\""
+             ; title_lang= None
+             ; collections= ["com.atmoboards.thread"; "com.atmoboards.reply"]
+             ; description= None } ) ]
+  in
+  let code = Codegen.gen_lexicon_module doc in
+  check bool "contains type nsid" true
+    (contains code {|let space_type = "com.atmoboards.forum"|}) ;
+  check bool "contains key" true (contains code {|let key = "any"|}) ;
+  check bool "escapes title" true
+    (contains code {|let title : string option = Some "Forum \"beta\""|}) ;
+  check bool "contains collections" true
+    (contains code
+       {|let collections : string list = ["com.atmoboards.thread"; "com.atmoboards.reply"]|} )
+
 (* test generating permission-set module *)
 let test_gen_permission_set () =
   let perm1 : Lexicon_types.lex_permission =
@@ -593,4 +657,8 @@ let () =
     ; ("ordering", ordering_tests)
     ; ("tokens", token_tests)
     ; ("strings", string_tests)
-    ; ("permission-set", permission_set_tests) ]
+    ; ("permission-set", permission_set_tests)
+    ; ("space", [("generate space", `Quick, test_gen_space)])
+    ; ( "refs"
+      , [ ("union name collision", `Quick, test_gen_union_name_collision)
+        ; ("named array", `Quick, test_gen_named_array) ] ) ]
