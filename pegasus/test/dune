@@ -16,6 +16,7 @@
   test_sync_blocks
   test_put_record
   test_kem_key
+  test_reserved_keys
   test_access_control)
  (package pegasus)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)

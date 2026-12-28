@@ -187,6 +187,9 @@ let handlers =
     , "/xrpc/com.atproto.server.reserveSigningKey"
     , Api.Server.ReserveSigningKey.handler )
   ; ( post
+    , "/xrpc/com.atproto.server.reserveKemKey"
+    , Api.Server.ReserveKemKey.handler )
+  ; ( post
     , "/xrpc/com.atproto.server.requestAccountDelete"
     , Api.Server.RequestAccountDelete.handler )
   ; ( post
