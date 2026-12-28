@@ -1,12 +1,24 @@
-type permission =
-  { resource: string
-  ; lxm: string list option [@default None]
-  ; aud: string option [@default None]
-  ; inherit_aud: bool option [@key "inheritAud"] [@default None]
-  ; collection: string list option [@default None]
-  ; action: string list option [@default None]
-  ; accept: string list option [@default None] }
-[@@deriving yojson {strict= false}]
+(* [params] is everything else in the entry. what's allowed there depends on the
+   resource, and is up to Oauth.Scopes *)
+type permission = {resource: string; params: (string * Yojson.Safe.t) list}
+
+let permission_of_yojson = function
+  | `Assoc fields -> (
+    match List.assoc_opt "resource" fields with
+    | Some (`String resource) ->
+        let params =
+          List.filter
+            (fun (key, _) -> key <> "type" && key <> "resource")
+            fields
+        in
+        Ok {resource; params}
+    | _ ->
+        Error "permission has no resource" )
+  | _ ->
+      Error "permission isn't an object"
+
+let permission_to_yojson {resource; params} =
+  `Assoc (("resource", `String resource) :: params)
 
 type permission_set =
   { title: string option [@default None]
@@ -35,10 +47,7 @@ let dns_client = Id_resolver.Handle.dns_client
 
 (* resolve did authority for nsid *)
 let resolve_did_authority nsid =
-  let authority = Util.Syntax.nsid_authority nsid in
-  let domain =
-    authority |> String.split_on_char '.' |> List.rev |> String.concat "."
-  in
+  let domain = Util.Syntax.nsid_domain nsid in
   try%lwt
     let%lwt result =
       Dns_client_lwt.getaddrinfo dns_client Dns.Rr_map.Txt
@@ -80,6 +89,8 @@ let fetch_lexicon ~did ~nsid =
 (* extract defs.main from a lexicon schema document *)
 let extract_main_def record =
   match Yojson.Safe.Util.(member "defs" record |> member "main") with
+  | exception Yojson.Safe.Util.Type_error (e, _) ->
+      Error ("lexicon parse failed: " ^ e)
   | `Null ->
       Error "lexicon has no defs.main"
   | main -> (
@@ -150,6 +161,28 @@ let resolve_schema nsid =
           let doc = Hermes_cli.Parser.parse_lexicon_doc json in
           Ttl_cache.String_cache.set schema_cache nsid doc ;
           Lwt.return_ok doc
-        with Failure e -> Lwt.return_error ("lexicon parse failed: " ^ e) ) ) )
+        with Failure e | Yojson.Safe.Util.Type_error (e, _) ->
+          Lwt.return_error ("lexicon parse failed: " ^ e) ) ) )
+
+(* resolve the declaration of a space type *)
+let resolve_space nsid :
+    (Hermes_cli.Lexicon_types.space_spec, string) Lwt_result.t =
+  match%lwt resolve_schema nsid with
+  | Error e ->
+      Lwt.return_error e
+  | Ok doc -> (
+    match
+      List.find_map
+        (function
+          | {Hermes_cli.Lexicon_types.name= "main"; type_def= Space spec} ->
+              Some spec
+          | _ ->
+              None )
+        doc.defs
+    with
+    | Some spec ->
+        Lwt.return_ok spec
+    | None ->
+        Lwt.return_error ("not a space lexicon: " ^ nsid) )
 
 let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid

@@ -1,32 +1,66 @@
-(* generated from app.bsky.embed.external *)
+(* re-exported from App_bsky_shared_1 *)
 
-type external_ =
-  {
-    uri: string;
-    title: string;
-    description: string;
-    thumb: Hermes.blob option [@default None];
-  }
-[@@deriving yojson {strict= false}]
+type main = App_bsky_shared_1.external_main
+let main_of_yojson = App_bsky_shared_1.external_main_of_yojson
+let main_to_yojson = App_bsky_shared_1.external_main_to_yojson
 
-type main =
-  {
-    external_: external_ [@key "external"];
-  }
-[@@deriving yojson {strict= false}]
+type external_ = App_bsky_shared_1.external_
+let external__of_yojson = App_bsky_shared_1.external__of_yojson
+let external__to_yojson = App_bsky_shared_1.external__to_yojson
 
-type view_external =
-  {
-    uri: string;
-    title: string;
-    description: string;
-    thumb: string option [@default None];
-  }
-[@@deriving yojson {strict= false}]
+type view = App_bsky_shared_1.external_view
+let view_of_yojson = App_bsky_shared_1.external_view_of_yojson
+let view_to_yojson = App_bsky_shared_1.external_view_to_yojson
 
-type view =
-  {
-    external_: view_external [@key "external"];
-  }
-[@@deriving yojson {strict= false}]
+type view_external = App_bsky_shared_1.view_external
+let view_external_of_yojson = App_bsky_shared_1.view_external_of_yojson
+let view_external_to_yojson = App_bsky_shared_1.view_external_to_yojson
+
+type view_external_source = App_bsky_shared_1.view_external_source
+let view_external_source_of_yojson = App_bsky_shared_1.view_external_source_of_yojson
+let view_external_source_to_yojson = App_bsky_shared_1.view_external_source_to_yojson
+
+type view_external_source_theme = App_bsky_shared_1.view_external_source_theme
+let view_external_source_theme_of_yojson = App_bsky_shared_1.view_external_source_theme_of_yojson
+let view_external_source_theme_to_yojson = App_bsky_shared_1.view_external_source_theme_to_yojson
+
+type color_r_g_b = App_bsky_shared_1.color_r_g_b
+let color_r_g_b_of_yojson = App_bsky_shared_1.color_r_g_b_of_yojson
+let color_r_g_b_to_yojson = App_bsky_shared_1.color_r_g_b_to_yojson
+
+type view_article = App_bsky_shared_1.view_article
+let view_article_of_yojson = App_bsky_shared_1.view_article_of_yojson
+let view_article_to_yojson = App_bsky_shared_1.view_article_to_yojson
+
+type view_article_viewer_state = App_bsky_shared_1.view_article_viewer_state
+let view_article_viewer_state_of_yojson = App_bsky_shared_1.view_article_viewer_state_of_yojson
+let view_article_viewer_state_to_yojson = App_bsky_shared_1.view_article_viewer_state_to_yojson
+
+type view_article_publication = App_bsky_shared_1.view_article_publication
+let view_article_publication_of_yojson = App_bsky_shared_1.view_article_publication_of_yojson
+let view_article_publication_to_yojson = App_bsky_shared_1.view_article_publication_to_yojson
+
+type view_article_publication_viewer_state = App_bsky_shared_1.view_article_publication_viewer_state
+let view_article_publication_viewer_state_of_yojson = App_bsky_shared_1.view_article_publication_viewer_state_of_yojson
+let view_article_publication_viewer_state_to_yojson = App_bsky_shared_1.view_article_publication_viewer_state_to_yojson
+
+type view_article_publication_theme = App_bsky_shared_1.view_article_publication_theme
+let view_article_publication_theme_of_yojson = App_bsky_shared_1.view_article_publication_theme_of_yojson
+let view_article_publication_theme_to_yojson = App_bsky_shared_1.view_article_publication_theme_to_yojson
+
+type view_gallery = App_bsky_shared_1.view_gallery
+let view_gallery_of_yojson = App_bsky_shared_1.view_gallery_of_yojson
+let view_gallery_to_yojson = App_bsky_shared_1.view_gallery_to_yojson
+
+type view_gallery_viewer_state = App_bsky_shared_1.view_gallery_viewer_state
+let view_gallery_viewer_state_of_yojson = App_bsky_shared_1.view_gallery_viewer_state_of_yojson
+let view_gallery_viewer_state_to_yojson = App_bsky_shared_1.view_gallery_viewer_state_to_yojson
+
+type view_gallery_image = App_bsky_shared_1.view_gallery_image
+let view_gallery_image_of_yojson = App_bsky_shared_1.view_gallery_image_of_yojson
+let view_gallery_image_to_yojson = App_bsky_shared_1.view_gallery_image_to_yojson
+
+type view_livestream = App_bsky_shared_1.view_livestream
+let view_livestream_of_yojson = App_bsky_shared_1.view_livestream_of_yojson
+let view_livestream_to_yojson = App_bsky_shared_1.view_livestream_to_yojson
 

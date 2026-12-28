@@ -1,6 +1,6 @@
 (* generated from app.bsky.contact.sendNotification *)
 
-(** System endpoint to send notifications related to contact imports. Requires role authentication. *)
+(** [DEPRECATION NOTICE: This has been deprecated, use internal.bsky.contact.sendNotification instead] System endpoint to send notifications related to contact imports. Requires internal service authentication. *)
 module Main = struct
   let nsid = "app.bsky.contact.sendNotification"
 

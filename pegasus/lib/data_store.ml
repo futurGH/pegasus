@@ -15,7 +15,8 @@ module Types = struct
     ; pending_email: string option
     ; email_2fa_enabled: int
     ; totp_secret: bytes option
-    ; totp_verified_at: int option }
+    ; totp_verified_at: int option
+    ; kem_key: string option }
 
   type invite_code = {code: string; did: string; remaining: int}
 
@@ -39,6 +40,7 @@ module Queries = struct
                 email,
                 password_hash,
                 signing_key,
+                kem_key,
                 preferences,
                 created_at
               ) VALUES (
@@ -47,6 +49,7 @@ module Queries = struct
                 %string{email},
                 %string{password_hash},
                 %string{signing_key},
+                %string{kem_key},
                 %Json{preferences},
                 %int{created_at}
               )
@@ -55,7 +58,7 @@ module Queries = struct
   let get_actor_by_identifier id =
     [%rapper
       get_opt
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors WHERE did = %string{id} OR handle = %string{id} OR email = %string{id}
               LIMIT 1
         |sql}
@@ -88,7 +91,7 @@ module Queries = struct
   let list_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE did > %string{cursor}
               AND deactivated_at IS NULL
@@ -152,7 +155,7 @@ module Queries = struct
   let list_actors_filtered =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE (did LIKE '%' || %string{filter} || '%'
                   OR handle LIKE '%' || %string{filter} || '%'
@@ -165,7 +168,7 @@ module Queries = struct
   let list_all_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE did > %string{cursor}
               ORDER BY did ASC LIMIT %int{limit}
@@ -252,6 +255,13 @@ module Queries = struct
       execute
         {sql| UPDATE actors SET pending_email = %string?{pending_email}
               WHERE did = %string{did}
+        |sql}]
+
+  let add_kem_key =
+    [%rapper
+      execute
+        {sql| UPDATE actors SET kem_key = %string{kem_key}
+              WHERE did = %string{did} AND kem_key IS NULL
         |sql}]
 
   let update_password =
@@ -367,13 +377,16 @@ let connect_readonly ?create () =
   let%lwt () = Migrations.run_migrations Data_store db in
   Lwt.return db
 
-let create_actor ~did ~handle ~email ~password ~signing_key conn =
+let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let now = Util.Time.now_ms () in
+  (* the keys are published right after this *)
   Util.Sqlite.use_pool conn
-  @@ Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-       ~created_at:now
-       ~preferences:(Yojson.Safe.from_string "[]")
+  @@ fun db ->
+  Util.Sqlite.commit_to_disk db
+    (Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
+       ~kem_key ~created_at:now
+       ~preferences:(Yojson.Safe.from_string "[]") )
 
 let get_actor_by_identifier id conn =
   Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
@@ -487,6 +500,13 @@ let updating_credentials ~did conn update =
           let$! () = update conn in
           let$! () = Queries.delete_email_codes ~did conn in
           Lwt.return_ok () ) )
+
+(* does nothing if the account already has one. the key is safely on disk when
+   this returns, and can be published: people could encrypt something to it right
+   away, and a power cut can otherwise undo recent writes *)
+let add_kem_key ~did ~kem_key conn =
+  Util.Sqlite.use_pool conn
+  @@ fun db -> Util.Sqlite.commit_to_disk db (Queries.add_kem_key ~did ~kem_key)
 
 let update_password ~did ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in

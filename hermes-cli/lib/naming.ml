@@ -125,6 +125,32 @@ let variant_name_of_ref ref_str =
   in
   String.capitalize_ascii name
 
+(* generate the variant constructor name for one of a union's refs, qualified with
+   as many preceding segments as it takes to tell it apart from the others *)
+(* ["com.example.a.policy"; "com.example.b.policy"] -> "APolicy", "BPolicy" *)
+let variant_name_in_union ~refs ref_str =
+  let segments r =
+    String.split_on_char '#' r
+    |> List.concat_map (String.split_on_char '.')
+    |> List.filter (fun s -> s <> "")
+    |> List.rev
+  in
+  let name n r =
+    List.filteri (fun i _ -> i < n) (segments r)
+    |> List.rev_map String.capitalize_ascii
+    |> String.concat ""
+  in
+  let others = List.filter (fun r -> r <> ref_str) refs in
+  let rec go n =
+    let candidate = name n ref_str in
+    if
+      n < List.length (segments ref_str)
+      && List.exists (fun r -> name n r = candidate) others
+    then go (n + 1)
+    else candidate
+  in
+  go 1
+
 (* generate qualified variant name including last nsid segment to avoid conflicts *)
 (* "app.bsky.embed.images#view" -> "ImagesView" *)
 (* "app.bsky.embed.images" (no #) -> "Images" (refers to main) *)

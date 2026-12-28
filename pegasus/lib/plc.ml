@@ -9,13 +9,33 @@ type t = {did: string; rotation_key: Kleidos.key; endpoint: string}
 type service = {type': string [@key "type"]; endpoint: string}
 [@@deriving yojson {strict= false}]
 
+(* only one of two values with the same key would be read *)
+let check_unique_keys = function
+  | `Assoc fields
+    when List.compare_lengths fields
+           (List.sort_uniq String.compare (List.map fst fields))
+         <> 0 ->
+      Error "duplicate keys"
+  | _ ->
+      Ok ()
+
+type method_map = string_map
+
+let method_map_to_yojson = string_map_to_yojson
+
+let method_map_of_yojson json =
+  Result.bind (check_unique_keys json) (fun () -> string_map_of_yojson json)
+
 type service_map = (string * service) list [@@deriving yojson {strict= false}]
 
 let service_map_to_yojson map =
   `Assoc (List.map (fun (k, v) -> (k, service_to_yojson v)) map)
 
-let service_map_of_yojson = function
-  | `Assoc l ->
+let service_map_of_yojson json =
+  match (check_unique_keys json, json) with
+  | (Error _ as error), _ ->
+      error
+  | Ok (), `Assoc l ->
       Ok
         (List.map
            (fun (k, v) ->
@@ -31,7 +51,7 @@ let service_map_of_yojson = function
 
 type credentials =
   { rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map }
 [@@deriving yojson {strict= false}]
@@ -39,7 +59,7 @@ type credentials =
 type unsigned_operation_op =
   { type': string [@key "type"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map
   ; prev: string_or_null }
@@ -72,7 +92,7 @@ let unsigned_operation_of_yojson (json : Yojson.Safe.t) =
 type signed_operation_op =
   { type': string [@key "type"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"]
+  ; verification_methods: method_map [@key "verificationMethods"]
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; services: service_map
   ; prev: string_or_null
@@ -109,7 +129,7 @@ type audit_log_operation =
   ; services: service_map
   ; also_known_as: string list [@key "alsoKnownAs"]
   ; rotation_keys: string list [@key "rotationKeys"]
-  ; verification_methods: string_map [@key "verificationMethods"] }
+  ; verification_methods: method_map [@key "verificationMethods"] }
 [@@deriving yojson {strict= false}]
 
 type audit_log_entry =
@@ -162,6 +182,38 @@ let submit_operation ?(endpoint = default_endpoint) did operation :
   | _ ->
       Lwt.return_error (Http.Status.to_int status, body)
 
+(* the verification method that publishes an account's KEM key *)
+let kem_method = "atproto_kem"
+
+let did_key_of_multikey privkey =
+  privkey |> Kleidos.parse_multikey_str |> Kleidos.derive_pubkey
+  |> Kleidos.pubkey_to_did_key
+
+(* an operation must never publish a KEM key this PDS doesn't hold, or drop the
+   one it holds once that's published. leaving out a key that isn't published
+   yet is fine; migration tools that build their own operations may do so.
+   [kem_key] is the private key held for the account, if any, and
+   [published_methods] the verification methods currently in the DID document *)
+let validate_kem_key ~kem_key ~published_methods (op : signed_operation) =
+  match op with
+  | Tombstone _ ->
+      Ok ()
+  | Operation op -> (
+      let held = Option.map did_key_of_multikey kem_key in
+      match List.assoc_opt kem_method op.verification_methods with
+      | Some _ when held = None ->
+          Error
+            "this server has no KEM key for the account, so the operation \
+             can't include atproto_kem"
+      | Some _ as key when key <> held ->
+          Error "incorrect KEM key"
+      | None
+        when held <> None && List.assoc_opt kem_method published_methods = held
+        ->
+          Error "operation would remove the KEM key"
+      | _ ->
+          Ok () )
+
 let validate_operation ~handle ?signing_key (op : signed_operation) =
   let pds_pubkey =
     Env.rotation_key |> Kleidos.derive_pubkey |> Kleidos.pubkey_to_did_key
@@ -177,12 +229,7 @@ let validate_operation ~handle ?signing_key (op : signed_operation) =
                || endpoint <> Env.host_endpoint ->
             Error "invalid atproto_pds service"
         | _ ->
-            let actor_pubkey =
-              signing_key
-              |> Option.map (fun sk ->
-                  sk |> Kleidos.parse_multikey_str |> Kleidos.derive_pubkey
-                  |> Kleidos.pubkey_to_did_key )
-            in
+            let actor_pubkey = Option.map did_key_of_multikey signing_key in
             if
               actor_pubkey <> None
               && List.assoc_opt "atproto" op.verification_methods
@@ -204,8 +251,8 @@ let did_of_operation operation : string =
   did
 
 let create_did_credentials (pds_rotation_key : Kleidos.key)
-    (signing_did_key : string) ?(rotation_did_keys : string list option) handle
-    : credentials =
+    (signing_did_key : string) ?(kem_did_key : string option)
+    ?(rotation_did_keys : string list option) handle : credentials =
   let recovery_privkey, (module Rec_curve) = pds_rotation_key in
   let recovery_did_key =
     Rec_curve.pubkey_to_did_key
@@ -215,29 +262,29 @@ let create_did_credentials (pds_rotation_key : Kleidos.key)
     recovery_did_key :: Option.value rotation_did_keys ~default:[]
   in
   { rotation_keys
-  ; verification_methods= [("atproto", signing_did_key)]
+  ; verification_methods=
+      ("atproto", signing_did_key)
+      :: (match kem_did_key with Some key -> [(kem_method, key)] | None -> [])
   ; also_known_as= ["at://" ^ handle]
   ; services=
       [ ( "atproto_pds"
         , {type'= "AtprotoPersonalDataServer"; endpoint= Env.host_endpoint} ) ]
   }
 
-let get_recommended_credentials ~signing_key ~handle ?(extra_rotation_keys = [])
-    () =
-  let did_key =
-    signing_key |> Kleidos.parse_multikey_str |> Kleidos.derive_pubkey
-    |> Kleidos.pubkey_to_did_key
-  in
-  create_did_credentials Env.rotation_key did_key handle
-    ~rotation_did_keys:extra_rotation_keys
+let get_recommended_credentials ~signing_key ~kem_key ~handle
+    ?(extra_rotation_keys = []) () =
+  create_did_credentials Env.rotation_key
+    (did_key_of_multikey signing_key)
+    ?kem_did_key:(Option.map did_key_of_multikey kem_key)
+    handle ~rotation_did_keys:extra_rotation_keys
 
 let create_did (pds_rotation_key : Kleidos.key) (signing_did_key : string)
-    ?(rotation_did_keys : string list option) handle : string * signed_operation
-    =
+    ~(kem_did_key : string) ?(rotation_did_keys : string list option) handle :
+    string * signed_operation =
   let {rotation_keys; verification_methods; also_known_as; services} :
       credentials =
-    create_did_credentials pds_rotation_key signing_did_key ?rotation_did_keys
-      handle
+    create_did_credentials pds_rotation_key signing_did_key ~kem_did_key
+      ?rotation_did_keys handle
   in
   let operation : unsigned_operation =
     Operation
@@ -253,10 +300,12 @@ let create_did (pds_rotation_key : Kleidos.key) (signing_did_key : string)
   (did, signed)
 
 let submit_genesis ?endpoint (pds_rotation_key : Kleidos.key)
-    (signing_did_key : string) ?(rotation_did_keys : string list option) handle
-    : (string, string) Lwt_result.t =
+    (signing_did_key : string) ~(kem_did_key : string)
+    ?(rotation_did_keys : string list option) handle :
+    (string, string) Lwt_result.t =
   let did, signed =
-    create_did pds_rotation_key signing_did_key ?rotation_did_keys handle
+    create_did pds_rotation_key signing_did_key ~kem_did_key ?rotation_did_keys
+      handle
   in
   match%lwt submit_operation ?endpoint did signed with
   | Ok _ ->
@@ -266,6 +315,23 @@ let submit_genesis ?endpoint (pds_rotation_key : Kleidos.key)
       @@ Format.sprintf "error %d while submitting operation %s\n\n%s" status
            (Yojson.Safe.to_string (signed_operation_to_yojson signed))
            error
+
+(* the current state of a did:plc identity *)
+let get_data ?(endpoint = default_endpoint) did :
+    (credentials, string) Lwt_result.t =
+  let uri = Uri.of_string @@ Format.sprintf "%s/%s/data" endpoint did in
+  let headers = Http.Header.init_with "Accept" "application/json" in
+  try%lwt
+    let%lwt {response; body; _} = Util.Http.get ~headers uri in
+    let%lwt body_str = Body.to_string body in
+    match response.status with
+    | `OK ->
+        Lwt.return @@ credentials_of_yojson @@ Yojson.Safe.from_string body_str
+    | s ->
+        Lwt.return_error
+        @@ Format.sprintf "error %d while fetching plc data; %s"
+             (Http.Status.to_int s) body_str
+  with e -> Lwt.return_error (Printexc.to_string e)
 
 let get_audit_log ?endpoint did : (audit_log, string) Lwt_result.t =
   let uri =

@@ -50,6 +50,7 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
           Lwt.return_error HandleAlreadyExists
       | _ -> (
           let signing_key, signing_pubkey = Kleidos.K256.generate_keypair () in
+          let kem_key, kem_pubkey = Kleidos.P256.generate_keypair () in
           (* create or validate DID *)
           let%lwt did_result =
             match did with
@@ -65,8 +66,9 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                   match recovery_key with Some rk -> [rk] | None -> []
                 in
                 match%lwt
-                  Plc.submit_genesis Env.rotation_key sk_did ~rotation_did_keys
-                    handle
+                  Plc.submit_genesis Env.rotation_key sk_did
+                    ~kem_did_key:(Kleidos.P256.pubkey_to_did_key kem_pubkey)
+                    ~rotation_did_keys handle
                 with
                 | Ok did ->
                     Lwt.return_ok did
@@ -99,7 +101,9 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                   in
                   let%lwt () =
                     Data_store.create_actor ~did ~handle ~email ~password
-                      ~signing_key:sk_priv_mk db
+                      ~signing_key:sk_priv_mk
+                      ~kem_key:(Kleidos.P256.privkey_to_multikey kem_key)
+                      db
                   in
                   let () =
                     Util.mkfile_p

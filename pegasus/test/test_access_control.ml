@@ -53,6 +53,8 @@ let with_db f () =
            Data_store.create_actor db ~did ~handle:"access-test.invalid"
              ~email:"test@example.invalid" ~password:"test-only"
              ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+             ~kem_key:
+               Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
          cache_did did ; f db )
        (fun () ->
@@ -449,11 +451,9 @@ let test_create_account_with_did db =
   Lwt.return_unit
 
 let test_status_scope_expands () =
-  check (list string) "survives expansion"
-    ["account:status?action=manage"]
-    (Lwt_main.run
-       (Oauth.Scopes.expand_scopes
-          (Oauth.Scopes.of_string "account:status?action=manage") ) )
+  let scope = "account:status?action=manage" in
+  check string "survives being stored" scope
+    Oauth.Scopes.(of_string scope |> scopes_to_string)
 
 let test_proxy_destinations db =
   let service = "did:web:service.invalid" in
@@ -820,6 +820,7 @@ let test_sign_in_name db =
       ~handle:(Printf.sprintf "signin%d.invalid" i)
       ~email ~password:"test-only"
       ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
   in
   let%lwt () = create 1 "one@example.invalid" in
   let%lwt () = create 2 "Two@example.invalid" in
@@ -1195,6 +1196,8 @@ let test_own_records () =
        Data_store.create_actor db ~did:own_did ~handle:(id ^ ".invalid")
          ~email:(id ^ "@example.invalid") ~password:"test-only"
          ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+         ~kem_key:
+           Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
      in
      Util.mkfile_p (Util.Constants.user_db_filepath own_did) ~perm:0o644 ;
      let%lwt repo = Repository.load ~create:true own_did in

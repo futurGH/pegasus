@@ -8,6 +8,7 @@ type notification =
     reason: string;
     reason_subject: string option [@key "reasonSubject"] [@default None];
     record: Yojson.Safe.t;
+    starter_pack: App_bsky_graph_defs.starter_pack_view_basic option [@key "starterPack"] [@default None];
     is_read: bool [@key "isRead"];
     indexed_at: string [@key "indexedAt"];
     labels: Com_atproto_label_defs.label list option [@default None];

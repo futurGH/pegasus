@@ -8,6 +8,10 @@ type viewer_state = App_bsky_shared_1.feed_viewer_state
 let viewer_state_of_yojson = App_bsky_shared_1.feed_viewer_state_of_yojson
 let viewer_state_to_yojson = App_bsky_shared_1.feed_viewer_state_to_yojson
 
+type known_likers = App_bsky_shared_1.known_likers
+let known_likers_of_yojson = App_bsky_shared_1.known_likers_of_yojson
+let known_likers_to_yojson = App_bsky_shared_1.known_likers_to_yojson
+
 type thread_context = App_bsky_shared_1.thread_context
 let thread_context_of_yojson = App_bsky_shared_1.thread_context_of_yojson
 let thread_context_to_yojson = App_bsky_shared_1.thread_context_to_yojson
@@ -99,4 +103,8 @@ let interaction_reply = App_bsky_shared_1.interaction_reply
 let interaction_quote = App_bsky_shared_1.interaction_quote
 
 let interaction_share = App_bsky_shared_1.interaction_share
+
+let interaction_follow = App_bsky_shared_1.interaction_follow
+
+let interaction_unspecced = App_bsky_shared_1.interaction_unspecced
 

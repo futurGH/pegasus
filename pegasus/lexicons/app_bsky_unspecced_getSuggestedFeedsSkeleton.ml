@@ -14,6 +14,7 @@ module Main = struct
   type output =
   {
     feeds: string list;
+    rec_id_str: string option [@key "recIdStr"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 

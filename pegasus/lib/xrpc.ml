@@ -244,13 +244,6 @@ let parse_proxy_header req =
   | None ->
       None
 
-let nsid_regex =
-  Re.Pcre.re
-    {|^[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+\.[a-zA-Z][a-zA-Z0-9]{0,62}?$|}
-  |> Re.compile
-
-let is_nsid nsid = Re.execp nsid_regex nsid
-
 type service_proxy_target =
   { did: string
   ; service_did: string
@@ -261,7 +254,8 @@ type service_proxy_target =
 let prepare_service_proxy ?lxm ?aud (ctx : context) =
   let did = Auth.get_authed_did_exn ctx.auth in
   let nsid = (Dream.path [@warning "-3"]) ctx.req |> List.rev |> List.hd in
-  if not (is_nsid nsid) then Errors.invalid_request ("invalid nsid " ^ nsid) ;
+  if not (Util.Syntax.is_nsid nsid) then
+    Errors.invalid_request ("invalid nsid " ^ nsid) ;
   if Auth.is_protected_method nsid then
     Errors.invalid_request ("cannot proxy protected method " ^ nsid) ;
   let service_did, service_type =
