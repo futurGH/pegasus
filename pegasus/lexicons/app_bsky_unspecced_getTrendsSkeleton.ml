@@ -14,6 +14,7 @@ module Main = struct
   type output =
   {
     trends: App_bsky_unspecced_defs.skeleton_trend list;
+    rec_id_str: string option [@key "recIdStr"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 

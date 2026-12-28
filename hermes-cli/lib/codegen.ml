@@ -64,6 +64,8 @@ let rec gen_type_ref nsid out (type_def : type_def) : string =
       "unit (* primary type *)"
   | PermissionSet _ ->
       "unit (* permission-set type *)"
+  | Space _ ->
+      "unit (* space type *)"
 
 (* generate reference to another type *)
 and gen_ref_type nsid out ref_str : string =
@@ -140,7 +142,9 @@ let gen_inline_unions nsid out properties =
         emitln out (Printf.sprintf "type %s =" type_name) ;
         List.iter
           (fun ref_str ->
-            let variant_name = Naming.variant_name_of_ref ref_str in
+            let variant_name =
+              Naming.variant_name_in_union ~refs:refs ref_str
+            in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "  | %s of %s" variant_name payload_type) )
           refs ;
@@ -153,7 +157,9 @@ let gen_inline_unions nsid out properties =
         emitln out "    match json |> member \"$type\" |> to_string with" ;
         List.iter
           (fun ref_str ->
-            let variant_name = Naming.variant_name_of_ref ref_str in
+            let variant_name =
+              Naming.variant_name_in_union ~refs:refs ref_str
+            in
             let full_type_uri = gen_type_uri nsid ref_str in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "    | \"%s\" ->" full_type_uri) ;
@@ -173,7 +179,9 @@ let gen_inline_unions nsid out properties =
         emitln out (Printf.sprintf "let %s_to_yojson = function" type_name) ;
         List.iter
           (fun ref_str ->
-            let variant_name = Naming.variant_name_of_ref ref_str in
+            let variant_name =
+              Naming.variant_name_in_union ~refs:refs ref_str
+            in
             let full_type_uri = gen_type_uri nsid ref_str in
             let payload_type = gen_ref_type nsid out ref_str in
             emitln out (Printf.sprintf "  | %s v ->" variant_name) ;
@@ -248,7 +256,9 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out (Printf.sprintf "type %s =" type_name) ;
   List.iter
     (fun ref_str ->
-      let variant_name = Naming.variant_name_of_ref ref_str in
+      let variant_name =
+        Naming.variant_name_in_union ~refs:spec.refs ref_str
+      in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "  | %s of %s" variant_name payload_type) )
     spec.refs ;
@@ -261,7 +271,9 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out "    match json |> member \"$type\" |> to_string with" ;
   List.iter
     (fun ref_str ->
-      let variant_name = Naming.variant_name_of_ref ref_str in
+      let variant_name =
+        Naming.variant_name_in_union ~refs:spec.refs ref_str
+      in
       let full_type_uri = gen_type_uri nsid ref_str in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "    | \"%s\" ->" full_type_uri) ;
@@ -278,7 +290,9 @@ let gen_union_type nsid out name (spec : union_spec) =
   emitln out (Printf.sprintf "let %s_to_yojson = function" type_name) ;
   List.iter
     (fun ref_str ->
-      let variant_name = Naming.variant_name_of_ref ref_str in
+      let variant_name =
+        Naming.variant_name_in_union ~refs:spec.refs ref_str
+      in
       let full_type_uri = gen_type_uri nsid ref_str in
       let payload_type = gen_ref_type nsid out ref_str in
       emitln out (Printf.sprintf "  | %s v ->" variant_name) ;
@@ -697,6 +711,25 @@ let gen_permission_set_module nsid out name (_spec : permission_set_spec) =
   emitln out "[@@deriving yojson {strict= false}]" ;
   emit_newline out
 
+(* generate space type declaration as constants *)
+let gen_space_module nsid out (spec : space_spec) =
+  emitln out (Printf.sprintf "(** space type %s *)" nsid) ;
+  emitln out (Printf.sprintf "let space_type = %S" nsid) ;
+  emit_newline out ;
+  emitln out (Printf.sprintf "let key = %S" spec.key) ;
+  emit_newline out ;
+  emitln out
+    ( match spec.title with
+    | Some title ->
+        Printf.sprintf "let title : string option = Some %S" title
+    | None ->
+        "let title : string option = None" ) ;
+  emit_newline out ;
+  emitln out
+    (Printf.sprintf "let collections : string list = [%s]"
+       (String.concat "; " (List.map (Printf.sprintf "%S") spec.collections)) ) ;
+  emit_newline out
+
 (* generate string type alias (for strings with knownValues) *)
 let gen_string_type out name (spec : string_spec) =
   let type_name = Naming.type_name name in
@@ -708,6 +741,15 @@ let gen_string_type out name (spec : string_spec) =
   emitln out "  | `String s -> Ok s" ;
   emitln out (Printf.sprintf "  | _ -> Error \"%s: expected string\"" type_name) ;
   emitln out (Printf.sprintf "let %s_to_yojson s = `String s" type_name) ;
+  emit_newline out
+
+(* generate array type alias, for refs to a named array definition *)
+let gen_array_type nsid out name type_def =
+  gen_inline_unions nsid out [(name, {type_def; description= None})] ;
+  emitln out
+    (Printf.sprintf "type %s = %s" (Naming.type_name name)
+       (gen_type_ref nsid out type_def) ) ;
+  emitln out "[@@deriving yojson {strict= false}]" ;
   emit_newline out
 
 let find_sccs = Scc.find_def_sccs
@@ -744,6 +786,10 @@ let gen_single_def ?(first = true) ?(last = true) nsid out def =
       gen_object_type ~first ~last nsid out def.name spec.record
   | PermissionSet spec ->
       gen_permission_set_module nsid out def.name spec
+  | Space spec ->
+      gen_space_module nsid out spec
+  | Array _ ->
+      gen_array_type nsid out def.name def.type_def
   | String spec when spec.known_values <> None ->
       gen_string_type out def.name spec
   | String _
@@ -752,7 +798,6 @@ let gen_single_def ?(first = true) ?(last = true) nsid out def =
   | Bytes _
   | Blob _
   | CidLink _
-  | Array _
   | Ref _
   | Unknown _
   | Subscription _ ->
@@ -1102,6 +1147,8 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
         "unit (* primary type *)"
     | PermissionSet _ ->
         "unit (* permission-set type *)"
+    | Space _ ->
+        "unit (* space type *)"
   and gen_merged_ref_type current_nsid ref_str =
     if String.length ref_str > 0 && ref_str.[0] = '#' then begin
       (* local ref within same nsid *)
@@ -1295,7 +1342,9 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     emitln out (Printf.sprintf "type %s =" type_name) ;
     List.iter
       (fun ref_str ->
-        let variant_name = Naming.variant_name_of_ref ref_str in
+        let variant_name =
+          Naming.variant_name_in_union ~refs:spec.refs ref_str
+        in
         let payload_type = gen_merged_ref_type current_nsid ref_str in
         emitln out (Printf.sprintf "  | %s of %s" variant_name payload_type) )
       spec.refs ;
@@ -1307,7 +1356,9 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     emitln out "    match json |> member \"$type\" |> to_string with" ;
     List.iter
       (fun ref_str ->
-        let variant_name = Naming.variant_name_of_ref ref_str in
+        let variant_name =
+          Naming.variant_name_in_union ~refs:spec.refs ref_str
+        in
         let full_type_uri = gen_merged_type_uri current_nsid ref_str in
         let payload_type = gen_merged_ref_type current_nsid ref_str in
         emitln out (Printf.sprintf "    | \"%s\" ->" full_type_uri) ;
@@ -1324,7 +1375,9 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     emitln out (Printf.sprintf "let %s_to_yojson = function" type_name) ;
     List.iter
       (fun ref_str ->
-        let variant_name = Naming.variant_name_of_ref ref_str in
+        let variant_name =
+          Naming.variant_name_in_union ~refs:spec.refs ref_str
+        in
         let full_type_uri = gen_merged_type_uri current_nsid ref_str in
         let payload_type = gen_merged_ref_type current_nsid ref_str in
         emitln out (Printf.sprintf "  | %s v ->" variant_name) ;
@@ -2280,6 +2333,8 @@ let gen_shared_module (docs : lexicon_doc list) : string =
         "unit (* primary type *)"
     | PermissionSet _ ->
         "unit (* permission-set type *)"
+    | Space _ ->
+        "unit (* space type *)"
   and gen_shared_ref_type current_nsid ref_str =
     if String.length ref_str > 0 && ref_str.[0] = '#' then begin
       (* local ref within same nsid *)

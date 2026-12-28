@@ -40,6 +40,37 @@ type draft_embed_image =
   }
 [@@deriving yojson {strict= false}]
 
+type draft_embed_gallery_items_item =
+  | DraftEmbedImage of draft_embed_image
+  | Unknown of Yojson.Safe.t
+
+let draft_embed_gallery_items_item_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    match json |> member "$type" |> to_string with
+    | "app.bsky.draft.defs#draftEmbedImage" ->
+        (match draft_embed_image_of_yojson json with
+         | Ok v -> Ok (DraftEmbedImage v)
+         | Error e -> Error e)
+    | _ -> Ok (Unknown json)
+  with _ -> Error "failed to parse union"
+
+let draft_embed_gallery_items_item_to_yojson = function
+  | DraftEmbedImage v ->
+      (match draft_embed_image_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.draft.defs#draftEmbedImage") :: fields)
+       | other -> other)
+  | Unknown j -> j
+
+type draft_embed_gallery_items = draft_embed_gallery_items_item list
+[@@deriving yojson {strict= false}]
+
+type draft_embed_gallery =
+  {
+    items: draft_embed_gallery_items;
+  }
+[@@deriving yojson {strict= false}]
+
 type labels =
   | SelfLabels of Com_atproto_label_defs.self_labels
   | Unknown of Yojson.Safe.t
@@ -66,7 +97,9 @@ type draft_post =
   {
     text: string;
     labels: labels option [@default None];
+    topic: App_bsky_feed_post.topic option [@default None];
     embed_images: draft_embed_image list option [@key "embedImages"] [@default None];
+    embed_gallery: draft_embed_gallery option [@key "embedGallery"] [@default None];
     embed_videos: draft_embed_video list option [@key "embedVideos"] [@default None];
     embed_externals: draft_embed_external list option [@key "embedExternals"] [@default None];
     embed_records: draft_embed_record list option [@key "embedRecords"] [@default None];
