@@ -35,11 +35,11 @@ let components profile : Sf.item list =
 
 let allowed_params = ["keyid"; "tag"; "alg"]
 
-(* finds the mac that an Accept-Signature header asks for and checks that it's
-   one we can make. requests for anything else are ignored, so this can return
-   none, which isn't allowed when reading with a space credential *)
-let parse_request profile accept_signature : (request option, string) result =
-  match accept_signature with
+(* finds the mac that a request's Accept-Signature headers ask for and checks that
+   it's one we can make. requests for anything else are ignored. a request that's
+   allowed by a space credential has to ask for one, so use require_request *)
+let parse_request profile ~headers : (request option, string) result =
+  match Http_sig.combined_header headers "Accept-Signature" with
   | None ->
       Ok None
   | Some value -> (
@@ -76,6 +76,11 @@ let parse_request profile accept_signature : (request option, string) result =
                   (Some {label; key_share; params= Sf.serialize_inner_list list})
             | _ ->
                 Error "mac keyid must be a P-256 did:key" ) ) )
+
+let require_request profile ~headers : (request, string) result =
+  let* request = parse_request profile ~headers in
+  Option.to_result request
+    ~none:(Printf.sprintf "a mac must be requested with tag %S" (tag profile))
 
 let create profile ~secret {label; params; _} fields =
   let covered = Sf.serialize_dictionary fields in

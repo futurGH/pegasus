@@ -29,6 +29,8 @@ type error =
   | Revoked
   | Bad_request_signature of string
 
+(* these can be shown to whoever sent the token. why a key lookup failed is only
+   for the server's own logs *)
 let error_message = function
   | Malformed msg | Wrong_kind msg ->
       msg
@@ -42,8 +44,8 @@ let error_message = function
       "token subject does not match the requested space"
   | Bad_signature ->
       "invalid token signature"
-  | No_signing_key msg ->
-      "could not get the token issuer's signing key: " ^ msg
+  | No_signing_key _ ->
+      "could not get the token issuer's signing key"
   | Already_used ->
       "token has already been used"
   | Revoked ->
@@ -79,17 +81,12 @@ let scheme = "Atproto-Space-Credential"
 (* the did in at:space/{did}/{space type}/{space key} *)
 let authority_of_space space =
   match String.split_on_char '/' space with
-  | ["at:space"; authority; _; _] when Record_validator.is_did authority ->
+  | ["at:space"; authority; space_type; skey]
+    when Record_validator.(
+           is_did authority && is_nsid space_type && is_record_key skey ) ->
       Some authority
   | _ ->
       None
-
-let require_authority space =
-  match authority_of_space space with
-  | Some authority ->
-      authority
-  | None ->
-      invalid_arg "invalid space"
 
 (* how a space's authority is addressed in the aud of the other two tokens *)
 let audience_of_authority authority = authority ^ "#atproto_pds"
@@ -107,24 +104,34 @@ let sign kind ~signing_key ~expires_in claims =
          ; ("jti", `String jti) ] ) )
 
 (* [did] lets whoever holds this ask for a credential for [space] *)
-let create_delegation ~did ~space ~signing_key =
-  let audience = audience_of_authority (require_authority space) in
-  sign Delegation ~signing_key ~expires_in:delegation_expiry_s
-    [("iss", `String did); ("sub", `String space); ("aud", `String audience)]
+let create_delegation ~did ~space ~signing_key : (string, string) result =
+  match authority_of_space space with
+  | None ->
+      Error "invalid space"
+  | Some authority ->
+      Ok
+        (sign Delegation ~signing_key ~expires_in:delegation_expiry_s
+           [ ("iss", `String did)
+           ; ("sub", `String space)
+           ; ("aud", `String (audience_of_authority authority)) ] )
 
 (* lets the holder of [key], a P-256 did:key, read [space]. [signing_key] has to
    be the one that belongs to the space's authority *)
 let create_credential ?(expires_in = credential_expiry_s) ~space ~key
-    ~signing_key () =
-  let authority = require_authority space in
-  if expires_in <= 0 || expires_in > max_expiry_s then
-    invalid_arg "invalid space credential lifetime" ;
-  if Kleidos.p256_of_did_key key = None then
-    invalid_arg "space credentials can only be bound to a P-256 did:key" ;
-  sign Credential ~signing_key ~expires_in
-    [ ("iss", `String authority)
-    ; ("sub", `String space)
-    ; ("cnf", `Assoc [("kid", `String key)]) ]
+    ~signing_key () : (string, string) result =
+  match authority_of_space space with
+  | None ->
+      Error "invalid space"
+  | Some _ when expires_in <= 0 || expires_in > max_expiry_s ->
+      Error "invalid space credential lifetime"
+  | Some _ when Kleidos.p256_of_did_key key = None ->
+      Error "space credentials can only be bound to a P-256 did:key"
+  | Some authority ->
+      Ok
+        (sign Credential ~signing_key ~expires_in
+           [ ("iss", `String authority)
+           ; ("sub", `String space)
+           ; ("cnf", `Assoc [("kid", `String key)]) ] )
 
 open struct
   type claims =
@@ -261,8 +268,9 @@ open struct
     Ok (claims, kid)
 
   (* [get_signing_key] is called again without its cache if the first answer
-     isn't the right key, since the issuer's keys may have changed *)
-  let check_signature kind ~get_signing_key token =
+     isn't the right key, since the issuer's keys may have changed. it can take a
+     while, so the token may have expired since it was parsed *)
+  let check_signature kind ~get_signing_key token claims =
     (* only the tokens that are signed with an account's key have to use its form
        of signature. apps sign with whatever library they have *)
     let require_low_s = kind <> Client_attestation in
@@ -275,11 +283,11 @@ open struct
     in
     match%lwt get_signing_key ~skip_cache:false with
     | Ok multikey when matches multikey ->
-        Lwt.return_ok ()
+        Lwt.return (check_times kind claims)
     | cached -> (
       match%lwt get_signing_key ~skip_cache:true with
       | Ok multikey when Ok multikey <> cached && matches multikey ->
-          Lwt.return_ok ()
+          Lwt.return (check_times kind claims)
       | Error e when Result.is_error cached ->
           Lwt.return_error (No_signing_key e)
       | Ok _ | Error _ ->
@@ -287,7 +295,7 @@ open struct
 
   (* has to come last, so that a token only counts as used if it's valid. the key
      is a hash so that it's the same size however long the token's claims are *)
-  let check_unused kind ~use_jti {iss; jti; exp; _} =
+  let check_unused kind ~use_jti ({iss; jti; exp; _} as claims) =
     let key =
       `List [`String (typ kind); `String iss; `String jti]
       |> Yojson.Safe.to_string |> Digestif.SHA256.digest_string
@@ -295,7 +303,8 @@ open struct
     in
     match%lwt use_jti key ~until:(exp + clock_skew_s) with
     | true ->
-        Lwt.return_ok ()
+        (* once a token has expired, it may have been used and forgotten *)
+        Lwt.return (check_times kind claims)
     | false ->
         Lwt.return_error Already_used
 
@@ -338,7 +347,7 @@ let verify_credential
   let open Lwt_result.Syntax in
   let* token, claims = Lwt.return checked in
   let* () =
-    check_signature Credential token ~get_signing_key:(fun ~skip_cache ->
+    check_signature Credential token claims ~get_signing_key:(fun ~skip_cache ->
         get_signing_key ~skip_cache claims.iss )
   in
   let* () =
@@ -374,7 +383,7 @@ let verify_delegation
   let open Lwt_result.Syntax in
   let* claims = Lwt.return checked in
   let* () =
-    check_signature Delegation token ~get_signing_key:(fun ~skip_cache ->
+    check_signature Delegation token claims ~get_signing_key:(fun ~skip_cache ->
         get_signing_key ~skip_cache claims.iss )
   in
   let* () = check_unused Delegation ~use_jti claims in
@@ -401,7 +410,7 @@ let verify_client_attestation
   let open Lwt_result.Syntax in
   let* claims, kid = Lwt.return checked in
   let* () =
-    check_signature Client_attestation token
+    check_signature Client_attestation token claims
       ~get_signing_key:(fun ~skip_cache ->
         get_signing_key ~skip_cache ~kid claims.iss )
   in

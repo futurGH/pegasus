@@ -11,7 +11,7 @@ module Sf = Structured_field
 let ( let* ) = Result.bind
 
 (* all of a message's values for a field, combined the way http defines *)
-let combined_header headers name =
+let combined_header (headers : string -> string list) name =
   match headers name with
   | [] ->
       None

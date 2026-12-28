@@ -47,12 +47,12 @@ let secret_for (request : Mac.request) =
   Kleidos.Kem.decapsulate ~privkey:kem_key ~key_share:request.key_share
   |> Result.get_ok
 
+let accept_signature values = function "Accept-Signature" -> values | _ -> []
+
 let get_request profile value =
-  match Mac.parse_request profile (Some value) with
-  | Ok (Some request) ->
+  match Mac.require_request profile ~headers:(accept_signature [value]) with
+  | Ok request ->
       request
-  | Ok None ->
-      fail "no mac requested"
   | Error e ->
       fail e
 
@@ -92,17 +92,40 @@ let test_mac_requests () =
   accepts "any label" ("x=" ^ params ()) ;
   accepts "the algorithm" ("mac=" ^ params () ^ {|;alg="hmac-sha256"|}) ;
   accepts "others with it" ({|sig=("date");created=1, mac=|} ^ params ()) ;
-  let ignored name value =
-    check bool name true (Mac.parse_request Commit value = Ok None)
+  let ignored name values =
+    let headers = accept_signature values in
+    check bool name true (Mac.parse_request Commit ~headers = Ok None) ;
+    check bool
+      (name ^ ", when it's required")
+      true
+      (Result.is_error (Mac.require_request Commit ~headers))
   in
-  ignored "no header" None ;
-  ignored "empty header" (Some "") ;
-  ignored "another tag" (Some ("mac=" ^ params ~tag:"atproto-space-record" ())) ;
-  ignored "tag as a token" (Some {|mac=("atproto-space-commit";sf);tag=atproto|}) ;
-  let rejects name value =
-    check bool name true
-      (Result.is_error (Mac.parse_request Commit (Some value)))
+  ignored "no header" [] ;
+  ignored "empty header" [""] ;
+  ignored "another tag" ["mac=" ^ params ~tag:"atproto-space-record" ()] ;
+  ignored "tag as a token" [{|mac=("atproto-space-commit";sf);tag=atproto|}] ;
+  let rejects_all name values =
+    let headers = accept_signature values in
+    check bool name true (Result.is_error (Mac.parse_request Commit ~headers)) ;
+    check bool
+      (name ^ ", when it's required")
+      true
+      (Result.is_error (Mac.require_request Commit ~headers))
   in
+  let rejects name value = rejects_all name [value] in
+  (* a header can be sent more than once *)
+  let other = "other=" ^ params ~tag:"atproto-space-record" () in
+  let ours = "mac=" ^ params () in
+  List.iter
+    (fun (name, values) ->
+      match Mac.require_request Commit ~headers:(accept_signature values) with
+      | Ok request ->
+          check string name "mac" request.label
+      | Error e ->
+          failf "%s: %s" name e )
+    [("on the second line", [other; ours]); ("on the first line", [ours; other])] ;
+  rejects_all "two requests on two lines" [ours; "b=" ^ params ()] ;
+  rejects_all "a malformed second line" [ours; "mac=("] ;
   rejects "malformed" "mac=(" ;
   rejects "two requests" (Printf.sprintf "a=%s, b=%s" (params ()) (params ())) ;
   rejects "no sf flag" ("mac=" ^ params ~covered:{|"atproto-space-commit"|} ()) ;
@@ -322,9 +345,11 @@ let is_accepted (kind : Token.kind) token =
 
 let delegation () =
   Token.create_delegation ~did:alice ~space ~signing_key:account_key
+  |> Result.get_ok
 
-let credential () =
+let credential ?(signing_key = signing_key) () =
   Token.create_credential ~space ~key:app_did_key ~signing_key ()
+  |> Result.get_ok
 
 let now () = Util.Time.now_s ()
 
@@ -361,6 +386,25 @@ let claims_for (kind : Token.kind) : (string * Yojson.Safe.t) list =
       ; ("sub", `String client_id)
       ; ("aud", `String audience) ]
       @ times
+
+let malformed_spaces =
+  [ ""
+  ; authority
+  ; "at:space/" ^ authority
+  ; "at:space/did:example:forum//"
+  ; "at:space/did:example:forum/com.atmoboards.forum/"
+  ; "at:space/did:example:forum//general"
+  ; "at:space/did:example:forum/com.atmoboards/general"
+  ; "at:space/did:example:forum/com.atmoboards.forum/a b"
+  ; "at:space/did:example:forum/com.atmoboards.forum/.."
+  ; "at:space/forum.example/com.atmoboards.forum/general"
+  ; "at:space//com.atmoboards.forum/general"
+  ; "at://did:example:forum/com.atmoboards.forum/general"
+  ; "AT:space/did:example:forum/com.atmoboards.forum/general"
+  ; space ^ "/"
+  ; space ^ "\n"
+  ; space ^ "?a"
+  ; space ^ "/did:example:alice/com.example.post/abc" ]
 
 let error =
   testable
@@ -408,30 +452,23 @@ let test_tokens () =
   check bool "ids aren't reused" false
     ( List.assoc "jti" (payload (credential ()))
     = List.assoc "jti" (payload (credential ())) ) ;
+  let refused name result =
+    check bool ("refuses " ^ name) true (Result.is_error result)
+  in
+  let create = Token.create_credential ~signing_key in
+  refused "no lifetime" (create ~expires_in:0 ~space ~key:app_did_key ()) ;
+  refused "too long a lifetime"
+    (create ~expires_in:3601 ~space ~key:app_did_key ()) ;
+  refused "an invalid key" (create ~space ~key:"did:plc:abc" ()) ;
   List.iter
-    (fun (name, f) ->
-      match f () with
-      | exception Invalid_argument _ ->
-          ()
-      | (_ : string) ->
-          failf "created a token with %s" name )
-    [ ( "no lifetime"
-      , Token.create_credential ~expires_in:0 ~space ~key:app_did_key
-          ~signing_key )
-    ; ( "too long a lifetime"
-      , Token.create_credential ~expires_in:3601 ~space ~key:app_did_key
-          ~signing_key )
-    ; ( "an invalid key"
-      , Token.create_credential ~expires_in:60 ~space ~key:"did:plc:abc"
-          ~signing_key )
-    ; ( "a record instead of a space"
-      , Token.create_credential ~expires_in:60
-          ~space:(space ^ "/did:example:alice/com.example.post/abc")
-          ~key:app_did_key ~signing_key )
-    ; ( "a handle for an authority"
-      , fun () ->
-          Token.create_delegation ~did:alice ~signing_key
-            ~space:"at:space/alice.example/com.example.type/abc" ) ]
+    (fun space ->
+      refused
+        (Printf.sprintf "a credential for %S" space)
+        (create ~space ~key:app_did_key ()) ;
+      refused
+        (Printf.sprintf "a delegation for %S" space)
+        (Token.create_delegation ~did:alice ~space ~signing_key) )
+    malformed_spaces
 
 (* a token for one space, authority or audience is no use for any other *)
 let test_token_targets () =
@@ -455,12 +492,7 @@ let test_token_targets () =
         (Printf.sprintf "credential for %S" space)
         (verify_credential ~space
            (sign (set "sub" (`String space) (claims_for Credential))) ) )
-    [ ""
-    ; authority
-    ; "at:space/" ^ authority
-    ; space ^ "/"
-    ; space ^ "/did:example:alice/com.example.post/abc"
-    ; "at://did:example:forum/com.atmoboards.forum/general" ] ;
+    malformed_spaces ;
   credential_error "request for another repo"
     (Bad_request_signature "space audience does not match the request")
     (verify_credential ~audience:"did:example:bob" (credential ())) ;
@@ -586,6 +618,69 @@ let test_token_reuse () =
     (verify_credential ~is_revoked token) ;
   check (result_t unit) "another revoked" (Ok ())
     (verify_credential token ~is_revoked:(fun id -> Lwt.return (id = "abd")))
+
+(* a token can expire while its issuer's key is being looked up, and by then the
+   record of it being used may be gone *)
+let test_slow_lookups () =
+  (* accepted for another second or two *)
+  let exp = now () - 3 in
+  let sign kind =
+    claims_for kind
+    |> set "iat" (`Int (exp - 60))
+    |> set "exp" (`Int exp)
+    |> sign ~kind
+  in
+  let used = ref 0 in
+  let use_jti ~wait _ ~until:_ =
+    incr used ;
+    let%lwt () = Lwt_unix.sleep wait in
+    Lwt.return_true
+  in
+  let get_signing_key ~wait key ~skip_cache:_ _ =
+    let%lwt () = Lwt_unix.sleep wait in
+    Lwt.return_ok (multikey key)
+  in
+  let verify_all ~lookup ~store expected =
+    let%lwt () =
+      let%lwt result =
+        Token.verify_delegation ~space (sign Delegation)
+          ~use_jti:(use_jti ~wait:store)
+          ~get_signing_key:(get_signing_key ~wait:lookup account_key)
+      in
+      check (result_t string) "delegation" (expected alice) result ;
+      Lwt.return_unit
+    and () =
+      let%lwt result =
+        Token.verify_client_attestation ~space (sign Client_attestation)
+          ~use_jti:(use_jti ~wait:store)
+          ~get_signing_key:(fun ~skip_cache ~kid:_ ->
+            get_signing_key ~wait:lookup (p256 app_key) ~skip_cache )
+      in
+      check (result_t string) "attestation" (expected client_id) result ;
+      Lwt.return_unit
+    in
+    Lwt.return_unit
+  in
+  let expired _ = Error Token.Expired in
+  run_lwt
+    (let%lwt () = verify_all ~lookup:0. ~store:0. Result.ok in
+     check int "used" 2 !used ;
+     let%lwt () = verify_all ~lookup:2.1 ~store:0. expired
+     and () =
+       let token = sign Credential in
+       let%lwt result =
+         Token.verify_credential ~space ~audience:alice ~is_revoked:not_revoked
+           ~headers:(headers_of (request token))
+           ~get_signing_key:(get_signing_key ~wait:2.1 signing_key)
+       in
+       check (result_t unit) "credential" (expired ()) result ;
+       Lwt.return_unit
+     and () =
+       let%lwt () = verify_all ~lookup:0. ~store:2.1 expired in
+       check int "only used when the lookup was quick" 4 !used ;
+       Lwt.return_unit
+     in
+     Lwt.return_unit )
 
 let kinds = [Token.Delegation; Credential; Client_attestation]
 
@@ -736,9 +831,7 @@ let test_signature_forms () =
     (is_accepted Delegation (with_high_s p256_order delegation)) ;
   check bool "credential with a high s" false
     (is_accepted Credential (with_high_s k256_order (credential ()))) ;
-  let p256_credential =
-    Token.create_credential ~space ~key:app_did_key ~signing_key:account_key ()
-  in
+  let p256_credential = credential ~signing_key:account_key () in
   check bool "p256 credential" true (is_accepted Credential p256_credential) ;
   check bool "p256 credential with a high s" false
     (is_accepted Credential (with_high_s p256_order p256_credential))
@@ -818,6 +911,9 @@ let test_key_rotation () =
     (verify (Ok (Kleidos.privkey_to_multikey signing_key)) wrong) ;
   check (result_t unit) "no key" (Error (No_signing_key "y"))
     (verify (Error "x") (Error "y")) ;
+  check string "the reason isn't shown"
+    (Token.error_message (No_signing_key "x"))
+    (Token.error_message (No_signing_key "connection refused")) ;
   (* which of an app's keys is used is up to the kid *)
   let attestation kid =
     let token =
@@ -914,6 +1010,7 @@ let () =
       , [ ("round trip", `Quick, test_tokens)
         ; ("targets", `Quick, test_token_targets)
         ; ("reuse", `Quick, test_token_reuse)
+        ; ("slow lookups", `Quick, test_slow_lookups)
         ; ("kinds", `Quick, test_token_kinds)
         ; ("claims", `Quick, test_token_claims)
         ; ("signature forms", `Quick, test_signature_forms)
