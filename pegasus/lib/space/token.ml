@@ -360,7 +360,9 @@ let verify_credential
   | true ->
       Lwt.return_error Revoked
   | false ->
-      Lwt.return_ok ()
+      (* it may have expired since, and an expired one might not be on record as
+         revoked anymore *)
+      Lwt.return (check_times Credential claims)
 
 (* checks a delegation token for [space], and returns the did of the account that
    it speaks for. the caller has to be the space's authority.

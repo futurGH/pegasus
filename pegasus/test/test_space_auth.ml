@@ -661,20 +661,27 @@ let test_slow_lookups () =
     in
     Lwt.return_unit
   in
+  let verify_credential ~lookup ~revocation expected =
+    let token = sign Credential in
+    let%lwt result =
+      Token.verify_credential ~space ~audience:alice
+        ~is_revoked:(fun _ ->
+          let%lwt () = Lwt_unix.sleep revocation in
+          Lwt.return_false )
+        ~headers:(headers_of (request token))
+        ~get_signing_key:(get_signing_key ~wait:lookup signing_key)
+    in
+    check (result_t unit) "credential" expected result ;
+    Lwt.return_unit
+  in
   let expired _ = Error Token.Expired in
   run_lwt
     (let%lwt () = verify_all ~lookup:0. ~store:0. Result.ok in
+     let%lwt () = verify_credential ~lookup:0. ~revocation:0. (Ok ()) in
      check int "used" 2 !used ;
      let%lwt () = verify_all ~lookup:2.1 ~store:0. expired
-     and () =
-       let token = sign Credential in
-       let%lwt result =
-         Token.verify_credential ~space ~audience:alice ~is_revoked:not_revoked
-           ~headers:(headers_of (request token))
-           ~get_signing_key:(get_signing_key ~wait:2.1 signing_key)
-       in
-       check (result_t unit) "credential" (expired ()) result ;
-       Lwt.return_unit
+     and () = verify_credential ~lookup:2.1 ~revocation:0. (expired ())
+     and () = verify_credential ~lookup:0. ~revocation:2.1 (expired ())
      and () =
        let%lwt () = verify_all ~lookup:0. ~store:2.1 expired in
        check int "only used when the lookup was quick" 4 !used ;
