@@ -525,10 +525,7 @@ let test_gen_bytes_fields () =
   in
   let list_type =
     Lexicon_types.Array
-      { items= bytes_type
-      ; min_length= None
-      ; max_length= None
-      ; description= None }
+      {items= bytes_type; min_length= None; max_length= None; description= None}
   in
   let doc nsid =
     make_lexicon nsid

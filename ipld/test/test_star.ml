@@ -44,8 +44,7 @@ let with_meta_bytes ?(rest = "\x00") meta =
   Bytes.concat Bytes.empty
     [Star.magic; Car.Varint.encode (Bytes.length meta); meta; bytes rest]
 
-let with_rest rest =
-  with_meta_bytes ~rest (Dag_cbor.encode (`Map test_meta))
+let with_rest rest = with_meta_bytes ~rest (Dag_cbor.encode (`Map test_meta))
 
 (* written by the reference implementation, @atproto/star *)
 let reference =
@@ -186,8 +185,7 @@ let test_metadata () =
   invalid "integer out of range" not_canonical
     "a261613b001fffffffffffff6524747970656174" ;
   invalid "float" not_allowed "a26161fb3ff80000000000006524747970656174" ;
-  invalid "not a number" not_allowed
-    "a26161fb7ff80000000000006524747970656174" ;
+  invalid "not a number" not_allowed "a26161fb7ff80000000000006524747970656174" ;
   invalid "bad utf-8" not_allowed "a2616161ff6524747970656174" ;
   invalid "bad utf-8 in a key" not_allowed "a261ff016524747970656174" ;
   invalid "indefinite length" "invalid metadata" "bf6524747970656174ff" ;

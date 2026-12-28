@@ -1,4 +1,5 @@
-let cid = Cid.as_cid "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a"
+let cid =
+  Cid.as_cid "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a"
 
 let hex b =
   Bytes.to_seq b
@@ -61,8 +62,8 @@ let test_set_properties () =
   Lthash.remove t "a" ;
   check_state "counts repeated elements" (of_elements ["a"]) t ;
   Lthash.remove t "a" ;
-  Alcotest.(check bool) "empty after removing everything" true
-    (Lthash.is_empty t) ;
+  Alcotest.(check bool)
+    "empty after removing everything" true (Lthash.is_empty t) ;
   (* going below zero wraps around and back *)
   Lthash.remove t "b" ;
   Alcotest.(check bool) "not empty below zero" false (Lthash.is_empty t) ;

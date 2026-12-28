@@ -65,8 +65,7 @@ let to_string = function
   | Record record ->
       record_to_string record
 
-let fragment_re =
-  Syntax.compile_re {|^/[a-zA-Z0-9._~:@!$&')(*+,;=%[\]/-]*$|}
+let fragment_re = Syntax.compile_re {|^/[a-zA-Z0-9._~:@!$&')(*+,;=%[\]/-]*$|}
 
 (* every percent sign has to start an escape, and what they decode to has to be
    valid text *)

@@ -15,7 +15,8 @@ let test_parse () =
   | _ ->
       fail "didn't parse a space" ) ;
   ( match Space_uri.parse record with
-  | Some (Record {space= {authority; space_type; skey}; author; collection; rkey})
+  | Some
+      (Record {space= {authority; space_type; skey}; author; collection; rkey})
     ->
       check (list string) "record parts"
         [ "did:plc:asdf123"
@@ -46,32 +47,35 @@ let long_did length = "did:plc:" ^ String.make (length - 8) 'a'
 let test_invalid () =
   List.iter
     (fun uri ->
-      check bool (Printf.sprintf "rejects %S" uri) false
+      check bool
+        (Printf.sprintf "rejects %S" uri)
+        false
         (Option.is_some (Space_uri.parse uri)) ;
-      check bool (Printf.sprintf "%S isn't valid" uri) false
-        (Space_uri.is_valid uri) )
+      check bool
+        (Printf.sprintf "%S isn't valid" uri)
+        false (Space_uri.is_valid uri) )
     [ ""
-      ; "at:space/"
-      ; "at:space"
-      ; "at://did:plc:asdf123/com.example.forum/general"
-      ; "AT:space/did:plc:asdf123/com.example.forum/general"
-      ; "at:spaces/did:plc:asdf123/com.example.forum/general"
-      ; " " ^ space
-      ; space ^ " "
-      ; space ^ "\n"
-      ; space ^ "\000"
-      ; space ^ "/"
-      ; record ^ "/"
-      ; record ^ "\n"
-      ; space ^ "?a=b"
-      ; space ^ "/did:web:bob.example"
-      ; space ^ "/did:web:bob.example/app.bsky.feed.post"
-      ; record ^ "/extra"
-      ; "at:space//com.example.forum/general"
-      ; "at:space/did:plc:asdf123//general"
-      ; "at:space/did:plc:asdf123/com.example.forum/"
-      ; space ^ "/bob.example/app.bsky.feed.post/3jui7kd54zh2y"
-      ; space ^ "//app.bsky.feed.post/3jui7kd54zh2y" ] ;
+    ; "at:space/"
+    ; "at:space"
+    ; "at://did:plc:asdf123/com.example.forum/general"
+    ; "AT:space/did:plc:asdf123/com.example.forum/general"
+    ; "at:spaces/did:plc:asdf123/com.example.forum/general"
+    ; " " ^ space
+    ; space ^ " "
+    ; space ^ "\n"
+    ; space ^ "\000"
+    ; space ^ "/"
+    ; record ^ "/"
+    ; record ^ "\n"
+    ; space ^ "?a=b"
+    ; space ^ "/did:web:bob.example"
+    ; space ^ "/did:web:bob.example/app.bsky.feed.post"
+    ; record ^ "/extra"
+    ; "at:space//com.example.forum/general"
+    ; "at:space/did:plc:asdf123//general"
+    ; "at:space/did:plc:asdf123/com.example.forum/"
+    ; space ^ "/bob.example/app.bsky.feed.post/3jui7kd54zh2y"
+    ; space ^ "//app.bsky.feed.post/3jui7kd54zh2y" ] ;
   let rejects name uri =
     check bool ("rejects " ^ name) false (Space_uri.is_valid uri)
   in

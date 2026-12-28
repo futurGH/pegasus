@@ -170,7 +170,9 @@ let test_lex_bytes () =
         (Yojson.Safe.to_string (Hermes.lex_bytes_to_yojson bytes)) ;
       check (result Alcotest.bytes string) "reads" (Ok bytes) (of_string json) )
     [("", ""); ("a", "YQ"); ("ab", "YWI"); ("abc", "YWJj"); ("\xfb\xff", "+/8")] ;
-  check (result Alcotest.bytes string) "reads padded"
+  check
+    (result Alcotest.bytes string)
+    "reads padded"
     (Ok (Bytes.of_string "a"))
     (of_string {|{"$bytes":"YQ=="}|}) ;
   List.iter
@@ -194,5 +196,8 @@ let session_tests =
   ; ("session_of_yojson minimal", `Quick, test_session_of_yojson_minimal)
   ; ("session roundtrip", `Quick, test_session_roundtrip) ]
 
-let () = run "Types" [("blob", blob_tests); ("bytes", [("lex_bytes", `Quick, test_lex_bytes)])
-    ; ("session", session_tests)]
+let () =
+  run "Types"
+    [ ("blob", blob_tests)
+    ; ("bytes", [("lex_bytes", `Quick, test_lex_bytes)])
+    ; ("session", session_tests) ]
