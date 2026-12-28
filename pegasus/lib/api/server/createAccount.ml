@@ -13,6 +13,7 @@ type create_account_error =
 type create_account_result = {did: string; handle: string}
 
 let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
+  let email = String.lowercase_ascii email in
   (* validate invite code if required *)
   let%lwt invite_valid =
     match invite_code with

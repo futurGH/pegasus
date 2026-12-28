@@ -23,14 +23,13 @@ let update_email ?email ~token (actor : Data_store.Types.actor) db =
       | None ->
           Lwt.return_error TokenRequired
       | Some token -> (
-        match (actor.auth_code, actor.auth_code_expires_at) with
-        | Some auth_code, Some expires_at
-          when auth_code = token && Util.Time.now_ms () < expires_at ->
+        match%lwt Auth_code.check ~purpose:Update_email ~code:token ~did db with
+        | Ok () ->
             let%lwt () = Data_store.update_email ~did ~email db in
             Lwt.return_ok email
-        | Some _, Some expires_at when Util.Time.now_ms () >= expires_at ->
+        | Error Expired ->
             Lwt.return_error ExpiredToken
-        | _ ->
+        | Error Invalid ->
             Lwt.return_error InvalidToken ) )
     | None ->
         (* email not confirmed, no token required *)
@@ -39,8 +38,7 @@ let update_email ?email ~token (actor : Data_store.Types.actor) db =
 
 let handler =
   Xrpc.handler ~auth:Authorization (fun {req; auth; db; _} ->
-      Auth.assert_account_scope auth ~attr:Oauth.Scopes.Email
-        ~action:Oauth.Scopes.Manage ;
+      Auth.assert_not_oauth auth ;
       let did = Auth.get_authed_did_exn auth in
       let%lwt {email; token; _} = Xrpc.parse_body req input_of_yojson in
       let email = String.lowercase_ascii email in

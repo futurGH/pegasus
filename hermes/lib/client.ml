@@ -124,6 +124,25 @@ module Make (Http : Http_backend.S) : S = struct
     Cohttp.Header.of_list
       ([("User-Agent", "hermes/1.0"); ("Accept", accept)] @ t.headers @ extra)
 
+  (* for json responses *)
+  let read_body ?(max_size = 10 * 1024 * 1024) body =
+    let buffer = Buffer.create 4096 in
+    let add chunk =
+      if String.length chunk > max_size - Buffer.length buffer then
+        Lwt.fail_with "response too large"
+      else (
+        Buffer.add_string buffer chunk ;
+        Lwt.return_unit )
+    in
+    Lwt.catch
+      (fun () ->
+        Lwt_unix.with_timeout 120.0 (fun () ->
+            Lwt_stream.iter_s add (Cohttp_lwt.Body.to_stream body) ) )
+      (fun exn ->
+        Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
+          ~message:(Printexc.to_string exn) () )
+    |> Lwt.map (fun () -> Buffer.contents buffer)
+
   let query (t : t) (nsid : string) (params : Yojson.Safe.t)
       (of_yojson : Yojson.Safe.t -> ('a, string) result) : 'a Lwt.t =
     (* call interceptor if present for token refresh *)
@@ -144,7 +163,7 @@ module Make (Http : Http_backend.S) : S = struct
             ~message:(Printexc.to_string exn) () )
     in
     let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
-    let* body_str = Cohttp_lwt.Body.to_string body in
+    let* body_str = read_body body in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
         (* empty response, try parsing empty object *)
@@ -203,7 +222,7 @@ module Make (Http : Http_backend.S) : S = struct
             ~message:(Printexc.to_string exn) () )
     in
     let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
-    let* body_str = Cohttp_lwt.Body.to_string resp_body in
+    let* body_str = read_body resp_body in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
         match of_yojson (`Assoc []) with
@@ -302,7 +321,7 @@ module Make (Http : Http_backend.S) : S = struct
       in
       Lwt.return (body, content_type)
     else
-      let* body_str = Cohttp_lwt.Body.to_string body in
+      let* body_str = read_body body in
       let payload =
         try
           let json = Yojson.Safe.from_string body_str in
@@ -395,7 +414,7 @@ module Make (Http : Http_backend.S) : S = struct
             ~message:(Printexc.to_string exn) () )
     in
     let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
-    let* body_str = Cohttp_lwt.Body.to_string resp_body in
+    let* body_str = read_body resp_body in
     if status >= 200 && status < 300 then
       let json = Yojson.Safe.from_string body_str in
       match of_yojson json with

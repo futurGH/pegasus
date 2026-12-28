@@ -12,14 +12,14 @@ module Types = struct
     ; preferences: Yojson.Safe.t
     ; created_at: int
     ; deactivated_at: int option
-    ; auth_code: string option
-    ; auth_code_expires_at: int option
     ; pending_email: string option
     ; email_2fa_enabled: int
     ; totp_secret: bytes option
     ; totp_verified_at: int option }
 
   type invite_code = {code: string; did: string; remaining: int}
+
+  type email_code = {code: string; expires_at: int}
 
   type firehose_event = {seq: int; time: int; t: string; data: bytes}
 
@@ -55,7 +55,7 @@ module Queries = struct
   let get_actor_by_identifier id =
     [%rapper
       get_opt
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{auth_code}, @int?{auth_code_expires_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
               FROM actors WHERE did = %string{id} OR handle = %string{id} OR email = %string{id}
               LIMIT 1
         |sql}
@@ -88,7 +88,7 @@ module Queries = struct
   let list_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{auth_code}, @int?{auth_code_expires_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
               FROM actors
               WHERE did > %string{cursor}
               AND deactivated_at IS NULL
@@ -152,7 +152,7 @@ module Queries = struct
   let list_actors_filtered =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{auth_code}, @int?{auth_code_expires_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
               FROM actors
               WHERE (did LIKE '%' || %string{filter} || '%'
                   OR handle LIKE '%' || %string{filter} || '%'
@@ -165,7 +165,7 @@ module Queries = struct
   let list_all_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{auth_code}, @int?{auth_code_expires_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
               FROM actors
               WHERE did > %string{cursor}
               ORDER BY did ASC LIMIT %int{limit}
@@ -210,56 +210,68 @@ module Queries = struct
         {sql| DELETE FROM reserved_keys WHERE did = %string{did}
         |sql}]
 
-  (* 2fa *)
-  let set_auth_code =
+  (* emailed codes *)
+  let set_email_code =
     [%rapper
       execute
-        {sql| UPDATE actors SET auth_code = %string{code}, auth_code_expires_at = %int{expires_at}
-              WHERE did = %string{did}
+        {sql| INSERT INTO email_codes (did, purpose, code, expires_at)
+              VALUES (%string{did}, %string{purpose}, %string{code}, %int{expires_at})
+              ON CONFLICT (did, purpose)
+              DO UPDATE SET code = excluded.code, expires_at = excluded.expires_at
         |sql}]
+
+  let get_email_code =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{code}, @int{expires_at} FROM email_codes
+              WHERE did = %string{did} AND purpose = %string{purpose}
+        |sql}
+        record_out]
+
+  let get_did_by_email_code =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{did} FROM email_codes
+              WHERE purpose = %string{purpose} AND code = %string{code}
+              LIMIT 1
+        |sql}]
+
+  let delete_email_code =
+    [%rapper
+      execute
+        {sql| DELETE FROM email_codes
+              WHERE did = %string{did} AND purpose = %string{purpose}
+        |sql}]
+
+  let delete_email_codes =
+    [%rapper
+      execute {sql| DELETE FROM email_codes WHERE did = %string{did} |sql}]
 
   let set_pending_email =
     [%rapper
       execute
-        {sql| UPDATE actors SET auth_code = %string{code}, auth_code_expires_at = %int{expires_at}, pending_email = %string{pending_email}
+        {sql| UPDATE actors SET pending_email = %string?{pending_email}
               WHERE did = %string{did}
         |sql}]
-
-  let clear_auth_code =
-    [%rapper
-      execute
-        {sql| UPDATE actors SET auth_code = NULL, auth_code_expires_at = NULL, pending_email = NULL
-              WHERE did = %string{did}
-        |sql}]
-
-  let get_actor_by_auth_code code =
-    [%rapper
-      get_opt
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{auth_code}, @int?{auth_code_expires_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}
-              FROM actors WHERE auth_code = %string{code}
-              LIMIT 1
-        |sql}
-        record_out]
-      code
 
   let update_password =
     [%rapper
       execute
-        {sql| UPDATE actors SET password_hash = %string{password_hash}, auth_code = NULL, auth_code_expires_at = NULL
+        {sql| UPDATE actors SET password_hash = %string{password_hash}
               WHERE did = %string{did}
         |sql}]
 
   let update_email =
     [%rapper
       execute
-        {sql| UPDATE actors SET email = %string{email}, email_confirmed_at = NULL, auth_code = NULL, auth_code_expires_at = NULL, pending_email = NULL
+        {sql| UPDATE actors SET email = %string{email}, email_confirmed_at = NULL, pending_email = NULL
               WHERE did = %string{did}
         |sql}]
 
   let confirm_email =
     [%rapper
       execute
-        {sql| UPDATE actors SET email_confirmed_at = %int{confirmed_at}, auth_code = NULL, auth_code_expires_at = NULL
+        {sql| UPDATE actors SET email_confirmed_at = %int{confirmed_at}
               WHERE did = %string{did}
         |sql}]
 
@@ -379,8 +391,17 @@ let delete_actor did conn =
 let update_actor_handle ~did ~handle conn =
   Util.Sqlite.use_pool conn @@ Queries.update_actor_handle ~did ~handle
 
+(* handles and email addresses are in lower case, except for a few addresses that
+   already differed from another one only by case *)
 let try_login ~id ~password conn =
-  match%lwt get_actor_by_identifier id conn with
+  let%lwt actor =
+    match%lwt get_actor_by_identifier id conn with
+    | Some actor ->
+        Lwt.return_some actor
+    | None ->
+        get_actor_by_identifier (String.lowercase_ascii id) conn
+  in
+  match actor with
   | None ->
       Lwt.return_none
   | Some actor -> (
@@ -441,26 +462,38 @@ let delete_reserved_key ~key_did conn =
 let delete_reserved_keys_by_did ~did conn =
   Util.Sqlite.use_pool conn @@ Queries.delete_reserved_keys_by_did ~did
 
-(* 2fa *)
-let set_auth_code ~did ~code ~expires_at conn =
-  Util.Sqlite.use_pool conn @@ Queries.set_auth_code ~did ~code ~expires_at
-
-let set_pending_email ~did ~code ~expires_at ~pending_email conn =
+(* emailed codes *)
+let set_email_code ~did ~purpose ~code ~expires_at conn =
   Util.Sqlite.use_pool conn
-  @@ Queries.set_pending_email ~did ~code ~expires_at ~pending_email
+  @@ Queries.set_email_code ~did ~purpose ~code ~expires_at
 
-let clear_auth_code ~did conn =
-  Util.Sqlite.use_pool conn @@ Queries.clear_auth_code ~did
+let get_email_code ~did ~purpose conn =
+  Util.Sqlite.use_pool conn @@ Queries.get_email_code ~did ~purpose
 
-let get_actor_by_auth_code ~code conn =
-  Util.Sqlite.use_pool conn @@ Queries.get_actor_by_auth_code ~code
+let get_did_by_email_code ~purpose ~code conn =
+  Util.Sqlite.use_pool conn @@ Queries.get_did_by_email_code ~purpose ~code
+
+let delete_email_code ~did ~purpose conn =
+  Util.Sqlite.use_pool conn @@ Queries.delete_email_code ~did ~purpose
+
+let set_pending_email ~did ~pending_email conn =
+  Util.Sqlite.use_pool conn @@ Queries.set_pending_email ~did ~pending_email
+
+(* codes sent before a change of password or email address don't work after it *)
+let updating_credentials ~did conn update =
+  Util.Sqlite.use_pool conn (fun conn ->
+      Util.Sqlite.transact conn (fun () ->
+          let open Util.Syntax in
+          let$! () = update conn in
+          let$! () = Queries.delete_email_codes ~did conn in
+          Lwt.return_ok () ) )
 
 let update_password ~did ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
-  Util.Sqlite.use_pool conn @@ Queries.update_password ~did ~password_hash
+  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
 
 let update_email ~did ~email conn =
-  Util.Sqlite.use_pool conn @@ Queries.update_email ~did ~email
+  updating_credentials ~did conn (Queries.update_email ~did ~email)
 
 let confirm_email ~did conn =
   let confirmed_at = Util.Time.now_ms () in

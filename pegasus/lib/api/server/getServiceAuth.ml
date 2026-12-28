@@ -6,6 +6,8 @@ let handler =
       let aud, lxm =
         match (Dream.query req "aud", Dream.query req "lxm") with
         | Some aud, Some lxm ->
+            if not (Xrpc.is_nsid lxm) then
+              Errors.invalid_request "lxm must be a valid nsid" ;
             (aud, lxm)
         | Some aud, None ->
             (aud, "*")

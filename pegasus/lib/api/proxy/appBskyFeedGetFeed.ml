@@ -24,14 +24,7 @@ let handler =
             in
             let%lwt record =
               try%lwt
-                let client = Hermes.make_client ~service:pds_host () in
-                let open Lexicons.Com.Atproto.Repo.GetRecord.Main in
-                let%lwt {value; _} =
-                  Util.Http.Public_xrpc.query client nsid
-                    (params_to_yojson {repo; collection; rkey; cid= None})
-                    output_of_yojson
-                in
-                Lwt.return value
+                Remote_record.fetch ~pds:pds_host ~did:repo ~collection ~rkey
               with e ->
                 Log.err (fun log ->
                     log "failed to fetch feed generator record: %s"

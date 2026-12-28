@@ -1,23 +1,9 @@
-let has_valid_delete_code (actor : Data_store.Types.actor) =
-  match (actor.auth_code, actor.auth_code_expires_at) with
-  | Some code, Some expires_at ->
-      String.starts_with ~prefix:"del-" code && expires_at > Util.Time.now_ms ()
-  | _ ->
-      false
-
-let has_valid_email_change_code (actor : Data_store.Types.actor) =
-  match (actor.auth_code, actor.auth_code_expires_at, actor.pending_email) with
-  | Some _, Some expires_at, Some _ ->
-      expires_at > Util.Time.now_ms ()
-  | _ ->
-      false
-
-let has_valid_email_confirmation_code (actor : Data_store.Types.actor) =
-  match (actor.auth_code, actor.auth_code_expires_at, actor.pending_email) with
-  | Some _, Some expires_at, None ->
-      expires_at > Util.Time.now_ms ()
-  | _ ->
-      false
+let has_valid_email_change_code (actor : Data_store.Types.actor) db =
+  match actor.pending_email with
+  | Some _ ->
+      Auth_code.is_pending ~purpose:Update_email ~did:actor.did db
+  | None ->
+      Lwt.return_false
 
 let get_handler =
   Xrpc.handler (fun ctx ->
@@ -41,12 +27,16 @@ let get_handler =
               let csrf_token = Dream.csrf_token ctx.req in
               let deactivated = actor.deactivated_at <> None in
               let email_confirmed = actor.email_confirmed_at <> None in
-              let email_confirmation_pending =
-                has_valid_email_confirmation_code actor
+              let%lwt email_confirmation_pending =
+                Auth_code.is_pending ~purpose:Confirm_email ~did ctx.db
               in
-              let email_change_pending = has_valid_email_change_code actor in
+              let%lwt email_change_pending =
+                has_valid_email_change_code actor ctx.db
+              in
               let pending_email = actor.pending_email in
-              let delete_pending = has_valid_delete_code actor in
+              let%lwt delete_pending =
+                Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
+              in
               Util.Html.render_page ~title:"Account"
                 (module Frontend.AccountPage)
                 ~props:
@@ -95,12 +85,16 @@ let post_handler =
                 let actor = Option.get actor_opt in
                 let deactivated = actor.deactivated_at <> None in
                 let email_confirmed = actor.email_confirmed_at <> None in
-                let email_confirmation_pending =
-                  has_valid_email_confirmation_code actor
+                let%lwt email_confirmation_pending =
+                  Auth_code.is_pending ~purpose:Confirm_email ~did ctx.db
                 in
-                let email_change_pending = has_valid_email_change_code actor in
+                let%lwt email_change_pending =
+                  has_valid_email_change_code actor ctx.db
+                in
                 let pending_email = actor.pending_email in
-                let delete_pending = has_valid_delete_code actor in
+                let%lwt delete_pending =
+                  Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
+                in
                 Util.Html.render_page ~title:"Account"
                   (module Frontend.AccountPage)
                   ~props:
@@ -173,28 +167,31 @@ let post_handler =
                         List.assoc_opt "token" fields
                         |> Option.value ~default:""
                       in
-                      match (actor.auth_code, actor.auth_code_expires_at) with
-                      | Some code, Some expires_at
-                        when String.starts_with ~prefix:"del-" code
-                             && code = token
-                             && expires_at > Util.Time.now_ms () ->
+                      match%lwt
+                        Auth_code.check ~purpose:Delete_account ~code:token ~did
+                          ctx.db
+                      with
+                      | Ok () ->
                           let%lwt _ =
                             Server.DeleteAccount.delete_account ~did ctx.db
                           in
                           let%lwt () = Session.Raw.clear_session ctx.req in
                           Dream.redirect ctx.req "/account/login"
-                      | _ ->
+                      | Error _ ->
                           render_page
                             ~delete_error:
                               "Invalid or expired confirmation code."
                             () )
                   | Some "cancel_delete" ->
-                      let%lwt () = Data_store.clear_auth_code ~did ctx.db in
+                      let%lwt () =
+                        Auth_code.clear ~purpose:Delete_account ~did ctx.db
+                      in
                       render_page ()
                   | Some "request_email_change" -> (
                       let new_email =
                         List.assoc_opt "new_email" fields
                         |> Option.value ~default:"" |> String.trim
+                        |> String.lowercase_ascii
                       in
                       if String.length new_email = 0 then
                         render_page
@@ -217,15 +214,18 @@ let post_handler =
                             render_page () )
                   | Some "confirm_email_change" -> (
                       let token =
-                        List.assoc_opt "token" fields |> Option.map String.trim
+                        List.assoc_opt "token" fields
+                        |> Option.value ~default:"" |> String.trim
                       in
                       match%lwt
-                        match (actor.auth_code, actor.auth_code_expires_at) with
-                        | Some code, Some expiry
-                          when Some code = token && expiry > Util.Time.now_ms ()
-                          ->
-                            Server.UpdateEmail.update_email ~token actor ctx.db
-                        | _ ->
+                        match%lwt
+                          Auth_code.check ~purpose:Update_email ~code:token ~did
+                            ctx.db
+                        with
+                        | Ok () ->
+                            Server.UpdateEmail.update_email ~token:(Some token)
+                              actor ctx.db
+                        | Error _ ->
                             Lwt.return_error Server.UpdateEmail.InvalidToken
                       with
                       | Ok _ ->
@@ -240,7 +240,13 @@ let post_handler =
                           render_page ~email_error:"Verification code required."
                             () )
                   | Some "cancel_email_change" ->
-                      let%lwt () = Data_store.clear_auth_code ~did ctx.db in
+                      let%lwt () =
+                        Data_store.set_pending_email ~did ~pending_email:None
+                          ctx.db
+                      in
+                      let%lwt () =
+                        Auth_code.clear ~purpose:Update_email ~did ctx.db
+                      in
                       render_page ()
                   | Some "request_email_confirmation" -> (
                     match%lwt
@@ -275,7 +281,9 @@ let post_handler =
                           render_page
                             ~email_confirmation_error:"Email mismatch." () )
                   | Some "cancel_email_confirmation" ->
-                      let%lwt () = Data_store.clear_auth_code ~did ctx.db in
+                      let%lwt () =
+                        Auth_code.clear ~purpose:Confirm_email ~did ctx.db
+                      in
                       render_page ()
                   | _ ->
                       render_page ~error:"Invalid action." () )

@@ -3,16 +3,16 @@ open Lexicons.Com.Atproto.Server.ResetPassword.Main
 type reset_password_error = InvalidToken | ExpiredToken
 
 let reset_password ~token ~password db =
-  match%lwt Data_store.get_actor_by_auth_code ~code:token db with
+  let purpose = Auth_code.Reset_password in
+  match%lwt Auth_code.find_account ~purpose ~code:token db with
   | None ->
       Lwt.return_error InvalidToken
-  | Some actor -> (
-    match (actor.auth_code, actor.auth_code_expires_at) with
-    | Some auth_code, Some auth_expires_at
-      when token = auth_code && Util.Time.now_ms () < auth_expires_at ->
-        let%lwt () = Data_store.update_password ~did:actor.did ~password db in
-        Lwt.return_ok actor.did
-    | _ ->
+  | Some did -> (
+    match%lwt Auth_code.check ~purpose ~code:token ~did db with
+    | Ok () ->
+        let%lwt () = Data_store.update_password ~did ~password db in
+        Lwt.return_ok did
+    | Error _ ->
         Lwt.return_error ExpiredToken )
 
 let handler =

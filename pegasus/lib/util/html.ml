@@ -5,9 +5,9 @@ module type Template = sig
 
   val props_to_json : props -> Yojson.Basic.t
 
-  val makeProps : props:props -> unit -> < props : props > Js.t
+  val makeProps : props:props -> unit -> < props: props > Js.t
 
-  val make : ?key:string -> < props : props > Js.t -> React.element
+  val make : ?key:string -> < props: props > Js.t -> React.element
 end
 
 (* /public is served with max-age=86400, which browsers and any CDN in front of

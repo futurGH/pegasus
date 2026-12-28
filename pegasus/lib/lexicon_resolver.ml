@@ -69,23 +69,12 @@ let fetch_lexicon ~did ~nsid =
       | None ->
           Lwt.return_error "no PDS service in DID document"
       | Some pds -> (
-          let client = Hermes.make_client ~service:pds () in
-          try%lwt
-            let open Lexicons.Com.Atproto.Repo.GetRecord.Main in
-            let params =
-              { repo= did
-              ; collection= "com.atproto.lexicon.schema"
-              ; rkey= nsid
-              ; cid= None }
-            in
-            let%lwt record =
-              Util.Http.Public_xrpc.query client
-                "com.atproto.repo.getRecord" (params_to_yojson params)
-                output_of_yojson
-            in
-            Lwt.return_ok record.value
-          with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid)
-          ) )
+        try%lwt
+          Remote_record.fetch ~pds ~did ~collection:"com.atproto.lexicon.schema"
+            ~rkey:nsid
+          |> Lwt.map Result.ok
+        with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid) )
+      )
   with exn -> Lwt.return_error (Printexc.to_string exn)
 
 (* extract defs.main from a lexicon schema document *)

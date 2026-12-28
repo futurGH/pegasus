@@ -1,5 +1,14 @@
 exception Forbidden_destination of string
 
+exception Response_too_large = Hermes.Http_backend.Response_too_large
+
+let () =
+  Printexc.register_printer (function
+    | Forbidden_destination reason ->
+        Some ("request refused: " ^ reason)
+    | _ ->
+        None )
+
 let non_public_v4 =
   List.map Ipaddr.V4.Prefix.of_string_exn
     [ "0.0.0.0/8"
@@ -49,8 +58,17 @@ let is_public_address = function
 (* the address checked here is the one connected to, so a hostname can't pass
    the check and then resolve to something else *)
 let public_resolver (service : Resolver_lwt.svc) uri =
+  let origin = Uri.to_string (Uri.with_uri ~path:None ~query:None uri) in
   let forbid reason =
-    Lwt.fail (Forbidden_destination (Uri.to_string uri ^ " " ^ reason))
+    let reason = origin ^ " " ^ reason in
+    let%lwt () =
+      Logs_lwt.warn (fun m ->
+          m
+            "refused a request because %s. to allow http and private addresses \
+             during local development, set PDS_DISABLE_SSRF_PROTECTION=true"
+            reason )
+    in
+    Lwt.fail (Forbidden_destination reason)
   in
   if not service.tls then forbid "does not use https"
   else
@@ -59,7 +77,7 @@ let public_resolver (service : Resolver_lwt.svc) uri =
         if is_public_address addr then Lwt.return endp
         else forbid "is not at a public address"
     | _ ->
-        forbid "could not be resolved"
+        Lwt.fail (Forbidden_destination (origin ^ " could not be resolved"))
 
 let public_ctx =
   lazy
@@ -77,69 +95,103 @@ let ctx_for ~public_only =
     Some (Lazy.force public_ctx)
   else None
 
-let rec get ?(max_redirects = 5) ?(no_drain = false) ?(public_only = false)
-    ?headers uri =
-  let ua = "pegasus (" ^ Env.host_endpoint ^ ")" in
-  let headers =
-    match headers with
-    | Some headers ->
-        Http.Header.add_unless_exists headers "User-Agent" ua
-    | None ->
-        Http.Header.of_list [("User-Agent", ua)]
-  in
-  let%lwt ans =
-    Cohttp_lwt_unix.Client.get ?ctx:(ctx_for ~public_only) ~headers uri
-  in
-  follow_redirect ~max_redirects ~no_drain ~public_only uri ans
+let user_agent = "pegasus (" ^ Env.host_endpoint ^ ")"
 
-and follow_redirect ~max_redirects ~no_drain ~public_only request_uri
-    (response, body) =
-  let status = Http.Response.status response in
-  (* the unconsumed body would otherwise leak memory *)
-  let%lwt () =
-    if status <> `OK && not no_drain then Cohttp_lwt.Body.drain_body body
-    else Lwt.return_unit
-  in
-  match status with
-  | `Permanent_redirect | `Moved_permanently ->
-      handle_redirect ~permanent:true ~max_redirects ~public_only request_uri
-        response
-  | `Found | `Temporary_redirect ->
-      handle_redirect ~permanent:false ~max_redirects ~public_only request_uri
-        response
+let is_redirect response =
+  match Http.Response.status response with
+  | `Moved_permanently | `Permanent_redirect | `Found | `Temporary_redirect ->
+      true
   | _ ->
-      Lwt.return (response, body)
+      false
 
-and handle_redirect ~permanent ~max_redirects ~public_only request_uri response
-    =
-  if max_redirects <= 0 then failwith "too many redirects"
+(* [send] makes a request to a uri, and returns its response along with anything
+   else to be returned for the last one *)
+let rec follow_redirects ?(max_redirects = 5) send uri =
+  let%lwt response, result = send uri in
+  if not (is_redirect response) then Lwt.return result
+  else if max_redirects <= 0 then failwith "too many redirects"
   else
-    let headers = Http.Response.headers response in
-    let location = Http.Header.get headers "location" in
-    match location with
+    match Http.Header.get (Http.Response.headers response) "location" with
     | None ->
         failwith "redirection without Location header"
-    | Some url ->
-        let uri = Uri.of_string url in
+    | Some location ->
         let%lwt () =
-          if permanent then
-            Logs_lwt.warn (fun m ->
-                m "Permanent redirection from %s to %s"
-                  (Uri.to_string request_uri)
-                  url )
-          else Lwt.return_unit
+          match Http.Response.status response with
+          | `Moved_permanently | `Permanent_redirect ->
+              Logs_lwt.warn (fun m ->
+                  m "Permanent redirection from %s to %s" (Uri.to_string uri)
+                    location )
+          | _ ->
+              Lwt.return_unit
         in
-        get uri ~max_redirects:(max_redirects - 1) ~public_only
+        Uri.resolve "https" uri (Uri.of_string location)
+        |> follow_redirects ~max_redirects:(max_redirects - 1) send
 
-let post ?(public_only = false) ~headers ~body uri =
-  Cohttp_lwt_unix.Client.post ?ctx:(ctx_for ~public_only) ~headers ~body uri
+type exchange = Hermes.Http_backend.exchange =
+  {response: Http.Response.t; body: Cohttp_lwt.Body.t; close: unit -> unit Lwt.t}
 
-(* xrpc client for services chosen by users *)
+(* the response's body is read as it arrives, without a limit on its size; see
+   [Hermes.Http_backend.start] *)
+let start ?(public_only = false) ?idle_timeout ?max_size ?body ~headers meth uri
+    =
+  let headers = Http.Header.add_unless_exists headers "User-Agent" user_agent in
+  Hermes.Http_backend.start ?ctx:(ctx_for ~public_only) ?idle_timeout ?max_size
+    ?body ~headers meth uri
+
+let get ?public_only ?idle_timeout ?(headers = Http.Header.init ()) uri =
+  let send uri =
+    let%lwt exchange = start ?public_only ?idle_timeout ~headers `GET uri in
+    let%lwt () =
+      if is_redirect exchange.response then exchange.close ()
+      else Lwt.return_unit
+    in
+    Lwt.return (exchange.response, exchange)
+  in
+  follow_redirects send uri
+
+let post ?public_only ?idle_timeout ~headers ~body uri =
+  start ?public_only ?idle_timeout ~body ~headers `POST uri
+
+(* the whole response, which can be up to [max_size] bytes including its headers *)
+let request_whole ~public_only ~max_size ?body ~headers meth uri =
+  let%lwt {response; body; close} =
+    start ~public_only ~max_size ?body ~headers meth uri
+  in
+  Lwt.finalize
+    (fun () ->
+      let%lwt body = Cohttp_lwt.Body.to_string body in
+      Lwt.return (response, body) )
+    close
+
+(* for small documents from hosts we don't control; [timeout] covers everything
+   from connecting to reading the end of the response, including redirects.
+   posts [body] if there is one, which isn't redirected *)
+let fetch ?(timeout = 10.0) ?(max_size = 512 * 1024) ?(public_only = false)
+    ?(headers = Http.Header.init ()) ?body uri =
+  let send uri =
+    let meth = if body = None then `GET else `POST in
+    let%lwt response, body =
+      request_whole ~public_only ~max_size ?body ~headers meth uri
+    in
+    Lwt.return (response, (Http.Response.status response, body))
+  in
+  Lwt_unix.with_timeout timeout (fun () ->
+      if body = None then follow_redirects send uri else Lwt.map snd (send uri) )
+
+(* xrpc client for services chosen by users; records can be up to 1 MB, and take
+   up more space as json *)
 module Public_xrpc = Hermes.Client.Make (struct
-  let get ~headers uri =
-    Cohttp_lwt_unix.Client.get ?ctx:(ctx_for ~public_only:true) ~headers uri
+  let request ?body ~headers meth uri =
+    let%lwt response, body =
+      request_whole ~public_only:true
+        ~max_size:(5 * 1024 * 1024)
+        ?body ~headers meth uri
+    in
+    Lwt.return (response, Cohttp_lwt.Body.of_string body)
 
-  let post ~headers ~body uri = post ~public_only:true ~headers ~body uri
+  let get ~headers uri = request ~headers `GET uri
+
+  let post ~headers ~body uri = request ~body ~headers `POST uri
 end)
 
 let copy_query req = Dream.all_queries req |> List.map (fun (k, v) -> (k, [v]))

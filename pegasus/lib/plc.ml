@@ -1,6 +1,5 @@
 open Cohttp
 open Cohttp_lwt
-open Cohttp_lwt_unix
 open Util.Types
 
 let default_endpoint = "https://plc.directory"
@@ -156,14 +155,12 @@ let submit_operation ?(endpoint = default_endpoint) did operation :
     operation |> signed_operation_to_yojson |> Yojson.Safe.to_string
     |> Body.of_string
   in
-  let%lwt res, body = Client.post ~headers ~body endpoint in
-  match res.status with
+  let%lwt status, body = Util.Http.fetch ~timeout:30. ~headers ~body endpoint in
+  match status with
   | `OK ->
-      let%lwt () = Body.drain_body body in
       Lwt.return_ok ()
   | _ ->
-      let%lwt body_str = Body.to_string body in
-      Lwt.return_error (Http.Status.to_int res.status, body_str)
+      Lwt.return_error (Http.Status.to_int status, body)
 
 let validate_operation ~handle ?signing_key (op : signed_operation) =
   let pds_pubkey =
@@ -278,13 +275,13 @@ let get_audit_log ?endpoint did : (audit_log, string) Lwt_result.t =
          did
   in
   let headers = Http.Header.init_with "Accept" "application/json" in
-  let%lwt res, body = Util.Http.get ~headers uri in
-  match res.status with
+  let%lwt status, body =
+    Util.Http.fetch ~timeout:30. ~max_size:(10 * 1024 * 1024) ~headers uri
+  in
+  match status with
   | `OK ->
-      let%lwt body = Body.to_string body in
       Lwt.return @@ audit_log_of_yojson @@ Yojson.Safe.from_string body
   | s ->
-      let%lwt body_str = Body.to_string body in
       Lwt.return_error
       @@ Format.sprintf "error %d while fetching audit log; %s"
-           (Http.Status.to_int s) body_str
+           (Http.Status.to_int s) body

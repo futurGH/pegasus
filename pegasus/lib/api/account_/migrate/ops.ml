@@ -5,75 +5,89 @@ let get_account_status = Server.CheckAccountStatus.get_account_status
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
-  let%lwt () =
-    Auth.verify_did_ownership ~nsid:"com.atproto.server.createAccount" ~did
-      service_auth_token
+  let email = String.lowercase_ascii email in
+  let%lwt verified =
+    try%lwt
+      Auth.verify_did_ownership ~nsid:"com.atproto.server.createAccount" ~did
+        service_auth_token
+      |> Lwt.map Result.ok
+    with exn ->
+      Log.info (fun log ->
+          log "migration: could not verify ownership of %s: %s" did
+            (Printexc.to_string exn) ) ;
+      Lwt.return_error
+        "We couldn't confirm with your current PDS that this account is yours. \
+         Please try again in a moment."
   in
-  match%lwt Data_store.get_actor_by_identifier did db with
-  | Some existing when existing.deactivated_at <> None ->
-      Lwt.return_error
-        "RESUMABLE: An incomplete migration exists for this account."
-  | Some _ ->
-      Lwt.return_error
-        "An account with this DID already exists on this PDS. If you \
-         previously migrated here, try logging in instead."
-  | None -> (
-    match%lwt Data_store.get_actor_by_identifier handle db with
+  match verified with
+  | Error e ->
+      Lwt.return_error e
+  | Ok () -> (
+    match%lwt Data_store.get_actor_by_identifier did db with
+    | Some existing when existing.deactivated_at <> None ->
+        Lwt.return_error
+          "RESUMABLE: An incomplete migration exists for this account."
     | Some _ ->
         Lwt.return_error
-          ( "The handle @" ^ handle
-          ^ " is already taken on this PDS. You may need to use a different \
-             handle." )
+          "An account with this DID already exists on this PDS. If you \
+           previously migrated here, try logging in instead."
     | None -> (
-      match%lwt Data_store.get_actor_by_identifier email db with
+      match%lwt Data_store.get_actor_by_identifier handle db with
       | Some _ ->
-          Lwt.return_error "An account with this email already exists"
+          Lwt.return_error
+            ( "The handle @" ^ handle
+            ^ " is already taken on this PDS. You may need to use a different \
+               handle." )
       | None -> (
-          ( match
-              ( Env.invite_required
-              , invite_code
-              , Option.bind invite_code (fun c ->
-                    if String.length c = 0 then None else Some c ) )
-            with
-            | true, None, _ | true, _, None ->
-                Lwt.return_error "An invite code is required"
-            | true, Some code, _ -> (
-              match%lwt Data_store.get_invite ~code db with
-              | Some i when i.remaining > 0 -> (
-                match%lwt Data_store.use_invite ~code db with
-                | Some _ ->
-                    Lwt.return_ok ()
-                | None ->
-                    Lwt.return_error "Failed to use invite code" )
-              | _ ->
-                  Lwt.return_error "Invalid invite code" )
-            | false, _, _ ->
-                Lwt.return_ok () )
-          >>= function
-          | Error e ->
-              Lwt.return_error e
-          | Ok () ->
-              let signing_key, signing_pubkey =
-                Kleidos.K256.generate_keypair ()
-              in
-              let sk_priv_mk = Kleidos.K256.privkey_to_multikey signing_key in
-              let%lwt () =
-                Data_store.create_actor ~did ~handle ~email ~password
-                  ~signing_key:sk_priv_mk db
-              in
-              let%lwt () = Data_store.deactivate_actor did db in
-              let () =
-                Util.mkfile_p
-                  (Util.Constants.user_db_filepath did)
-                  ~perm:0o644
-              in
-              let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-              let%lwt _ =
-                Sequencer.sequence_account db ~did ~active:false
-                  ~status:`Deactivated ()
-              in
-              Lwt.return_ok (Kleidos.K256.pubkey_to_did_key signing_pubkey) )
-      ) )
+        match%lwt Data_store.get_actor_by_identifier email db with
+        | Some _ ->
+            Lwt.return_error "An account with this email already exists"
+        | None -> (
+            ( match
+                ( Env.invite_required
+                , invite_code
+                , Option.bind invite_code (fun c ->
+                      if String.length c = 0 then None else Some c ) )
+              with
+              | true, None, _ | true, _, None ->
+                  Lwt.return_error "An invite code is required"
+              | true, Some code, _ -> (
+                match%lwt Data_store.get_invite ~code db with
+                | Some i when i.remaining > 0 -> (
+                  match%lwt Data_store.use_invite ~code db with
+                  | Some _ ->
+                      Lwt.return_ok ()
+                  | None ->
+                      Lwt.return_error "Failed to use invite code" )
+                | _ ->
+                    Lwt.return_error "Invalid invite code" )
+              | false, _, _ ->
+                  Lwt.return_ok () )
+            >>= function
+            | Error e ->
+                Lwt.return_error e
+            | Ok () ->
+                let signing_key, signing_pubkey =
+                  Kleidos.K256.generate_keypair ()
+                in
+                let sk_priv_mk = Kleidos.K256.privkey_to_multikey signing_key in
+                let%lwt () =
+                  Data_store.create_actor ~did ~handle ~email ~password
+                    ~signing_key:sk_priv_mk db
+                in
+                let%lwt () = Data_store.deactivate_actor did db in
+                let () =
+                  Util.mkfile_p
+                    (Util.Constants.user_db_filepath did)
+                    ~perm:0o644
+                in
+                let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
+                let%lwt _ =
+                  Sequencer.sequence_account db ~did ~active:false
+                    ~status:`Deactivated ()
+                in
+                Lwt.return_ok (Kleidos.K256.pubkey_to_did_key signing_pubkey) )
+        ) ) )
 
 let friendly_exception = function
   | Failure message | Invalid_argument message ->

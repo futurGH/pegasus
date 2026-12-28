@@ -1,14 +1,8 @@
 let request_account_delete (actor : Data_store.Types.actor) db =
-  let did = actor.did in
-  let code =
-    "del-"
-    ^ String.sub
-        Digestif.SHA256.(
-          digest_string (did ^ Int.to_string @@ Util.Time.now_ms ()) |> to_hex )
-        0 8
+  let%lwt code =
+    Auth_code.create ~purpose:Delete_account ~did:actor.did
+      ~ttl_ms:(15 * Util.Time.minute) db
   in
-  let expires_at = Util.Time.now_ms () + (15 * 60 * 1000) in
-  let%lwt () = Data_store.set_auth_code ~did ~code ~expires_at db in
   Util.send_email_or_log ~recipients:[To actor.email]
     ~subject:(Printf.sprintf "Account deletion request for %s" actor.handle)
     ~body:(Emails.AccountDelete.make ~handle:actor.handle ~code)
@@ -29,6 +23,7 @@ let handler =
           ; calc_key= Some calc_key_did
           ; calc_points= None } ]
     (fun {auth; db; _} ->
+      Auth.assert_not_oauth auth ;
       let did = Auth.get_authed_did_exn auth in
       match%lwt Data_store.get_actor_by_identifier did db with
       | None ->

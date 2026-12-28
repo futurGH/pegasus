@@ -1,21 +1,16 @@
 open Lexicons.Com.Atproto.Server.RequestEmailUpdate.Main
 
 let request_email_update ?pending_email (actor : Data_store.Types.actor) db =
+  let did = actor.did in
   let token_required =
-    Option.is_none actor.email_confirmed_at || Option.is_some pending_email
+    Option.is_some actor.email_confirmed_at || Option.is_some pending_email
   in
   let%lwt () =
     if token_required then
-      let did = actor.did in
-      let code = Util.make_code () in
-      let expires_at = Util.Time.now_ms () + (10 * 60 * 1000) in
-      let%lwt () =
-        match pending_email with
-        | Some pending_email ->
-            Data_store.set_pending_email ~did ~code ~expires_at ~pending_email
-              db
-        | None ->
-            Data_store.set_auth_code ~did ~code ~expires_at db
+      let%lwt () = Data_store.set_pending_email ~did ~pending_email db in
+      let%lwt code =
+        Auth_code.create ~purpose:Update_email ~did
+          ~ttl_ms:(10 * Util.Time.minute) db
       in
       let to_email =
         (* if we're trying to change unconfirmed email, send confirmation to new email
@@ -51,8 +46,7 @@ let handler =
           ; calc_key= Some calc_key_did
           ; calc_points= None } ]
     (fun {auth; db; _} ->
-      Auth.assert_account_scope auth ~attr:Oauth.Scopes.Email
-        ~action:Oauth.Scopes.Manage ;
+      Auth.assert_not_oauth auth ;
       let did = Auth.get_authed_did_exn auth in
       match%lwt Data_store.get_actor_by_identifier did db with
       | None ->

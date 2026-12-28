@@ -108,6 +108,12 @@ let allows_email_read credentials =
   | _ ->
       true
 
+(* for actions that can't be delegated to an app *)
+let assert_not_oauth credentials =
+  if is_oauth credentials then
+    Errors.auth_required ~name:"InsufficientScope"
+      "apps can't do this for you; use your account page on this server instead"
+
 let assert_rpc_scope credentials ~lxm ~aud =
   match credentials with
   | OAuth {scopes; _} ->
@@ -117,35 +123,42 @@ let assert_rpc_scope credentials ~lxm ~aud =
   | _ ->
       ()
 
-(* preferences are stored here on behalf of an appview, so they need the same
-   permission as proxying the request to that appview would *)
-let assert_preferences_scope credentials req ~lxm =
-  let aud =
-    Option.value
-      (Dream.header req "atproto-proxy")
-      ~default:"did:web:api.bsky.app#bsky_appview"
-  in
-  assert_rpc_scope credentials ~lxm ~aud
+(* the appview that preferences are stored on behalf of. they need the same
+   permission as proxying a request to it would *)
+let preferences_appview = "did:web:api.bsky.app#bsky_appview"
+
+let assert_preferences_scope credentials ~lxm =
+  assert_rpc_scope credentials ~lxm ~aud:preferences_appview
+
+(* other appviews keep their own preferences *)
+let is_for_other_appview req =
+  match Dream.header req "atproto-proxy" with
+  | Some service ->
+      service <> preferences_appview
+  | None ->
+      false
 
 (* account management methods must be called directly by the user; they can't be
-   proxied or authorized using a service token *)
-let is_protected_method = function
-  | "com.atproto.admin.sendEmail"
-  | "com.atproto.identity.requestPlcOperationSignature"
-  | "com.atproto.identity.signPlcOperation"
-  | "com.atproto.identity.updateHandle"
-  | "com.atproto.server.activateAccount"
-  | "com.atproto.server.confirmEmail"
-  | "com.atproto.server.createAppPassword"
-  | "com.atproto.server.deactivateAccount"
-  | "com.atproto.server.getAccountInviteCodes"
-  | "com.atproto.server.getSession"
-  | "com.atproto.server.listAppPasswords"
-  | "com.atproto.server.requestAccountDelete"
-  | "com.atproto.server.requestEmailConfirmation"
-  | "com.atproto.server.requestEmailUpdate"
-  | "com.atproto.server.revokeAppPassword"
-  | "com.atproto.server.updateEmail" ->
+   proxied or authorized using a service token. some servers ignore case in
+   method names *)
+let is_protected_method nsid =
+  match String.lowercase_ascii nsid with
+  | "com.atproto.admin.sendemail"
+  | "com.atproto.identity.requestplcoperationsignature"
+  | "com.atproto.identity.signplcoperation"
+  | "com.atproto.identity.updatehandle"
+  | "com.atproto.server.activateaccount"
+  | "com.atproto.server.confirmemail"
+  | "com.atproto.server.createapppassword"
+  | "com.atproto.server.deactivateaccount"
+  | "com.atproto.server.getaccountinvitecodes"
+  | "com.atproto.server.getsession"
+  | "com.atproto.server.listapppasswords"
+  | "com.atproto.server.requestaccountdelete"
+  | "com.atproto.server.requestemailconfirmation"
+  | "com.atproto.server.requestemailupdate"
+  | "com.atproto.server.revokeapppassword"
+  | "com.atproto.server.updateemail" ->
       true
   | _ ->
       false

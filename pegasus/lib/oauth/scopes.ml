@@ -491,15 +491,12 @@ module Transition = struct
     if has_transition_generic scopes then true else allows_repo scopes opts
 
   let allows_rpc scopes (opts : rpc_match) =
-    if opts.lxm = "*" && has_transition_generic scopes then true
-    else if
-      (not (String.starts_with opts.lxm ~prefix:"chat.bsky."))
-      && has_transition_generic scopes
-    then true
-    else if
-      String.starts_with opts.lxm ~prefix:"chat.bsky."
-      && has_transition_chat_bsky scopes
-    then true
+    (* some servers ignore case in method names *)
+    let is_chat =
+      String.starts_with ~prefix:"chat.bsky." (String.lowercase_ascii opts.lxm)
+    in
+    if is_chat && has_transition_chat_bsky scopes then true
+    else if (not is_chat) && has_transition_generic scopes then true
     else allows_rpc scopes opts
 end
 
