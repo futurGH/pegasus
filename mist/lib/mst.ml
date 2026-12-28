@@ -1225,14 +1225,29 @@ struct
       let%lwt wrapped_cid = persist_node_raw blockstore raw in
       wrap_to_layer blockstore wrapped_cid (from_layer + 1) to_layer
 
-  (* collect all leaves from a subtree *)
-  let collect_subtree_leaves (t : t) (cid : Cid.t) : (string * Cid.t) list Lwt.t
-      =
-    match%lwt retrieve_node t cid with
-    | Some node ->
-        leaves_of_node node
+  (* collect all leaves from a subtree; the result is used to rebuild that subtree, so a missing
+     node has to be an error, or everything below it would be dropped *)
+  let rec collect_subtree_leaves (t : t) (cid : Cid.t) :
+      (string * Cid.t) list Lwt.t =
+    let collect = function
+      | Some cid ->
+          collect_subtree_leaves t cid
+      | None ->
+          Lwt.return []
+    in
+    match%lwt retrieve_node_raw t cid with
     | None ->
-        Lwt.return []
+        failwith ("couldn't find node " ^ Cid.to_string cid)
+    | Some raw ->
+        let%lwt left_leaves = collect raw.l in
+        let%lwt entry_leaves =
+          Lwt_list.map_s
+            (fun (k, (e : entry_raw)) ->
+              let%lwt right_leaves = collect e.t in
+              Lwt.return ((k, e.v) :: right_leaves) )
+            (List.combine (decompress_keys raw) raw.e)
+        in
+        Lwt.return (left_leaves @ List.concat entry_leaves)
 
   (* returns the minimum key in a subtree by following the leftmost path *)
   let rec get_min_key (t : t) (cid : Cid.t) : string option Lwt.t =
@@ -1327,8 +1342,15 @@ struct
     (* check boundary keys to determine position *)
     let%lwt min_key = get_min_key t old_root_cid in
     let%lwt max_key = get_max_key t old_root_cid in
-    let all_less = match max_key with Some mx -> mx < key | None -> true in
-    let all_greater = match min_key with Some mn -> mn > key | None -> true in
+    (* a bound is missing if that edge of the tree ends in an empty node, which older versions
+       could leave behind; rebuild from the leaves then, since nothing is known about that side *)
+    let all_less, all_greater =
+      match (min_key, max_key) with
+      | Some mn, Some mx ->
+          (mx < key, mn > key)
+      | _ ->
+          (false, false)
+    in
     if all_less then
       (* all old keys < new key: old tree is left, new entry has no right *)
       let entries = compress_entries [(key, value, None)] in
@@ -1662,7 +1684,7 @@ struct
       (key_layer : int) : (Cid.t * int) option Lwt.t =
     match%lwt retrieve_node_raw t root_cid with
     | None ->
-        Lwt.return_none
+        failwith ("couldn't find node " ^ Cid.to_string root_cid)
     | Some raw ->
         let%lwt root_layer = get_node_height t raw in
         if key_layer > root_layer then
