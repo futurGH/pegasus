@@ -7,6 +7,25 @@ type blob =
   ; size: int64 }
 [@@deriving yojson {strict= false}]
 
+(* bytes, which are {"$bytes": "<base64>"} in json. padding is optional when
+   reading and left out when writing *)
+type lex_bytes = bytes
+
+let lex_bytes_to_yojson bytes : Yojson.Safe.t =
+  `Assoc
+    [ ( "$bytes"
+      , `String (Base64.encode_string ~pad:false (Bytes.to_string bytes)) ) ]
+
+let lex_bytes_of_yojson : Yojson.Safe.t -> (lex_bytes, string) result = function
+  | `Assoc [("$bytes", `String s)] -> (
+    match Base64.decode ~pad:false s with
+    | Ok bytes ->
+        Ok (Bytes.of_string bytes)
+    | Error (`Msg e) ->
+        Error ("invalid $bytes: " ^ e) )
+  | _ ->
+      Error "expected an object with only $bytes"
+
 type xrpc_error_payload = {error: string; message: string option [@default None]}
 [@@deriving yojson {strict= false}]
 

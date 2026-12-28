@@ -11,9 +11,7 @@ let count_graphemes s =
 
 let compile_re s = Re.Pcre.re s |> Re.compile
 
-let did_re = compile_re {|^did:[a-z]+:[a-zA-Z0-9._:%-]+$|}
-
-let is_did s = String.length s <= 2048 && Re.execp did_re s
+let is_did = Util.Syntax.is_did
 
 let handle_label_re =
   compile_re {|^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$|}
@@ -42,31 +40,14 @@ let is_handle s =
 
 let is_at_identifier s = is_did s || is_handle s
 
-let nsid_label_re = compile_re {|^[a-zA-Z](?:[a-zA-Z0-9-]{0,62})$|}
-
-let nsid_name_re = compile_re {|^[a-zA-Z](?:[a-zA-Z0-9]{0,62})$|}
-
-let is_nsid s =
-  let len = String.length s in
-  if len < 3 || len > 317 then false
-  else
-    let labels = String.split_on_char '.' s in
-    match List.rev labels with
-    | [] | [_] | [_; _] ->
-        false
-    | name :: authority_rev ->
-        Re.execp nsid_name_re name
-        && List.for_all (fun l -> Re.execp nsid_label_re l) authority_rev
+let is_nsid = Util.Syntax.is_nsid
 
 let tid_re =
   compile_re {|^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$|}
 
 let is_tid s = Re.execp tid_re s
 
-let record_key_re = compile_re {|^[a-zA-Z0-9_~.:-]{1,512}$|}
-
-let is_record_key s =
-  s <> "." && s <> ".." && String.length s <= 512 && Re.execp record_key_re s
+let is_record_key = Util.Syntax.is_record_key
 
 let datetime_re =
   compile_re
@@ -74,7 +55,8 @@ let datetime_re =
 
 let is_datetime s = Re.execp datetime_re s
 
-let is_at_uri s = Option.is_some (Util.Syntax.parse_at_uri s)
+let is_at_uri s =
+  Option.is_some (Util.Syntax.parse_at_uri s) || Util.Space_uri.is_valid s
 
 let is_cid s = Result.is_ok (Cid.of_string s)
 

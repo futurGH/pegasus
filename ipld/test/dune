@@ -1,5 +1,5 @@
 (tests
- (names test_cid test_dag_cbor test_car)
+ (names test_cid test_dag_cbor test_car test_lthash test_star)
  (package ipld)
  (libraries ipld lwt.unix str alcotest)
  (preprocess

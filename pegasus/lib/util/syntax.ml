@@ -13,6 +13,37 @@ let ( >$! ) m f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+let compile_re s = Re.Pcre.re s |> Re.compile
+
+(* any characters can follow the method, but the last can't be a separator *)
+let did_re = compile_re {|^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$|}
+
+let is_did s = String.length s <= 2048 && Re.execp did_re s
+
+let nsid_label_re =
+  compile_re {|^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$|}
+
+let nsid_name_re = compile_re {|^[a-zA-Z][a-zA-Z0-9]{0,62}$|}
+
+let is_letter = function 'a' .. 'z' | 'A' .. 'Z' -> true | _ -> false
+
+(* the authority's labels follow domain name rules, except that the first one
+   can't start with a digit *)
+let is_nsid s =
+  String.length s <= 317
+  &&
+  match List.rev (String.split_on_char '.' s) with
+  | name :: (_ :: _ :: _ as authority_rev) ->
+      Re.execp nsid_name_re name
+      && List.for_all (Re.execp nsid_label_re) authority_rev
+      && is_letter s.[0]
+  | _ ->
+      false
+
+let record_key_re = compile_re {|^[a-zA-Z0-9_~.:-]{1,512}$|}
+
+let is_record_key s = s <> "." && s <> ".." && Re.execp record_key_re s
+
 let at_uri_regexp =
   Re.Pcre.re
     {|^at:\/\/([a-zA-Z0-9._:%-]+)(?:\/([a-zA-Z0-9-.]+)(?:\/([a-zA-Z0-9._~:@!$&%')(*+,;=-]+))?)?(?:#(\/[a-zA-Z0-9._~:@!$&%')(*+,;=\-[\]\/\\]*))?$|}

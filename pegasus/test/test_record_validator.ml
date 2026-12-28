@@ -8,6 +8,8 @@ let test_is_did () =
   check bool "valid web" true (Record_validator.is_did "did:web:example.com") ;
   check bool "missing method" false (Record_validator.is_did "did::abc") ;
   check bool "missing id" false (Record_validator.is_did "did:plc:") ;
+  check bool "trailing colon" false (Record_validator.is_did "did:web:a:") ;
+  check bool "trailing percent" false (Record_validator.is_did "did:web:a%") ;
   check bool "no prefix" false
     (Record_validator.is_did "plc:vwzwgnygau7ed7b7wt5ux7y2") ;
   check bool "upper method" false
@@ -28,6 +30,13 @@ let test_is_nsid () =
   check bool "valid" true
     (Record_validator.is_nsid "com.atproto.repo.createRecord") ;
   check bool "app.bsky" true (Record_validator.is_nsid "app.bsky.feed.post") ;
+  check bool "digit in the middle" true
+    (Record_validator.is_nsid "com.4example.thing") ;
+  check bool "digit first" false (Record_validator.is_nsid "4com.example.thing") ;
+  check bool "digit in the name" false
+    (Record_validator.is_nsid "com.example.4thing") ;
+  check bool "hyphen at the end of a part" false
+    (Record_validator.is_nsid "com.example-.thing") ;
   check bool "too few labels" false (Record_validator.is_nsid "com.example") ;
   check bool "name starts with digit" false
     (Record_validator.is_nsid "com.example.1bad") ;

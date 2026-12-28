@@ -1,5 +1,6 @@
 module Constants = Constants
 module Syntax = Syntax
+module Space_uri = Space_uri
 module Rapper = Rapper_
 module Types = Types
 module Sqlite = Sqlite_

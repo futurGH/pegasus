@@ -36,7 +36,7 @@ let rec gen_type_ref nsid out (type_def : type_def) : string =
   | Boolean _ ->
       "bool"
   | Bytes _ ->
-      "bytes"
+      "Hermes.lex_bytes"
   | Blob _ ->
       "Hermes.blob"
   | CidLink _ ->
@@ -1076,7 +1076,7 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         "bool"
     | Bytes _ ->
-        "bytes"
+        "Hermes.lex_bytes"
     | Blob _ ->
         "Hermes.blob"
     | CidLink _ ->
@@ -1146,7 +1146,7 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         ("to_bool", false)
     | Bytes _ ->
-        ("(fun j -> Bytes.of_string (to_string j))", false)
+        ("Hermes.lex_bytes_of_yojson", true)
     | Blob _ ->
         ("Hermes.blob_of_yojson", true)
     | CidLink _ ->
@@ -1189,7 +1189,7 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         "(fun b -> `Bool b)"
     | Bytes _ ->
-        "(fun b -> `String (Bytes.to_string b))"
+        "Hermes.lex_bytes_to_yojson"
     | Blob _ ->
         "Hermes.blob_to_yojson"
     | CidLink _ ->
@@ -2254,7 +2254,7 @@ let gen_shared_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         "bool"
     | Bytes _ ->
-        "bytes"
+        "Hermes.lex_bytes"
     | Blob _ ->
         "Hermes.blob"
     | CidLink _ ->
@@ -2329,7 +2329,7 @@ let gen_shared_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         ("to_bool", false)
     | Bytes _ ->
-        ("(fun j -> Bytes.of_string (to_string j))", false)
+        ("Hermes.lex_bytes_of_yojson", true)
     | Blob _ ->
         ("Hermes.blob_of_yojson", true)
     | CidLink _ ->
@@ -2372,7 +2372,7 @@ let gen_shared_module (docs : lexicon_doc list) : string =
     | Boolean _ ->
         "(fun b -> `Bool b)"
     | Bytes _ ->
-        "(fun b -> `String (Bytes.to_string b))"
+        "Hermes.lex_bytes_to_yojson"
     | Blob _ ->
         "Hermes.blob_to_yojson"
     | CidLink _ ->
