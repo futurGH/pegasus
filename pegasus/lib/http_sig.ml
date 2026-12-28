@@ -91,10 +91,10 @@ let credential_components : Sf.item list =
   [(Sf.String "authorization", []); (Sf.String "atproto-space-audience", [])]
 
 (* checks that a request was signed by [key], the did:key that its space
-   credential is bound to, and returns the audience that it was signed for. the
-   caller still has to check the credential, and that it's the right audience *)
-let verify_credential ~(headers : string -> string list) ~key :
-    (string, string) result =
+   credential is bound to, and for [audience]. this doesn't check the credential
+   itself, which Space.Token.verify_credential does as well as this *)
+let verify_credential_use ~(headers : string -> string list) ~audience ~key :
+    (unit, string) result =
   let single name =
     match headers name with
     | [value] when String.trim value <> "" ->
@@ -107,7 +107,7 @@ let verify_credential ~(headers : string -> string list) ~key :
       (Kleidos.p256_of_did_key key)
   in
   let* authorization = single "Authorization" in
-  let* audience = single "Atproto-Space-Audience" in
+  let* signed_audience = single "Atproto-Space-Audience" in
   let* params, signature =
     find_signature
       ~signature_input:(combined_header headers "Signature-Input")
@@ -117,11 +117,15 @@ let verify_credential ~(headers : string -> string list) ~key :
   in
   let base =
     signature_base ~components:credential_components
-      ~values:[authorization; audience] ~params
+      ~values:[authorization; signed_audience]
+      ~params
   in
   if
-    String.length signature = 64
-    && Kleidos.P256.verify ~pubkey ~msg:(Bytes.of_string base)
-         ~signature:(Bytes.of_string signature)
-  then Ok (String.trim audience)
-  else Error "invalid http message signature"
+    not
+      ( String.length signature = 64
+      && Kleidos.P256.verify ~pubkey ~msg:(Bytes.of_string base)
+           ~signature:(Bytes.of_string signature) )
+  then Error "invalid http message signature"
+  else if String.trim signed_audience <> audience then
+    Error "space audience does not match the request"
+  else Ok ()

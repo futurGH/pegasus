@@ -96,6 +96,39 @@ let test_invalid () =
     ; "a=1\r\nb: 2"
     ; String.make 10_000 '(' ]
 
+let test_limits () =
+  (* this much can be sent before anyone has been authenticated *)
+  let longest = "a=\"" ^ String.make (Sf.max_length - 4) 'b' ^ "\"" in
+  check bool "the longest" true (Result.is_ok (Sf.parse_dictionary longest)) ;
+  check bool "one more" true
+    (Result.is_error (Sf.parse_dictionary (longest ^ " "))) ;
+  (* longer than the limit, so that anything that isn't linear takes minutes *)
+  let count = 50_000 in
+  let keys separator =
+    String.concat separator (List.init count (Printf.sprintf "k%d"))
+  in
+  let parse input = Sf.Parser.dictionary {input; pos= 0} in
+  let timed name f =
+    let start = Sys.time () in
+    check int name count (f ()) ;
+    check bool (name ^ " quickly") true (Sys.time () -. start < 5.)
+  in
+  timed "members" (fun () -> List.length (parse (keys ","))) ;
+  timed "parameters" (fun () ->
+      match parse ("a;" ^ keys ";") with
+      | [(_, Item (_, params))] ->
+          List.length params
+      | _ ->
+          fail "expected one member" ) ;
+  timed "items" (fun () ->
+      match
+        parse ("a=(" ^ String.concat " " (List.init count string_of_int) ^ ")")
+      with
+      | [(_, Inner_list (items, _))] ->
+          List.length items
+      | _ ->
+          fail "expected one list" )
+
 let test_serialize () =
   let invalid name f =
     match f () with
@@ -115,4 +148,5 @@ let () =
     [ ( "dictionary"
       , [ ("round trip", `Quick, test_round_trip)
         ; ("invalid", `Quick, test_invalid)
+        ; ("limits", `Quick, test_limits)
         ; ("serialize", `Quick, test_serialize) ] ) ]

@@ -3,6 +3,8 @@
    only dictionaries can be parsed at the top level, since those are the only
    ones that http message signatures use *)
 
+module String_map = Map.Make (String)
+
 exception Parse_error of string
 
 type bare_item =
@@ -30,11 +32,30 @@ let fail msg = raise (Parse_error msg)
 
 let max_integer = 999_999_999_999_999
 
-(* the last value wins but stays where the first one was *)
-let set key value list =
-  if List.mem_assoc key list then
-    List.map (fun (k, v) -> if k = key then (k, value) else (k, v)) list
-  else list @ [(key, value)]
+(* far more than any signature needs. these are parsed before anyone has been
+   authenticated, so there has to be a limit *)
+let max_length = 8192
+
+(* given the newest first, the last value for each key wins but goes where the
+   first one was *)
+let in_order newest_first =
+  let oldest_first = List.rev newest_first in
+  let last_values =
+    List.fold_left
+      (fun values (key, value) -> String_map.add key value values)
+      String_map.empty oldest_first
+  in
+  let _, ordered =
+    List.fold_left
+      (fun (remaining, ordered) (key, _) ->
+        match String_map.find_opt key remaining with
+        | Some value ->
+            (String_map.remove key remaining, (key, value) :: ordered)
+        | None ->
+            (remaining, ordered) )
+      (last_values, []) oldest_first
+  in
+  List.rev ordered
 
 module Parser = struct
   type t = {input: string; mutable pos: int}
@@ -215,7 +236,7 @@ module Parser = struct
 
   let params t : params =
     let rec loop acc =
-      if peek t <> Some ';' then acc
+      if peek t <> Some ';' then in_order acc
       else (
         advance t ;
         skip_spaces t ;
@@ -223,7 +244,7 @@ module Parser = struct
         let value =
           if peek t = Some '=' then (advance t ; bare_item t) else Boolean true
         in
-        loop (set key value acc) )
+        loop ((key, value) :: acc) )
     in
     loop []
 
@@ -261,9 +282,9 @@ module Parser = struct
         if peek t = Some '=' then (advance t ; member t)
         else Item (Boolean true, params t)
       in
-      let acc = set key value acc in
+      let acc = (key, value) :: acc in
       skip_whitespace t ;
-      if peek t = None then acc
+      if peek t = None then in_order acc
       else (
         expect t ',' ;
         skip_whitespace t ;
@@ -275,13 +296,17 @@ module Parser = struct
 end
 
 let parse_dictionary input : (dictionary, string) result =
-  match Parser.dictionary {input; pos= 0} with
-  | dictionary ->
-      Ok dictionary
-  | exception Parse_error msg ->
-      Error msg
+  if String.length input > max_length then
+    Error (Printf.sprintf "longer than %d bytes" max_length)
+  else
+    match Parser.dictionary {input; pos= 0} with
+    | dictionary ->
+        Ok dictionary
+    | exception Parse_error msg ->
+        Error msg
 
-(* all of these raise invalid_arg if a value can't be represented *)
+(* these raise invalid_arg if a string isn't ascii or a number is out of range.
+   keys and tokens are written as they are, so they have to be valid already *)
 
 let serialize_bare_item = function
   | Integer n ->

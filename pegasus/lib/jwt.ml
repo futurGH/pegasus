@@ -67,21 +67,27 @@ let sign_jwt ?(typ = "JWT") ?kid ~signing_key payload =
   let encoded_signature = b64_encode (Bytes.to_string signature) in
   signing_input ^ "." ^ encoded_signature
 
+(* the header and payload are always objects *)
 let decode_jwt jwt =
   match String.split_on_char '.' jwt with
   | [header_b64; payload_b64; _] -> (
     try
       let header = Yojson.Safe.from_string (b64_decode header_b64) in
       let payload = Yojson.Safe.from_string (b64_decode payload_b64) in
-      Ok (header, payload)
+      match (header, payload) with
+      | `Assoc _, `Assoc _ ->
+          Ok (header, payload)
+      | _ ->
+          Error "invalid jwt"
     with _ -> Error "invalid jwt" )
   | _ ->
       Error "invalid jwt format"
 
 (* this doesn't look at the token's typ, which callers that can be given more
    than one kind of token need to check.
-   signatures come in two forms that are both valid, which other servers' service
-   tokens may use either of. require_low_s only accepts the one that atproto uses *)
+   signatures come in two forms that are both valid, and atproto uses the one with
+   a low s. the other is never accepted from a K-256 key, but is from a P-256 one
+   unless require_low_s is set, since many libraries make either *)
 let verify_jwt ?(require_low_s = false) jwt ~pubkey =
   let verify_signature ~signing_input signature_b64 =
     let _, (module Curve : Kleidos.CURVE) = pubkey in
@@ -175,7 +181,7 @@ let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
   match decode_jwt token with
   | Error e ->
       Lwt.return_error @@ AuthRequired e
-  | Ok ((`Assoc _ as header), _) when is_other_token_type header ->
+  | Ok (header, _) when is_other_token_type header ->
       Lwt.return_error @@ InvalidToken "jwt is not a service token"
   | Ok (_header, payload) -> (
     try
