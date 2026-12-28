@@ -148,6 +148,10 @@ let view_handler =
                     ~headers:
                       [ ("Content-Type", blob.mimetype)
                       ; ("Content-Disposition", content_disposition)
+                      ; ("X-Content-Type-Options", "nosniff")
+                      ; ( "Content-Security-Policy"
+                        , "default-src 'none'; img-src 'self'; media-src \
+                           'self'; style-src 'unsafe-inline'; sandbox" )
                       ; ("Cache-Control", "public, max-age=31536000") ]
                     (Bytes.to_string blob.data)
               | None ->

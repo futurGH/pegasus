@@ -199,7 +199,29 @@ module Queries = struct
       get_many
         {sql| SELECT @CID{cid} FROM blobs WHERE cid > %string{cursor} ORDER BY cid LIMIT %int{limit} |sql}]
 
-  let list_blobs_since =
+  let get_referenced_blob =
+    [%rapper
+      get_opt
+        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage} FROM blobs
+              WHERE cid = %CID{cid}
+              AND EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+        |sql}]
+
+  let list_referenced_blobs =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE cid > %string{cursor}
+              AND EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+              ORDER BY cid
+              LIMIT %int{limit}
+        |sql}]
+
+  let list_referenced_blobs_since =
     [%rapper
       get_many
         {sql|
@@ -214,6 +236,20 @@ module Queries = struct
             ) > %string{since}
           ORDER BY cid
           LIMIT %int{limit}
+        |sql}]
+
+  (* records can only contain a blob if they contain the text "mimeType" *)
+  let list_records_without_blob_refs =
+    [%rapper
+      get_many
+        {sql| SELECT @string{path}, @Blob{data} FROM records
+              WHERE path > %string{cursor}
+              AND instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
+              AND NOT EXISTS (
+                SELECT 1 FROM blobs_records WHERE record_path = records.path
+              )
+              ORDER BY path
+              LIMIT %int{limit}
         |sql}]
 
   let list_missing_blobs =
@@ -538,6 +574,41 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
 let pool_cache_mutex = Lwt_mutex.create ()
 
+(* repos imported before december 2025 have no refs for the records they came
+   with. without them, blobs those records use look like they're not public *)
+let backfill_blob_refs db : unit Lwt.t =
+  let page_size = 200 in
+  let refs_of_record (path, data) =
+    match Util.find_blob_refs (Lex.of_cbor data) with
+    | refs ->
+        List.map (fun (r : Mist.Blob_ref.t) -> (path, r.ref)) refs
+    | exception exn ->
+        Logs.warn (fun m ->
+            m "couldn't read blob refs from record %s: %s" path
+              (Printexc.to_string exn) ) ;
+        []
+  in
+  (* a failure only hides some blobs until the next start, which is better than
+     making the whole account unavailable *)
+  try%lwt
+    Migrations.run_code_migration db ~id:5 ~name:"backfill_blob_refs"
+      (fun conn ->
+        let rec go cursor =
+          let$! records =
+            Queries.list_records_without_blob_refs ~cursor ~limit:page_size conn
+          in
+          let$! () =
+            Bulk.put_blob_refs (List.concat_map refs_of_record records) conn
+          in
+          if List.length records < page_size then Lwt.return_ok ()
+          else go (fst (List.nth records (page_size - 1)))
+        in
+        go "" )
+  with exn ->
+    Logs.err (fun m ->
+        m "failed to backfill blob refs: %s" (Printexc.to_string exn) ) ;
+    Lwt.return_unit
+
 let connect ?create did : t Lwt.t =
   match Hashtbl.find_opt pool_cache did with
   | Some cached ->
@@ -554,6 +625,7 @@ let connect ?create did : t Lwt.t =
                   (Util.Constants.user_db_location did)
               in
               let%lwt () = Migrations.run_migrations User_store db in
+              let%lwt () = backfill_blob_refs db in
               let t = {did; db} in
               Hashtbl.replace pool_cache did t ;
               Lwt.return t )
@@ -764,22 +836,30 @@ let get_blob t cid : blob_with_contents option Lwt.t =
       | None ->
           Lwt.return_none )
 
-let get_blob_metadata t cid : blob option Lwt.t =
-  match%lwt Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid with
-  | None ->
-      Lwt.return_none
-  | Some (cid, mimetype, storage_str) ->
-      let storage = Blob_store.storage_of_string storage_str in
-      Lwt.return_some {cid; mimetype; storage}
+let blob_of_row (cid, mimetype, storage_str) : blob =
+  {cid; mimetype; storage= Blob_store.storage_of_string storage_str}
 
-let list_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
+let get_blob_metadata t cid : blob option Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid >|= Option.map blob_of_row
+
+(* like get_blob_metadata, but only finds blobs that a record in the public repo
+   refers to. use this for anything served without auth *)
+let get_referenced_blob_metadata t cid : blob option Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.get_referenced_blob ~cid
+  >|= Option.map blob_of_row
+
+(* includes blobs that have been uploaded but aren't used by any record *)
+let list_blobs t ~limit ~cursor : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_blobs ~limit ~cursor
+
+let list_referenced_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db
   @@
   match since with
   | Some since ->
-      Queries.list_blobs_since ~limit ~cursor ~since
+      Queries.list_referenced_blobs_since ~limit ~cursor ~since
   | None ->
-      Queries.list_blobs ~limit ~cursor
+      Queries.list_referenced_blobs ~limit ~cursor
 
 let list_missing_blobs ?(limit = 500) ?(cursor = "") t :
     (string * Cid.t) list Lwt.t =
@@ -840,12 +920,16 @@ let put_blob_refs t path cids : (unit, exn) Lwt_result.t =
     @@ Util.Sqlite.multi_query t.db
          (List.map (fun cid -> Queries.put_blob_ref cid path) cids)
 
+(* done in one transaction, since public reads of a blob depend on its refs *)
+let replace_blob_refs t path cids : unit Lwt.t =
+  Util.Sqlite.use_pool t.db (fun conn ->
+      Util.Sqlite.transact conn (fun () ->
+          let$! () = Queries.delete_blob_refs_for_path path conn in
+          Bulk.put_blob_refs (List.map (fun cid -> (path, cid)) cids) conn ) )
+
 let clear_blob_refs t path cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit
   else Util.Sqlite.use_pool t.db @@ Queries.clear_blob_refs path cids
-
-let delete_blob_refs_for_path t path : unit Lwt.t =
-  Util.Sqlite.use_pool t.db @@ Queries.delete_blob_refs_for_path path
 
 let delete_unreferenced_blobs t cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit

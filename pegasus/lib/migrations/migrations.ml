@@ -109,3 +109,18 @@ let run_migrations typ conn =
         failwith ("failed to run migrations: " ^ Caqti_error.show e)
     | exn ->
         failwith ("failed to run migrations: " ^ Printexc.to_string exn) )
+
+(* for changes that can't be written in sql. [f] runs in the same transaction
+   that marks the migration as applied. [id] shares its numbering with the sql
+   files, which always run first *)
+let run_code_migration db ~id ~name f =
+  let%lwt applied = Util.Sqlite.use_pool db Queries.get_applied_migrations in
+  if List.exists (fun m -> m.id = id) applied then Lwt.return_unit
+  else
+    Util.Sqlite.use_pool ~timeout:600. db (fun conn ->
+        Util.Sqlite.transact conn (fun () ->
+            let open Lwt_result.Infix in
+            f conn
+            >>= fun () ->
+            Queries.record_migration ~id ~name
+              ~applied_at:(Util.Time.now_ms ()) conn ) )
