@@ -554,6 +554,85 @@ let test_odd_paths_can_be_deleted =
       check int "deleted" 0 count ;
       Lwt.return_unit )
 
+(* creating a record with one of these failed, but only after it was saved *)
+let test_leftover_records =
+  let paths =
+    [ (collection, "a b")
+    ; (collection, "a/b/c")
+    ; (collection, "é")
+    ; (collection, "it's")
+    ; (collection, "")
+    ; ("", "a")
+    ; (collection, String.make 1024 'a') ]
+  in
+  let to_path (collection, rkey) = collection ^ "/" ^ rkey in
+  let delete db (collection, rkey) =
+    post db Api.Repo.DeleteRecord.handler "com.atproto.repo.deleteRecord"
+      (Yojson.Safe.to_string
+         (`Assoc
+            [ ("repo", `String did)
+            ; ("collection", `String collection)
+            ; ("rkey", `String rkey) ] ) )
+  in
+  with_repo (fun db store ->
+      let succeeds name (status, body) =
+        check int (name ^ ": " ^ body) 200 status
+      in
+      let repo_data () =
+        let%lwt commit = User_store.get_commit store in
+        Lwt.return (Cid.to_string (snd (Option.get commit)).data)
+      in
+      let%lwt response = apply_writes db [write "create" collection "good"] in
+      succeeds "create" response ;
+      let data = Bytes.of_string "blob" in
+      let blob = Cid.create Raw data in
+      let%lwt _ = User_store.put_blob store blob "text/plain" data in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun path ->
+            let path = to_path path in
+            let%lwt _ = User_store.put_record store (`LexMap (color 1)) path in
+            User_store.put_blob_refs store path [blob]
+            |> Lwt_result.get_exn |> Lwt.map ignore )
+          paths
+      in
+      let%lwt before = repo_data () in
+      (* rebuilding the repo leaves them out, instead of leaving it broken *)
+      let%lwt repo = Repository.load did in
+      let%lwt _ = Repository.rebuild_mst repo |> Lwt_result.get_exn in
+      let%lwt rebuilt = repo_data () in
+      check string "same repo after rebuilding" before rebuilt ;
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i path ->
+            let name = Printf.sprintf "%S" (to_path path) in
+            let%lwt status, _ =
+              apply_writes db [write "update" (fst path) (snd path)]
+            in
+            check int (name ^ " can't be updated") 400 status ;
+            let%lwt response = delete db path in
+            succeeds name response ;
+            let%lwt after = repo_data () in
+            check string (name ^ " wasn't in the repo") before after ;
+            let%lwt count = User_store.count_records store in
+            check int (name ^ " is gone") (List.length paths - i) count ;
+            (* nothing left to delete *)
+            let%lwt status, _ = delete db path in
+            check int (name ^ " twice") 400 status ;
+            Lwt.return_unit )
+          paths
+      in
+      let%lwt refs = User_store.count_referenced_blobs store in
+      check int "no blob refs are left" 0 refs ;
+      let%lwt blob = User_store.get_blob_metadata store blob in
+      check bool "neither is the blob" true (blob = None) ;
+      let%lwt response =
+        apply_writes db
+          [write "create" collection "more"; write "delete" collection "good"]
+      in
+      succeeds "the repo still works" response ;
+      Lwt.return_unit )
+
 let () =
   run "put record"
     [ ( "plan"
@@ -578,5 +657,6 @@ let () =
         ; test_case "reading odd records" `Quick test_reads_odd_records
         ; test_case "invalid paths" `Quick test_invalid_paths
         ; test_case "malformed swaps" `Quick test_malformed_swaps
+        ; test_case "leftover records" `Quick test_leftover_records
         ; test_case "deleting odd paths" `Quick test_odd_paths_can_be_deleted ]
       ) ]

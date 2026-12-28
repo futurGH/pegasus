@@ -230,24 +230,38 @@ let parse_swap name : string option -> Cid.t option =
       | Error _ ->
           Errors.invalid_request ("invalid " ^ name) )
 
-let check_path (write : repo_write) =
+let check_path t (write : repo_write) : unit Lwt.t =
+  let is_mst_key collection rkey =
+    Mist.Util.is_valid_mst_key (collection ^ "/" ^ rkey)
+  in
   match write with
   | Create {collection; rkey; _} ->
       if not (Util.Syntax.is_nsid collection) then
         Errors.invalid_request "invalid collection" ;
       if not (Option.fold ~none:true ~some:Util.Syntax.is_record_key rkey) then
-        Errors.invalid_request "invalid rkey"
-  | Update {collection; rkey; _} | Delete {collection; rkey; _} ->
+        Errors.invalid_request "invalid rkey" ;
+      Lwt.return_unit
+  | Update {collection; rkey; _} ->
       (* less strict, because records that already have an odd path should still be
-         possible to change or get rid of *)
-      if not (Mist.Util.is_valid_mst_key (collection ^ "/" ^ rkey)) then
-        Errors.invalid_request "invalid collection or rkey"
+         possible to change *)
+      if not (is_mst_key collection rkey) then
+        Errors.invalid_request "invalid collection or rkey" ;
+      Lwt.return_unit
+  | Delete {collection; rkey; _} -> (
+      if is_mst_key collection rkey then Lwt.return_unit
+      else
+        (* creating one of these used to fail only after it was saved *)
+        match%lwt get_record_cid t (collection ^ "/" ^ rkey) with
+        | Some _ ->
+            Lwt.return_unit
+        | None ->
+            Errors.invalid_request "invalid collection or rkey" )
 
 let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
     : write_result Lwt.t =
   let open Sequencer.Types in
   (* the writes are saved one by one, so check all of them before the first *)
-  List.iter check_path writes ;
+  let%lwt () = Lwt_list.iter_s (check_path t) writes in
   let%lwt prev_commit =
     match%lwt User_store.get_commit t.db with
     | Some (_, commit) ->
@@ -386,8 +400,7 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
                  ; cid= new_cid } )
         | Delete {collection; rkey; swap_record; _} ->
             let path = Format.sprintf "%s/%s" collection rkey in
-            let%lwt existing_record = User_store.get_record t.db path in
-            let cid = Option.map (fun (r : record) -> r.cid) existing_record in
+            let%lwt cid = get_record_cid t path in
             ( if cid = None || (swap_record <> None && swap_record <> cid) then
                 let cid_str =
                   match cid with
@@ -400,10 +413,18 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
                   (Format.sprintf "attempted to delete record %s with cid %s"
                      path cid_str ) ) ;
             let%lwt () = User_store.delete_record t.db path in
-            commit_ops_rev :=
-              {action= `Delete; path; cid= None; prev= cid} :: !commit_ops_rev ;
-            let%lwt new_mst = Cached_mst.delete !mst path in
-            mst := new_mst ;
+            let%lwt () =
+              if Mist.Util.is_valid_mst_key path then (
+                commit_ops_rev :=
+                  {action= `Delete; path; cid= None; prev= cid}
+                  :: !commit_ops_rev ;
+                let%lwt new_mst = Cached_mst.delete !mst path in
+                mst := new_mst ;
+                Lwt.return_unit )
+              else
+                (* it was never a part of the repo itself, see check_path *)
+                Lwt.return_unit
+            in
             Lwt.return
               (Delete {type'= "com.atproto.repo.applyWrites#deleteResult"}) )
       writes
@@ -657,7 +678,15 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
 
 let rebuild_mst t : (Cid.t * signed_commit, exn) Lwt_result.t =
   try%lwt
-    let%lwt record_cids = User_store.get_all_record_cids t.db in
+    let%lwt record_cids, invalid =
+      User_store.get_all_record_cids t.db
+      |> Lwt.map
+           (List.partition (fun (path, _) -> Mist.Util.is_valid_mst_key path))
+    in
+    List.iter
+      (fun (path, _) ->
+        Logs.warn (fun m -> m "skipping record with invalid path %S" path) )
+      invalid ;
     let record_count = List.length record_cids in
     Logs.info (fun m -> m "rebuilding MST from %d records" record_count) ;
     let%lwt () = User_store.clear_mst t.db in
