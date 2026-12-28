@@ -18,9 +18,16 @@ let handler =
             ~did db
         with
         | Ok () -> (
-          match%lwt Plc.get_audit_log did with
-          | Ok log ->
-              let latest = Mist.Util.last log |> Option.get in
+          match%lwt Plc.get_latest_operation did with
+          | Ok latest ->
+              if
+                not
+                  (Plc.can_sign_next
+                     ~rotation_keys:latest.operation.rotation_keys )
+              then
+                Errors.invalid_request
+                  "this PDS can't update the identity because its key isn't \
+                   one of the identity's rotation keys" ;
               let input_vm =
                 Option.map
                   (fun v ->

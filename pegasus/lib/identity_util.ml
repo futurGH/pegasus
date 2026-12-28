@@ -59,12 +59,11 @@ let update_handle ~did ~handle db =
         let%lwt () = Data_store.update_actor_handle ~did ~handle db in
         let%lwt plc_result =
           if String.starts_with ~prefix:"did:plc:" did then
-            match%lwt Plc.get_audit_log did with
+            match%lwt Plc.get_latest_operation did with
             | Error e ->
                 Lwt.return_error
                   (InternalServerError ("failed to fetch did doc: " ^ e))
-            | Ok log -> (
-                let latest = List.rev log |> List.hd in
+            | Ok latest -> (
                 let aka =
                   match
                     List.mem ("at://" ^ handle) latest.operation.also_known_as

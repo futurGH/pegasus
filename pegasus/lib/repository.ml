@@ -622,8 +622,29 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
       | None ->
           failwith "DID document is missing the atproto signing key"
     in
-    if not (verify_commit_signature ~public_key commit) then
-      failwith "repository commit signature is invalid" ;
+    let%lwt is_valid =
+      if verify_commit_signature ~public_key commit then Lwt.return_true
+      else if not (String.starts_with ~prefix:"did:plc:" commit.did) then
+        Lwt.return_false
+      else
+        (* moving an account changes its key, but the repo is only signed again
+           by the next write. so if there hasn't been one since the last move,
+           this is signed with an earlier key *)
+        match%lwt Plc.get_signing_keys commit.did with
+        | Ok keys ->
+            Lwt.return
+            @@ List.exists
+                 (fun key ->
+                   try
+                     verify_commit_signature
+                       ~public_key:(Kleidos.parse_multikey_str key)
+                       commit
+                   with _ -> false )
+                 keys
+        | Error e ->
+            Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+    in
+    if not is_valid then failwith "repository commit signature is invalid" ;
     let mst_blocks, leaves =
       Mist.Mst.blocks_and_leaves_from_blocks ~strict:true all_blocks commit.data
     in
