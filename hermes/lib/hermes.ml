@@ -1,3 +1,5 @@
+type lex_bytes = Types.lex_bytes
+
 type blob = Types.blob =
   {type_: string; ref: Cid.t; mime_type: string; size: int64}
 
@@ -60,6 +62,10 @@ let session_of_yojson = Types.session_of_yojson
 let blob_to_yojson = Types.blob_to_yojson
 
 let blob_of_yojson = Types.blob_of_yojson
+
+let lex_bytes_to_yojson = Types.lex_bytes_to_yojson
+
+let lex_bytes_of_yojson = Types.lex_bytes_of_yojson
 
 module Jwt = Jwt
 module Http_backend = Http_backend

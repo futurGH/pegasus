@@ -272,18 +272,20 @@ The generated `dune` file pulls in the required preprocessors:
 
 ### type mappings
 
-| Lexicon Type | OCaml Type      |
-| ------------ | --------------- |
-| `boolean`    | `bool`          |
-| `integer`    | `int`           |
-| `string`     | `string`        |
-| `bytes`      | `string`        |
-| `blob`       | `Hermes.blob`   |
-| `cid-link`   | `Cid.t`         |
-| `array`      | `list`          |
-| `object`     | record type     |
-| `union`      | variant type    |
-| `unknown`    | `Yojson.Safe.t` |
+| Lexicon Type | OCaml Type         |
+| ------------ | ------------------ |
+| `boolean`    | `bool`             |
+| `integer`    | `int`              |
+| `string`     | `string`           |
+| `bytes`      | `Hermes.lex_bytes` |
+| `blob`       | `Hermes.blob`      |
+| `cid-link`   | `Cid.t`            |
+| `array`      | `list`             |
+| `object`     | record type        |
+| `union`      | variant type       |
+| `unknown`    | `Yojson.Safe.t`    |
+
+`Hermes.lex_bytes` is the same type as `bytes`, but reads and writes atproto's `{"$bytes": "..."}` JSON form.
 
 ### bytes encoding
 

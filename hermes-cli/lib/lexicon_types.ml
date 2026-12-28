@@ -98,6 +98,13 @@ and permission_set_spec =
   ; permissions: lex_permission list
   ; description: string option }
 
+and space_spec =
+  { key: string (* "any", "nsid", "tid", or "literal:<value>" *)
+  ; title: string option
+  ; title_lang: (string * string) list option
+  ; collections: string list
+  ; description: string option }
+
 and type_def =
   | String of string_spec
   | Integer of integer_spec
@@ -116,6 +123,7 @@ and type_def =
   | Subscription of subscription_spec
   | Record of record_spec
   | PermissionSet of permission_set_spec
+  | Space of space_spec
 
 type def_entry = {name: string; type_def: type_def}
 

@@ -427,6 +427,70 @@ let test_gen_string_known_values () =
     (contains code "type status = string") ;
   check bool "contains status_of_yojson" true (contains code "status_of_yojson")
 
+(* union refs that end in the same name need distinct constructors *)
+let test_gen_union_name_collision () =
+  let refs =
+    [ "com.example.personalspace.policy"
+    ; "com.example.memberspace.policy"
+    ; "com.example.other#thing" ]
+  in
+  let doc =
+    make_lexicon "com.example.test"
+      [ make_def "main"
+          (Lexicon_types.Union {refs; closed= None; description= None}) ]
+  in
+  let code = Codegen.gen_lexicon_module doc in
+  check bool "first" true (contains code "| PersonalspacePolicy of") ;
+  check bool "second" true (contains code "| MemberspacePolicy of") ;
+  check bool "unambiguous names stay short" true (contains code "| Thing of")
+
+(* refs to a named array definition need a type to point at *)
+let test_gen_named_array () =
+  let doc =
+    make_lexicon "com.example.test"
+      [ make_def "tags"
+          (Lexicon_types.Array
+             { items=
+                 String
+                   { format= None
+                   ; min_length= None
+                   ; max_length= None
+                   ; min_graphemes= None
+                   ; max_graphemes= None
+                   ; known_values= None
+                   ; enum= None
+                   ; const= None
+                   ; default= None
+                   ; description= None }
+             ; min_length= None
+             ; max_length= None
+             ; description= None } ) ]
+  in
+  check bool "contains alias" true
+    (contains (Codegen.gen_lexicon_module doc) "type tags = string list")
+
+(* test generating space module *)
+let test_gen_space () =
+  let doc =
+    make_lexicon "com.atmoboards.forum"
+      [ make_def "main"
+          (Lexicon_types.Space
+             { key= "any"
+             ; title= Some "Forum \"beta\""
+             ; title_lang= None
+             ; collections= ["com.atmoboards.thread"; "com.atmoboards.reply"]
+             ; description= None } ) ]
+  in
+  let code = Codegen.gen_lexicon_module doc in
+  check bool "contains type nsid" true
+    (contains code {|let space_type = "com.atmoboards.forum"|}) ;
+  check bool "contains key" true (contains code {|let key = "any"|}) ;
+  check bool "escapes title" true
+    (contains code {|let title : string option = Some "Forum \"beta\""|}) ;
+  check bool "contains collections" true
+    (contains code
+       {|let collections : string list = ["com.atmoboards.thread"; "com.atmoboards.reply"]|} )
+
 (* test generating permission-set module *)
 let test_gen_permission_set () =
   let perm1 : Lexicon_types.lex_permission =
@@ -518,6 +582,37 @@ let test_gen_procedure_bytes_input () =
     (contains code "Hermes.procedure_bytes") ;
   check bool "has content_type" true (contains code "application/vnd.ipld.car")
 
+(* bytes are {"$bytes": ...} in json, which the plain bytes type doesn't do *)
+let test_gen_bytes_fields () =
+  let bytes_type =
+    Lexicon_types.Bytes {min_length= None; max_length= None; description= None}
+  in
+  let list_type =
+    Lexicon_types.Array
+      {items= bytes_type; min_length= None; max_length= None; description= None}
+  in
+  let doc nsid =
+    make_lexicon nsid
+      [ make_def "main"
+          (Lexicon_types.Object
+             (make_object_spec
+                [ ("data", make_property bytes_type)
+                ; ("sig", make_property bytes_type)
+                ; ("proofs", make_property list_type) ]
+                ["data"; "proofs"] ) ) ]
+  in
+  let code = Codegen.gen_lexicon_module (doc "com.example.bytes") in
+  check bool "required" true (contains code "data: Hermes.lex_bytes;") ;
+  check bool "optional" true (contains code "sig_: Hermes.lex_bytes option") ;
+  check bool "list" true (contains code "proofs: Hermes.lex_bytes list;") ;
+  let merged =
+    Codegen.gen_merged_lexicon_module
+      [doc "com.example.bytes"; doc "com.example.other"]
+  in
+  check bool "merged" true (contains merged "data: Hermes.lex_bytes;") ;
+  check bool "no plain bytes" false
+    (contains (code ^ merged) ": bytes" || contains merged "Bytes.")
+
 (** tests *)
 
 let object_tests =
@@ -527,7 +622,8 @@ let object_tests =
   ; ("empty object", `Quick, test_gen_empty_object)
   ; ("nullable fields", `Quick, test_gen_nullable_fields)
   ; ("external ref", `Quick, test_gen_external_ref)
-  ; ("record type", `Quick, test_gen_record) ]
+  ; ("record type", `Quick, test_gen_record)
+  ; ("bytes fields", `Quick, test_gen_bytes_fields) ]
 
 let union_tests =
   [ ("open union", `Quick, test_gen_union_type)
@@ -561,4 +657,8 @@ let () =
     ; ("ordering", ordering_tests)
     ; ("tokens", token_tests)
     ; ("strings", string_tests)
-    ; ("permission-set", permission_set_tests) ]
+    ; ("permission-set", permission_set_tests)
+    ; ("space", [("generate space", `Quick, test_gen_space)])
+    ; ( "refs"
+      , [ ("union name collision", `Quick, test_gen_union_name_collision)
+        ; ("named array", `Quick, test_gen_named_array) ] ) ]

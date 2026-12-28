@@ -30,6 +30,46 @@ let test_nested_blob_refs_are_unique () =
   check bool "second present" true
     (List.exists (fun (ref : Mist.Blob_ref.t) -> Cid.equal ref.ref second) refs)
 
+(* other servers may have accepted these, and a blob without a ref isn't copied *)
+let test_malformed_blob_refs () =
+  let map fields : Dag_cbor.value = `Map (Dag_cbor.String_map.of_list fields) in
+  let refs file =
+    Dag_cbor.encode (map [("files", `Array [|map [("file", file)]|])])
+    |> Mist.Lex.of_cbor |> Util.find_blob_refs
+    |> List.map (fun (blob : Mist.Blob_ref.t) -> Cid.to_string blob.ref)
+  in
+  let cid = Cid.create Raw (Bytes.of_string "blob") in
+  let blob ?(ref = `Link cid) fields =
+    map ([("$type", `String "blob"); ("ref", ref)] @ fields)
+  in
+  let mime_type = ("mimeType", `String "image/png") in
+  let finds name expected file =
+    check (list string) name (List.map Cid.to_string expected) (refs file)
+  in
+  finds "well formed" [cid] (blob [mime_type; ("size", `Integer 1L)]) ;
+  finds "another property" [cid]
+    (blob [mime_type; ("size", `Integer 1L); ("alt", `String "")]) ;
+  finds "size is a float" [cid] (blob [mime_type; ("size", `Float 1.)]) ;
+  finds "size is null" [cid] (blob [mime_type; ("size", `Null)]) ;
+  finds "no size" [cid] (blob [mime_type]) ;
+  finds "no type" [cid] (blob [("size", `Integer 1L)]) ;
+  finds "type is null" [cid] (blob [("mimeType", `Null); ("size", `Integer 1L)]) ;
+  let inner = Cid.create Raw (Bytes.of_string "inner") in
+  finds "a blob inside a malformed one"
+    (List.sort Cid.compare [cid; inner])
+    (blob
+       [ mime_type
+       ; ( "thumb"
+         , map
+             [ ("$type", `String "blob")
+             ; ("ref", `Link inner)
+             ; mime_type
+             ; ("size", `Integer 1L) ] ) ] ) ;
+  (* these don't say which blob they mean, or don't mean one *)
+  finds "no link" [] (blob ~ref:`Null [mime_type; ("size", `Integer 1L)]) ;
+  finds "another type" []
+    (map [("$type", `String "com.example.file"); ("ref", `Link cid); mime_type])
+
 let test_repository_commit_signature () =
   let private_key, public_key_bytes = Kleidos.K256.generate_keypair () in
   let public_key : Kleidos.key =
@@ -72,7 +112,8 @@ let test_private_source_addresses () =
 let () =
   run "migration_util"
     [ ( "blob references"
-      , [("nested and duplicate", `Quick, test_nested_blob_refs_are_unique)] )
+      , [ ("nested and duplicate", `Quick, test_nested_blob_refs_are_unique)
+        ; ("malformed", `Quick, test_malformed_blob_refs) ] )
     ; ( "repository security"
       , [("signed commit", `Quick, test_repository_commit_signature)] )
     ; ( "source security"

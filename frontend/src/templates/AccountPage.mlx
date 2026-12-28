@@ -780,7 +780,7 @@ let[@react.component] make
                                     <Input
                                       name="token"
                                       label="Confirmation code"
-                                      placeholder="del-..."
+                                      placeholder="A1B2C-3D4E5"
                                       required=true
                                       showIndicator=false
                                       value=deleteTokenInput

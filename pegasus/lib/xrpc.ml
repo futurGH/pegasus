@@ -1,5 +1,4 @@
 open Cohttp_lwt
-open Cohttp_lwt_unix
 
 type init = Auth.Verifiers.ctx
 
@@ -245,11 +244,6 @@ let parse_proxy_header req =
   | None ->
       None
 
-let nsid_regex =
-  Re.Pcre.re
-    {|^[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+\.[a-zA-Z][a-zA-Z0-9]{0,62}?$|}
-  |> Re.compile
-
 type service_proxy_target =
   { did: string
   ; service_did: string
@@ -260,8 +254,10 @@ type service_proxy_target =
 let prepare_service_proxy ?lxm ?aud (ctx : context) =
   let did = Auth.get_authed_did_exn ctx.auth in
   let nsid = (Dream.path [@warning "-3"]) ctx.req |> List.rev |> List.hd in
-  if Re.exec_opt nsid_regex nsid = None then
+  if not (Util.Syntax.is_nsid nsid) then
     Errors.invalid_request ("invalid nsid " ^ nsid) ;
+  if Auth.is_protected_method nsid then
+    Errors.invalid_request ("cannot proxy protected method " ^ nsid) ;
   let service_did, service_type =
     match parse_proxy_header ctx.req with
     | Some (did, typ) ->
@@ -283,22 +279,49 @@ let prepare_service_proxy ?lxm ?aud (ctx : context) =
   ; token_aud= Option.value aud ~default:service_did
   ; token_lxm }
 
+(* where to send a proxied request, given the service's endpoint *)
+let service_proxy_uri ~endpoint ~path ~query =
+  let uri = Uri.of_string endpoint in
+  match (Uri.scheme uri, Uri.host uri) with
+  | Some (("http" | "https") as scheme), Some host ->
+      Uri.make ~scheme ~host ?port:(Uri.port uri) ~path ~query ()
+  | _ ->
+      Errors.invalid_request ("failed to parse service URL " ^ endpoint)
+
+(* the headers of a service's response that are for the client. others are about
+   the connection to the service, or would apply to this server *)
+let forwarded_headers response =
+  let content_length =
+    match Cohttp.Response.encoding response with
+    | Fixed length when Int64.compare length 0L >= 0 ->
+        [("content-length", Int64.to_string length)]
+    | _ ->
+        []
+  in
+  content_length
+  @ List.filter_map
+      (fun name ->
+        Cohttp.Header.get_multi_concat (Cohttp.Response.headers response) name
+        |> Option.map (fun value -> (name, value)) )
+      [ "content-type"
+      ; "content-encoding"
+      ; "content-language"
+      ; "atproto-repo-rev"
+      ; "atproto-content-labelers"
+      ; "retry-after" ]
+
 let service_proxy ?lxm ?aud (ctx : context) =
   let {did; service_did; fragment; token_aud; token_lxm} =
     prepare_service_proxy ?lxm ?aud ctx
   in
   match%lwt Id_resolver.Did.resolve service_did with
   | Ok did_doc ->
-      let scheme, host =
+      let uri =
         match Id_resolver.Did.Document.get_service did_doc fragment with
-        | Some service -> (
-            let svc_uri = Uri.of_string service in
-            match (Uri.scheme svc_uri, Uri.host svc_uri) with
-            | Some scheme, Some host when scheme = "http" || scheme = "https" ->
-                (scheme, host)
-            | _ ->
-                Errors.invalid_request ("failed to parse service URL " ^ service)
-            )
+        | Some endpoint ->
+            let path, _ = Dream.split_target (Dream.target ctx.req) in
+            let query = Util.Http.copy_query ctx.req in
+            service_proxy_uri ~endpoint ~path ~query
         | None ->
             Errors.invalid_request
               ("failed to resolve destination service for " ^ fragment)
@@ -314,9 +337,6 @@ let service_proxy ?lxm ?aud (ctx : context) =
       let jwt =
         Jwt.generate_service_jwt ~did ~aud:token_aud ~lxm:token_lxm ~signing_key
       in
-      let path, _ = Dream.split_target (Dream.target ctx.req) in
-      let query = Util.Http.copy_query ctx.req in
-      let uri = Uri.make ~scheme ~host ~path ~query () in
       let headers =
         Util.Http.make_headers
           [ ("accept-language", Dream.header ctx.req "accept-language")
@@ -325,30 +345,50 @@ let service_proxy ?lxm ?aud (ctx : context) =
             , Dream.header ctx.req "atproto-accept-labelers" )
           ; ("authorization", Some ("Bearer " ^ jwt)) ]
       in
-      let%lwt res, body =
+      let%lwt {response= res; body; close} =
         try%lwt
           Lwt_unix.with_timeout 30.0 (fun () ->
               match Dream.method_ ctx.req with
               | `GET ->
-                  Util.Http.get uri ~headers ~no_drain:true
+                  Util.Http.get uri ~headers ~public_only:true ~idle_timeout:30
               | `POST ->
                   let%lwt req_body = Dream.body ctx.req in
-                  Client.post uri ~headers ~body:(Body.of_string req_body)
+                  Util.Http.post uri ~headers ~public_only:true ~idle_timeout:30
+                    ~body:(Body.of_string req_body)
               | _ ->
                   Errors.invalid_request "unsupported method" )
-        with Lwt_unix.Timeout ->
-          Errors.internal_error ~msg:"proxy request timed out" ()
+        with
+        | Lwt_unix.Timeout ->
+            Errors.internal_error ~msg:"proxy request timed out" ()
+        | Util.Http.Forbidden_destination msg ->
+            Errors.invalid_request ("cannot proxy to service: " ^ msg)
       in
-      let res_headers = Cohttp.Response.headers res |> Cohttp.Header.to_list in
       if res.status <> `OK then
         Log.err (fun log ->
             log "error when proxying to %s: %s" (Uri.to_string uri)
               (Http.Status.to_string res.status) ) ;
       Dream.stream
         ~status:(Dream.int_to_status (Http.Status.to_int res.status))
-        ~headers:res_headers
+        ~headers:(forwarded_headers res)
         (fun stream ->
-          Body.to_stream body |> Lwt_stream.iter_s (Dream.write stream) )
+          let chunks = Body.to_stream body in
+          (* how long the client may take to make room for the next chunk *)
+          let write_timeout = 120. in
+          let rec forward () =
+            match%lwt Lwt_stream.get chunks with
+            | None ->
+                Lwt.return_unit
+            | Some chunk ->
+                let%lwt () =
+                  Lwt_unix.with_timeout write_timeout (fun () ->
+                      let%lwt () = Dream.write stream chunk in
+                      Dream.flush stream )
+                in
+                (* lets everyone else have a turn when chunks keep arriving *)
+                let%lwt () = Lwt.pause () in
+                forward ()
+          in
+          Lwt.finalize forward close )
   | Error e ->
       Log.err (fun log -> log "error when resolving destination service: %s" e) ;
       Errors.internal_error ~msg:"failed to resolve destination service" ()

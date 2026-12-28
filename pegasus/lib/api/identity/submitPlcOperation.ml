@@ -15,21 +15,40 @@ let handler =
       | None ->
           Errors.internal_error ~msg:"actor not found" ()
       | Some actor -> (
-        match
-          Plc.validate_operation ~handle:actor.handle
-            ~signing_key:actor.signing_key (Operation op)
-        with
-        | Ok () -> (
-          match%lwt Plc.submit_operation did (Operation op) with
-          | Ok () ->
-              let%lwt _ = Sequencer.sequence_identity db ~did () in
-              let%lwt _ = Id_resolver.Did.resolve did in
-              Dream.empty `OK
-          | Error (status, msg) ->
-              Errors.internal_error
-                ~msg:
-                  ( "failed to submit plc operation: " ^ Int.to_string status
-                  ^ " " ^ msg )
-                () )
-        | Error e ->
-            Errors.invalid_request e ) )
+          (* what's published only matters if the operation leaves out a key we
+           hold *)
+          let%lwt published_methods =
+            if
+              actor.kem_key = None
+              || List.mem_assoc Plc.kem_method op.verification_methods
+            then Lwt.return []
+            else
+              match%lwt Plc.get_data did with
+              | Ok {verification_methods; _} ->
+                  Lwt.return verification_methods
+              | Error e ->
+                  Errors.internal_error
+                    ~msg:("failed to get current did data: " ^ e)
+                    ()
+          in
+          match
+            Result.bind
+              (Plc.validate_operation ~handle:actor.handle
+                 ~signing_key:actor.signing_key (Operation op) ) (fun () ->
+                Plc.validate_kem_key ~kem_key:actor.kem_key ~published_methods
+                  (Operation op) )
+          with
+          | Ok () -> (
+            match%lwt Plc.submit_operation did (Operation op) with
+            | Ok () ->
+                let%lwt _ = Sequencer.sequence_identity db ~did () in
+                let%lwt _ = Id_resolver.Did.resolve did in
+                Dream.empty `OK
+            | Error (status, msg) ->
+                Errors.internal_error
+                  ~msg:
+                    ( "failed to submit plc operation: " ^ Int.to_string status
+                    ^ " " ^ msg )
+                  () )
+          | Error e ->
+              Errors.invalid_request e ) )

@@ -98,6 +98,7 @@ module Select = struct
     -> ?value:string
     -> ?defaultValue:string
     -> ?placeholder:string
+    -> ?isDisabled:bool
     -> ?onChange:(string -> unit)
     -> React.element = "Select"
   [@@mel.module "react-aria-components"] [@@react.component]

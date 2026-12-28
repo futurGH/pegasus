@@ -1,5 +1,6 @@
 module Constants = Constants
 module Syntax = Syntax
+module Space_uri = Space_uri
 module Rapper = Rapper_
 module Types = Types
 module Sqlite = Sqlite_
@@ -8,13 +9,24 @@ module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
 
-(* returns all blob refs in a record *)
+(* returns all blob refs in a record. also includes blobs that are malformed, but
+   say what they refer to, since imported records can have those *)
 let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
+  let get = Mist.Lex.String_map.find_opt in
   let rec visit acc (value : Mist.Lex.value) =
     match value with
     | `BlobRef blob ->
         blob :: acc
     | `LexMap map ->
+        let acc =
+          match (get "$type" map, get "ref" map) with
+          | Some (`String ("blob" as type')), Some (`Link ref) ->
+              Mist.Blob_ref.(
+                of_json_ref (Typed {type'; ref; mime_type= ""; size= 0L}) )
+              :: acc
+          | _ ->
+              acc
+        in
         Mist.Lex.String_map.fold (fun _ value acc -> visit acc value) map acc
     | `LexArray values ->
         Array.fold_left visit acc values

@@ -7,10 +7,35 @@ type blob =
   ; size: int64 }
 [@@deriving yojson {strict= false}]
 
+(* bytes, which are {"$bytes": "<base64>"} in json. padding is optional when
+   reading and left out when writing *)
+type lex_bytes = bytes
+
+let lex_bytes_to_yojson bytes : Yojson.Safe.t =
+  `Assoc
+    [ ( "$bytes"
+      , `String (Base64.encode_string ~pad:false (Bytes.to_string bytes)) ) ]
+
+let lex_bytes_of_yojson : Yojson.Safe.t -> (lex_bytes, string) result = function
+  | `Assoc [("$bytes", `String s)] ->
+      Dag_cbor.decode_base64 s
+      |> Result.map_error (fun e -> "invalid $bytes: " ^ e)
+  | _ ->
+      Error "expected an object with only $bytes"
+
 type xrpc_error_payload = {error: string; message: string option [@default None]}
 [@@deriving yojson {strict= false}]
 
 exception Xrpc_error of {status: int; error: string; message: string option}
+
+let () =
+  Printexc.register_printer (function
+    | Xrpc_error {status; error; message} ->
+        Some
+          (Printf.sprintf "xrpc error %d %s%s" status error
+             (Option.fold ~none:"" ~some:(( ^ ) ": ") message) )
+    | _ ->
+        None )
 
 type session =
   { access_jwt: string [@key "accessJwt"]

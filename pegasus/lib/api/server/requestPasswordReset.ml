@@ -1,10 +1,10 @@
 open Lexicons.Com.Atproto.Server.RequestPasswordReset.Main
 
 let request_password_reset (actor : Data_store.Types.actor) db =
-  let did = actor.did in
-  let code = Util.make_code () in
-  let expires_at = Util.Time.now_ms () + (10 * 60 * 1000) in
-  let%lwt () = Data_store.set_auth_code ~did ~code ~expires_at db in
+  let%lwt code =
+    Auth_code.create ~purpose:Reset_password ~did:actor.did
+      ~ttl_ms:(10 * Util.Time.minute) db
+  in
   Util.send_email_or_log ~recipients:[To actor.email]
     ~subject:(Printf.sprintf "Password reset for %s" actor.handle)
     ~body:(Emails.PasswordReset.make ~handle:actor.handle ~code)

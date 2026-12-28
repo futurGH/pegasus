@@ -31,6 +31,7 @@ type skeleton_trend =
   {
     topic: string;
     display_name: string [@key "displayName"];
+    description: string option [@default None];
     link: string;
     started_at: string [@key "startedAt"];
     post_count: int [@key "postCount"];
@@ -44,6 +45,7 @@ type trend_view =
   {
     topic: string;
     display_name: string [@key "displayName"];
+    description: string option [@default None];
     link: string;
     started_at: string [@key "startedAt"];
     post_count: int [@key "postCount"];
@@ -59,6 +61,8 @@ type thread_item_post =
     more_parents: bool [@key "moreParents"];
     more_replies: int [@key "moreReplies"];
     op_thread: bool [@key "opThread"];
+    op_thread_post_index: int option [@key "opThreadPostIndex"] [@default None];
+    op_thread_post_count: int option [@key "opThreadPostCount"] [@default None];
     hidden_by_threadgate: bool [@key "hiddenByThreadgate"];
     muted_by_viewer: bool [@key "mutedByViewer"];
   }

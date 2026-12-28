@@ -33,12 +33,50 @@ type value =
   | `Map of value String_map.t
   | `Link of Cid.t ]
 
+(* decodes the base64 inside of {"$bytes": ...}. padding is optional, and one "=" is
+   enough where there should be two, like in the reference implementation. Base64
+   itself would drop a character that's left over *)
+let decode_base64 s : (bytes, string) result =
+  let padding =
+    if String.ends_with ~suffix:"==" s then 2
+    else if String.ends_with ~suffix:"=" s then 1
+    else 0
+  in
+  let unpadded = String.sub s 0 (String.length s - padding) in
+  match (String.length unpadded mod 4, padding) with
+  | (0 | 2 | 3), 0 | (2 | 3), 1 | 2, 2 -> (
+    match Base64.decode ~pad:false unpadded with
+    | Ok decoded when not (String.contains unpadded '=') ->
+        Ok (Bytes.of_string decoded)
+    | _ ->
+        Error "invalid base64" )
+  | _ ->
+      Error "invalid base64"
+
+let max_integer = 9007199254740991L
+
+let max_float = Int64.to_float max_integer
+
+(* raises invalid_arg if a value can't be represented *)
 let rec of_yojson (json : Yojson.Safe.t) : value =
+  let integer i =
+    if Int64.abs i > max_integer || i = Int64.min_int then
+      invalid_arg "integer out of range"
+    else `Integer i
+  in
   match json with
-  | `Assoc [("$bytes", `String s)] ->
-      `Bytes (Bytes.of_string (Base64.decode_exn ~pad:false s))
-  | `Assoc [("$link", `String s)] ->
-      `Link (Result.get_ok (Cid.of_string s))
+  | `Assoc [("$bytes", `String s)] -> (
+    match decode_base64 s with
+    | Ok bytes ->
+        `Bytes bytes
+    | Error e ->
+        invalid_arg (e ^ " in $bytes") )
+  | `Assoc [("$link", `String s)] -> (
+    match Cid.of_string s with
+    | Ok cid ->
+        `Link cid
+    | Error _ ->
+        invalid_arg "invalid cid in $link" )
   | `Assoc assoc_list ->
       `Map
         (String_map.of_list
@@ -48,11 +86,21 @@ let rec of_yojson (json : Yojson.Safe.t) : value =
   | `Bool b ->
       `Boolean b
   | `Int i ->
-      `Integer (Int64.of_int i)
-  | `Intlit s ->
-      `Integer (Int64.of_string s)
-  | `Float f ->
+      integer (Int64.of_int i)
+  | `Intlit s -> (
+    match Int64.of_string_opt s with
+    | Some i ->
+        integer i
+    | None ->
+        invalid_arg "integer out of range" )
+  | `Float f when Float.is_integer f && Float.abs f <= max_float ->
+      (* json only has one kind of number, 1.0 is an integer *)
+      `Integer (Int64.of_float f)
+  | `Float f when Float.is_finite f ->
       `Float f
+  | `Float _ ->
+      (* yojson reads NaN and Infinity, and 1e400 becomes the latter *)
+      invalid_arg "number out of range"
   | `String s ->
       `String s
   | `Null ->
@@ -75,6 +123,9 @@ let rec to_yojson (value : value) : Yojson.Safe.t =
       `Bool b
   | `Integer i ->
       `Int (Int64.to_int i)
+  | `Float f when not (Float.is_finite f) ->
+      (* cbor can have these, but json can't, so they couldn't be printed *)
+      `Null
   | `Float f ->
       `Float f
   | `String s ->

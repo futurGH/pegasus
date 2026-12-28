@@ -199,7 +199,43 @@ module Queries = struct
       get_many
         {sql| SELECT @CID{cid} FROM blobs WHERE cid > %string{cursor} ORDER BY cid LIMIT %int{limit} |sql}]
 
-  let list_blobs_since =
+  (* until backfill_blob_refs has run, a blob without refs might still be used by
+     an old record, so every blob is treated as public like it was before *)
+  let get_public_blob =
+    [%rapper
+      get_opt
+        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage} FROM blobs
+              WHERE cid = %CID{cid}
+              AND (
+                EXISTS (
+                  SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM schema_migrations
+                  WHERE name = 'backfill_blob_refs'
+                )
+              )
+        |sql}]
+
+  let list_public_blobs =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE cid > %string{cursor}
+              AND (
+                EXISTS (
+                  SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM schema_migrations
+                  WHERE name = 'backfill_blob_refs'
+                )
+              )
+              ORDER BY cid
+              LIMIT %int{limit}
+        |sql}]
+
+  let list_public_blobs_since =
     [%rapper
       get_many
         {sql|
@@ -214,6 +250,23 @@ module Queries = struct
             ) > %string{since}
           ORDER BY cid
           LIMIT %int{limit}
+        |sql}]
+
+  (* records can only contain a blob if they contain the text "mimeType", or, for
+     malformed ones, a raw cid (see find_raw_cids). data is stored as either text
+     or a blob, depending on what wrote it *)
+  let list_records_with_blobs =
+    [%rapper
+      get_many
+        {sql| SELECT @string{path}, CAST(data AS TEXT) AS @Blob{data} FROM records
+              WHERE path > %string{cursor}
+              AND (
+                instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
+                OR instr(CAST(data AS BLOB), CAST('bafkrei' AS BLOB)) > 0
+                OR instr(CAST(data AS BLOB), X'0001551220') > 0
+              )
+              ORDER BY path
+              LIMIT %int{limit}
         |sql}]
 
   let list_missing_blobs =
@@ -459,7 +512,8 @@ module Bulk = struct
       in
       process_chunks chunks
 
-  let put_blob_refs (refs : (string * Cid.t) list) conn =
+  let put_blob_refs ?(only_uploaded = false) (refs : (string * Cid.t) list) conn
+      =
     if List.is_empty refs then Lwt.return_ok ()
     else
       let module C = (val conn : Caqti_lwt.CONNECTION) in
@@ -478,9 +532,11 @@ module Bulk = struct
             in
             let sql =
               Printf.sprintf
-                "INSERT INTO blobs_records (record_path, blob_cid) VALUES %s \
-                 ON CONFLICT DO NOTHING"
+                "INSERT INTO blobs_records (record_path, blob_cid) SELECT * \
+                 FROM (VALUES %s) WHERE %s ON CONFLICT DO NOTHING"
                 values
+                ( if only_uploaded then "column2 IN (SELECT cid FROM blobs)"
+                  else "true" )
             in
             let query =
               Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
@@ -536,35 +592,194 @@ type t = {did: string; db: Util.Sqlite.caqti_pool}
 
 let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
-let pool_cache_mutex = Lwt_mutex.create ()
+(* locks for the accounts whose pools are being created. they can take a while to
+   be ready, which shouldn't hold up other accounts *)
+let connecting : (string, Lwt_mutex.t) Hashtbl.t = Hashtbl.create 64
+
+let with_connect_lock did f =
+  let mutex =
+    match Hashtbl.find_opt connecting did with
+    | Some mutex ->
+        mutex
+    | None ->
+        let mutex = Lwt_mutex.create () in
+        Hashtbl.replace connecting did mutex ;
+        mutex
+  in
+  Lwt.finalize
+    (fun () -> Lwt_mutex.with_lock mutex f)
+    (fun () ->
+      (* it's still locked if someone else was waiting for it *)
+      if not (Lwt_mutex.is_locked mutex) then Hashtbl.remove connecting did ;
+      Lwt.return_unit )
+
+(* like Util.find_blob_refs, but something that only looks like a blob is skipped,
+   where Lex.of_cbor would refuse the whole record *)
+let find_blob_cids data : Cid.t list =
+  let rec visit acc (value : Dag_cbor.value) =
+    match value with
+    | `Map map -> (
+      match Mist.Blob_ref.of_ipld value with
+      | {ref; _} ->
+          ref :: acc
+      | exception _ ->
+          Dag_cbor.String_map.fold (fun _ value acc -> visit acc value) map acc
+      )
+    | `Array values ->
+        Array.fold_left visit acc values
+    | _ ->
+        acc
+  in
+  visit [] (Dag_cbor.decode data) |> List.sort_uniq Cid.compare
+
+(* every raw cid in [data], whether it's a link or in a string. blobs always have
+   raw cids, so this finds the ones in records and blob refs that can't be read *)
+let find_raw_cids data : Cid.Set.t =
+  let data = Bytes.to_string data in
+  let find ~prefix ~length parse =
+    let prefix = Str.regexp_string prefix in
+    let rec go acc pos =
+      match Str.search_forward prefix data pos with
+      | exception Not_found ->
+          acc
+      | start ->
+          let acc =
+            match parse (String.sub data start length) with
+            | Ok cid ->
+                cid :: acc
+            | Error _ | (exception _) ->
+                acc
+          in
+          go acc (start + 1)
+    in
+    go [] 0
+  in
+  find ~prefix:"\x00\x01\x55\x12\x20" ~length:37 (fun link ->
+      Cid.of_bytes (Bytes.of_string link) )
+  @ find ~prefix:"bafkrei" ~length:59 Cid.of_string
+  |> Cid.Set.of_list
+
+(* repos imported before december 2025 have no refs for the records they came
+   with, and records from before 2025-12-30 have none for blobs inside arrays.
+   without them, there's no way to tell the blobs those records use from unused
+   ones, so none are private until this has run (see get_public_blob). returns
+   whether it's done, now or earlier *)
+let backfill_blob_refs db : bool Lwt.t =
+  let page_size = 200 in
+  (* a wrong ref only keeps a blob public, but without one, a blob that was fine
+     before would be gone. so refs to anything that could be a blob are added too,
+     as long as it's one that was uploaded *)
+  let refs_of_record (path, data) =
+    let to_refs = List.map (fun cid -> (path, cid)) in
+    let raw_cids = find_raw_cids data in
+    match find_blob_cids data with
+    | cids ->
+        let others = Cid.Set.diff raw_cids (Cid.Set.of_list cids) in
+        (to_refs cids, to_refs (Cid.Set.elements others))
+    | exception exn ->
+        Logs.warn (fun m ->
+            m
+              "couldn't read record %s, assuming any raw cids in it are blobs: \
+               %s"
+              path (Printexc.to_string exn) ) ;
+        (to_refs (Cid.Set.elements raw_cids), [])
+  in
+  let started = ref false in
+  try%lwt
+    let%lwt () =
+      Migrations.run_code_migration db ~id:Migrations.first_code_migration
+        ~name:"backfill_blob_refs" (fun conn ->
+          started := true ;
+          let rec go cursor =
+            let$! records =
+              Queries.list_records_with_blobs ~cursor ~limit:page_size conn
+            in
+            let refs, possible_refs =
+              List.map refs_of_record records |> List.split
+            in
+            let$! () = Bulk.put_blob_refs (List.concat refs) conn in
+            let$! () =
+              Bulk.put_blob_refs ~only_uploaded:true
+                (List.concat possible_refs)
+                conn
+            in
+            if List.length records < page_size then Lwt.return_ok ()
+            else go (fst (List.nth records (page_size - 1)))
+          in
+          go "" )
+    in
+    Lwt.return_true
+  with exn ->
+    Logs.err (fun m ->
+        m "failed to backfill blob refs: %s" (Printexc.to_string exn) ) ;
+    let%lwt () =
+      if !started then Util.Sqlite.truncate_wal db else Lwt.return_unit
+    in
+    Lwt.return_false
+
+let backfill_retry_delay = ref 5.
+
+(* a failure only leaves unused blobs public, which is better than making the
+   account unavailable, so keep trying while the account is in use *)
+let rec retry_backfill ~delay t : unit Lwt.t =
+  let%lwt () = Lwt_unix.sleep delay in
+  match Hashtbl.find_opt pool_cache t.did with
+  | Some current when current == t ->
+      if%lwt backfill_blob_refs t.db then Lwt.return_unit
+      else retry_backfill ~delay:(Float.min 600. (delay *. 2.)) t
+  | _ ->
+      Lwt.return_unit
+
+(* a did becomes part of a file name. the only percent-encoded character dids need
+   is the colon before a did:web's port *)
+let db_location did =
+  let rec is_safe i =
+    match did.[i] with
+    | exception Invalid_argument _ ->
+        true
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | ':' | '-' ->
+        is_safe (i + 1)
+    | '%' -> (
+      match String.sub did i 3 |> String.uppercase_ascii with
+      | "%3A" ->
+          is_safe (i + 3)
+      | _ | (exception Invalid_argument _) ->
+          false )
+    | _ ->
+        false
+  in
+  if Util.Syntax.is_did did && is_safe 0 then
+    Util.Constants.user_db_location did
+  else Errors.invalid_request "invalid did"
 
 let connect ?create did : t Lwt.t =
   match Hashtbl.find_opt pool_cache did with
   | Some cached ->
       Lwt.return cached
   | None ->
-      Lwt_mutex.with_lock pool_cache_mutex (fun () ->
+      with_connect_lock did (fun () ->
           (* pool might've been initialized while we were waiting for the mutex *)
           match Hashtbl.find_opt pool_cache did with
           | Some cached ->
               Lwt.return cached
           | None ->
               let%lwt db =
-                Util.Sqlite.connect ?create ~write:true
-                  (Util.Constants.user_db_location did)
+                Util.Sqlite.connect ?create ~write:true (db_location did)
               in
               let%lwt () = Migrations.run_migrations User_store db in
+              let%lwt backfilled = backfill_blob_refs db in
               let t = {did; db} in
               Hashtbl.replace pool_cache did t ;
+              if not backfilled then
+                Lwt.async (fun () ->
+                    retry_backfill ~delay:!backfill_retry_delay t ) ;
               Lwt.return t )
 
 let connect_readonly ?create did =
+  let location = db_location did in
   if create = Some true then
     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt db =
-    Util.Sqlite.connect ?create ~write:false
-      (Util.Constants.user_db_location did)
-  in
+  let%lwt db = Util.Sqlite.connect ?create ~write:false location in
   let%lwt () = Migrations.run_migrations User_store db in
   Lwt.return {did; db}
 
@@ -764,22 +979,30 @@ let get_blob t cid : blob_with_contents option Lwt.t =
       | None ->
           Lwt.return_none )
 
-let get_blob_metadata t cid : blob option Lwt.t =
-  match%lwt Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid with
-  | None ->
-      Lwt.return_none
-  | Some (cid, mimetype, storage_str) ->
-      let storage = Blob_store.storage_of_string storage_str in
-      Lwt.return_some {cid; mimetype; storage}
+let blob_of_row (cid, mimetype, storage_str) : blob =
+  {cid; mimetype; storage= Blob_store.storage_of_string storage_str}
 
-let list_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
+let get_blob_metadata t cid : blob option Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid >|= Option.map blob_of_row
+
+(* like get_blob_metadata, but only finds blobs that a record in the public repo
+   refers to. use this for anything served without auth *)
+let get_public_blob_metadata t cid : blob option Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.get_public_blob ~cid
+  >|= Option.map blob_of_row
+
+(* includes blobs that have been uploaded but aren't used by any record *)
+let list_blobs t ~limit ~cursor : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_blobs ~limit ~cursor
+
+let list_public_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db
   @@
   match since with
   | Some since ->
-      Queries.list_blobs_since ~limit ~cursor ~since
+      Queries.list_public_blobs_since ~limit ~cursor ~since
   | None ->
-      Queries.list_blobs ~limit ~cursor
+      Queries.list_public_blobs ~limit ~cursor
 
 let list_missing_blobs ?(limit = 500) ?(cursor = "") t :
     (string * Cid.t) list Lwt.t =
@@ -840,12 +1063,16 @@ let put_blob_refs t path cids : (unit, exn) Lwt_result.t =
     @@ Util.Sqlite.multi_query t.db
          (List.map (fun cid -> Queries.put_blob_ref cid path) cids)
 
+(* done in one transaction, since public reads of a blob depend on its refs *)
+let replace_blob_refs t path cids : unit Lwt.t =
+  Util.Sqlite.use_pool t.db (fun conn ->
+      Util.Sqlite.transact conn (fun () ->
+          let$! () = Queries.delete_blob_refs_for_path path conn in
+          Bulk.put_blob_refs (List.map (fun cid -> (path, cid)) cids) conn ) )
+
 let clear_blob_refs t path cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit
   else Util.Sqlite.use_pool t.db @@ Queries.clear_blob_refs path cids
-
-let delete_blob_refs_for_path t path : unit Lwt.t =
-  Util.Sqlite.use_pool t.db @@ Queries.delete_blob_refs_for_path path
 
 let delete_unreferenced_blobs t cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit

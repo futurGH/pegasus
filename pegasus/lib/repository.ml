@@ -36,34 +36,36 @@ type repo_write =
 
 let repo_write_of_yojson (json : Yojson.Safe.t) =
   let open Yojson.Safe.Util in
+  let ( let* ) = Result.bind in
   let type' = member "$type" json |> to_string in
   let collection = member "collection" json |> to_string in
   let rkey = match member "rkey" json with `String s -> Some s | _ -> None in
-  try
-    let swap_record =
-      match member "swapRecord" json with
-      | `String s ->
-          s |> Cid.of_string |> Result.get_ok |> Option.some
-      | _ ->
-          None
-    in
-    match type' with
-    | "com.atproto.repo.applyWrites#create" ->
-        let value =
-          member "value" json |> Lex.repo_record_of_yojson |> Result.get_ok
-        in
-        Ok (Create {type'; collection; rkey; value})
-    | "com.atproto.repo.applyWrites#update" ->
-        let value =
-          member "value" json |> Lex.repo_record_of_yojson |> Result.get_ok
-        in
-        Ok
-          (Update {type'; collection; rkey= Option.get rkey; value; swap_record})
-    | "com.atproto.repo.applyWrites#delete" ->
-        Ok (Delete {type'; collection; rkey= Option.get rkey; swap_record})
+  let required_rkey () = Option.to_result ~none:"missing rkey" rkey in
+  let value () =
+    member "value" json |> Lex.repo_record_of_yojson
+    |> Result.map_error (( ^ ) "invalid record: ")
+  in
+  let* swap_record =
+    match member "swapRecord" json with
+    | `String s ->
+        Cid.of_string s |> Result.map Option.some
+        |> Result.map_error (fun _ -> "invalid swapRecord")
     | _ ->
-        Error "invalid applyWrites write $type"
-  with Invalid_argument e -> Error ("invalid property " ^ e)
+        Ok None
+  in
+  match type' with
+  | "com.atproto.repo.applyWrites#create" ->
+      let* value = value () in
+      Ok (Create {type'; collection; rkey; value})
+  | "com.atproto.repo.applyWrites#update" ->
+      let* rkey = required_rkey () in
+      let* value = value () in
+      Ok (Update {type'; collection; rkey; value; swap_record})
+  | "com.atproto.repo.applyWrites#delete" ->
+      let* rkey = required_rkey () in
+      Ok (Delete {type'; collection; rkey; swap_record})
+  | _ ->
+      Error "invalid applyWrites write $type"
 
 let repo_write_to_yojson = function
   | Create {type'; collection; rkey; value} ->
@@ -219,9 +221,47 @@ let record_with_type collection (value : Lex.repo_record) : Lex.repo_record =
   if String_map.mem "$type" value then value
   else String_map.add "$type" (`String collection) value
 
+(* parses the swapCommit or swapRecord of a request *)
+let parse_swap name : string option -> Cid.t option =
+  Option.map (fun cid ->
+      match Cid.of_string cid with
+      | Ok cid ->
+          cid
+      | Error _ ->
+          Errors.invalid_request ("invalid " ^ name) )
+
+let check_path t (write : repo_write) : unit Lwt.t =
+  let is_mst_key collection rkey =
+    Mist.Util.is_valid_mst_key (collection ^ "/" ^ rkey)
+  in
+  match write with
+  | Create {collection; rkey; _} ->
+      if not (Util.Syntax.is_nsid collection) then
+        Errors.invalid_request "invalid collection" ;
+      if not (Option.fold ~none:true ~some:Util.Syntax.is_record_key rkey) then
+        Errors.invalid_request "invalid rkey" ;
+      Lwt.return_unit
+  | Update {collection; rkey; _} ->
+      (* less strict, because records that already have an odd path should still be
+         possible to change *)
+      if not (is_mst_key collection rkey) then
+        Errors.invalid_request "invalid collection or rkey" ;
+      Lwt.return_unit
+  | Delete {collection; rkey; _} -> (
+      if is_mst_key collection rkey then Lwt.return_unit
+      else
+        (* creating one of these used to fail only after it was saved *)
+        match%lwt get_record_cid t (collection ^ "/" ^ rkey) with
+        | Some _ ->
+            Lwt.return_unit
+        | None ->
+            Errors.invalid_request "invalid collection or rkey" )
+
 let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
     : write_result Lwt.t =
   let open Sequencer.Types in
+  (* the writes are saved one by one, so check all of them before the first *)
+  let%lwt () = Lwt_list.iter_s (check_path t) writes in
   let%lwt prev_commit =
     match%lwt User_store.get_commit t.db with
     | Some (_, commit) ->
@@ -330,14 +370,7 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
               Util.find_blob_refs value
               |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
             in
-            let%lwt () = User_store.delete_blob_refs_for_path t.db path in
-            let%lwt () =
-              match%lwt User_store.put_blob_refs t.db path new_blob_refs with
-              | Ok () ->
-                  Lwt.return ()
-              | Error err ->
-                  raise err
-            in
+            let%lwt () = User_store.replace_blob_refs t.db path new_blob_refs in
             let removed_blob_refs =
               List.filter
                 (* include old refs such that *)
@@ -360,8 +393,7 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
                  ; cid= new_cid } )
         | Delete {collection; rkey; swap_record; _} ->
             let path = Format.sprintf "%s/%s" collection rkey in
-            let%lwt existing_record = User_store.get_record t.db path in
-            let cid = Option.map (fun (r : record) -> r.cid) existing_record in
+            let%lwt cid = get_record_cid t path in
             ( if cid = None || (swap_record <> None && swap_record <> cid) then
                 let cid_str =
                   match cid with
@@ -374,10 +406,18 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
                   (Format.sprintf "attempted to delete record %s with cid %s"
                      path cid_str ) ) ;
             let%lwt () = User_store.delete_record t.db path in
-            commit_ops_rev :=
-              {action= `Delete; path; cid= None; prev= cid} :: !commit_ops_rev ;
-            let%lwt new_mst = Cached_mst.delete !mst path in
-            mst := new_mst ;
+            let%lwt () =
+              if Mist.Util.is_valid_mst_key path then (
+                commit_ops_rev :=
+                  {action= `Delete; path; cid= None; prev= cid}
+                  :: !commit_ops_rev ;
+                let%lwt new_mst = Cached_mst.delete !mst path in
+                mst := new_mst ;
+                Lwt.return_unit )
+              else
+                (* it was never a part of the repo itself, see check_path *)
+                Lwt.return_unit
+            in
             Lwt.return
               (Delete {type'= "com.atproto.repo.applyWrites#deleteResult"}) )
       writes
@@ -631,7 +671,15 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
 
 let rebuild_mst t : (Cid.t * signed_commit, exn) Lwt_result.t =
   try%lwt
-    let%lwt record_cids = User_store.get_all_record_cids t.db in
+    let%lwt record_cids, invalid =
+      User_store.get_all_record_cids t.db
+      |> Lwt.map
+           (List.partition (fun (path, _) -> Mist.Util.is_valid_mst_key path))
+    in
+    List.iter
+      (fun (path, _) ->
+        Logs.warn (fun m -> m "skipping record with invalid path %S" path) )
+      invalid ;
     let record_count = List.length record_cids in
     Logs.info (fun m -> m "rebuilding MST from %d records" record_count) ;
     let%lwt () = User_store.clear_mst t.db in

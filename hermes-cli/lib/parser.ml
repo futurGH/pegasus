@@ -153,6 +153,8 @@ let rec parse_type_def json : type_def =
       Record (parse_record_spec json)
   | "permission-set" ->
       PermissionSet (parse_permission_set_spec json)
+  | "space" ->
+      Space (parse_space_spec json)
   | t ->
       failwith ("unknown type: " ^ t)
 
@@ -373,6 +375,52 @@ and parse_permission_set_spec json : permission_set_spec =
   ; permissions
   ; description= get_string_opt "description" json }
 
+(* localized strings keyed by language, e.g. "title:lang": {"es": "..."} *)
+and parse_lang_dict key json : (string * string) list option =
+  match get_assoc (key ^ ":lang") json with
+  | Some (`Assoc pairs) -> (
+    match
+      List.filter_map
+        (function lang, `String s -> Some (lang, s) | _ -> None)
+        pairs
+    with
+    | [] ->
+        None
+    | langs ->
+        Some langs )
+  | _ ->
+      None
+
+and parse_space_spec json : space_spec =
+  let key = get_string "key" json in
+  ( match key with
+  | "any" | "nsid" | "tid" ->
+      ()
+  | _ when String.starts_with ~prefix:"literal:" key && String.length key > 8 ->
+      ()
+  | _ ->
+      failwith ("invalid space key type: " ^ key) ) ;
+  let collections =
+    match get_list_opt "collections" json with
+    | Some l ->
+        List.map
+          (function
+            | `String "*" ->
+                failwith "space collections can't include a wildcard"
+            | `String s ->
+                s
+            | _ ->
+                failwith "invalid space collection" )
+          l
+    | None ->
+        failwith "space type missing collections"
+  in
+  { key
+  ; title= get_string_opt "title" json
+  ; title_lang= parse_lang_dict "title" json
+  ; collections
+  ; description= get_string_opt "description" json }
+
 (* parse complete lexicon document *)
 let parse_lexicon_doc json : lexicon_doc =
   let lexicon = get_int "lexicon" json in
@@ -383,7 +431,12 @@ let parse_lexicon_doc json : lexicon_doc =
     match get_assoc "defs" json with
     | Some (`Assoc pairs) ->
         List.map
-          (fun (name, def_json) -> {name; type_def= parse_type_def def_json})
+          (fun (name, def_json) ->
+            match parse_type_def def_json with
+            | Space _ when name <> "main" ->
+                failwith "space type must be the main definition"
+            | type_def ->
+                {name; type_def} )
           pairs
     | _ ->
         []

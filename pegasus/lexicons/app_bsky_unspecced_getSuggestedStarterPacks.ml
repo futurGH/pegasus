@@ -13,6 +13,7 @@ module Main = struct
   type output =
   {
     starter_packs: App_bsky_graph_defs.starter_pack_view list [@key "starterPacks"];
+    rec_id_str: string option [@key "recIdStr"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 
