@@ -15,10 +15,16 @@ end
    the server sets this at startup to a URL carrying a hash of the bundle. *)
 let client_script = ref "/public/client.js"
 
+(* json for use inside a <script>, where the html parser would otherwise act on
+   any tags in it. "<" can only appear within json strings *)
+let script_json json =
+  Yojson.Basic.to_string json
+  |> String.split_on_char '<' |> String.concat "\\u003c"
+
 let render_page ?status ?title (type props)
     (template : (module Template with type props = props)) ~props =
   let module Template = (val template : Template with type props = props) in
-  let props_json = Template.props_to_json props |> Yojson.Basic.to_string in
+  let props_json = Template.props_to_json props |> script_json in
   let page_data = Printf.sprintf "window.__PAGE__ = {props: %s};" props_json in
   let app = Template.make (Template.makeProps ~props ()) in
   let page =
