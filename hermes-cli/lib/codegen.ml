@@ -191,6 +191,57 @@ let gen_inline_unions nsid out properties =
       end )
     inline_unions
 
+(* a field of a record type. only nullable properties can be null, so one that's
+   also required is written as null when it's None, and every other property that
+   isn't required is left out *)
+let gen_record_field ~required ~nullable prop_name base_type =
+  let ocaml_name = Naming.field_name prop_name in
+  let is_required = List.mem prop_name required in
+  let is_nullable = List.mem prop_name nullable in
+  let type_str =
+    if is_required && not is_nullable then base_type else base_type ^ " option"
+  in
+  let default_attr = if is_required then "" else " [@default None]" in
+  Printf.sprintf "%s: %s%s%s;" ocaml_name type_str
+    (Naming.key_annotation prop_name ocaml_name)
+    default_attr
+
+(* the same for a handwritten of_yojson, as a let binding. a nullable property
+   that's required has to be there, and be null or valid *)
+let gen_of_yojson_field ~required ~nullable prop_name (conv_expr, needs_unwrap)
+    =
+  let field = Naming.field_name prop_name in
+  let is_required = List.mem prop_name required in
+  if is_required && List.mem prop_name nullable then
+    Printf.sprintf
+      "let %s = to_assoc json |> List.assoc \"%s\" |> to_option (fun x -> x |> \
+       %s%s) in"
+      field prop_name conv_expr
+      (if needs_unwrap then " |> Result.get_ok" else "")
+  else if is_required then
+    Printf.sprintf "let %s = json |> member \"%s\" |> %s%s in" field prop_name
+      conv_expr
+      (if needs_unwrap then " |> Result.get_ok" else "")
+  else if needs_unwrap then
+    Printf.sprintf
+      "let %s = json |> member \"%s\" |> to_option (fun x -> match %s x with \
+       Ok v -> Some v | _ -> None) |> Option.join in"
+      field prop_name conv_expr
+  else
+    Printf.sprintf "let %s = json |> member \"%s\" |> to_option %s in" field
+      prop_name conv_expr
+
+(* the same for a handwritten to_yojson, as a list of zero or one json fields *)
+let gen_to_yojson_field ~required ~nullable prop_name conv_expr =
+  let field = Naming.field_name prop_name in
+  if not (List.mem prop_name required) then
+    Printf.sprintf "(match r.%s with Some v -> [(\"%s\", %s v)] | None -> [])"
+      field prop_name conv_expr
+  else if List.mem prop_name nullable then
+    Printf.sprintf "[(\"%s\", match r.%s with Some v -> %s v | None -> `Null)]"
+      prop_name field conv_expr
+  else Printf.sprintf "[(\"%s\", %s r.%s)]" prop_name conv_expr field
+
 (* generate object type definition *)
 (* ~first: use "type" if true, "and" if false *)
 (* ~last: add [@@deriving yojson] if true *)
@@ -218,21 +269,9 @@ let gen_object_type ?(first = true) ?(last = true) nsid out name
     emitln out "  {" ;
     List.iter
       (fun (prop_name, (prop : property)) ->
-        let ocaml_name = Naming.field_name prop_name in
         let base_type = gen_type_ref nsid out prop.type_def in
-        let is_required = List.mem prop_name required in
-        let is_nullable = List.mem prop_name nullable in
-        let type_str =
-          if is_required && not is_nullable then base_type
-          else base_type ^ " option"
-        in
-        let key_attr = Naming.key_annotation prop_name ocaml_name in
-        let default_attr =
-          if is_required && not is_nullable then "" else " [@default None]"
-        in
         emitln out
-          (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str key_attr
-             default_attr ) )
+          ("    " ^ gen_record_field ~required ~nullable prop_name base_type) )
       spec.properties ;
     emitln out "  }" ;
     if last then begin
@@ -306,15 +345,9 @@ let gen_params_type nsid out (spec : params_spec) =
   emitln out "  {" ;
   List.iter
     (fun (prop_name, (prop : property)) ->
-      let ocaml_name = Naming.field_name prop_name in
       let base_type = gen_type_ref nsid out prop.type_def in
-      let is_required = List.mem prop_name required in
-      let type_str = if is_required then base_type else base_type ^ " option" in
-      let key_attr = Naming.key_annotation prop_name ocaml_name in
-      let default_attr = if is_required then "" else " [@default None]" in
       emitln out
-        (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str key_attr
-           default_attr ) )
+        ("    " ^ gen_record_field ~required ~nullable:[] prop_name base_type) )
     spec.properties ;
   emitln out "  }" ;
   emitln out "[@@xrpc_query]" ;
@@ -340,21 +373,9 @@ let gen_output_type nsid out (body : body_def) =
         emitln out "  {" ;
         List.iter
           (fun (prop_name, (prop : property)) ->
-            let ocaml_name = Naming.field_name prop_name in
             let base_type = gen_type_ref nsid out prop.type_def in
-            let is_required = List.mem prop_name required in
-            let is_nullable = List.mem prop_name nullable in
-            let type_str =
-              if is_required && not is_nullable then base_type
-              else base_type ^ " option"
-            in
-            let key_attr = Naming.key_annotation prop_name ocaml_name in
-            let default_attr =
-              if is_required && not is_nullable then "" else " [@default None]"
-            in
             emitln out
-              (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str key_attr
-                 default_attr ) )
+              ("    " ^ gen_record_field ~required ~nullable prop_name base_type) )
           spec.properties ;
         emitln out "  }" ;
         emitln out "[@@deriving yojson {strict= false}]" ;
@@ -505,23 +526,16 @@ let gen_procedure nsid out name (spec : procedure_spec) =
                 (* generate inline union types first *)
                 gen_inline_unions nsid out spec.properties ;
                 let required = Option.value spec.required ~default:[] in
+                let nullable = Option.value spec.nullable ~default:[] in
                 emitln out "type input =" ;
                 emitln out "    {" ;
                 List.iter
                   (fun (prop_name, (prop : property)) ->
-                    let ocaml_name = Naming.field_name prop_name in
                     let base_type = gen_type_ref nsid out prop.type_def in
-                    let is_required = List.mem prop_name required in
-                    let type_str =
-                      if is_required then base_type else base_type ^ " option"
-                    in
-                    let key_attr = Naming.key_annotation prop_name ocaml_name in
-                    let default_attr =
-                      if is_required then "" else " [@default None]"
-                    in
                     emitln out
-                      (Printf.sprintf "      %s: %s%s%s;" ocaml_name type_str
-                         key_attr default_attr ) )
+                      ( "      "
+                      ^ gen_record_field ~required ~nullable prop_name base_type
+                      ) )
                   spec.properties ;
                 emitln out "    }" ;
                 emitln out "  [@@deriving yojson {strict= false}]"
@@ -812,22 +826,11 @@ let gen_scc nsid out scc =
                 emitln out "  {" ;
                 List.iter
                   (fun (prop_name, (prop : property)) ->
-                    let ocaml_name = Naming.field_name prop_name in
                     let base_type = gen_type_ref nsid out prop.type_def in
-                    let is_required = List.mem prop_name required in
-                    let is_nullable = List.mem prop_name nullable in
-                    let type_str =
-                      if is_required && not is_nullable then base_type
-                      else base_type ^ " option"
-                    in
-                    let key_attr = Naming.key_annotation prop_name ocaml_name in
-                    let default_attr =
-                      if is_required && not is_nullable then ""
-                      else " [@default None]"
-                    in
                     emitln out
-                      (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str
-                         key_attr default_attr ) )
+                      ( "    "
+                      ^ gen_record_field ~required ~nullable prop_name base_type
+                      ) )
                   spec.properties ;
                 emitln out "  }" ;
                 if last then begin
@@ -855,22 +858,11 @@ let gen_scc nsid out scc =
                 emitln out "  {" ;
                 List.iter
                   (fun (prop_name, (prop : property)) ->
-                    let ocaml_name = Naming.field_name prop_name in
                     let base_type = gen_type_ref nsid out prop.type_def in
-                    let is_required = List.mem prop_name required in
-                    let is_nullable = List.mem prop_name nullable in
-                    let type_str =
-                      if is_required && not is_nullable then base_type
-                      else base_type ^ " option"
-                    in
-                    let key_attr = Naming.key_annotation prop_name ocaml_name in
-                    let default_attr =
-                      if is_required && not is_nullable then ""
-                      else " [@default None]"
-                    in
                     emitln out
-                      (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str
-                         key_attr default_attr ) )
+                      ( "    "
+                      ^ gen_record_field ~required ~nullable prop_name base_type
+                      ) )
                   obj_spec.properties ;
                 emitln out "  }" ;
                 if last then begin
@@ -1265,21 +1257,9 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
       emitln out "  {" ;
       List.iter
         (fun (prop_name, (prop : property)) ->
-          let ocaml_name = Naming.field_name prop_name in
           let base_type = gen_merged_type_ref current_nsid prop.type_def in
-          let is_required = List.mem prop_name required in
-          let is_nullable = List.mem prop_name nullable in
-          let type_str =
-            if is_required && not is_nullable then base_type
-            else base_type ^ " option"
-          in
-          let key_attr = Naming.key_annotation prop_name ocaml_name in
-          let default_attr =
-            if is_required && not is_nullable then "" else " [@default None]"
-          in
           emitln out
-            (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str key_attr
-               default_attr ) )
+            ("    " ^ gen_record_field ~required ~nullable prop_name base_type) )
         spec.properties ;
       emitln out "  }" ;
       if last then begin
@@ -1532,24 +1512,11 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
                   emitln out "  {" ;
                   List.iter
                     (fun (prop_name, (prop : property)) ->
-                      let ocaml_name = Naming.field_name prop_name in
                       let base_type = gen_merged_type_ref nsid prop.type_def in
-                      let is_required = List.mem prop_name required in
-                      let is_nullable = List.mem prop_name nullable in
-                      let type_str =
-                        if is_required && not is_nullable then base_type
-                        else base_type ^ " option"
-                      in
-                      let key_attr =
-                        Naming.key_annotation prop_name ocaml_name
-                      in
-                      let default_attr =
-                        if is_required && not is_nullable then ""
-                        else " [@default None]"
-                      in
                       emitln out
-                        (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str
-                           key_attr default_attr ) )
+                        ( "    "
+                        ^ gen_record_field ~required ~nullable prop_name
+                            base_type ) )
                     spec.properties ;
                   emitln out "  }" ;
                   if last then begin
@@ -1575,24 +1542,11 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
                   emitln out "  {" ;
                   List.iter
                     (fun (prop_name, (prop : property)) ->
-                      let ocaml_name = Naming.field_name prop_name in
                       let base_type = gen_merged_type_ref nsid prop.type_def in
-                      let is_required = List.mem prop_name required in
-                      let is_nullable = List.mem prop_name nullable in
-                      let type_str =
-                        if is_required && not is_nullable then base_type
-                        else base_type ^ " option"
-                      in
-                      let key_attr =
-                        Naming.key_annotation prop_name ocaml_name
-                      in
-                      let default_attr =
-                        if is_required && not is_nullable then ""
-                        else " [@default None]"
-                      in
                       emitln out
-                        (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str
-                           key_attr default_attr ) )
+                        ( "    "
+                        ^ gen_record_field ~required ~nullable prop_name
+                            base_type ) )
                     obj_spec.properties ;
                   emitln out "  }" ;
                   if last then begin
@@ -1735,21 +1689,9 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
       emitln out (Printf.sprintf "%s %s = {" keyword type_name) ;
       List.iter
         (fun (prop_name, (prop : property)) ->
-          let ocaml_name = Naming.field_name prop_name in
           let base_type = gen_merged_type_ref nsid prop.type_def in
-          let is_required = List.mem prop_name required in
-          let is_nullable = List.mem prop_name nullable in
-          let type_str =
-            if is_required && not is_nullable then base_type
-            else base_type ^ " option"
-          in
-          let key_attr = Naming.key_annotation prop_name ocaml_name in
-          let default_attr =
-            if is_required && not is_nullable then "" else " [@default None]"
-          in
           emitln out
-            (Printf.sprintf "  %s: %s%s%s;" ocaml_name type_str key_attr
-               default_attr ) )
+            ("  " ^ gen_record_field ~required ~nullable prop_name base_type) )
         spec.properties ;
       emitln out "}"
     end
@@ -1789,39 +1731,10 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
         emitln out "  try" ;
         List.iter
           (fun (prop_name, (prop : property)) ->
-            let ocaml_name = Naming.field_name prop_name in
-            let conv_expr, needs_unwrap =
-              gen_of_yojson_expr nsid prop.type_def
-            in
-            let is_required = List.mem prop_name required in
-            let is_nullable = List.mem prop_name nullable in
-            let is_optional = (not is_required) || is_nullable in
-            if is_optional then
-              begin if needs_unwrap then
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> to_option (fun x \
-                      -> match %s x with Ok v -> Some v | _ -> None) |> \
-                      Option.join in"
-                     ocaml_name prop_name conv_expr )
-              else
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> to_option %s in"
-                     ocaml_name prop_name conv_expr )
-              end
-            else
-              begin if needs_unwrap then
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> %s |> \
-                      Result.get_ok in"
-                     ocaml_name prop_name conv_expr )
-              else
-                emitln out
-                  (Printf.sprintf "    let %s = json |> member \"%s\" |> %s in"
-                     ocaml_name prop_name conv_expr )
-              end )
+            emitln out
+              ( "    "
+              ^ gen_of_yojson_field ~required ~nullable prop_name
+                  (gen_of_yojson_expr nsid prop.type_def) ) )
           spec.properties ;
         emit out "    Ok { " ;
         emit out
@@ -1836,29 +1749,16 @@ let gen_merged_lexicon_module (docs : lexicon_doc list) : string =
         emitln out
           (Printf.sprintf "%s %s_to_yojson (r : %s) =" to_keyword type_name
              type_name ) ;
-        emitln out "  `Assoc [" ;
-        List.iteri
-          (fun i (prop_name, (prop : property)) ->
-            let ocaml_name = Naming.field_name prop_name in
+        emitln out "  `Assoc (List.concat [" ;
+        List.iter
+          (fun (prop_name, (prop : property)) ->
             let conv_expr = gen_to_yojson_expr nsid prop.type_def in
-            let is_required = List.mem prop_name required in
-            let is_nullable = List.mem prop_name nullable in
-            let is_optional = (not is_required) || is_nullable in
-            let comma =
-              if i < List.length spec.properties - 1 then ";" else ""
-            in
-            if is_optional then
-              emitln out
-                (Printf.sprintf
-                   "    (\"%s\", match r.%s with Some v -> %s v | None -> \
-                    `Null)%s"
-                   prop_name ocaml_name conv_expr comma )
-            else
-              emitln out
-                (Printf.sprintf "    (\"%s\", %s r.%s)%s" prop_name conv_expr
-                   ocaml_name comma ) )
+            emitln out
+              ( "    "
+              ^ gen_to_yojson_field ~required ~nullable prop_name conv_expr
+              ^ ";" ) )
           spec.properties ;
-        emitln out "  ]" ;
+        emitln out "  ])" ;
         emit_newline out
       end
     end
@@ -2448,21 +2348,9 @@ let gen_shared_module (docs : lexicon_doc list) : string =
       emitln out "  {" ;
       List.iter
         (fun (prop_name, (prop : property)) ->
-          let ocaml_name = Naming.field_name prop_name in
           let base_type = gen_shared_type_ref current_nsid prop.type_def in
-          let is_required = List.mem prop_name required in
-          let is_nullable = List.mem prop_name nullable in
-          let type_str =
-            if is_required && not is_nullable then base_type
-            else base_type ^ " option"
-          in
-          let key_attr = Naming.key_annotation prop_name ocaml_name in
-          let default_attr =
-            if is_required && not is_nullable then "" else " [@default None]"
-          in
           emitln out
-            (Printf.sprintf "    %s: %s%s%s;" ocaml_name type_str key_attr
-               default_attr ) )
+            ("    " ^ gen_record_field ~required ~nullable prop_name base_type) )
         spec.properties ;
       emitln out "  }" ;
       if last then begin
@@ -2660,21 +2548,9 @@ let gen_shared_module (docs : lexicon_doc list) : string =
       emitln out (Printf.sprintf "%s %s = {" keyword type_name) ;
       List.iter
         (fun (prop_name, (prop : property)) ->
-          let ocaml_name = Naming.field_name prop_name in
           let base_type = gen_shared_type_ref nsid prop.type_def in
-          let is_required = List.mem prop_name required in
-          let is_nullable = List.mem prop_name nullable in
-          let type_str =
-            if is_required && not is_nullable then base_type
-            else base_type ^ " option"
-          in
-          let key_attr = Naming.key_annotation prop_name ocaml_name in
-          let default_attr =
-            if is_required && not is_nullable then "" else " [@default None]"
-          in
           emitln out
-            (Printf.sprintf "  %s: %s%s%s;" ocaml_name type_str key_attr
-               default_attr ) )
+            ("  " ^ gen_record_field ~required ~nullable prop_name base_type) )
         spec.properties ;
       emitln out "}"
     end
@@ -2715,39 +2591,10 @@ let gen_shared_module (docs : lexicon_doc list) : string =
         emitln out "  try" ;
         List.iter
           (fun (prop_name, (prop : property)) ->
-            let ocaml_name = Naming.field_name prop_name in
-            let conv_expr, needs_unwrap =
-              gen_shared_of_yojson_expr nsid prop.type_def
-            in
-            let is_required = List.mem prop_name required in
-            let is_nullable = List.mem prop_name nullable in
-            let is_optional = (not is_required) || is_nullable in
-            if is_optional then
-              begin if needs_unwrap then
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> to_option (fun x \
-                      -> match %s x with Ok v -> Some v | _ -> None) |> \
-                      Option.join in"
-                     ocaml_name prop_name conv_expr )
-              else
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> to_option %s in"
-                     ocaml_name prop_name conv_expr )
-              end
-            else
-              begin if needs_unwrap then
-                emitln out
-                  (Printf.sprintf
-                     "    let %s = json |> member \"%s\" |> %s |> \
-                      Result.get_ok in"
-                     ocaml_name prop_name conv_expr )
-              else
-                emitln out
-                  (Printf.sprintf "    let %s = json |> member \"%s\" |> %s in"
-                     ocaml_name prop_name conv_expr )
-              end )
+            emitln out
+              ( "    "
+              ^ gen_of_yojson_field ~required ~nullable prop_name
+                  (gen_shared_of_yojson_expr nsid prop.type_def) ) )
           spec.properties ;
         emit out "    Ok { " ;
         emit out
@@ -2762,29 +2609,16 @@ let gen_shared_module (docs : lexicon_doc list) : string =
         emitln out
           (Printf.sprintf "%s %s_to_yojson (r : %s) =" to_keyword type_name
              type_name ) ;
-        emitln out "  `Assoc [" ;
-        List.iteri
-          (fun i (prop_name, (prop : property)) ->
-            let ocaml_name = Naming.field_name prop_name in
+        emitln out "  `Assoc (List.concat [" ;
+        List.iter
+          (fun (prop_name, (prop : property)) ->
             let conv_expr = gen_shared_to_yojson_expr nsid prop.type_def in
-            let is_required = List.mem prop_name required in
-            let is_nullable = List.mem prop_name nullable in
-            let is_optional = (not is_required) || is_nullable in
-            let comma =
-              if i < List.length spec.properties - 1 then ";" else ""
-            in
-            if is_optional then
-              emitln out
-                (Printf.sprintf
-                   "    (\"%s\", match r.%s with Some v -> %s v | None -> \
-                    `Null)%s"
-                   prop_name ocaml_name conv_expr comma )
-            else
-              emitln out
-                (Printf.sprintf "    (\"%s\", %s r.%s)%s" prop_name conv_expr
-                   ocaml_name comma ) )
+            emitln out
+              ( "    "
+              ^ gen_to_yojson_field ~required ~nullable prop_name conv_expr
+              ^ ";" ) )
           spec.properties ;
-        emitln out "  ]" ;
+        emitln out "  ])" ;
         emit_newline out
       end
     end
