@@ -30,6 +30,9 @@ let port = getenv_opt "PDS_PORT" ~default:"8008" |> int_of_string
 
 let did = getenv_opt "PDS_DID" ~default:("did:web:" ^ hostname)
 
+let disable_ssrf_protection =
+  getenv_opt "PDS_DISABLE_SSRF_PROTECTION" ~default:"false" = "true"
+
 let invite_required =
   getenv_opt "PDS_INVITE_CODE_REQUIRED" ~default:"true" = "true"
 

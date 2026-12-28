@@ -42,7 +42,9 @@ let validate_redirect_uri ~client_id ~application_type uri =
       invalid "unsupported scheme"
 
 let fetch_client_metadata client_id : client_metadata Lwt.t =
-  let%lwt {status; _}, res = Util.Http.get (Uri.of_string client_id) in
+  let%lwt {status; _}, res =
+    Util.Http.get ~public_only:true (Uri.of_string client_id)
+  in
   if status <> `OK then
     let%lwt () = Cohttp_lwt.Body.drain_body res in
     failwith

@@ -1,5 +1,4 @@
 open Cohttp_lwt
-open Cohttp_lwt_unix
 
 type init = Auth.Verifiers.ctx
 
@@ -262,6 +261,8 @@ let prepare_service_proxy ?lxm ?aud (ctx : context) =
   let nsid = (Dream.path [@warning "-3"]) ctx.req |> List.rev |> List.hd in
   if Re.exec_opt nsid_regex nsid = None then
     Errors.invalid_request ("invalid nsid " ^ nsid) ;
+  if Auth.is_protected_method nsid then
+    Errors.invalid_request ("cannot proxy protected method " ^ nsid) ;
   let service_did, service_type =
     match parse_proxy_header ctx.req with
     | Some (did, typ) ->
@@ -330,14 +331,18 @@ let service_proxy ?lxm ?aud (ctx : context) =
           Lwt_unix.with_timeout 30.0 (fun () ->
               match Dream.method_ ctx.req with
               | `GET ->
-                  Util.Http.get uri ~headers ~no_drain:true
+                  Util.Http.get uri ~headers ~no_drain:true ~public_only:true
               | `POST ->
                   let%lwt req_body = Dream.body ctx.req in
-                  Client.post uri ~headers ~body:(Body.of_string req_body)
+                  Util.Http.post uri ~headers ~public_only:true
+                    ~body:(Body.of_string req_body)
               | _ ->
                   Errors.invalid_request "unsupported method" )
-        with Lwt_unix.Timeout ->
-          Errors.internal_error ~msg:"proxy request timed out" ()
+        with
+        | Lwt_unix.Timeout ->
+            Errors.internal_error ~msg:"proxy request timed out" ()
+        | Util.Http.Forbidden_destination msg ->
+            Errors.invalid_request ("cannot proxy to service: " ^ msg)
       in
       let res_headers = Cohttp.Response.headers res |> Cohttp.Header.to_list in
       if res.status <> `OK then

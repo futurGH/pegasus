@@ -1,5 +1,7 @@
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {db; auth; _} ->
+  Xrpc.handler ~auth:Authorization (fun {req; db; auth} ->
+      Auth.assert_preferences_scope auth req
+        ~lxm:"app.bsky.actor.getPreferences" ;
       let did = Auth.get_authed_did_exn auth in
       let%lwt preferences =
         match%lwt Data_store.get_actor_by_identifier did db with

@@ -25,9 +25,11 @@ let handler =
             let%lwt record =
               try%lwt
                 let client = Hermes.make_client ~service:pds_host () in
+                let open Lexicons.Com.Atproto.Repo.GetRecord.Main in
                 let%lwt {value; _} =
-                  Lexicons.([%xrpc get "com.atproto.repo.getRecord"])
-                    ~repo ~collection ~rkey client
+                  Util.Http.Public_xrpc.query client nsid
+                    (params_to_yojson {repo; collection; rkey; cid= None})
+                    output_of_yojson
                 in
                 Lwt.return value
               with e ->

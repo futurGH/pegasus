@@ -1,4 +1,4 @@
-type account_attr = Email | Repo
+type account_attr = Email | Repo | Status
 
 type account_action = Read | Manage
 
@@ -134,6 +134,8 @@ let parse_account_attr = function
       Some Email
   | "repo" ->
       Some Repo
+  | "status" ->
+      Some Status
   | _ ->
       None
 
@@ -610,7 +612,13 @@ let expand_scopes (scopes : scope list) : string list Lwt.t =
             Lwt.return ["transition:chat.bsky"]
         | Account perm ->
             let attr_str =
-              match perm.attr with Email -> "email" | Repo -> "repo"
+              match perm.attr with
+              | Email ->
+                  "email"
+              | Repo ->
+                  "repo"
+              | Status ->
+                  "status"
             in
             let actions_str =
               if List.mem Manage perm.actions then "?action=manage" else ""

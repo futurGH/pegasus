@@ -13,6 +13,9 @@ let handler =
             Errors.invalid_request "missing aud"
       in
       Auth.assert_rpc_scope auth ~lxm ~aud ;
+      if Auth.is_protected_method lxm then
+        Errors.invalid_request
+          ("cannot request a service auth token for protected method " ^ lxm) ;
       let%lwt signing_multikey =
         match%lwt Data_store.get_actor_by_identifier did db with
         | Some {signing_key; _} ->

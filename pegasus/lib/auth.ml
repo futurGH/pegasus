@@ -117,6 +117,39 @@ let assert_rpc_scope credentials ~lxm ~aud =
   | _ ->
       ()
 
+(* preferences are stored here on behalf of an appview, so they need the same
+   permission as proxying the request to that appview would *)
+let assert_preferences_scope credentials req ~lxm =
+  let aud =
+    Option.value
+      (Dream.header req "atproto-proxy")
+      ~default:"did:web:api.bsky.app#bsky_appview"
+  in
+  assert_rpc_scope credentials ~lxm ~aud
+
+(* account management methods must be called directly by the user; they can't be
+   proxied or authorized using a service token *)
+let is_protected_method = function
+  | "com.atproto.admin.sendEmail"
+  | "com.atproto.identity.requestPlcOperationSignature"
+  | "com.atproto.identity.signPlcOperation"
+  | "com.atproto.identity.updateHandle"
+  | "com.atproto.server.activateAccount"
+  | "com.atproto.server.confirmEmail"
+  | "com.atproto.server.createAppPassword"
+  | "com.atproto.server.deactivateAccount"
+  | "com.atproto.server.getAccountInviteCodes"
+  | "com.atproto.server.getSession"
+  | "com.atproto.server.listAppPasswords"
+  | "com.atproto.server.requestAccountDelete"
+  | "com.atproto.server.requestEmailConfirmation"
+  | "com.atproto.server.requestEmailUpdate"
+  | "com.atproto.server.revokeAppPassword"
+  | "com.atproto.server.updateEmail" ->
+      true
+  | _ ->
+      false
+
 let get_authed_did_exn = function
   | Access {did} | OAuth {did; _} ->
       did
@@ -155,6 +188,27 @@ let get_session_info identifier db =
         Some (actor.email_2fa_enabled = 1 || actor.totp_verified_at <> None)
     ; active
     ; status }
+
+(* for accounts that don't exist here yet; raises unless the token was issued
+   by [did] for this method *)
+let verify_did_ownership ~nsid ~did token =
+  match%lwt
+    Jwt.verify_service_jwt ~nsid ~did
+      ~verify_sig:(fun _did pk ->
+        Lwt.return
+        @@ Jwt.verify_jwt token ~pubkey:(Kleidos.parse_multikey_str pk) )
+      token
+  with
+  | Ok _ ->
+      Lwt.return_unit
+  | Error (AuthRequired e) ->
+      Errors.auth_required e
+  | Error (ExpiredToken e) ->
+      Errors.invalid_request ~name:"ExpiredToken" e
+  | Error (InvalidToken e) ->
+      Errors.invalid_request ~name:"InvalidToken" e
+  | Error (InternalError e) ->
+      Errors.internal_error ~msg:e ()
 
 module Verifiers = struct
   open struct
@@ -466,9 +520,7 @@ module Verifiers = struct
     | Some ("Basic" :: _) ->
         admin ctx
     | Some ("Bearer" :: _) ->
-        (* Check if it's a service auth token (has lxm claim) *)
-        if is_service_auth_token ctx.req then user_service_auth ctx
-        else bearer ctx
+        bearer ctx
     | Some ("DPoP" :: _) ->
         oauth ctx
     | _ -> (
@@ -479,6 +531,13 @@ module Verifiers = struct
           Lwt.return_error
           @@ Errors.auth_required ~name:"InvalidToken"
                "unexpected authorization type" )
+
+  (* a service token carries none of the scopes of the app that requested it, so
+     only use this for methods other services need to call on a user's behalf *)
+  let authorization_or_service_auth : verifier =
+   fun ctx ->
+    if is_service_auth_token ctx.req then user_service_auth ctx
+    else authorization ctx
 
   let any : verifier =
    fun ctx ->
@@ -494,6 +553,7 @@ module Verifiers = struct
     | Refresh
     | Session
     | Authorization
+    | AuthorizationOrServiceAuth
     | Any
 
   let of_t = function
@@ -513,6 +573,8 @@ module Verifiers = struct
         session
     | Authorization ->
         authorization
+    | AuthorizationOrServiceAuth ->
+        authorization_or_service_auth
     | Any ->
         any
 end

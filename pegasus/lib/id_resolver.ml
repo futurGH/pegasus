@@ -8,7 +8,7 @@ module Handle = struct
       let uri =
         Uri.of_string ("https://" ^ handle ^ "/.well-known/atproto-did")
       in
-      let%lwt {status; _}, body = Util.Http.get uri in
+      let%lwt {status; _}, body = Util.Http.get ~public_only:true uri in
       match status with
       | `OK ->
           let%lwt did = Body.to_string body in
@@ -197,7 +197,7 @@ module Did = struct
             ~path:"/.well-known/did.json" ()
         in
         let%lwt {status; _}, body =
-          Util.Http.get uri
+          Util.Http.get uri ~public_only:true
             ~headers:(Cohttp.Header.of_list [("Accept", "application/json")])
         in
         match status with
