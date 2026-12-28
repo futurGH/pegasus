@@ -3,6 +3,8 @@ open Lexicons
 
 let is_private_source_address = Remote.is_private_address
 
+let create_account = Ops.create_account
+
 (* helper to serialize session with pds_uri guaranteed to be set *)
 let session_to_yojson_with_pds ~old_pds session =
   let session_with_pds =
@@ -188,7 +190,7 @@ let transition_to_plc_token_step ctx ~old_client ~old_pds ~did ~handle ~email
                     confirmation code."
                  ~error:
                    ( "Note: Could not automatically request PLC signature: " ^ e
-                   ^ ". You may need to request it manually from your old PDS."
+                   ^ " You may need to request it manually from your old PDS."
                    )
                  () )
       | Ok () ->

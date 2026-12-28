@@ -6,6 +6,8 @@ let deactivate_account ~did db =
 
 let handler =
   Xrpc.handler ~auth:Authorization (fun {req; auth; db; _} ->
+      Auth.assert_account_scope auth ~attr:Oauth.Scopes.Status
+        ~action:Oauth.Scopes.Manage ;
       let did = Auth.get_authed_did_exn auth in
       (* TODO: handle delete_after *)
       let%lwt _req = Xrpc.parse_body req input_of_yojson in

@@ -12,6 +12,10 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   let open Lwt_result.Syntax in
   let open Caqti_request.Infix in
   let open Caqti_type in
+  (* first, because the next one can already have to wait for other connections *)
+  let* _ =
+    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
+  in
   let* _ =
     Db.find (((unit ->! string) ~oneshot:true) "PRAGMA journal_mode=WAL") ()
   in
@@ -20,9 +24,6 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   in
   let* _ =
     Db.exec (((unit ->. unit) ~oneshot:true) "PRAGMA synchronous=NORMAL") ()
-  in
-  let* _ =
-    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
   in
   Lwt.return_ok ()
 

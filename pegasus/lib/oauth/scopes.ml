@@ -1,4 +1,4 @@
-type account_attr = Email | Repo
+type account_attr = Email | Repo | Status
 
 type account_action = Read | Manage
 
@@ -134,6 +134,8 @@ let parse_account_attr = function
       Some Email
   | "repo" ->
       Some Repo
+  | "status" ->
+      Some Status
   | _ ->
       None
 
@@ -489,15 +491,12 @@ module Transition = struct
     if has_transition_generic scopes then true else allows_repo scopes opts
 
   let allows_rpc scopes (opts : rpc_match) =
-    if opts.lxm = "*" && has_transition_generic scopes then true
-    else if
-      (not (String.starts_with opts.lxm ~prefix:"chat.bsky."))
-      && has_transition_generic scopes
-    then true
-    else if
-      String.starts_with opts.lxm ~prefix:"chat.bsky."
-      && has_transition_chat_bsky scopes
-    then true
+    (* some servers ignore case in method names *)
+    let is_chat =
+      String.starts_with ~prefix:"chat.bsky." (String.lowercase_ascii opts.lxm)
+    in
+    if is_chat && has_transition_chat_bsky scopes then true
+    else if (not is_chat) && has_transition_generic scopes then true
     else allows_rpc scopes opts
 end
 
@@ -610,7 +609,13 @@ let expand_scopes (scopes : scope list) : string list Lwt.t =
             Lwt.return ["transition:chat.bsky"]
         | Account perm ->
             let attr_str =
-              match perm.attr with Email -> "email" | Repo -> "repo"
+              match perm.attr with
+              | Email ->
+                  "email"
+              | Repo ->
+                  "repo"
+              | Status ->
+                  "status"
             in
             let actions_str =
               if List.mem Manage perm.actions then "?action=manage" else ""

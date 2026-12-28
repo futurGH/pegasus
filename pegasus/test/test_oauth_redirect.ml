@@ -95,6 +95,15 @@ let test_json_among_others () =
   check int "application/json anywhere in Accept" 200
     (Dream.status_to_int (Dream.status res))
 
+let test_script_json () =
+  let json : Yojson.Basic.t =
+    `Assoc [("name", `String "a </script><!-- \"b\"")]
+  in
+  let embedded = Pegasus.Util.Html.script_json json in
+  check bool "has no markup" false (String.contains embedded '<') ;
+  check bool "decodes to the same value" true
+    (Yojson.Basic.equal json (Yojson.Basic.from_string embedded))
+
 let () =
   run "oauth redirect"
     [ ( "response modes"
@@ -111,4 +120,5 @@ let () =
         ; ("no Accept gets a 303", `Quick, test_no_accept_gets_303)
         ; ("fetch gets JSON", `Quick, test_fetch_gets_json)
         ; ("hop is same-origin", `Quick, test_hop_is_same_origin)
-        ; ("JSON among other types", `Quick, test_json_among_others) ] ) ]
+        ; ("JSON among other types", `Quick, test_json_among_others) ] )
+    ; ("page props", [("safe in a script", `Quick, test_script_json)]) ]

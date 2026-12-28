@@ -69,16 +69,12 @@ let fetch_lexicon ~did ~nsid =
       | None ->
           Lwt.return_error "no PDS service in DID document"
       | Some pds -> (
-          let client = Hermes.make_client ~service:pds () in
-          try%lwt
-            let%lwt record =
-              Lexicons.([%xrpc get "com.atproto.repo.getRecord"])
-                ~repo:did ~collection:"com.atproto.lexicon.schema" ~rkey:nsid
-                client
-            in
-            Lwt.return_ok record.value
-          with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid)
-          ) )
+        try%lwt
+          Remote_record.fetch ~pds ~did ~collection:"com.atproto.lexicon.schema"
+            ~rkey:nsid
+          |> Lwt.map Result.ok
+        with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid) )
+      )
   with exn -> Lwt.return_error (Printexc.to_string exn)
 
 (* extract defs.main from a lexicon schema document *)

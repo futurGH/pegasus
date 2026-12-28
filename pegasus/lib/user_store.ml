@@ -538,6 +538,27 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
 let pool_cache_mutex = Lwt_mutex.create ()
 
+(* a did becomes part of a file name. the only percent-encoded character dids need
+   is the colon before a did:web's port *)
+let db_location did =
+  let rec is_safe i =
+    match did.[i] with
+    | exception Invalid_argument _ ->
+        true
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | ':' | '-' ->
+        is_safe (i + 1)
+    | '%' -> (
+      match String.sub did i 3 |> String.uppercase_ascii with
+      | "%3A" ->
+          is_safe (i + 3)
+      | _ | (exception Invalid_argument _) ->
+          false )
+    | _ ->
+        false
+  in
+  if is_safe 0 then Util.Constants.user_db_location did
+  else Errors.invalid_request "invalid did"
+
 let connect ?create did : t Lwt.t =
   match Hashtbl.find_opt pool_cache did with
   | Some cached ->
@@ -550,8 +571,7 @@ let connect ?create did : t Lwt.t =
               Lwt.return cached
           | None ->
               let%lwt db =
-                Util.Sqlite.connect ?create ~write:true
-                  (Util.Constants.user_db_location did)
+                Util.Sqlite.connect ?create ~write:true (db_location did)
               in
               let%lwt () = Migrations.run_migrations User_store db in
               let t = {did; db} in
@@ -559,12 +579,10 @@ let connect ?create did : t Lwt.t =
               Lwt.return t )
 
 let connect_readonly ?create did =
+  let location = db_location did in
   if create = Some true then
     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt db =
-    Util.Sqlite.connect ?create ~write:false
-      (Util.Constants.user_db_location did)
-  in
+  let%lwt db = Util.Sqlite.connect ?create ~write:false location in
   let%lwt () = Migrations.run_migrations User_store db in
   Lwt.return {did; db}
 

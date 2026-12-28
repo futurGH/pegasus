@@ -8,6 +8,8 @@ let rec stream_to_seq stream () =
 
 let handler =
   Xrpc.handler ~auth:Authorization (fun ctx ->
+      Auth.assert_account_scope ctx.auth ~attr:Oauth.Scopes.Repo
+        ~action:Oauth.Scopes.Manage ;
       let did = Auth.get_authed_did_exn ctx.auth in
       let bytes_stream = Dream.body_stream ctx.req in
       let car_stream = stream_to_seq bytes_stream in
