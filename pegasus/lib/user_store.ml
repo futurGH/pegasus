@@ -199,29 +199,43 @@ module Queries = struct
       get_many
         {sql| SELECT @CID{cid} FROM blobs WHERE cid > %string{cursor} ORDER BY cid LIMIT %int{limit} |sql}]
 
-  let get_referenced_blob =
+  (* until backfill_blob_refs has run, a blob without refs might still be used by
+     an old record, so every blob is treated as public like it was before *)
+  let get_public_blob =
     [%rapper
       get_opt
         {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage} FROM blobs
               WHERE cid = %CID{cid}
-              AND EXISTS (
-                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              AND (
+                EXISTS (
+                  SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM schema_migrations
+                  WHERE name = 'backfill_blob_refs'
+                )
               )
         |sql}]
 
-  let list_referenced_blobs =
+  let list_public_blobs =
     [%rapper
       get_many
         {sql| SELECT @CID{cid} FROM blobs
               WHERE cid > %string{cursor}
-              AND EXISTS (
-                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              AND (
+                EXISTS (
+                  SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+                )
+                OR NOT EXISTS (
+                  SELECT 1 FROM schema_migrations
+                  WHERE name = 'backfill_blob_refs'
+                )
               )
               ORDER BY cid
               LIMIT %int{limit}
         |sql}]
 
-  let list_referenced_blobs_since =
+  let list_public_blobs_since =
     [%rapper
       get_many
         {sql|
@@ -593,7 +607,8 @@ let find_blob_cids data : Cid.t list =
 
 (* repos imported before december 2025 have no refs for the records they came
    with, and records from before 2025-12-30 have none for blobs inside arrays.
-   without them, blobs those records use look like they're not public. returns
+   without them, there's no way to tell the blobs those records use from unused
+   ones, so none are private until this has run (see get_public_blob). returns
    whether it's done, now or earlier *)
 let backfill_blob_refs db : bool Lwt.t =
   let page_size = 200 in
@@ -631,8 +646,8 @@ let backfill_blob_refs db : bool Lwt.t =
 
 let backfill_retry_delay = ref 5.
 
-(* a failure only hides some blobs, which is better than making the whole account
-   unavailable, so keep trying while the account is in use *)
+(* a failure only leaves unused blobs public, which is better than making the
+   account unavailable, so keep trying while the account is in use *)
 let rec retry_backfill ~delay t : unit Lwt.t =
   let%lwt () = Lwt_unix.sleep delay in
   match Hashtbl.find_opt pool_cache t.did with
@@ -882,22 +897,22 @@ let get_blob_metadata t cid : blob option Lwt.t =
 
 (* like get_blob_metadata, but only finds blobs that a record in the public repo
    refers to. use this for anything served without auth *)
-let get_referenced_blob_metadata t cid : blob option Lwt.t =
-  Util.Sqlite.use_pool t.db @@ Queries.get_referenced_blob ~cid
+let get_public_blob_metadata t cid : blob option Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.get_public_blob ~cid
   >|= Option.map blob_of_row
 
 (* includes blobs that have been uploaded but aren't used by any record *)
 let list_blobs t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_blobs ~limit ~cursor
 
-let list_referenced_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
+let list_public_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db
   @@
   match since with
   | Some since ->
-      Queries.list_referenced_blobs_since ~limit ~cursor ~since
+      Queries.list_public_blobs_since ~limit ~cursor ~since
   | None ->
-      Queries.list_referenced_blobs ~limit ~cursor
+      Queries.list_public_blobs ~limit ~cursor
 
 let list_missing_blobs ?(limit = 500) ?(cursor = "") t :
     (string * Cid.t) list Lwt.t =

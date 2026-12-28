@@ -18,8 +18,14 @@ let temp_db store =
   in
   Lwt.return (db, cleanup)
 
-(* handlers look their databases up themselves, so put ours where they look *)
-let with_repo f () =
+let backfill store =
+  let%lwt backfilled = User_store.backfill_blob_refs store.User_store.db in
+  check bool "backfilled" true backfilled ;
+  Lwt.return_unit
+
+(* handlers look their databases up themselves, so put ours where they look.
+   connecting normally runs the backfill, unless it fails *)
+let with_repo ?(backfilled = true) f () =
   Lwt_main.run
     (let%lwt db, remove_db = temp_db Data_store in
      let%lwt user_db, remove_user_db = temp_db User_store in
@@ -35,6 +41,7 @@ let with_repo f () =
          in
          let%lwt repo = Repository.load did in
          let%lwt _ = Repository.put_initial_commit repo in
+         let%lwt () = if backfilled then backfill store else Lwt.return_unit in
          f db store )
        (fun () ->
          let%lwt cids = User_store.list_blobs store ~limit:1000 ~cursor:"" in
@@ -284,21 +291,6 @@ let test_malformed_did =
       in
       Lwt.return_unit )
 
-(* the account has to stay usable *)
-let test_failed_backfill =
-  with_repo (fun db store ->
-      let%lwt cid = upload store "used" in
-      let%lwt () = create "one" [cid] in
-      let%lwt () =
-        Util.Sqlite.use_pool store.db (fun conn ->
-            Migrations.execute_raw conn
-              "CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN \
-               SELECT RAISE(ABORT, 'disk full'); END" )
-      in
-      let%lwt backfilled = User_store.backfill_blob_refs store.db in
-      check bool "failed" false backfilled ;
-      check_served db cid "used" )
-
 let test_update_and_delete =
   with_repo (fun db store ->
       let%lwt kept = upload store "kept" in
@@ -363,18 +355,13 @@ let put_raw store path value =
 
 let typed cid = Repository.Lex.repo_record_to_yojson (record [cid])
 
-let backfill store =
-  let%lwt backfilled = User_store.backfill_blob_refs store.User_store.db in
-  check bool "backfilled" true backfilled ;
-  Lwt.return_unit
-
 let execute store sql =
   Util.Sqlite.use_pool store.User_store.db (fun conn ->
       Migrations.execute_raw conn sql )
 
 (* how a repo imported by an old version looks: records, but no refs *)
 let test_backfill =
-  with_repo (fun db store ->
+  with_repo ~backfilled:false (fun db store ->
       let put_raw = put_raw store in
       (* more records than fit on one page *)
       let%lwt cids =
@@ -404,7 +391,6 @@ let test_backfill =
              ] )
       in
       let%lwt unused = upload store "unused" in
-      let%lwt () = check_not_found db (List.hd cids) in
       let%lwt () = backfill store in
       let%lwt () =
         Lwt_list.iteri_s
@@ -422,7 +408,7 @@ let test_backfill =
 (* older versions didn't look for blobs inside arrays, so some records have refs
    for only a part of their blobs *)
 let test_backfill_partial_refs =
-  with_repo (fun db store ->
+  with_repo ~backfilled:false (fun db store ->
       let%lwt video = upload store "video" in
       let%lwt captions = upload store "captions" in
       let blob cid =
@@ -447,8 +433,6 @@ let test_backfill_partial_refs =
                          ] ) ] ) ] )
       in
       let%lwt _ = User_store.put_blob_refs store path [video] in
-      let%lwt () = check_served db video "video" in
-      let%lwt () = check_not_found db captions in
       let%lwt () = backfill store in
       let%lwt () = check_served db video "video" in
       check_served db captions "captions" )
@@ -456,7 +440,7 @@ let test_backfill_partial_refs =
 (* one odd record can't stop the others from being backfilled, or hide the blobs
    that are fine *)
 let test_backfill_odd_records =
-  with_repo (fun db store ->
+  with_repo ~backfilled:false (fun db store ->
       let%lwt before = upload store "before" in
       let%lwt beside = upload store "beside" in
       let%lwt inside = upload store "inside" in
@@ -550,10 +534,18 @@ let test_backfill_waits_for_lock =
       check int "has the ref" 1 (List.length refs) ;
       Lwt.return_unit )
 
+(* old blobs have to keep loading even if it never works *)
 let test_backfill_is_retried =
-  with_repo (fun db store ->
-      let%lwt cid = upload store "old" in
-      let%lwt () = put_raw store "app.test.old/a" (typed cid) in
+  with_repo ~backfilled:false (fun db store ->
+      let%lwt old = upload store "old" in
+      let%lwt () = put_raw store "app.test.old/a" (typed old) in
+      let%lwt used = upload store "used" in
+      let%lwt () = create "one" [used] in
+      let%lwt unused = upload store "unused" in
+      let list_blobs () = list_blobs db |> Lwt.map (List.sort String.compare) in
+      let sorted cids =
+        List.map Cid.to_string cids |> List.sort String.compare
+      in
       let%lwt () =
         execute store
           "CREATE TRIGGER fail BEFORE INSERT ON blobs_records BEGIN SELECT \
@@ -563,11 +555,61 @@ let test_backfill_is_retried =
       check bool "failed" false backfilled ;
       let retries = User_store.retry_backfill ~delay:0.05 store in
       let%lwt () = Lwt_unix.sleep 0.1 in
-      let%lwt () = check_not_found db cid in
+      let%lwt () = check_served db old "old" in
+      let%lwt () = check_served db used "used" in
+      let%lwt () = check_served db unused "unused" in
+      let%lwt cids = list_blobs () in
+      check (list string) "all listed" (sorted [old; used; unused]) cids ;
+      let%lwt () =
+        check_not_found db (Cid.create Raw (Bytes.of_string "never uploaded"))
+      in
       check bool "still trying" true (Lwt.is_sleeping retries) ;
       let%lwt () = execute store "DROP TRIGGER fail" in
       let%lwt () = Lwt_unix.with_timeout 5. (fun () -> retries) in
-      check_served db cid "old" )
+      let%lwt () = check_served db old "old" in
+      let%lwt () = check_served db used "used" in
+      let%lwt () = check_not_found db unused in
+      let%lwt cids = list_blobs () in
+      check (list string) "used ones listed" (sorted [old; used]) cids ;
+      Lwt.return_unit )
+
+(* a full disk makes sqlite roll back before we do *)
+let test_transaction_errors =
+  with_repo (fun _ store ->
+      let%lwt () =
+        execute store
+          "CREATE TRIGGER fail BEFORE INSERT ON records BEGIN SELECT \
+           RAISE(ROLLBACK, 'disk full'); END"
+      in
+      let insert conn =
+        Migrations.execute_raw conn
+          "INSERT INTO records (path, cid, since, data) VALUES ('a', 'b', 'c', \
+           'd')"
+      in
+      let fails name write =
+        match%lwt
+          Util.Sqlite.use_pool store.db (fun conn ->
+              Util.Sqlite.transact conn (fun () -> write conn) )
+        with
+        | () ->
+            failf "%s: committed" name
+        | exception exn ->
+            let error = Printexc.to_string exn in
+            check bool
+              (Printf.sprintf "%s says what went wrong: %s" name error)
+              true
+              (Util.str_contains ~affix:"disk full" error) ;
+            Lwt.return_unit
+      in
+      let%lwt () = fails "error" insert in
+      let%lwt () =
+        fails "exception" (fun conn ->
+            insert conn
+            |> Lwt_result.map_error (fun e -> raise (Caqti_error.Exn e)) )
+      in
+      let%lwt () = execute store "DROP TRIGGER fail" in
+      Util.Sqlite.use_pool store.db (fun conn ->
+          Util.Sqlite.transact conn (fun () -> insert conn) ) )
 
 (* the same, starting from the connection that a server makes *)
 let test_connect_retries_backfill =
@@ -600,7 +642,7 @@ let test_connect_retries_backfill =
 
 (* a new sql file has to run even though this ran first *)
 let test_migration_ids =
-  with_repo (fun _ store ->
+  with_repo ~backfilled:false (fun _ store ->
       let applied () =
         Util.Sqlite.use_pool store.db Migrations.Queries.get_applied_migrations
         |> Lwt.map (List.map (fun (m : Migrations.migration) -> m.id))
@@ -643,9 +685,9 @@ let () =
       , [ test_case "records from old imports" `Quick test_backfill
         ; test_case "partial refs" `Quick test_backfill_partial_refs
         ; test_case "odd records" `Quick test_backfill_odd_records
-        ; test_case "failure" `Quick test_failed_backfill
         ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
         ; test_case "is retried" `Quick test_backfill_is_retried
         ; test_case "is retried after connecting" `Quick
             test_connect_retries_backfill
-        ; test_case "migration ids" `Quick test_migration_ids ] ) ]
+        ; test_case "migration ids" `Quick test_migration_ids
+        ; test_case "transaction errors" `Quick test_transaction_errors ] ) ]

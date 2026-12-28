@@ -77,6 +77,12 @@ let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
         ()
     else C.start ()
   in
+  (* sqlite rolls back by itself after some errors, like a full disk, which makes
+     this fail. the first error is the one that says what went wrong *)
+  let rollback e =
+    let%lwt _ = C.rollback () in
+    Lwt.return_error e
+  in
   match%lwt start () with
   | Ok () -> (
     try%lwt
@@ -85,31 +91,18 @@ let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
         match%lwt C.commit () with
         | Ok () ->
             Lwt.return_ok ()
-        | Error e -> (
-          match%lwt C.rollback () with
-          | Ok () ->
-              Lwt.return_error e
-          | Error e ->
-              Lwt.return_error e ) )
-      | Error e -> (
-        match%lwt C.rollback () with
-        | Ok () ->
-            Lwt.return_error e
         | Error e ->
-            Lwt.return_error e )
-    with e -> (
-      match%lwt C.rollback () with
-      | Ok () ->
-          Lwt.return_error
-            ( match e with
-            | Caqti_error.Exn e ->
-                e
-            | e ->
-                Caqti_error.request_failed ~query:"unknown"
-                  ~uri:(Uri.of_string "//unknown")
-                  (Caqti_error.Msg (Printexc.to_string e)) )
+            rollback e )
       | Error e ->
-          Lwt.return_error e ) )
+          rollback e
+    with
+    | Caqti_error.Exn e ->
+        rollback e
+    | e ->
+        rollback
+          (Caqti_error.request_failed ~query:"unknown"
+             ~uri:(Uri.of_string "//unknown")
+             (Caqti_error.Msg (Printexc.to_string e)) ) )
   | Error e ->
       Lwt.return_error e
 

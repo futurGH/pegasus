@@ -19,9 +19,7 @@ let handler =
             Errors.invalid_request "invalid cid"
       in
       let%lwt {db; _} = Repository.load did ~ensure_active:true in
-      let%lwt blob_meta =
-        User_store.get_referenced_blob_metadata db cid_parsed
-      in
+      let%lwt blob_meta = User_store.get_public_blob_metadata db cid_parsed in
       match blob_meta with
       | None ->
           Errors.invalid_request ~name:"BlobNotFound" "blob not found"

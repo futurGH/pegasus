@@ -14,9 +14,7 @@ let handler =
             1000
       in
       let%lwt {db; _} = Repository.load did ~ensure_active:true in
-      let%lwt cids =
-        User_store.list_referenced_blobs db ~limit ~cursor ?since
-      in
+      let%lwt cids = User_store.list_public_blobs db ~limit ~cursor ?since in
       let cids = List.map Cid.to_string cids in
       let cursor =
         if List.length cids = limit then Mist.Util.last cids else None
