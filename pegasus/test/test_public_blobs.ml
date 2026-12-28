@@ -789,6 +789,8 @@ let test_failed_backfill_frees_space =
       in
       (* write to the disk before the transaction ends, like large ones do *)
       let%lwt () = execute store "PRAGMA cache_size = 10" in
+      (* on macos, that only takes effect with this *)
+      let%lwt () = execute store "PRAGMA cache_spill = 10" in
       let wal_size () =
         (Unix.stat (Util.Constants.user_db_filepath did ^ "-wal")).st_size
       in
