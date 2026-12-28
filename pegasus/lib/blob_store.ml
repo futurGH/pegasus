@@ -10,6 +10,10 @@ let storage_of_string = function
 
 let storage_to_string = function Local -> "local" | S3 -> "s3"
 
+(* blobs uploaded without a type have an empty one *)
+let content_type mimetype =
+  if String.trim mimetype = "" then "application/octet-stream" else mimetype
+
 let s3_key ~did ~cid = Printf.sprintf "blobs/%s/%s" did cid
 
 let local_path ~did ~cid =
@@ -18,7 +22,8 @@ let local_path ~did ~cid =
 let cdn_redirect_url ~did ~cid : string option =
   match Env.s3_config with
   | Some {cdn_url= Some cdn_url; blobs_enabled= true; _} ->
-      Some (Printf.sprintf "%s/%s" cdn_url (s3_key ~did ~cid))
+      Some
+        (Printf.sprintf "%s/%s" cdn_url (s3_key ~did ~cid:(Cid.to_string cid)))
   | _ ->
       None
 

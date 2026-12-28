@@ -65,8 +65,8 @@ let list_blobs ?(params = "") db =
   check int "listBlobs succeeds" 200 status ;
   Lwt.return
     Yojson.Safe.Util.(
-      Yojson.Safe.from_string body |> member "cids" |> to_list
-      |> List.map to_string )
+      Yojson.Safe.from_string body
+      |> member "cids" |> to_list |> List.map to_string )
 
 let upload store data =
   User_store.put_blob store
@@ -85,8 +85,8 @@ let record blobs =
   in
   Repository.Lex.repo_record_of_yojson
     (`Assoc
-       [ ("$type", `String collection)
-       ; ("files", `List (List.map blob blobs)) ] )
+       [("$type", `String collection); ("files", `List (List.map blob blobs))]
+    )
   |> Result.get_ok
 
 let write (op : Repository.repo_write) =
@@ -194,6 +194,96 @@ let test_response_headers =
         ] ;
       Lwt.return_unit )
 
+let test_empty_type =
+  with_repo (fun db store ->
+      let data = Bytes.of_string "no type" in
+      let%lwt cid = User_store.put_blob store (Cid.create Raw data) "" data in
+      let%lwt () = create "one" [cid] in
+      let req =
+        Dream.request
+          ~target:
+            (Printf.sprintf "/xrpc/com.atproto.sync.getBlob?did=%s&cid=%s" did
+               (Cid.to_string cid) )
+          ""
+      in
+      let%lwt response = Api.Sync.GetBlob.handler {req; db} in
+      check (option string) "has a type" (Some "application/octet-stream")
+        (Dream.header response "Content-Type") ;
+      Lwt.return_unit )
+
+let test_admin_viewer =
+  with_repo (fun db store ->
+      let%lwt cid = upload store "unused" in
+      let view req =
+        let%lwt () = Session.set_admin_authenticated req true in
+        Api.Admin_.Blobs.view_handler {req; db}
+      in
+      let%lwt response =
+        Dream.memory_sessions view
+          (Dream.request
+             ~target:
+               (Printf.sprintf "/admin/blobs/view?did=%s&cid=%s" did
+                  (Cid.to_string cid) )
+             "" )
+      in
+      check int "shown to admins" 200
+        (Dream.status_to_int (Dream.status response)) ;
+      let policy =
+        Dream.header response "Content-Security-Policy"
+        |> Option.value ~default:"" |> String.split_on_char ';'
+        |> List.map String.trim
+      in
+      (* videos need the page's origin to load, and scripts must never run *)
+      check bool "sandboxed" true (List.mem "sandbox allow-same-origin" policy) ;
+      check bool "nothing else is allowed" true
+        (List.mem "default-src 'none'" policy) ;
+      check bool "no scripts" false
+        (List.exists (String.starts_with ~prefix:"script-src") policy) ;
+      check (option string) "not cached by proxies"
+        (Some "private, max-age=31536000")
+        (Dream.header response "Cache-Control") ;
+      Lwt.return_unit )
+
+(* the did is used in a file name *)
+let test_malformed_did =
+  with_repo (fun db store ->
+      let%lwt cid = upload store "used" in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun did ->
+            let refused connect =
+              match%lwt connect did with
+              | _ ->
+                  Lwt.return_false
+              | exception Errors.InvalidRequestError _ ->
+                  Lwt.return_true
+              | exception _ ->
+                  Lwt.return_false
+            in
+            let%lwt connect = refused (User_store.connect ?create:None) in
+            check bool ("connect " ^ did) true connect ;
+            let%lwt readonly =
+              refused (User_store.connect_readonly ?create:None)
+            in
+            check bool ("connect_readonly " ^ did) true readonly ;
+            let%lwt status, _ =
+              call db
+                (Printf.sprintf "com.atproto.sync.getBlob?did=%s&cid=%s"
+                   (Dream.to_percent_encoded did)
+                   (Cid.to_string cid) )
+                Api.Sync.GetBlob.handler
+            in
+            check int ("getBlob " ^ did) 400 status ;
+            Lwt.return_unit )
+          [ ""
+          ; "../pegasus"
+          ; "did:plc:../../pegasus"
+          ; "did:plc:abc/def"
+          ; "did:plc:abc?mode=memory"
+          ; "did:plc:abc\000" ]
+      in
+      Lwt.return_unit )
+
 (* the account has to stay usable *)
 let test_failed_backfill =
   with_repo (fun db store ->
@@ -205,7 +295,8 @@ let test_failed_backfill =
               "CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN \
                SELECT RAISE(ABORT, 'disk full'); END" )
       in
-      let%lwt () = User_store.backfill_blob_refs store.db in
+      let%lwt backfilled = User_store.backfill_blob_refs store.db in
+      check bool "failed" false backfilled ;
       check_served db cid "used" )
 
 let test_update_and_delete =
@@ -263,17 +354,28 @@ let test_pages_skip_unused_blobs =
       check (list string) "same with since" listed since ;
       Lwt.return_unit )
 
+let put_raw store path value =
+  let data = Dag_cbor.encode_yojson value in
+  (* the importer's own insert, which doesn't store data as a blob *)
+  Util.Sqlite.use_pool store.User_store.db
+    (User_store.Bulk.put_records
+       [(path, Cid.create Dcbor data, data, Mist.Tid.now ())] )
+
+let typed cid = Repository.Lex.repo_record_to_yojson (record [cid])
+
+let backfill store =
+  let%lwt backfilled = User_store.backfill_blob_refs store.User_store.db in
+  check bool "backfilled" true backfilled ;
+  Lwt.return_unit
+
+let execute store sql =
+  Util.Sqlite.use_pool store.User_store.db (fun conn ->
+      Migrations.execute_raw conn sql )
+
 (* how a repo imported by an old version looks: records, but no refs *)
 let test_backfill =
   with_repo (fun db store ->
-      let put_raw path value =
-        let data = Dag_cbor.encode_yojson value in
-        (* the importer's own insert, which doesn't store data as a blob *)
-        Util.Sqlite.use_pool store.User_store.db
-          (User_store.Bulk.put_records
-             [(path, Cid.create Dcbor data, data, Mist.Tid.now ())] )
-      in
-      let typed cid = Repository.Lex.repo_record_to_yojson (record [cid]) in
+      let put_raw = put_raw store in
       (* more records than fit on one page *)
       let%lwt cids =
         Lwt_list.map_s
@@ -303,7 +405,7 @@ let test_backfill =
       in
       let%lwt unused = upload store "unused" in
       let%lwt () = check_not_found db (List.hd cids) in
-      let%lwt () = User_store.backfill_blob_refs store.db in
+      let%lwt () = backfill store in
       let%lwt () =
         Lwt_list.iteri_s
           (fun i cid -> check_served db cid (Printf.sprintf "old %d" i))
@@ -313,9 +415,212 @@ let test_backfill =
       let%lwt () = check_not_found db unused in
       (* it only ever runs once *)
       let%lwt () = put_raw "app.test.later/a" (typed unused) in
-      let%lwt () = User_store.backfill_blob_refs store.db in
+      let%lwt () = backfill store in
       let%lwt () = check_not_found db unused in
       Lwt.return_unit )
+
+(* older versions didn't look for blobs inside arrays, so some records have refs
+   for only a part of their blobs *)
+let test_backfill_partial_refs =
+  with_repo (fun db store ->
+      let%lwt video = upload store "video" in
+      let%lwt captions = upload store "captions" in
+      let blob cid =
+        `Assoc
+          [ ("$type", `String "blob")
+          ; ("ref", Cid.to_yojson cid)
+          ; ("mimeType", `String "text/plain")
+          ; ("size", `Int 1) ]
+      in
+      let path = "app.bsky.feed.post/a" in
+      let%lwt () =
+        put_raw store path
+          (`Assoc
+             [ ( "embed"
+               , `Assoc
+                   [ ("$type", `String "app.bsky.embed.video")
+                   ; ("video", blob video)
+                   ; ( "captions"
+                     , `List
+                         [ `Assoc
+                             [("lang", `String "en"); ("file", blob captions)]
+                         ] ) ] ) ] )
+      in
+      let%lwt _ = User_store.put_blob_refs store path [video] in
+      let%lwt () = check_served db video "video" in
+      let%lwt () = check_not_found db captions in
+      let%lwt () = backfill store in
+      let%lwt () = check_served db video "video" in
+      check_served db captions "captions" )
+
+(* one odd record can't stop the others from being backfilled, or hide the blobs
+   that are fine *)
+let test_backfill_odd_records =
+  with_repo (fun db store ->
+      let%lwt before = upload store "before" in
+      let%lwt beside = upload store "beside" in
+      let%lwt inside = upload store "inside" in
+      let%lwt stored_as_blob = upload store "stored as blob" in
+      let%lwt after = upload store "after" in
+      let%lwt () = put_raw store "app.test.odd/a" (typed before) in
+      let malformed fields =
+        `Assoc
+          ( [("cid", Cid.to_yojson before); ("mimeType", `String "image/png")]
+          @ fields )
+      in
+      let%lwt () =
+        put_raw store "app.test.odd/b"
+          (`Assoc
+             [ ("good", typed beside)
+             ; ("other", malformed [])
+             ; ("another", malformed [("inner", typed inside)])
+             ; ("type", `Assoc [("$type", `String "blob"); ("mimeType", `Null)])
+             ] )
+      in
+      let%lwt () = put_raw store "app.test.odd/c" (typed stored_as_blob) in
+      let%lwt () =
+        execute store
+          "UPDATE records SET data = CAST(data AS BLOB) WHERE path = \
+           'app.test.odd/c'"
+      in
+      let%lwt () =
+        execute store
+          "INSERT INTO records (path, cid, since, data) VALUES \
+           ('app.test.odd/d', 'x', 'x', 'mimeType, but not cbor'), \
+           ('app.test.odd/e', 'x', 'x', '')"
+      in
+      let%lwt () = put_raw store "app.test.odd/f" (typed after) in
+      let%lwt () = backfill store in
+      let%lwt () = check_served db before "before" in
+      let%lwt () = check_served db beside "beside" in
+      let%lwt () = check_served db inside "inside" in
+      let%lwt () = check_served db stored_as_blob "stored as blob" in
+      check_served db after "after" )
+
+(* a repo where a server would look for it, for tests that connect to it *)
+let with_file f () =
+  let did = "did:plc:publicblobsfiletest" in
+  let file = Util.Constants.user_db_filepath did in
+  let remove () =
+    Hashtbl.remove User_store.pool_cache did ;
+    List.iter
+      (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+      [""; "-wal"; "-shm"]
+  in
+  remove () ;
+  Util.mkfile_p file ~perm:0o644 ;
+  Lwt_main.run
+    (Lwt.finalize (fun () -> f did) (fun () -> remove () ; Lwt.return_unit))
+
+let is_backfilled (store : User_store.t) =
+  Util.Sqlite.use_pool store.db Migrations.Queries.get_applied_migrations
+  |> Lwt.map
+       (List.exists (fun (m : Migrations.migration) ->
+            m.id = Migrations.first_code_migration ) )
+
+let forget_backfill store =
+  execute store
+    (Printf.sprintf "DELETE FROM schema_migrations WHERE id = %d"
+       Migrations.first_code_migration )
+
+(* another process, like a backup, can be writing when the server starts *)
+let test_backfill_waits_for_lock =
+  with_file (fun did ->
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt () = forget_backfill store in
+      let cid = Cid.create Raw (Bytes.of_string "old") in
+      let%lwt () = put_raw store "app.test.old/a" (typed cid) in
+      let locked, set_locked = Lwt.wait () in
+      (* a pool only ever has one connection to an sqlite database *)
+      let%lwt other =
+        Util.Sqlite.connect (Util.Constants.user_db_location did)
+      in
+      let hold_lock =
+        Util.Sqlite.use_pool other (fun conn ->
+            Util.Sqlite.transact ~immediate:true conn (fun () ->
+                Lwt.wakeup_later set_locked () ;
+                let%lwt () = Lwt_unix.sleep 0.5 in
+                Lwt.return_ok () ) )
+      in
+      let%lwt () = locked in
+      let%lwt () = backfill store in
+      let%lwt () = hold_lock in
+      let%lwt () = Caqti_lwt_unix.Pool.drain other in
+      let%lwt refs = User_store.list_missing_blobs store in
+      check int "has the ref" 1 (List.length refs) ;
+      Lwt.return_unit )
+
+let test_backfill_is_retried =
+  with_repo (fun db store ->
+      let%lwt cid = upload store "old" in
+      let%lwt () = put_raw store "app.test.old/a" (typed cid) in
+      let%lwt () =
+        execute store
+          "CREATE TRIGGER fail BEFORE INSERT ON blobs_records BEGIN SELECT \
+           RAISE(ABORT, 'disk full'); END"
+      in
+      let%lwt backfilled = User_store.backfill_blob_refs store.db in
+      check bool "failed" false backfilled ;
+      let retries = User_store.retry_backfill ~delay:0.05 store in
+      let%lwt () = Lwt_unix.sleep 0.1 in
+      let%lwt () = check_not_found db cid in
+      check bool "still trying" true (Lwt.is_sleeping retries) ;
+      let%lwt () = execute store "DROP TRIGGER fail" in
+      let%lwt () = Lwt_unix.with_timeout 5. (fun () -> retries) in
+      check_served db cid "old" )
+
+(* the same, starting from the connection that a server makes *)
+let test_connect_retries_backfill =
+  with_file (fun did ->
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt done_ = is_backfilled store in
+      check bool "done on the first connection" true done_ ;
+      let%lwt () = forget_backfill store in
+      let%lwt () =
+        execute store
+          "CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN SELECT \
+           RAISE(ABORT, 'disk full'); END"
+      in
+      Hashtbl.remove User_store.pool_cache did ;
+      User_store.backfill_retry_delay := 0.05 ;
+      let%lwt store = User_store.connect did in
+      let%lwt done_ = is_backfilled store in
+      check bool "connected without it" false done_ ;
+      let%lwt () = execute store "DROP TRIGGER fail" in
+      let rec wait tries =
+        if%lwt is_backfilled store then Lwt.return_true
+        else if tries = 0 then Lwt.return_false
+        else
+          let%lwt () = Lwt_unix.sleep 0.05 in
+          wait (tries - 1)
+      in
+      let%lwt healed = wait 100 in
+      check bool "done later, without reconnecting" true healed ;
+      Lwt.return_unit )
+
+(* a new sql file has to run even though this ran first *)
+let test_migration_ids =
+  with_repo (fun _ store ->
+      let applied () =
+        Util.Sqlite.use_pool store.db Migrations.Queries.get_applied_migrations
+        |> Lwt.map (List.map (fun (m : Migrations.migration) -> m.id))
+      in
+      let%lwt sql = applied () in
+      let%lwt () = backfill store in
+      let%lwt all = applied () in
+      check (list int) "separate from sql files"
+        (sql @ [Migrations.first_code_migration])
+        all ;
+      check bool "sql ids are lower" true
+        (List.for_all (fun id -> id < Migrations.first_code_migration) sql) ;
+      match%lwt
+        Migrations.run_code_migration store.db ~id:5 ~name:"test" (fun _ ->
+            Lwt.return_ok () )
+      with
+      | () ->
+          fail "used the id of an sql file"
+      | exception Invalid_argument _ ->
+          Lwt.return_unit )
 
 let () =
   run "public blobs"
@@ -326,10 +631,21 @@ let () =
         ; test_case "an unknown blob" `Quick test_unknown_blob
         ; test_case "malformed cids" `Quick test_malformed_cid
         ; test_case "response headers" `Quick test_response_headers
-        ; test_case "failed backfill" `Quick test_failed_backfill
+        ; test_case "a blob without a type" `Quick test_empty_type
+        ; test_case "malformed dids" `Quick test_malformed_did
         ; test_case "updating and deleting a record" `Quick
             test_update_and_delete
         ; test_case "a blob used by two records" `Quick
             test_shared_blob_outlives_one_record
-        ; test_case "paging" `Quick test_pages_skip_unused_blobs
-        ; test_case "records from old imports" `Quick test_backfill ] ) ]
+        ; test_case "paging" `Quick test_pages_skip_unused_blobs ] )
+    ; ("admin", [test_case "viewer" `Quick test_admin_viewer])
+    ; ( "backfill"
+      , [ test_case "records from old imports" `Quick test_backfill
+        ; test_case "partial refs" `Quick test_backfill_partial_refs
+        ; test_case "odd records" `Quick test_backfill_odd_records
+        ; test_case "failure" `Quick test_failed_backfill
+        ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
+        ; test_case "is retried" `Quick test_backfill_is_retried
+        ; test_case "is retried after connecting" `Quick
+            test_connect_retries_backfill
+        ; test_case "migration ids" `Quick test_migration_ids ] ) ]

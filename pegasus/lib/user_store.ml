@@ -238,16 +238,14 @@ module Queries = struct
           LIMIT %int{limit}
         |sql}]
 
-  (* records can only contain a blob if they contain the text "mimeType" *)
-  let list_records_without_blob_refs =
+  (* records can only contain a blob if they contain the text "mimeType". data is
+     stored as either text or a blob, depending on what wrote it *)
+  let list_records_with_blobs =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @Blob{data} FROM records
+        {sql| SELECT @string{path}, CAST(data AS TEXT) AS @Blob{data} FROM records
               WHERE path > %string{cursor}
               AND instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
-              AND NOT EXISTS (
-                SELECT 1 FROM blobs_records WHERE record_path = records.path
-              )
               ORDER BY path
               LIMIT %int{limit}
         |sql}]
@@ -574,40 +572,80 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
 let pool_cache_mutex = Lwt_mutex.create ()
 
+(* like Util.find_blob_refs, but something that only looks like a blob is skipped,
+   where Lex.of_cbor would refuse the whole record *)
+let find_blob_cids data : Cid.t list =
+  let rec visit acc (value : Dag_cbor.value) =
+    match value with
+    | `Map map -> (
+      match Mist.Blob_ref.of_ipld value with
+      | {ref; _} ->
+          ref :: acc
+      | exception _ ->
+          Dag_cbor.String_map.fold (fun _ value acc -> visit acc value) map acc
+      )
+    | `Array values ->
+        Array.fold_left visit acc values
+    | _ ->
+        acc
+  in
+  visit [] (Dag_cbor.decode data) |> List.sort_uniq Cid.compare
+
 (* repos imported before december 2025 have no refs for the records they came
-   with. without them, blobs those records use look like they're not public *)
-let backfill_blob_refs db : unit Lwt.t =
+   with, and records from before 2025-12-30 have none for blobs inside arrays.
+   without them, blobs those records use look like they're not public. returns
+   whether it's done, now or earlier *)
+let backfill_blob_refs db : bool Lwt.t =
   let page_size = 200 in
   let refs_of_record (path, data) =
-    match Util.find_blob_refs (Lex.of_cbor data) with
-    | refs ->
-        List.map (fun (r : Mist.Blob_ref.t) -> (path, r.ref)) refs
+    match find_blob_cids data with
+    | cids ->
+        List.map (fun cid -> (path, cid)) cids
     | exception exn ->
         Logs.warn (fun m ->
             m "couldn't read blob refs from record %s: %s" path
               (Printexc.to_string exn) ) ;
         []
   in
-  (* a failure only hides some blobs until the next start, which is better than
-     making the whole account unavailable *)
   try%lwt
-    Migrations.run_code_migration db ~id:5 ~name:"backfill_blob_refs"
-      (fun conn ->
-        let rec go cursor =
-          let$! records =
-            Queries.list_records_without_blob_refs ~cursor ~limit:page_size conn
+    let%lwt () =
+      Migrations.run_code_migration db ~id:Migrations.first_code_migration
+        ~name:"backfill_blob_refs" (fun conn ->
+          let rec go cursor =
+            let$! records =
+              Queries.list_records_with_blobs ~cursor ~limit:page_size conn
+            in
+            let$! () =
+              Bulk.put_blob_refs (List.concat_map refs_of_record records) conn
+            in
+            if List.length records < page_size then Lwt.return_ok ()
+            else go (fst (List.nth records (page_size - 1)))
           in
-          let$! () =
-            Bulk.put_blob_refs (List.concat_map refs_of_record records) conn
-          in
-          if List.length records < page_size then Lwt.return_ok ()
-          else go (fst (List.nth records (page_size - 1)))
-        in
-        go "" )
+          go "" )
+    in
+    Lwt.return_true
   with exn ->
     Logs.err (fun m ->
         m "failed to backfill blob refs: %s" (Printexc.to_string exn) ) ;
-    Lwt.return_unit
+    Lwt.return_false
+
+let backfill_retry_delay = ref 5.
+
+(* a failure only hides some blobs, which is better than making the whole account
+   unavailable, so keep trying while the account is in use *)
+let rec retry_backfill ~delay t : unit Lwt.t =
+  let%lwt () = Lwt_unix.sleep delay in
+  match Hashtbl.find_opt pool_cache t.did with
+  | Some current when current == t ->
+      if%lwt backfill_blob_refs t.db then Lwt.return_unit
+      else retry_backfill ~delay:(Float.min 600. (delay *. 2.)) t
+  | _ ->
+      Lwt.return_unit
+
+(* a did becomes part of a file name *)
+let db_location did =
+  if Record_validator.is_did did then Util.Constants.user_db_location did
+  else Errors.invalid_request "invalid did"
 
 let connect ?create did : t Lwt.t =
   match Hashtbl.find_opt pool_cache did with
@@ -621,22 +659,22 @@ let connect ?create did : t Lwt.t =
               Lwt.return cached
           | None ->
               let%lwt db =
-                Util.Sqlite.connect ?create ~write:true
-                  (Util.Constants.user_db_location did)
+                Util.Sqlite.connect ?create ~write:true (db_location did)
               in
               let%lwt () = Migrations.run_migrations User_store db in
-              let%lwt () = backfill_blob_refs db in
+              let%lwt backfilled = backfill_blob_refs db in
               let t = {did; db} in
               Hashtbl.replace pool_cache did t ;
+              if not backfilled then
+                Lwt.async (fun () ->
+                    retry_backfill ~delay:!backfill_retry_delay t ) ;
               Lwt.return t )
 
 let connect_readonly ?create did =
+  let location = db_location did in
   if create = Some true then
     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt db =
-    Util.Sqlite.connect ?create ~write:false
-      (Util.Constants.user_db_location did)
-  in
+  let%lwt db = Util.Sqlite.connect ?create ~write:false location in
   let%lwt () = Migrations.run_migrations User_store db in
   Lwt.return {did; db}
 

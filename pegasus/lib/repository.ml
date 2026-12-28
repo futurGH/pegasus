@@ -330,9 +330,7 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
               Util.find_blob_refs value
               |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
             in
-            let%lwt () =
-              User_store.replace_blob_refs t.db path new_blob_refs
-            in
+            let%lwt () = User_store.replace_blob_refs t.db path new_blob_refs in
             let removed_blob_refs =
               List.filter
                 (* include old refs such that *)

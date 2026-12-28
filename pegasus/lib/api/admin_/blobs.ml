@@ -146,13 +146,16 @@ let view_handler =
                   in
                   Dream.respond
                     ~headers:
-                      [ ("Content-Type", blob.mimetype)
+                      [ ("Content-Type", Blob_store.content_type blob.mimetype)
                       ; ("Content-Disposition", content_disposition)
                       ; ("X-Content-Type-Options", "nosniff")
+                        (* allow-same-origin only lets videos load with the
+                           session cookie. scripts are still blocked *)
                       ; ( "Content-Security-Policy"
                         , "default-src 'none'; img-src 'self'; media-src \
-                           'self'; style-src 'unsafe-inline'; sandbox" )
-                      ; ("Cache-Control", "public, max-age=31536000") ]
+                           'self'; style-src 'unsafe-inline'; sandbox \
+                           allow-same-origin" )
+                      ; ("Cache-Control", "private, max-age=31536000") ]
                     (Bytes.to_string blob.data)
               | None ->
                   Dream.respond ~status:`Not_Found "Blob not found"

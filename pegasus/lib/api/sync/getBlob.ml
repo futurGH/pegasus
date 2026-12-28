@@ -2,7 +2,7 @@ open Lexicons.Com.Atproto.Sync.GetBlob.Main
 
 (* the same headers as the reference pds *)
 let headers_for ~cid ~mimetype =
-  [ ("Content-Type", mimetype)
+  [ ("Content-Type", Blob_store.content_type mimetype)
   ; ("X-Content-Type-Options", "nosniff")
   ; ( "Content-Disposition"
     , Printf.sprintf {|attachment; filename="%s"|} (Cid.to_string cid) )
@@ -29,7 +29,7 @@ let handler =
           let cdn_url =
             match storage with
             | Blob_store.S3 ->
-                Blob_store.cdn_redirect_url ~did ~cid
+                Blob_store.cdn_redirect_url ~did ~cid:cid_parsed
             | Local ->
                 None
           in
@@ -39,12 +39,14 @@ let handler =
               Lwt.return
               @@ Dream.response ~status:`Found ~headers:[("Location", url)] ""
           | None -> (
-              (* no CDN, serve it ourselves *)
-              match%lwt User_store.get_blob db cid_parsed with
-              | Some {mimetype; data; _} ->
-                  Lwt.return
-                  @@ Dream.response
-                       ~headers:(headers_for ~cid:cid_parsed ~mimetype)
-                       (Bytes.to_string data)
-              | None ->
-                  Errors.internal_error ~msg:"blob data not found" () ) ) )
+            (* no CDN, serve it ourselves *)
+            match%lwt
+              User_store.get_blob db cid_parsed
+            with
+            | Some {mimetype; data; _} ->
+                Lwt.return
+                @@ Dream.response
+                     ~headers:(headers_for ~cid:cid_parsed ~mimetype)
+                     (Bytes.to_string data)
+            | None ->
+                Errors.internal_error ~msg:"blob data not found" () ) ) )
