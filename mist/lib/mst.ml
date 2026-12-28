@@ -751,6 +751,9 @@ struct
         in
         Lwt.return (Block_map.set cid bytes blocks)
 
+  (* returns all mst nodes needed to invert operations on the given keys, given the resulting mst
+     besides the path to each key, this includes the nodes bordering it on either side; inverting
+     a create merges the subtrees to the left & right of the key, so their edges have to be known *)
   let proof_for_keys t cid keys : Block_map.t Lwt.t =
     if List.is_empty keys then Lwt.return Block_map.empty
     else
@@ -803,6 +806,26 @@ struct
           | None ->
               Lwt.return_unit )
       in
+      let rec add_edge side = function
+        | Some (Tree cid) -> (
+          match%lwt get_node_cached cid with
+          (* consumers reject proofs with empty nodes in them, which can be left over from older
+             versions *)
+          | None | Some (_, []) ->
+              Lwt.return_unit
+          | Some (bytes, seq) ->
+              add_block cid bytes ;
+              let next =
+                match side with
+                | `Leftmost ->
+                    List.nth_opt seq 0
+                | `Rightmost ->
+                    List.nth_opt (List.rev seq) 0
+              in
+              add_edge side next )
+        | _ ->
+            Lwt.return_unit
+      in
       let rec proof_for_key_cached cid key =
         match%lwt get_node_cached cid with
         | None ->
@@ -812,7 +835,12 @@ struct
             let index = find_gte_leaf_index key seq in
             match List.nth_opt seq index with
             | Some (Leaf (k, _, _)) when k = key ->
-                Lwt.return_unit
+                let left =
+                  if index > 0 then List.nth_opt seq (index - 1) else None
+                in
+                let right = List.nth_opt seq (index + 1) in
+                let%lwt () = add_edge `Rightmost left in
+                add_edge `Leftmost right
             | Some (Leaf (_k, v_right, _)) -> (
                 let prev =
                   if index - 1 >= 0 then List.nth_opt seq (index - 1) else None
@@ -1199,14 +1227,29 @@ struct
       let%lwt wrapped_cid = persist_node_raw blockstore raw in
       wrap_to_layer blockstore wrapped_cid (from_layer + 1) to_layer
 
-  (* collect all leaves from a subtree *)
-  let collect_subtree_leaves (t : t) (cid : Cid.t) : (string * Cid.t) list Lwt.t
-      =
-    match%lwt retrieve_node t cid with
-    | Some node ->
-        leaves_of_node node
+  (* collect all leaves from a subtree; the result is used to rebuild that subtree, so a missing
+     node has to be an error, or everything below it would be dropped *)
+  let rec collect_subtree_leaves (t : t) (cid : Cid.t) :
+      (string * Cid.t) list Lwt.t =
+    let collect = function
+      | Some cid ->
+          collect_subtree_leaves t cid
+      | None ->
+          Lwt.return []
+    in
+    match%lwt retrieve_node_raw t cid with
     | None ->
-        Lwt.return []
+        failwith ("couldn't find node " ^ Cid.to_string cid)
+    | Some raw ->
+        let%lwt left_leaves = collect raw.l in
+        let%lwt entry_leaves =
+          Lwt_list.map_s
+            (fun (k, (e : entry_raw)) ->
+              let%lwt right_leaves = collect e.t in
+              Lwt.return ((k, e.v) :: right_leaves) )
+            (List.combine (decompress_keys raw) raw.e)
+        in
+        Lwt.return (left_leaves @ List.concat entry_leaves)
 
   (* returns the minimum key in a subtree by following the leftmost path *)
   let rec get_min_key (t : t) (cid : Cid.t) : string option Lwt.t =
@@ -1301,8 +1344,15 @@ struct
     (* check boundary keys to determine position *)
     let%lwt min_key = get_min_key t old_root_cid in
     let%lwt max_key = get_max_key t old_root_cid in
-    let all_less = match max_key with Some mx -> mx < key | None -> true in
-    let all_greater = match min_key with Some mn -> mn > key | None -> true in
+    (* a bound is missing if that edge of the tree ends in an empty node, which older versions
+       could leave behind; rebuild from the leaves then, since nothing is known about that side *)
+    let all_less, all_greater =
+      match (min_key, max_key) with
+      | Some mn, Some mx ->
+          (mx < key, mn > key)
+      | _ ->
+          (false, false)
+    in
     if all_less then
       (* all old keys < new key: old tree is left, new entry has no right *)
       let entries = compress_entries [(key, value, None)] in
@@ -1636,7 +1686,7 @@ struct
       (key_layer : int) : (Cid.t * int) option Lwt.t =
     match%lwt retrieve_node_raw t root_cid with
     | None ->
-        Lwt.return_none
+        failwith ("couldn't find node " ^ Cid.to_string root_cid)
     | Some raw ->
         let%lwt root_layer = get_node_height t raw in
         if key_layer > root_layer then
@@ -1752,6 +1802,9 @@ struct
       | Some left_cid -> (
           let%lwt result = delete_incremental_raw t left_cid key key_layer in
           match result with
+          | None when raw.e = [] ->
+              (* this node only existed to link to the subtree *)
+              Lwt.return_none
           | None ->
               (* subtree became empty *)
               let%lwt cid = persist_node_raw t.blockstore {raw with l= None} in
