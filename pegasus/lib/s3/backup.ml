@@ -4,6 +4,9 @@ let timestamp_string () =
     (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
     tm.Unix.tm_sec
 
+(* the random part keeps every name unique *)
+let backup_name () = timestamp_string () ^ "-" ^ Util.random_token ()
+
 let upload_to_s3 ~(config : Env.s3_config) ~file_path ~key : unit Lwt.t =
   let%lwt data =
     Lwt_io.with_file ~mode:Lwt_io.Input file_path (fun ic -> Lwt_io.read ic)
@@ -25,8 +28,7 @@ let upload_to_s3 ~(config : Env.s3_config) ~file_path ~key : unit Lwt.t =
 let backup_main_db ~config : unit Lwt.t =
   let db_path = Util.Constants.pegasus_db_filepath in
   if Sys.file_exists db_path then (
-    let timestamp = timestamp_string () in
-    let key = Printf.sprintf "backups/pegasus-%s.db" timestamp in
+    let key = Printf.sprintf "backups/pegasus-%s.db" (backup_name ()) in
     Log.info (fun log -> log "starting main database backup") ;
     upload_to_s3 ~config ~file_path:db_path ~key )
   else (
@@ -36,9 +38,10 @@ let backup_main_db ~config : unit Lwt.t =
 let backup_user_db ~config ~did : unit Lwt.t =
   let db_path = Util.Constants.user_db_filepath did in
   if Sys.file_exists db_path then
-    let timestamp = timestamp_string () in
     let did_safe = Str.global_replace (Str.regexp ":") "_" did in
-    let key = Printf.sprintf "backups/store/%s-%s.db" did_safe timestamp in
+    let key =
+      Printf.sprintf "backups/store/%s-%s.db" did_safe (backup_name ())
+    in
     upload_to_s3 ~config ~file_path:db_path ~key
   else Lwt.return_unit
 
