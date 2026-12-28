@@ -252,14 +252,19 @@ module Queries = struct
           LIMIT %int{limit}
         |sql}]
 
-  (* records can only contain a blob if they contain the text "mimeType". data is
-     stored as either text or a blob, depending on what wrote it *)
+  (* records can only contain a blob if they contain the text "mimeType", or, for
+     malformed ones, a raw cid (see find_raw_cids). data is stored as either text
+     or a blob, depending on what wrote it *)
   let list_records_with_blobs =
     [%rapper
       get_many
         {sql| SELECT @string{path}, CAST(data AS TEXT) AS @Blob{data} FROM records
               WHERE path > %string{cursor}
-              AND instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
+              AND (
+                instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
+                OR instr(CAST(data AS BLOB), CAST('bafkrei' AS BLOB)) > 0
+                OR instr(CAST(data AS BLOB), X'0001551220') > 0
+              )
               ORDER BY path
               LIMIT %int{limit}
         |sql}]
@@ -507,7 +512,8 @@ module Bulk = struct
       in
       process_chunks chunks
 
-  let put_blob_refs (refs : (string * Cid.t) list) conn =
+  let put_blob_refs ?(only_uploaded = false) (refs : (string * Cid.t) list) conn
+      =
     if List.is_empty refs then Lwt.return_ok ()
     else
       let module C = (val conn : Caqti_lwt.CONNECTION) in
@@ -526,9 +532,11 @@ module Bulk = struct
             in
             let sql =
               Printf.sprintf
-                "INSERT INTO blobs_records (record_path, blob_cid) VALUES %s \
-                 ON CONFLICT DO NOTHING"
+                "INSERT INTO blobs_records (record_path, blob_cid) SELECT * \
+                 FROM (VALUES %s) WHERE %s ON CONFLICT DO NOTHING"
                 values
+                ( if only_uploaded then "column2 IN (SELECT cid FROM blobs)"
+                  else "true" )
             in
             let query =
               Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
@@ -584,7 +592,26 @@ type t = {did: string; db: Util.Sqlite.caqti_pool}
 
 let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
-let pool_cache_mutex = Lwt_mutex.create ()
+(* locks for the accounts whose pools are being created. they can take a while to
+   be ready, which shouldn't hold up other accounts *)
+let connecting : (string, Lwt_mutex.t) Hashtbl.t = Hashtbl.create 64
+
+let with_connect_lock did f =
+  let mutex =
+    match Hashtbl.find_opt connecting did with
+    | Some mutex ->
+        mutex
+    | None ->
+        let mutex = Lwt_mutex.create () in
+        Hashtbl.replace connecting did mutex ;
+        mutex
+  in
+  Lwt.finalize
+    (fun () -> Lwt_mutex.with_lock mutex f)
+    (fun () ->
+      (* it's still locked if someone else was waiting for it *)
+      if not (Lwt_mutex.is_locked mutex) then Hashtbl.remove connecting did ;
+      Lwt.return_unit )
 
 (* like Util.find_blob_refs, but something that only looks like a blob is skipped,
    where Lex.of_cbor would refuse the whole record *)
@@ -605,6 +632,33 @@ let find_blob_cids data : Cid.t list =
   in
   visit [] (Dag_cbor.decode data) |> List.sort_uniq Cid.compare
 
+(* every raw cid in [data], whether it's a link or in a string. blobs always have
+   raw cids, so this finds the ones in records and blob refs that can't be read *)
+let find_raw_cids data : Cid.Set.t =
+  let data = Bytes.to_string data in
+  let find ~prefix ~length parse =
+    let prefix = Str.regexp_string prefix in
+    let rec go acc pos =
+      match Str.search_forward prefix data pos with
+      | exception Not_found ->
+          acc
+      | start ->
+          let acc =
+            match parse (String.sub data start length) with
+            | Ok cid ->
+                cid :: acc
+            | Error _ | (exception _) ->
+                acc
+          in
+          go acc (start + 1)
+    in
+    go [] 0
+  in
+  find ~prefix:"\x00\x01\x55\x12\x20" ~length:37 (fun link ->
+      Cid.of_bytes (Bytes.of_string link) )
+  @ find ~prefix:"bafkrei" ~length:59 Cid.of_string
+  |> Cid.Set.of_list
+
 (* repos imported before december 2025 have no refs for the records they came
    with, and records from before 2025-12-30 have none for blobs inside arrays.
    without them, there's no way to tell the blobs those records use from unused
@@ -612,26 +666,42 @@ let find_blob_cids data : Cid.t list =
    whether it's done, now or earlier *)
 let backfill_blob_refs db : bool Lwt.t =
   let page_size = 200 in
+  (* a wrong ref only keeps a blob public, but without one, a blob that was fine
+     before would be gone. so refs to anything that could be a blob are added too,
+     as long as it's one that was uploaded *)
   let refs_of_record (path, data) =
+    let to_refs = List.map (fun cid -> (path, cid)) in
+    let raw_cids = find_raw_cids data in
     match find_blob_cids data with
     | cids ->
-        List.map (fun cid -> (path, cid)) cids
+        let others = Cid.Set.diff raw_cids (Cid.Set.of_list cids) in
+        (to_refs cids, to_refs (Cid.Set.elements others))
     | exception exn ->
         Logs.warn (fun m ->
-            m "couldn't read blob refs from record %s: %s" path
-              (Printexc.to_string exn) ) ;
-        []
+            m
+              "couldn't read record %s, assuming any raw cids in it are blobs: \
+               %s"
+              path (Printexc.to_string exn) ) ;
+        (to_refs (Cid.Set.elements raw_cids), [])
   in
+  let started = ref false in
   try%lwt
     let%lwt () =
       Migrations.run_code_migration db ~id:Migrations.first_code_migration
         ~name:"backfill_blob_refs" (fun conn ->
+          started := true ;
           let rec go cursor =
             let$! records =
               Queries.list_records_with_blobs ~cursor ~limit:page_size conn
             in
+            let refs, possible_refs =
+              List.map refs_of_record records |> List.split
+            in
+            let$! () = Bulk.put_blob_refs (List.concat refs) conn in
             let$! () =
-              Bulk.put_blob_refs (List.concat_map refs_of_record records) conn
+              Bulk.put_blob_refs ~only_uploaded:true
+                (List.concat possible_refs)
+                conn
             in
             if List.length records < page_size then Lwt.return_ok ()
             else go (fst (List.nth records (page_size - 1)))
@@ -642,6 +712,9 @@ let backfill_blob_refs db : bool Lwt.t =
   with exn ->
     Logs.err (fun m ->
         m "failed to backfill blob refs: %s" (Printexc.to_string exn) ) ;
+    let%lwt () =
+      if !started then Util.Sqlite.truncate_wal db else Lwt.return_unit
+    in
     Lwt.return_false
 
 let backfill_retry_delay = ref 5.
@@ -667,7 +740,7 @@ let connect ?create did : t Lwt.t =
   | Some cached ->
       Lwt.return cached
   | None ->
-      Lwt_mutex.with_lock pool_cache_mutex (fun () ->
+      with_connect_lock did (fun () ->
           (* pool might've been initialized while we were waiting for the mutex *)
           match Hashtbl.find_opt pool_cache did with
           | Some cached ->

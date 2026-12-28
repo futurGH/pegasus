@@ -106,6 +106,26 @@ let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
   | Error e ->
       Lwt.return_error e
 
+(* the wal file keeps the space it needed for a large transaction, even one that
+   was rolled back. gives it back to the disk if that's possible right now *)
+let truncate_wal pool : unit Lwt.t =
+  let query =
+    Caqti_request.Infix.(
+      Caqti_type.(unit ->! t3 int int int)
+        ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
+  in
+  try%lwt
+    let%lwt _ =
+      use_pool pool (fun conn ->
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          C.find query () )
+    in
+    Lwt.return_unit
+  with exn ->
+    Logs.warn (fun m ->
+        m "failed to truncate the wal: %s" (Printexc.to_string exn) ) ;
+    Lwt.return_unit
+
 (* runs a bunch of queries in a transaction, catches duplicate insertion, returning how many succeeded *)
 let multi_query pool
     (queries : (Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) list)

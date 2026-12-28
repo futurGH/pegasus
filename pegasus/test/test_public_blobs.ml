@@ -346,12 +346,14 @@ let test_pages_skip_unused_blobs =
       check (list string) "same with since" listed since ;
       Lwt.return_unit )
 
-let put_raw store path value =
-  let data = Dag_cbor.encode_yojson value in
+let put_data store path data =
   (* the importer's own insert, which doesn't store data as a blob *)
   Util.Sqlite.use_pool store.User_store.db
     (User_store.Bulk.put_records
        [(path, Cid.create Dcbor data, data, Mist.Tid.now ())] )
+
+let put_raw store path value =
+  put_data store path (Dag_cbor.encode_yojson value)
 
 let typed cid = Repository.Lex.repo_record_to_yojson (record [cid])
 
@@ -481,20 +483,159 @@ let test_backfill_odd_records =
       let%lwt () = check_served db stored_as_blob "stored as blob" in
       check_served db after "after" )
 
-(* a repo where a server would look for it, for tests that connect to it *)
-let with_file f () =
-  let did = "did:plc:publicblobsfiletest" in
-  let file = Util.Constants.user_db_filepath did in
-  let remove () =
+(* these were all served before refs mattered, so they have to stay that way *)
+let test_backfill_unreadable_records =
+  with_repo ~backfilled:false (fun db store ->
+      let map fields : Dag_cbor.value =
+        `Map (Dag_cbor.String_map.of_list fields)
+      in
+      let blob ?(without = []) ?(fields = []) cid =
+        [ ("$type", `String "blob")
+        ; ("ref", `Link cid)
+        ; ("mimeType", `String "text/plain")
+        ; ("size", `Integer 1L) ]
+        |> List.filter (fun (key, _) ->
+            not (List.mem key without || List.mem_assoc key fields) )
+        |> List.append fields |> map
+      in
+      let string cid = `String (Cid.to_string cid) in
+      let record value = Dag_cbor.encode (map [("file", value)]) in
+      let beside other cid =
+        Bytes.concat Bytes.empty
+          [ Bytes.of_string "\xa2\x64file"
+          ; Dag_cbor.encode (blob cid)
+          ; Bytes.of_string "\x65other"
+          ; Bytes.of_string other ]
+      in
+      let digest = String.make 32 'a' in
+      let shapes =
+        [ ( "size is a float"
+          , fun cid -> record (blob ~fields:[("size", `Float 1.)] cid) )
+        ; ( "size is null"
+          , fun cid -> record (blob ~fields:[("size", `Null)] cid) )
+        ; ("no size", fun cid -> record (blob ~without:["size"] cid))
+        ; ("no type", fun cid -> record (blob ~without:["mimeType"] cid))
+        ; ( "ref is a string"
+          , fun cid -> record (blob ~fields:[("ref", string cid)] cid) )
+        ; ( "ref is a map"
+          , fun cid ->
+              record (blob ~fields:[("ref", map [("$link", string cid)])] cid)
+          )
+        ; ( "untyped, with a link"
+          , fun cid ->
+              record (map [("cid", `Link cid); ("mimeType", `String "a/b")]) )
+        ; ("only a link", fun cid -> record (`Link cid))
+        ; ("only a string", fun cid -> record (string cid))
+        ; ("beside a half float", beside "\xf9\x3e\x00")
+        ; ("beside a single float", beside "\xfa\x3f\xc0\x00\x00")
+        ; ("beside undefined", beside "\xf7")
+        ; ("beside an indefinite array", beside "\x9f\x01\xff")
+        ; ( "beside a large integer"
+          , beside "\x1b\x00\x20\x00\x00\x00\x00\x00\x01" )
+        ; ( "beside a version 0 link"
+          , beside ("\xd8\x2a\x58\x23\x00\x12\x20" ^ digest) )
+        ; ( "beside a dag-pb link"
+          , beside ("\xd8\x2a\x58\x25\x00\x01\x70\x12\x20" ^ digest) )
+        ; ( "beside a blake3 link"
+          , beside ("\xd8\x2a\x58\x25\x00\x01\x55\x1e\x20" ^ digest) )
+        ; ("before the end is cut off", beside "\x82")
+        ; ( "after text that looks like a cid"
+          , fun cid ->
+              record
+                (`Array
+                   [| `String ("bafkrei" ^ String.make 60 '1')
+                    ; `String ("bafkrei" ^ Cid.to_string cid)
+                    ; `String "bafkrei" |] ) )
+        ; ( "among bytes that look like a link"
+          , fun cid ->
+              let almost = Bytes.of_string "\x00\x01\x55\x12\x20" in
+              Bytes.concat almost [almost; record (`Link cid); Bytes.empty] )
+        ; ( "a repeated key"
+          , fun cid ->
+              Bytes.concat Bytes.empty
+                [ Bytes.of_string "\xa2\x64file\x01\x64file"
+                ; Dag_cbor.encode (blob cid) ] ) ]
+      in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i (name, shape) ->
+            let%lwt cid = upload store name in
+            put_data store (Printf.sprintf "app.test.odd/%02d" i) (shape cid) )
+          shapes
+      in
+      let%lwt unused = upload store "unused" in
+      let%lwt () = backfill store in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (name, _) ->
+            check_served db (Cid.create Raw (Bytes.of_string name)) name )
+          shapes
+      in
+      check_not_found db unused )
+
+(* a migration waits for the blobs that are missing, so ones that never were blobs
+   can't be listed, but ones that might be have to *)
+let test_backfill_missing_blobs =
+  with_repo ~backfilled:false (fun _ store ->
+      let cid name = Cid.create Raw (Bytes.of_string name) in
+      let%lwt () =
+        put_raw store "app.test.mention/a"
+          (`Assoc
+             [ ( "text"
+               , `String
+                   ( "https://cdn.example/img/did:plc:someoneelse/"
+                   ^ Cid.to_string (cid "mentioned")
+                   ^ "@jpeg" ) )
+             ; ("used", typed (cid "used")) ] )
+      in
+      let%lwt () =
+        put_data store "app.test.unreadable/a"
+          (Bytes.cat
+             (Dag_cbor.encode_yojson (typed (cid "unreadable")))
+             (Bytes.of_string "\xf7") )
+      in
+      let%lwt () = backfill store in
+      let%lwt missing = User_store.list_missing_blobs store in
+      check
+        (list (pair string string))
+        "missing"
+        (List.sort compare
+           [ ("app.test.mention/a", Cid.to_string (cid "used"))
+           ; ("app.test.unreadable/a", Cid.to_string (cid "unreadable")) ] )
+        ( List.map (fun (path, cid) -> (path, Cid.to_string cid)) missing
+        |> List.sort compare ) ;
+      Lwt.return_unit )
+
+(* repos where a server would look for them, for tests that connect to them *)
+let with_files dids f () =
+  let remove did =
     Hashtbl.remove User_store.pool_cache did ;
     List.iter
-      (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+      (fun suffix ->
+        try Sys.remove (Util.Constants.user_db_filepath did ^ suffix)
+        with Sys_error _ -> () )
       [""; "-wal"; "-shm"]
   in
-  remove () ;
-  Util.mkfile_p file ~perm:0o644 ;
+  List.iter remove dids ;
+  List.iter
+    (fun did -> Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644)
+    dids ;
   Lwt_main.run
-    (Lwt.finalize (fun () -> f did) (fun () -> remove () ; Lwt.return_unit))
+    (Lwt.finalize f (fun () -> List.iter remove dids ; Lwt.return_unit))
+
+let with_file f =
+  let did = "did:plc:publicblobsfiletest" in
+  with_files [did] (fun () -> f did)
+
+let wait_until condition =
+  let rec go tries =
+    if%lwt condition () then Lwt.return_true
+    else if tries = 0 then Lwt.return_false
+    else
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      go (tries - 1)
+  in
+  go 500
 
 let is_backfilled (store : User_store.t) =
   Util.Sqlite.use_pool store.db Migrations.Queries.get_applied_migrations
@@ -629,16 +770,128 @@ let test_connect_retries_backfill =
       let%lwt done_ = is_backfilled store in
       check bool "connected without it" false done_ ;
       let%lwt () = execute store "DROP TRIGGER fail" in
-      let rec wait tries =
-        if%lwt is_backfilled store then Lwt.return_true
-        else if tries = 0 then Lwt.return_false
-        else
-          let%lwt () = Lwt_unix.sleep 0.05 in
-          wait (tries - 1)
-      in
-      let%lwt healed = wait 100 in
+      let%lwt healed = wait_until (fun () -> is_backfilled store) in
       check bool "done later, without reconnecting" true healed ;
       Lwt.return_unit )
+
+(* the space it needed might be the last of the disk *)
+let test_failed_backfill_frees_space =
+  with_file (fun did ->
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt () = forget_backfill store in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun i ->
+            put_raw store
+              (Printf.sprintf "app.test.old/%04d" i)
+              (typed (Cid.create Raw (Bytes.of_string (string_of_int i)))) )
+          (List.init 1000 Fun.id)
+      in
+      (* write to the disk before the transaction ends, like large ones do *)
+      let%lwt () = execute store "PRAGMA cache_size = 10" in
+      let wal_size () =
+        (Unix.stat (Util.Constants.user_db_filepath did ^ "-wal")).st_size
+      in
+      let largest = ref 0 in
+      let%lwt () =
+        execute store
+          "CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN SELECT \
+           RAISE(ABORT, 'disk full'); END"
+      in
+      let%lwt () = Util.Sqlite.truncate_wal store.db in
+      check int "empty before" 0 (wal_size ()) ;
+      let backfill = User_store.backfill_blob_refs store.db in
+      let%lwt _ =
+        wait_until (fun () ->
+            largest := max !largest (wal_size ()) ;
+            Lwt.return (not (Lwt.is_sleeping backfill)) )
+      in
+      let%lwt backfilled = backfill in
+      check bool "failed" false backfilled ;
+      check bool "needed space" true (!largest > 0) ;
+      check int "empty after" 0 (wal_size ()) ;
+      Lwt.return_unit )
+
+(* a large repo can take a while *)
+let test_backfill_holds_up_one_account =
+  let large = "did:plc:publicblobslargetest" in
+  let small = "did:plc:publicblobssmalltest" in
+  with_files [large; small] (fun () ->
+      let%lwt store = User_store.connect ~create:true large in
+      let%lwt () = forget_backfill store in
+      let old = Cid.create Raw (Bytes.of_string "old") in
+      let%lwt () = put_raw store "app.test.old/a" (typed old) in
+      Hashtbl.remove User_store.pool_cache large ;
+      let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+      let locked, set_locked = Lwt.wait () in
+      let release, set_release = Lwt.wait () in
+      let%lwt other =
+        Util.Sqlite.connect (Util.Constants.user_db_location large)
+      in
+      let hold_lock =
+        Util.Sqlite.use_pool other (fun conn ->
+            Util.Sqlite.transact ~immediate:true conn (fun () ->
+                Lwt.wakeup_later set_locked () ;
+                Lwt.map Result.ok release ) )
+      in
+      let%lwt () = locked in
+      let first = User_store.connect large in
+      let second = User_store.connect large in
+      let%lwt _ =
+        Lwt_unix.with_timeout 2. (fun () ->
+            User_store.connect ~create:true small )
+      in
+      check bool "first is still waiting" true (Lwt.is_sleeping first) ;
+      check bool "second is still waiting" true (Lwt.is_sleeping second) ;
+      Lwt.wakeup_later set_release () ;
+      let%lwt () = hold_lock in
+      let%lwt () = Caqti_lwt_unix.Pool.drain other in
+      let%lwt first = first in
+      let%lwt second = second in
+      let%lwt third = User_store.connect large in
+      check bool "opened once" true (first == second && second == third) ;
+      let%lwt done_ = is_backfilled first in
+      check bool "backfilled" true done_ ;
+      (* also for accounts that don't exist *)
+      let%lwt () =
+        match%lwt User_store.connect "did:plc:publicblobsmissingtest" with
+        | _ ->
+            fail "connected to a repo that doesn't exist"
+        | exception _ ->
+            Lwt.return_unit
+      in
+      check int "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
+      Lwt.return_unit )
+
+let test_connect_lock () =
+  let running = ref 0 in
+  let lock ?(fails = false) did =
+    User_store.with_connect_lock did (fun () ->
+        incr running ;
+        let%lwt () = Lwt_unix.sleep 0.01 in
+        let count = !running in
+        decr running ;
+        if fails then failwith "failed" else Lwt.return count )
+  in
+  let count = check int in
+  Lwt_main.run
+    (let first = lock ~fails:true "a" in
+     let second = lock "a" in
+     let%lwt () =
+       match%lwt first with
+       | _ ->
+           fail "should have failed"
+       | exception Failure _ ->
+           Lwt.return_unit
+     in
+     (* the second one has the lock by now *)
+     let%lwt third = lock "a" and second = second in
+     count "second" 1 second ;
+     count "third" 1 third ;
+     let%lwt one = lock "a" and other = lock "b" in
+     count "different accounts" 3 (one + other) ;
+     count "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
+     Lwt.return_unit )
 
 (* a new sql file has to run even though this ran first *)
 let test_migration_ids =
@@ -685,9 +938,16 @@ let () =
       , [ test_case "records from old imports" `Quick test_backfill
         ; test_case "partial refs" `Quick test_backfill_partial_refs
         ; test_case "odd records" `Quick test_backfill_odd_records
+        ; test_case "unreadable records" `Quick test_backfill_unreadable_records
+        ; test_case "missing blobs" `Quick test_backfill_missing_blobs
         ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
         ; test_case "is retried" `Quick test_backfill_is_retried
         ; test_case "is retried after connecting" `Quick
             test_connect_retries_backfill
+        ; test_case "frees space when it fails" `Quick
+            test_failed_backfill_frees_space
+        ; test_case "holds up one account" `Quick
+            test_backfill_holds_up_one_account
+        ; test_case "connecting twice" `Quick test_connect_lock
         ; test_case "migration ids" `Quick test_migration_ids
         ; test_case "transaction errors" `Quick test_transaction_errors ] ) ]
