@@ -170,11 +170,14 @@ let test_lex_bytes () =
         (Yojson.Safe.to_string (Hermes.lex_bytes_to_yojson bytes)) ;
       check (result Alcotest.bytes string) "reads" (Ok bytes) (of_string json) )
     [("", ""); ("a", "YQ"); ("ab", "YWI"); ("abc", "YWJj"); ("\xfb\xff", "+/8")] ;
-  check
-    (result Alcotest.bytes string)
-    "reads padded"
-    (Ok (Bytes.of_string "a"))
-    (of_string {|{"$bytes":"YQ=="}|}) ;
+  List.iter
+    (fun (bytes, base64) ->
+      check
+        (result Alcotest.bytes string)
+        "reads padded"
+        (Ok (Bytes.of_string bytes))
+        (of_string (Printf.sprintf {|{"$bytes":"%s"}|} base64)) )
+    [("a", "YQ=="); ("ab", "YWI="); ("abcd", "YWJjZA==")] ;
   List.iter
     (fun json ->
       check bool ("rejects " ^ json) true (Result.is_error (of_string json)) )
@@ -184,7 +187,20 @@ let test_lex_bytes () =
     ; {|{"$bytes":1}|}
     ; {|{"$bytes":"YQ","extra":true}|}
     ; {|{"$bytes":"not base64!"}|}
-    ; {|{"$bytes":"-_-_"}|} ]
+    ; {|{"$bytes":"-_-_"}|}
+    ; {|{"$bytes":"="}|}
+    ; {|{"$bytes":"=="}|}
+    ; {|{"$bytes":"===="}|}
+    ; {|{"$bytes":"A"}|}
+    ; {|{"$bytes":"A==="}|}
+    ; {|{"$bytes":"AAAAA"}|}
+    ; {|{"$bytes":"AAAA="}|}
+    ; {|{"$bytes":"YQ="}|}
+    ; {|{"$bytes":"YQ==="}|}
+    ; {|{"$bytes":"YWI=="}|}
+    ; {|{"$bytes":"Y=Q="}|}
+    ; {|{"$bytes":"YQ==YQ=="}|}
+    ; {|{"$bytes":"YWJj\n"}|} ]
 
 let blob_tests =
   [ ("blob_to_yojson", `Quick, test_blob_to_yojson)

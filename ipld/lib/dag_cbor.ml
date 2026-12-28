@@ -33,10 +33,36 @@ type value =
   | `Map of value String_map.t
   | `Link of Cid.t ]
 
+(* decodes the base64 inside of {"$bytes": ...}. padding is optional, but has to be
+   right if it's there. Base64 itself would drop a character that's left over *)
+let decode_base64 s : (bytes, string) result =
+  let length = String.length s in
+  let padding =
+    if String.ends_with ~suffix:"==" s then 2
+    else if String.ends_with ~suffix:"=" s then 1
+    else 0
+  in
+  let unpadded = String.sub s 0 (length - padding) in
+  if
+    String.contains unpadded '='
+    || String.length unpadded mod 4 = 1
+    || (padding > 0 && length mod 4 <> 0)
+  then Error "invalid base64"
+  else
+    match Base64.decode ~pad:false unpadded with
+    | Ok decoded ->
+        Ok (Bytes.of_string decoded)
+    | Error _ ->
+        Error "invalid base64"
+
 let rec of_yojson (json : Yojson.Safe.t) : value =
   match json with
-  | `Assoc [("$bytes", `String s)] ->
-      `Bytes (Bytes.of_string (Base64.decode_exn ~pad:false s))
+  | `Assoc [("$bytes", `String s)] -> (
+    match decode_base64 s with
+    | Ok bytes ->
+        `Bytes bytes
+    | Error e ->
+        invalid_arg ("of_yojson: " ^ e) )
   | `Assoc [("$link", `String s)] ->
       `Link (Result.get_ok (Cid.of_string s))
   | `Assoc assoc_list ->

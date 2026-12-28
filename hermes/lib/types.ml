@@ -17,12 +17,9 @@ let lex_bytes_to_yojson bytes : Yojson.Safe.t =
       , `String (Base64.encode_string ~pad:false (Bytes.to_string bytes)) ) ]
 
 let lex_bytes_of_yojson : Yojson.Safe.t -> (lex_bytes, string) result = function
-  | `Assoc [("$bytes", `String s)] -> (
-    match Base64.decode ~pad:false s with
-    | Ok bytes ->
-        Ok (Bytes.of_string bytes)
-    | Error (`Msg e) ->
-        Error ("invalid $bytes: " ^ e) )
+  | `Assoc [("$bytes", `String s)] ->
+      Dag_cbor.decode_base64 s
+      |> Result.map_error (fun e -> "invalid $bytes: " ^ e)
   | _ ->
       Error "expected an object with only $bytes"
 

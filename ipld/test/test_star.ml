@@ -196,6 +196,63 @@ let test_metadata () =
   check_error "huge length" "invalid metadata"
     (with_meta_bytes (of_hex "9b001fffffffffffff"))
 
+let fixtures file =
+  let open Yojson.Safe.Util in
+  Yojson.Safe.from_file ("star-interop/" ^ file)
+  |> to_list
+  |> List.map (fun fixture ->
+      ( fixture |> member "comment" |> to_string
+      , fixture |> member "star_hex" |> to_string |> of_hex
+      , fixture |> member "decoded" ) )
+
+let test_interop_valid () =
+  let fixtures = fixtures "valid-star-fixtures.json" in
+  Alcotest.(check int) "count" 19 (List.length fixtures) ;
+  List.iter
+    (fun (comment, data, decoded) ->
+      let open Yojson.Safe.Util in
+      let hex key pair = pair |> member key |> to_string |> of_hex in
+      let meta =
+        match Dag_cbor.of_yojson (member "meta" decoded) with
+        | `Map meta ->
+            meta
+        | _ ->
+            Alcotest.fail "metadata isn't a map"
+      in
+      let pairs =
+        member "pairs" decoded |> to_list
+        |> List.map (fun pair ->
+            { Star.key= Bytes.to_string (hex "key_hex" pair)
+            ; value= hex "value_hex" pair } )
+      in
+      List.iter
+        (fun size ->
+          let read_meta, read_pairs = read_all (chunked size data) in
+          Alcotest.(check bool)
+            (comment ^ ": metadata") true
+            (Dag_cbor.String_map.equal ( = ) read_meta meta) ;
+          Alcotest.(check bool) (comment ^ ": pairs") true (read_pairs = pairs) )
+        [1; 7; Bytes.length data] ;
+      Alcotest.(check bytes) (comment ^ ": writes") data (write meta pairs) )
+    fixtures
+
+let test_interop_invalid () =
+  let fixtures = fixtures "invalid-star-fixtures.json" in
+  Alcotest.(check int) "count" 37 (List.length fixtures) ;
+  List.iter
+    (fun (comment, data, _) ->
+      List.iter
+        (fun size ->
+          Alcotest.(check bool)
+            comment true
+            ( match read_all (chunked size data) with
+            | _ ->
+                false
+            | exception Star.Parse_error _ ->
+                true ) )
+        [1; 7; max 1 (Bytes.length data)] )
+    fixtures
+
 let () =
   Alcotest.run "star"
     [ ( "star"
@@ -206,4 +263,6 @@ let () =
         ; ("framing", `Quick, test_framing)
         ; ("varints", `Quick, test_varints)
         ; ("limits", `Quick, test_limits)
-        ; ("metadata", `Quick, test_metadata) ] ) ]
+        ; ("metadata", `Quick, test_metadata)
+        ; ("valid interop fixtures", `Quick, test_interop_valid)
+        ; ("invalid interop fixtures", `Quick, test_interop_invalid) ] ) ]

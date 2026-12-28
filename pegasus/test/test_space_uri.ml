@@ -118,18 +118,29 @@ let test_fragments () =
     (Space_uri.is_valid
        (space ^ "#/" ^ String.make (8193 - String.length space - 2) 'a') )
 
-let test_record_format () =
-  Record_validator.validate_string_format "at-uri" space ;
-  Record_validator.validate_string_format "at-uri" record ;
-  Record_validator.validate_string_format "at-uri"
-    "at://did:plc:asdf123/app.bsky.feed.post/3jui7kd54zh2y" ;
-  match
-    Record_validator.validate_string_format "at-uri" (space ^ "/bob.example")
-  with
-  | () ->
-      fail "accepted an invalid address"
-  | exception Record_validator.Validation_error _ ->
-      ()
+let test_record_formats () =
+  let is_valid format uri =
+    match Record_validator.validate_string_format format uri with
+    | () ->
+        true
+    | exception Record_validator.Validation_error _ ->
+        false
+  in
+  List.iter
+    (fun (uri, at_uri, space_ref) ->
+      check bool ("at-uri " ^ uri) at_uri (is_valid "at-uri" uri) ;
+      check bool ("space-ref " ^ uri) space_ref (is_valid "space-ref" uri) )
+    [ (space, true, true)
+    ; (space ^ "#/a", true, true)
+    ; (space ^ "#a", false, false)
+    ; (space ^ "#/a#/b", false, false)
+    ; (space ^ "/", false, false)
+    ; (space ^ "/bob.example", false, false)
+    ; (record, true, false)
+    ; (record ^ "#/a", true, false)
+    ; ("at://did:plc:asdf123/app.bsky.feed.post/3jui7kd54zh2y", true, false)
+    ; ("at:space/alice.example/com.example.forum/general", false, false)
+    ; ("", false, false) ]
 
 let () =
   run "space_uri"
@@ -137,4 +148,4 @@ let () =
       , [ ("parse", `Quick, test_parse)
         ; ("invalid", `Quick, test_invalid)
         ; ("fragments", `Quick, test_fragments)
-        ; ("record format", `Quick, test_record_format) ] ) ]
+        ; ("record formats", `Quick, test_record_formats) ] ) ]

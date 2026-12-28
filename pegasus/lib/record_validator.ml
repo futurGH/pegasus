@@ -79,6 +79,8 @@ let validate_string_format fmt s =
       if not (is_datetime s) then fmt_err ()
   | "at-uri" ->
       if not (is_at_uri s) then fmt_err ()
+  | "space-ref" ->
+      if not (Util.Space_uri.is_valid_space s) then fmt_err ()
   | "cid" ->
       if not (is_cid s) then fmt_err ()
   | "uri" | "language" ->

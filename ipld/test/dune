@@ -1,6 +1,8 @@
 (tests
  (names test_cid test_dag_cbor test_car test_lthash test_star)
  (package ipld)
- (libraries ipld lwt.unix str alcotest)
+ (libraries ipld lwt.unix str alcotest yojson)
+ (deps
+  (glob_files star-interop/*.json))
  (preprocess
   (pps lwt_ppx)))

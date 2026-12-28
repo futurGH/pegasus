@@ -85,14 +85,20 @@ let is_percent_encoded s =
 (* a json pointer *)
 let is_fragment s = Re.execp fragment_re s && is_percent_encoded s
 
-(* whether this is allowed where a record holds an at-uri, which can also point
-   to a part of a record *)
-let is_valid uri =
-  String.length uri <= max_length
-  &&
-  match String.index_opt uri '#' with
-  | None ->
-      Option.is_some (parse uri)
-  | Some i ->
-      Option.is_some (parse (String.sub uri 0 i))
-      && is_fragment (String.sub uri (i + 1) (String.length uri - i - 1))
+(* for addresses inside of records, which can have a fragment too *)
+let parse_with_fragment parse uri =
+  if String.length uri > max_length then None
+  else
+    match String.index_opt uri '#' with
+    | None ->
+        parse uri
+    | Some i ->
+        if is_fragment (String.sub uri (i + 1) (String.length uri - i - 1)) then
+          parse (String.sub uri 0 i)
+        else None
+
+(* whether this is allowed where a record holds an at-uri *)
+let is_valid uri = Option.is_some (parse_with_fragment parse uri)
+
+(* the same for a space-ref, which can't be the address of a record in a space *)
+let is_valid_space uri = Option.is_some (parse_with_fragment parse_space uri)
