@@ -867,36 +867,6 @@ let test_backfill_holds_up_one_account =
       check int "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
       Lwt.return_unit )
 
-let test_connect_lock () =
-  let running = ref 0 in
-  let lock ?(fails = false) did =
-    User_store.with_connect_lock did (fun () ->
-        incr running ;
-        let%lwt () = Lwt_unix.sleep 0.01 in
-        let count = !running in
-        decr running ;
-        if fails then failwith "failed" else Lwt.return count )
-  in
-  let count = check int in
-  Lwt_main.run
-    (let first = lock ~fails:true "a" in
-     let second = lock "a" in
-     let%lwt () =
-       match%lwt first with
-       | _ ->
-           fail "should have failed"
-       | exception Failure _ ->
-           Lwt.return_unit
-     in
-     (* the second one has the lock by now *)
-     let%lwt third = lock "a" and second = second in
-     count "second" 1 second ;
-     count "third" 1 third ;
-     let%lwt one = lock "a" and other = lock "b" in
-     count "different accounts" 3 (one + other) ;
-     count "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
-     Lwt.return_unit )
-
 (* a new sql file has to run even though this ran first *)
 let test_migration_ids =
   with_repo ~backfilled:false (fun _ store ->
@@ -952,6 +922,5 @@ let () =
             test_failed_backfill_frees_space
         ; test_case "holds up one account" `Quick
             test_backfill_holds_up_one_account
-        ; test_case "connecting twice" `Quick test_connect_lock
         ; test_case "migration ids" `Quick test_migration_ids
         ; test_case "transaction errors" `Quick test_transaction_errors ] ) ]

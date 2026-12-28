@@ -552,7 +552,8 @@ module Bus = struct
               if seq > head then List.rev acc
               else
                 let it = ring.(seq mod ring_size) in
-                collect (it :: acc) (seq + 1)
+                (* some events are published late, or never if they're retracted *)
+                if it.seq <> seq then [] else collect (it :: acc) (seq + 1)
             in
             Lwt.return (collect [] first) )
 
@@ -563,9 +564,33 @@ module Bus = struct
 end
 
 module DB = struct
+  (* the seq and time of events that shouldn't be there, but couldn't be deleted *)
+  let unwanted : (int * int) list ref = ref []
+
+  let delete_unwanted_events (conn : Data_store.t) : unit Lwt.t =
+    let events = !unwanted in
+    unwanted := [] ;
+    Lwt_list.iter_s
+      (fun (seq, time) ->
+        try%lwt Data_store.delete_firehose_event conn ~seq ~time
+        with exn ->
+          unwanted := (seq, time) :: !unwanted ;
+          Log.err (fun log ->
+              log "failed to delete event %d: %s" seq (Printexc.to_string exn) ) ;
+          Lwt.return_unit )
+      events
+
   let append_event (conn : Data_store.t) ~(time : int) ~(t : header_t)
       ~(data : bytes) : int Lwt.t =
+    let%lwt () = delete_unwanted_events conn in
     Data_store.append_firehose_event conn ~time ~t:(header_t_to_string t) ~data
+
+  (* if this fails, on a full disk for example, it's tried again before the next
+     event is added *)
+  let delete_event (conn : Data_store.t) ~(seq : int) ~(time : int) :
+      unit Lwt.t =
+    unwanted := (seq, time) :: !unwanted ;
+    delete_unwanted_events conn
 
   let request_seq_range ?earliest_seq ?latest_seq ?earliest_time ?(limit = 100)
       (conn : Data_store.t) : event list Lwt.t =
@@ -723,9 +748,13 @@ module Live = struct
           (fun () -> Bus.unsubscribe sub)
 end
 
-let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
+type appended_commit = {seq: int; time: int; frame: bytes}
+
+(* only saves the event, so that this can be done together with the commit itself.
+   it has to be published once the commit is saved, or retracted if it can't be *)
+let append_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
     ~(rev : string) ?since ~(blocks : bytes) ~(ops : commit_evt_op list)
-    ?(prev_data : Cid.t option) () : int Lwt.t =
+    ?(prev_data : Cid.t option) () : appended_commit Lwt.t =
   let time_ms = Util.Time.now_ms () in
   let time_iso = Util.Time.ms_to_iso8601 time_ms in
   let evt : commit_evt =
@@ -743,8 +772,13 @@ let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
   let raw = Dag_cbor.encode_yojson @@ Encode.format_commit evt in
   let%lwt seq = DB.append_event conn ~t:`Commit ~time:time_ms ~data:raw in
   let frame = Frame.encode_message ~seq ~time:time_iso (Commit evt) in
-  let%lwt () = Bus.publish {seq; bytes= frame} in
-  Lwt.return seq
+  Lwt.return {seq; time= time_ms; frame}
+
+let publish_commit {seq; frame; _} : unit Lwt.t =
+  Bus.publish {seq; bytes= frame}
+
+let retract_commit (conn : Data_store.t) {seq; time; _} : unit Lwt.t =
+  DB.delete_event conn ~seq ~time
 
 let sequence_sync (conn : Data_store.t) ~(did : string) ~(rev : string)
     ~(blocks : bytes) () : int Lwt.t =

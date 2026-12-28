@@ -294,6 +294,11 @@ module Queries = struct
               RETURNING @int{seq}
         |sql}]
 
+  let firehose_delete =
+    [%rapper
+      execute
+        {sql| DELETE FROM firehose WHERE seq = %int{seq} AND time = %int{time} |sql}]
+
   let firehose_since =
     [%rapper
       get_many
@@ -522,6 +527,10 @@ let confirm_email ~did conn =
 (* firehose helpers *)
 let append_firehose_event conn ~time ~t ~data : int Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_insert ~time ~t ~data
+
+(* the seq of a deleted event can be used again, so this needs its time too *)
+let delete_firehose_event conn ~seq ~time : unit Lwt.t =
+  Util.Sqlite.use_pool conn @@ Queries.firehose_delete ~seq ~time
 
 let list_firehose_since conn ~since ~limit : firehose_event list Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_since ~since ~limit

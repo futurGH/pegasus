@@ -55,9 +55,10 @@ let test_bus_publish_order () =
           ; cid= Some (mk_cid ())
           ; prev= None } ]
       in
-      let%lwt _ =
-        Sequencer.sequence_commit conn ~did ~commit:cid ~rev ~blocks ~ops ()
+      let%lwt item =
+        Sequencer.append_commit conn ~did ~commit:cid ~rev ~blocks ~ops ()
       in
+      let%lwt () = Sequencer.publish_commit item in
       (* drain two events from bus *)
       let%lwt i1 = Sequencer.Bus.wait_next sub in
       let%lwt i2 = Sequencer.Bus.wait_next sub in
@@ -178,6 +179,107 @@ let test_gap_healing () =
       Alcotest.(check (list int)) "gap healed 1..4" [1; 2; 3; 4] !collected ;
       Lwt.return_unit )
 
+(* an event is saved before the commit that it's for, and published after *)
+let test_late_event () =
+  with_db (fun conn ->
+      let did = "did:example:dave" in
+      let sequence_identity () = Sequencer.sequence_identity conn ~did () in
+      let append_commit () =
+        Sequencer.append_commit conn ~did ~commit:(mk_cid ()) ~rev:"abcdef"
+          ~blocks:(mk_blocks ()) ~ops:[] ()
+      in
+      (* go past what the other tests left in the bus *)
+      let%lwt last = Lwt_list.map_s sequence_identity (List.init 20 ignore) in
+      let last = List.fold_left max 0 last in
+      let%lwt sub = Sequencer.Bus.subscribe () in
+      let%lwt late = append_commit () in
+      let%lwt next = sequence_identity () in
+      Alcotest.(check (list int)) "seqs" [last + 1; last + 2] [late.seq; next] ;
+      let receive name ~cursor ~expected f =
+        let received = ref [] in
+        let done_, wake = Lwt.wait () in
+        let send bytes =
+          let seq, _, _, _, _ = decode_frame bytes in
+          received := seq :: !received ;
+          if List.length !received = List.length expected then
+            Lwt.wakeup_later wake () ;
+          Lwt.return_unit
+        in
+        let stream =
+          Sequencer.Live.stream_with_backfill ~conn ~cursor:(Some cursor) ~send
+        in
+        let%lwt () = Lwt.pause () in
+        let%lwt () = f () in
+        let%lwt () = Lwt.pick [done_; stream; Lwt_unix.sleep 5.] in
+        Lwt.cancel stream ;
+        Alcotest.(check (list int)) name expected (List.rev !received) ;
+        Lwt.return_unit
+      in
+      let%lwt () =
+        receive "not published yet" ~cursor:last ~expected:[late.seq; next]
+          (fun () -> Lwt.return_unit )
+      in
+      let%lwt () =
+        receive "published late" ~cursor:last ~expected:[late.seq; next; next + 1]
+          (fun () ->
+            let%lwt () = Lwt_unix.sleep 0.05 in
+            let%lwt () = Sequencer.publish_commit late in
+            Lwt.map ignore (sequence_identity ()) )
+      in
+      (* a consumer that was already there gets both, in order *)
+      let received = ref [] in
+      let live =
+        Sequencer.Live.live_loop ~conn ~sub ~start_seq:last ~send:(fun bytes ->
+            let seq, _, _, _, _ = decode_frame bytes in
+            received := seq :: !received ;
+            Lwt.return_unit )
+      in
+      let%lwt () = Lwt.pick [live; Lwt_unix.sleep 0.2] in
+      Alcotest.(check (list int))
+        "already connected"
+        [late.seq; next; next + 1]
+        (List.rev !received) ;
+      (* the commit couldn't be saved *)
+      let%lwt retracted = append_commit () in
+      let%lwt next = sequence_identity () in
+      let%lwt () = Sequencer.retract_commit conn retracted in
+      let%lwt () =
+        receive "retracted" ~cursor:(retracted.seq - 1) ~expected:[next]
+          (fun () -> Lwt.return_unit )
+      in
+      (* if it can't be deleted yet, that's done before the next event *)
+      let exec sql =
+        Util.Sqlite.use_pool conn (fun (module C : Caqti_lwt.CONNECTION) ->
+            C.exec Caqti_request.Infix.(Caqti_type.(unit ->. unit) sql) () )
+      in
+      let%lwt stuck = append_commit () in
+      let%lwt () =
+        exec
+          "CREATE TRIGGER full BEFORE DELETE ON firehose BEGIN SELECT \
+           RAISE(ABORT, 'full'); END"
+      in
+      let%lwt () = Sequencer.retract_commit conn stuck in
+      let%lwt latest = Sequencer.DB.latest_seq conn in
+      Alcotest.(check int) "still there" stuck.seq latest ;
+      let%lwt () = exec "DROP TRIGGER full" in
+      let%lwt next = sequence_identity () in
+      let%lwt events =
+        Sequencer.DB.request_seq_range conn ~earliest_seq:(stuck.seq - 1)
+      in
+      Alcotest.(check (list (pair int bool)))
+        "replaced by the next event"
+        [(next, true)]
+        (List.map
+           (fun ({seq; kind; _} : Sequencer.Types.event) ->
+             ( seq
+             , match kind with Message (Identity _, _) -> true | _ -> false ) )
+           events ) ;
+      (* retracting it again leaves the event that took its place alone *)
+      let%lwt () = Sequencer.retract_commit conn {stuck with time= 0} in
+      let%lwt latest = Sequencer.DB.latest_seq conn in
+      Alcotest.(check int) "not deleted" next latest ;
+      Lwt.return_unit )
+
 let () =
   let run_test test () =
     try Lwt_main.run (test ()) with e -> Alcotest.fail (Printexc.to_string e)
@@ -186,4 +288,5 @@ let () =
     [ ("bus", [("publish and order", `Quick, run_test test_bus_publish_order)])
     ; ( "live"
       , [ ("backfill then live", `Quick, run_test test_backfill_then_live)
-        ; ("gap healing", `Quick, run_test test_gap_healing) ] ) ]
+        ; ("gap healing", `Quick, run_test test_gap_healing)
+        ; ("late event", `Quick, run_test test_late_event) ] ) ]
