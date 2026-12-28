@@ -4,6 +4,9 @@
   test_sequencer
   test_scopes
   test_consent
+  test_kem
+  test_structured_field
+  test_space_auth
   test_record_validator
   test_oauth_redirect
   test_oauth_client
