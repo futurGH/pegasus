@@ -7,6 +7,7 @@ type migration_step =
   | EnterCredentials
   | ResumeAvailable
   | Enter2FA
+  | ChooseRepo
   | ImportingData
   | BlobFailures
   | EnterPlcToken
@@ -20,6 +21,8 @@ let step_of_string = function
       ResumeAvailable
   | "enter_2fa" ->
       Enter2FA
+  | "choose_repo" ->
+      ChooseRepo
   | "importing_data" ->
       ImportingData
   | "blob_failures" ->
@@ -40,6 +43,8 @@ let step_to_label = function
       "resume migration"
   | Enter2FA ->
       "two-factor authentication"
+  | ChooseRepo ->
+      "choose a copy"
   | ImportingData ->
       "importing data"
   | BlobFailures ->
@@ -52,7 +57,11 @@ let step_to_label = function
       "error"
 
 let step_to_number = function
-  | EnterCredentials | ResumeAvailable | Enter2FA | ImportingData
+  | EnterCredentials
+  | ResumeAvailable
+  | Enter2FA
+  | ChooseRepo
+  | ImportingData
   | BlobFailures ->
       1
   | EnterPlcToken ->
@@ -102,19 +111,18 @@ module AlertMessage = struct
           , <CheckmarkIcon className="w-4 h-4 mr-2 mt-0.5 flex-shrink-0" /> )
     in
     <div className=("flex mb-4 p-3 border rounded-lg " ^ bg_class)>
-      <span className=("inline-flex items-start text-sm " ^ text_class)>
-        icon <span>(string message)</span>
+      <span className=("inline-flex min-w-0 items-start text-sm " ^ text_class)>
+        icon <span className="min-w-0 wrap-anywhere">(string message)</span>
       </span>
     </div>
 end
 
 module LoadingSpinner = struct
-  let messages =
-    [| "Logging into your current PDS..."
-     ; "Creating your account on this PDS..."
-     ; "Importing your repository data..." |]
-
-  let[@react.component] make () =
+  let[@react.component] make
+      ?(messages =
+        [| "Logging into your current PDS..."
+         ; "Creating your account on this PDS..."
+         ; "Importing your repository data..." |]) () =
     let msg_index, set_msg_index = React.useState (fun () -> 0) in
     (* cycle through messages every 2 seconds *)
     React.useEffect1
@@ -180,13 +188,19 @@ module CredentialsForm = struct
           <input type_="hidden" name="dream.csrf" value=csrf_token />
           <input type_="hidden" name="action" value="start_migration" />
           ( if invite_required then
-              <Input
-                name="invite_code"
-                type_="text"
-                label="Invite code"
-                placeholder="a1b2c3d4"
-                required=true
-                showIndicator=false />
+              <div>
+                <Input
+                  name="invite_code"
+                  type_="text"
+                  label="Invite code"
+                  placeholder="a1b2c3d4"
+                  showIndicator=false
+                />
+                <p className="text-xs text-mist-80 mt-1">
+                  (string
+                     "Leave this empty if your account was on this PDS before." )
+                </p>
+              </div>
             else null )
           <Input
             name="identifier"
@@ -442,6 +456,62 @@ module BlobFailuresView = struct
     </div>
 end
 
+module ChooseRepoForm = struct
+  let count n = if n = 1 then "1 record" else Printf.sprintf "%d records" n
+
+  let[@react.component] make ~csrf_token ~records_here ~records_there () =
+    let is_submitting, set_is_submitting = React.useState (fun () -> false) in
+    let handle_submit _ = set_is_submitting (fun _ -> true) in
+    <div>
+      ( if is_submitting then
+          <LoadingSpinner messages=[|"Importing your repository data..."|] />
+        else null )
+      <div className=(if is_submitting then "hidden" else "")>
+        <div
+          className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg \
+                     p-4 mb-4">
+          <h2 className="font-medium text-phoenix-100 mb-2">
+            (string "Most of your records aren't on your current PDS")
+          </h2>
+          <p className="text-sm text-mist-100">
+            (string
+               (Printf.sprintf
+                  "This PDS already has an older copy of your account, with \
+                   %s. Your current PDS has %s. Records are your posts, likes, \
+                   follows and so on."
+                  (count records_here) (count records_there) ) )
+          </p>
+        </div>
+        <form className="w-full mb-4" onSubmit=handle_submit>
+          <input type_="hidden" name="dream.csrf" value=csrf_token />
+          <input type_="hidden" name="action" value="use_old_pds_repo" />
+          <Button type_="submit" formMethod="post" className="w-full">
+            (string "use the copy on my current PDS")
+          </Button>
+          <p className="text-xs text-mist-80 mt-1">
+            (string
+               "Choose this if you deleted the rest yourself. The copy here \
+                will be replaced for good." )
+          </p>
+        </form>
+        <form className="w-full" onSubmit=handle_submit>
+          <input type_="hidden" name="dream.csrf" value=csrf_token />
+          <input type_="hidden" name="action" value="use_local_repo" />
+          <Button type_="submit" formMethod="post" className="w-full">
+            (string "go back to the copy on this PDS")
+          </Button>
+          <p className="text-xs text-mist-80 mt-1">
+            (string
+               "Choose this if records went missing. Anything you posted since \
+                you left this PDS won't be copied. It stays on your current \
+                one, which is deactivated after the move." )
+          </p>
+        </form>
+        <CancelMigration csrf_token label="Cancel migration" />
+      </div>
+    </div>
+end
+
 module PlcTokenForm = struct
   let[@react.component] make ~csrf_token ~did () =
     <div>
@@ -486,7 +556,7 @@ end
 
 module CompleteView = struct
   let[@react.component] make ~handle ~blobs_failed ~old_account_deactivated
-      ~old_account_deactivation_error () =
+      ~old_account_deactivation_error ~password_updated () =
     <div className="py-4">
       <div className="flex items-center gap-3 mb-4">
         <div
@@ -548,6 +618,13 @@ module CompleteView = struct
                    "Make sure to log into your account on your old PDS to \
                     deactivate it there." )
               </p> )
+      ( if password_updated then
+          <p className="mb-4 text-sm text-mist-80">
+            (string
+               "From now on, sign in here with the password from your old PDS. \
+                It replaces the one you had on this PDS before." )
+          </p>
+        else null )
       ( if blobs_failed > 0 then
           <div
             className="flex mb-4 p-3 bg-phoenix-100/10 border \
@@ -570,26 +647,22 @@ end
 module ErrorView = struct
   let[@react.component] make ~csrf_token () =
     <div>
-      <p className="text-mist-100 mb-2">
-        (string
-           "Something went wrong during migration. Don't worry, your data on \
-            your original PDS is safe." )
-      </p>
       <p className="text-mist-100 mb-4">
         (string
-           "Check your internet connection and try again, or contact the PDS \
-            administrator if the problem persists.\n\n" )
+           "Your account hasn't moved yet, and your data on your original PDS \
+            is safe. If this keeps happening, contact the PDS administrator." )
       </p>
       <div className="flex gap-3">
         <form>
           <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="cancel_migration" />
+          <input type_="hidden" name="action" value="continue_blobs" />
           <Button type_="submit" formMethod="post">(string "try again")</Button>
         </form>
         <a href="/account/login">
           <Button kind=`Secondary>(string "back to login")</Button>
         </a>
       </div>
+      <CancelMigration csrf_token label="Cancel migration" />
     </div>
 end
 
@@ -607,6 +680,9 @@ type props =
   ; blobs_failed: int [@default 0]
   ; old_account_deactivated: bool [@default false]
   ; old_account_deactivation_error: string option [@default None]
+  ; password_updated: bool [@default false]
+  ; records_here: int option [@default None]
+  ; records_there: int option [@default None]
   ; error: string option [@default None]
   ; message: string option [@default None] }
 [@@deriving json]
@@ -626,6 +702,9 @@ let[@react.component] make
        ; blobs_failed
        ; old_account_deactivated
        ; old_account_deactivation_error
+       ; password_updated
+       ; records_here
+       ; records_there
        ; error
        ; message } :
         props ) () =
@@ -666,6 +745,12 @@ let[@react.component] make
           old_pds=(Option.value ~default:"" old_pds)
           invite_code
         />
+    | ChooseRepo ->
+        <ChooseRepoForm
+          csrf_token
+          records_here=(Option.value ~default:0 records_here)
+          records_there=(Option.value ~default:0 records_there)
+        />
     | ImportingData ->
         <BlobProgress csrf_token did blobs_imported blobs_failed />
     | BlobFailures ->
@@ -678,6 +763,7 @@ let[@react.component] make
           blobs_failed
           old_account_deactivated
           old_account_deactivation_error
+          password_updated
         />
     | Error ->
         <ErrorView csrf_token /> )

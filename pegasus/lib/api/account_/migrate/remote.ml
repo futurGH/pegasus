@@ -104,7 +104,10 @@ let resolve_identity identifier =
           | Error e ->
               Lwt.return_error ("Invalid PDS service endpoint: " ^ e)
           | Ok pds_endpoint ->
-              Lwt.return_ok (did, handle, pds_endpoint) ) ) )
+              let signing_key =
+                Id_resolver.Did.Document.get_verification_key doc "#atproto"
+              in
+              Lwt.return_ok (did, handle, pds_endpoint, signing_key) ) ) )
 
 let create_session ~service ~identifier ~password ?auth_factor_token () =
   match%lwt validate_service_endpoint service with
@@ -179,6 +182,20 @@ let sign_plc_operation ~token ~(credentials : Plc.credentials) client =
     Lwt.return_ok res.operation
   with exn ->
     Lwt.return_error (describe_failure "Failed to sign PLC operation" exn)
+
+let get_latest_commit ~did client =
+  try%lwt
+    let%lwt res = [%xrpc get "com.atproto.sync.getLatestCommit"] ~did client in
+    Lwt.return_ok res.cid
+  with exn ->
+    Lwt.return_error (describe_failure "Failed to get latest commit" exn)
+
+let count_records client =
+  try%lwt
+    let%lwt res = [%xrpc get "com.atproto.server.checkAccountStatus"] client in
+    Lwt.return_ok res.indexed_records
+  with exn ->
+    Lwt.return_error (describe_failure "Failed to count records" exn)
 
 let fetch_repo ~did client =
   try%lwt

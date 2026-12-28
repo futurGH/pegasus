@@ -508,9 +508,12 @@ let add_kem_key ~did ~kem_key conn =
   Util.Sqlite.use_pool conn
   @@ fun db -> Util.Sqlite.commit_to_disk db (Queries.add_kem_key ~did ~kem_key)
 
+let update_password_hash ~did ~password_hash conn =
+  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
+
 let update_password ~did ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
-  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
+  update_password_hash ~did ~password_hash conn
 
 let update_email ~did ~email conn =
   updating_credentials ~did conn (Queries.update_email ~did ~email)

@@ -1,5 +1,14 @@
 (* migration state management *)
 
+(* what to do with a repo that's already here from before *)
+type local_repo =
+  | Replace
+  | Keep
+  | Ask of {here: int; there: int}
+      (** the one on the old PDS is so much smaller that the person should say
+          which one to use; these are the numbers of records *)
+[@@deriving yojson]
+
 type t =
   { did: string
   ; handle: string
@@ -10,7 +19,13 @@ type t =
   ; blobs_failed: int
   ; blobs_cursor: string
   ; plc_requested: bool
-  ; blob_failures_blocked: bool [@default false] }
+  ; blob_failures_blocked: bool [@default false]
+  ; old_signing_key: string option [@default None]
+        (** what the old PDS signs the repo with. the DID document of a did:web
+            account already has the new key when the last changes are copied *)
+  ; local_repo: local_repo [@default Replace]
+  ; new_password_hash: string option [@default None]
+        (** for an account that's already here with another password *) }
 [@@deriving yojson]
 
 let state_key = "pegasus.migration_state"
@@ -32,13 +47,26 @@ let set req state =
 
 let clear req = Dream.drop_session_field req state_key
 
+let already_active =
+  "This account is already active on this PDS. Try signing in instead."
+
+(* for the steps that change what's here. a page that was left open in another
+   browser can be from before the move was finished, and continuing from there
+   would undo what the person did since *)
+let get_unfinished req db =
+  match get req with
+  | None ->
+      Lwt.return_error "Migration state not found. Please start over."
+  | Some state -> (
+    match%lwt Data_store.get_actor_by_identifier state.did db with
+    | Some {deactivated_at= None; _} ->
+        let%lwt () = clear req in
+        Lwt.return_error already_active
+    | _ ->
+        Lwt.return_ok state )
+
 (* possible states for resuming an existing deactivated account *)
-type resume_state =
-  | NeedsRepoImport
-  | NeedsBlobImport
-  | NeedsPlcUpdate
-  | NeedsActivation
-  | AlreadyActive
+type resume_state = NeedsImport | NeedsActivation | AlreadyActive
 
 let normalize_endpoint s =
   let uri = Uri.of_string s in
@@ -73,20 +101,18 @@ let check_resume_state ~did db =
       Lwt.return_error "Account not found"
   | Some actor when actor.deactivated_at = None ->
       Lwt.return_ok AlreadyActive
-  | Some _actor -> (
-    try%lwt
-      let%lwt us = User_store.connect ~create:false did in
-      match%lwt User_store.get_commit us with
-      | None ->
-          Lwt.return_ok NeedsRepoImport
-      | Some _ -> (
-        match%lwt User_store.count_missing_blobs us with
-        | count when count > 0 ->
-            Lwt.return_ok NeedsBlobImport
-        | _ -> (
-          match%lwt check_identity_updated did with
-          | Ok true ->
-              Lwt.return_ok NeedsActivation
-          | _ ->
-              Lwt.return_ok NeedsPlcUpdate ) )
-    with _ -> Lwt.return_ok NeedsRepoImport )
+  | Some _ -> (
+      let%lwt has_repo =
+        try%lwt
+          let%lwt us = User_store.connect ~create:false did in
+          let%lwt commit = User_store.get_commit us in
+          Lwt.return (commit <> None)
+        with _ -> Lwt.return_false
+      in
+      match%lwt check_identity_updated did with
+      | Ok true when has_repo ->
+          Lwt.return_ok NeedsActivation
+      | _ ->
+          (* a repo that's here can be from long ago, so it doesn't mean that the
+             import is done *)
+          Lwt.return_ok NeedsImport )

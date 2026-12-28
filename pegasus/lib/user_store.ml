@@ -775,6 +775,29 @@ let connect ?create did : t Lwt.t =
                     retry_backfill ~delay:!backfill_retry_delay t ) ;
               Lwt.return t )
 
+(* runs [f], which can delete the account's database. a pool that stayed open would
+   go on using the deleted file, and lose what's written to it if the account ever
+   comes back *)
+let with_closed did f =
+  with_connect_lock did (fun () ->
+      let%lwt () =
+        match Hashtbl.find_opt pool_cache did with
+        | None ->
+            Lwt.return_unit
+        | Some {db; _} ->
+            Hashtbl.remove pool_cache did ;
+            (* this waits for the connections that are in use. any that take longer
+               are closed later *)
+            Lwt.choose [Caqti_lwt_unix.Pool.drain db; Lwt_unix.sleep 5.]
+      in
+      f () )
+
+let delete_files did =
+  let db_file = Util.Constants.user_db_filepath did in
+  List.iter
+    (fun file -> try Sys.remove file with Sys_error _ -> ())
+    [db_file; db_file ^ "-wal"; db_file ^ "-shm"]
+
 let connect_readonly ?create did =
   let location = db_location did in
   if create = Some true then

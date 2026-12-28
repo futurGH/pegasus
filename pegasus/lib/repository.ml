@@ -557,7 +557,9 @@ let export_car t : Car.stream Lwt.t =
   let all_blocks = Lwt_seq.cons (root, commit_block) blocks_stream in
   Lwt.return @@ Car.blocks_to_stream root all_blocks
 
-let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
+(* [signing_key] is used instead of the one in the DID document, for when that was
+   already updated for the account's next PDS *)
+let import_car ?signing_key t (stream : Car.stream) : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
     let%lwt roots, blocks_seq = Car.read_car_stream stream in
@@ -615,7 +617,8 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
     in
     let public_key =
       match
-        Id_resolver.Did.Document.get_verification_key did_doc "#atproto"
+        if signing_key <> None then signing_key
+        else Id_resolver.Did.Document.get_verification_key did_doc "#atproto"
       with
       | Some key ->
           Kleidos.parse_multikey_str key

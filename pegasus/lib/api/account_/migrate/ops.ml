@@ -98,11 +98,11 @@ let friendly_exception = function
   | exn ->
       Printexc.to_string exn
 
-let import_repo ~did ~car_stream =
+let import_repo ?signing_key ~did car_stream =
   let started = Unix.gettimeofday () in
   try%lwt
     let%lwt repo = Repository.load ~create:true did in
-    match%lwt Repository.import_car repo car_stream with
+    match%lwt Repository.import_car ?signing_key repo car_stream with
     | Ok _ ->
         Log.info (fun log ->
             log "migration %s: repository imported in %.3fs" did
@@ -120,6 +120,66 @@ let import_repo ~did ~car_stream =
           (Unix.gettimeofday () -. started)
           (Printexc.to_string exn) ) ;
     Lwt.return_error ("Failed to import repository: " ^ friendly_exception exn)
+
+(* whether the repo that's here is the one on the old PDS *)
+let is_repo_current ~did client =
+  let%lwt local =
+    try%lwt
+      let%lwt {commit; _} = Repository.load did in
+      Lwt.return (Option.map (fun (cid, _) -> Cid.to_string cid) commit)
+    with _ -> Lwt.return_none
+  in
+  match local with
+  | None ->
+      Lwt.return_false
+  | Some local -> (
+    match%lwt Remote.get_latest_commit ~did client with
+    | Ok latest ->
+        Lwt.return (latest = local)
+    | Error e ->
+        Log.warn (fun log -> log "migration %s: %s" did e) ;
+        Lwt.return_false )
+
+(* copies the repo from the old PDS, unless the one that's here is the same *)
+let sync_repo ?signing_key ~did client db =
+  if%lwt is_repo_current ~did client then Lwt.return_ok `Current
+  else
+    match%lwt Remote.fetch_repo ~did client with
+    | Error e ->
+        Lwt.return_error e
+    | Ok car_stream -> (
+      (* another browser could have finished the move by now *)
+      match%lwt
+        Data_store.get_actor_by_identifier did db
+      with
+      | Some {deactivated_at= None; _} ->
+          Lwt.return_error State.already_active
+      | _ ->
+          import_repo ?signing_key ~did car_stream
+          |> Lwt_result.map (fun () -> `Imported) )
+
+(* the repo on the old PDS replaces the one that's here. that's wrong if records
+   went missing there, for example because an earlier move didn't copy them, and
+   nothing else tells that apart from the person having deleted them *)
+let choose_repo ~did client : State.local_repo Lwt.t =
+  if%lwt is_repo_current ~did client then Lwt.return State.Replace
+  else
+    let%lwt here =
+      try%lwt
+        let%lwt {db= us; _} = Repository.load did in
+        User_store.count_records us
+      with _ -> Lwt.return 0
+    in
+    if here = 0 then Lwt.return State.Replace
+    else
+      match%lwt Remote.count_records client with
+      | Ok there when 2 * there < here ->
+          Lwt.return (State.Ask {here; there})
+      | Ok _ ->
+          Lwt.return State.Replace
+      | Error e ->
+          Log.warn (fun log -> log "migration %s: %s" did e) ;
+          Lwt.return State.Replace
 
 let import_blobs_batch ~did ~cids client =
   let%lwt user_db = User_store.connect ~create:true did in
@@ -216,6 +276,64 @@ let count_missing_blobs ~did =
     Lwt.return_ok count
   with exn ->
     Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)
+
+(* an account that was here before can have a new handle by now. returns the one
+   to use, which is the one from before if the DID document has none *)
+let update_handle ~did ~handle db =
+  let handle = String.lowercase_ascii handle in
+  match%lwt
+    Lwt.both
+      (Data_store.get_actor_by_identifier did db)
+      (Data_store.get_actor_by_identifier handle db)
+  with
+  | None, _ ->
+      Lwt.return_error "Account not found"
+  | Some actor, _
+    when actor.handle = handle || not (Record_validator.is_handle handle) ->
+      Lwt.return_ok actor.handle
+  | _, Some _ ->
+      Lwt.return_error
+        ( "The handle @" ^ handle
+        ^ " is already taken on this PDS. You may need to use a different \
+           handle." )
+  | Some _, None ->
+      let%lwt () = Data_store.update_actor_handle ~did ~handle db in
+      Lwt.return_ok handle
+
+(* accounts that move here get the login they have on their old PDS. one that was
+   here before still has its login from then. only for accounts whose identity
+   already points here, so errors are only logged *)
+let update_login ~did ~email ~new_password_hash db =
+  let ignore_errors what f =
+    try%lwt f ()
+    with exn ->
+      Log.warn (fun log ->
+          log "migration %s: failed to update %s: %s" did what
+            (Printexc.to_string exn) ) ;
+      Lwt.return_unit
+  in
+  let%lwt () =
+    match new_password_hash with
+    | Some password_hash ->
+        ignore_errors "password" (fun () ->
+            Data_store.update_password_hash ~did ~password_hash db )
+    | None ->
+        Lwt.return_unit
+  in
+  ignore_errors "email" (fun () ->
+      let email = String.lowercase_ascii email in
+      let%lwt actor = Data_store.get_actor_by_identifier did db in
+      match actor with
+      | Some actor
+        when String.lowercase_ascii actor.email <> email
+             (* what's used when the old PDS doesn't tell us the address *)
+             && not
+                  (String.starts_with
+                     ~prefix:(String.lowercase_ascii did ^ "@")
+                     email ) ->
+          Data_store.update_email ~did ~email db
+      | _ ->
+          Lwt.return_unit )
 
 let activate_account did db =
   let%lwt () = Data_store.activate_actor did db in
