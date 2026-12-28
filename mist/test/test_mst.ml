@@ -110,6 +110,24 @@ let test_trims_top_on_delete () =
     "root cid after delete" l0root (Cid.to_string root_after) ;
   Lwt.return_ok ()
 
+let test_trims_empty_nodes_on_delete () =
+  let store = Storage.Memory_blockstore.create () in
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let* mst = Mem_mst.create_empty store in
+  (* level 2 *)
+  let%lwt mst = Mem_mst.add mst "com.example.record/3jqfcqzm3fx2j" cid1 in
+  let root_before = Cid.to_string mst.root in
+  (* level 0; linked to by an otherwise empty level 1 node *)
+  let%lwt mst = Mem_mst.add mst "com.example.record/3jqfcqzm3fo2j" cid1 in
+  (* delete level 0 entry, expect level 1 node to be removed with it *)
+  let%lwt mst = Mem_mst.delete mst "com.example.record/3jqfcqzm3fo2j" in
+  Alcotest.(check string)
+    "root cid after delete" root_before (Cid.to_string mst.root) ;
+  Lwt.return_ok ()
+
 let test_insertion_splits_two_layers_down () =
   let store = Storage.Memory_blockstore.create () in
   let cid1 =
@@ -927,6 +945,8 @@ let () =
     ; ( "interop edge cases"
       , [ test_case "trims top of tree on delete" `Quick (fun () ->
               run_test test_trims_top_on_delete )
+        ; test_case "trims empty nodes on delete" `Quick (fun () ->
+              run_test test_trims_empty_nodes_on_delete )
         ; test_case "insertion splits two layers down" `Quick (fun () ->
               run_test test_insertion_splits_two_layers_down )
         ; test_case "new layers two higher than existing" `Quick (fun () ->
