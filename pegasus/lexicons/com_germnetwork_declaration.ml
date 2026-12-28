@@ -10,10 +10,10 @@ type message_me =
 type main =
   {
     version: string;
-    current_key: bytes [@key "currentKey"];
+    current_key: Hermes.lex_bytes [@key "currentKey"];
     message_me: message_me option [@key "messageMe"] [@default None];
-    key_package: bytes option [@key "keyPackage"] [@default None];
-    continuity_proofs: bytes list option [@key "continuityProofs"] [@default None];
+    key_package: Hermes.lex_bytes option [@key "keyPackage"] [@default None];
+    continuity_proofs: Hermes.lex_bytes list option [@key "continuityProofs"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 

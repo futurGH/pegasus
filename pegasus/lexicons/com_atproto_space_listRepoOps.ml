@@ -5,8 +5,8 @@ type op_entry =
     rev: string;
     collection: string;
     rkey: string;
-    cid: string option [@default None];
-    prev: string option [@default None];
+    cid: string option;
+    prev: string option;
     value: Yojson.Safe.t option [@default None];
   }
 [@@deriving yojson {strict= false}]

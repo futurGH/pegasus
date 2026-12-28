@@ -1,5 +1,7 @@
 type blob = {type_: string; ref: Cid.t; mime_type: string; size: int64}
 
+type lex_bytes = bytes
+
 exception Xrpc_error of {status: int; error: string; message: string option}
 
 type session =
@@ -97,6 +99,10 @@ val session_of_yojson : Yojson.Safe.t -> (session, string) result
 val blob_to_yojson : blob -> Yojson.Safe.t
 
 val blob_of_yojson : Yojson.Safe.t -> (blob, string) result
+
+val lex_bytes_to_yojson : lex_bytes -> Yojson.Safe.t
+
+val lex_bytes_of_yojson : Yojson.Safe.t -> (lex_bytes, string) result
 
 module Jwt : sig
   type payload =

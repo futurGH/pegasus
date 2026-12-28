@@ -159,6 +159,52 @@ let test_session_roundtrip () =
 
 (** tests *)
 
+(* bytes tests *)
+let test_lex_bytes () =
+  let of_string s = Hermes.lex_bytes_of_yojson (Yojson.Safe.from_string s) in
+  List.iter
+    (fun (bytes, base64) ->
+      let bytes = Bytes.of_string bytes in
+      let json = Printf.sprintf {|{"$bytes":"%s"}|} base64 in
+      check test_string "writes" json
+        (Yojson.Safe.to_string (Hermes.lex_bytes_to_yojson bytes)) ;
+      check (result Alcotest.bytes string) "reads" (Ok bytes) (of_string json) )
+    [("", ""); ("a", "YQ"); ("ab", "YWI"); ("abc", "YWJj"); ("\xfb\xff", "+/8")] ;
+  List.iter
+    (fun (bytes, base64) ->
+      check
+        (result Alcotest.bytes string)
+        "reads padded"
+        (Ok (Bytes.of_string bytes))
+        (of_string (Printf.sprintf {|{"$bytes":"%s"}|} base64)) )
+    [ ("a", "YQ==")
+    ; ("a", "YQ=")
+    ; ("ab", "YWI=")
+    ; ("abcd", "YWJjZA==")
+    ; ("abcd", "YWJjZA=") ] ;
+  List.iter
+    (fun json ->
+      check bool ("rejects " ^ json) true (Result.is_error (of_string json)) )
+    [ {|"YQ"|}
+    ; {|null|}
+    ; {|{}|}
+    ; {|{"$bytes":1}|}
+    ; {|{"$bytes":"YQ","extra":true}|}
+    ; {|{"$bytes":"not base64!"}|}
+    ; {|{"$bytes":"-_-_"}|}
+    ; {|{"$bytes":"="}|}
+    ; {|{"$bytes":"=="}|}
+    ; {|{"$bytes":"===="}|}
+    ; {|{"$bytes":"A"}|}
+    ; {|{"$bytes":"A==="}|}
+    ; {|{"$bytes":"AAAAA"}|}
+    ; {|{"$bytes":"AAAA="}|}
+    ; {|{"$bytes":"YQ==="}|}
+    ; {|{"$bytes":"YWI=="}|}
+    ; {|{"$bytes":"Y=Q="}|}
+    ; {|{"$bytes":"YQ==YQ=="}|}
+    ; {|{"$bytes":"YWJj\n"}|} ]
+
 let blob_tests =
   [ ("blob_to_yojson", `Quick, test_blob_to_yojson)
   ; ("blob roundtrip", `Quick, test_blob_roundtrip) ]
@@ -169,4 +215,8 @@ let session_tests =
   ; ("session_of_yojson minimal", `Quick, test_session_of_yojson_minimal)
   ; ("session roundtrip", `Quick, test_session_roundtrip) ]
 
-let () = run "Types" [("blob", blob_tests); ("session", session_tests)]
+let () =
+  run "Types"
+    [ ("blob", blob_tests)
+    ; ("bytes", [("lex_bytes", `Quick, test_lex_bytes)])
+    ; ("session", session_tests) ]

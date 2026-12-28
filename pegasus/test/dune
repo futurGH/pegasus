@@ -6,6 +6,7 @@
   test_record_validator
   test_oauth_redirect
   test_oauth_client
+  test_space_uri
   test_migration_util
   test_oauth_sessions
   test_sync_blocks

@@ -8,6 +8,8 @@ let test_is_did () =
   check bool "valid web" true (Record_validator.is_did "did:web:example.com") ;
   check bool "missing method" false (Record_validator.is_did "did::abc") ;
   check bool "missing id" false (Record_validator.is_did "did:plc:") ;
+  check bool "trailing colon" false (Record_validator.is_did "did:web:a:") ;
+  check bool "trailing percent" false (Record_validator.is_did "did:web:a%") ;
   check bool "no prefix" false
     (Record_validator.is_did "plc:vwzwgnygau7ed7b7wt5ux7y2") ;
   check bool "upper method" false
@@ -28,6 +30,13 @@ let test_is_nsid () =
   check bool "valid" true
     (Record_validator.is_nsid "com.atproto.repo.createRecord") ;
   check bool "app.bsky" true (Record_validator.is_nsid "app.bsky.feed.post") ;
+  check bool "digit in the middle" true
+    (Record_validator.is_nsid "com.4example.thing") ;
+  check bool "digit first" false (Record_validator.is_nsid "4com.example.thing") ;
+  check bool "digit in the name" false
+    (Record_validator.is_nsid "com.example.4thing") ;
+  check bool "hyphen at the end of a part" false
+    (Record_validator.is_nsid "com.example-.thing") ;
   check bool "too few labels" false (Record_validator.is_nsid "com.example") ;
   check bool "name starts with digit" false
     (Record_validator.is_nsid "com.example.1bad") ;
@@ -435,6 +444,49 @@ let test_union_open_known_still_validated () =
   let result = Lwt_main.run (validate_json ~nsid:"com.test.openu" body) in
   check_err "string" result
 
+let test_validate_bytes () =
+  let lexicon =
+    {|{
+      "lexicon": 1,
+      "id": "com.test.bytes",
+      "defs": {
+        "main": {
+          "type": "record",
+          "key": "tid",
+          "record": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {
+              "key": { "type": "bytes", "minLength": 32, "maxLength": 34 }
+            }
+          }
+        }
+      }
+    }|}
+  in
+  setup_schema_cache "com.test.bytes" lexicon ;
+  let validate base64 =
+    Lwt_main.run
+      (validate_json ~nsid:"com.test.bytes"
+         (Printf.sprintf {|{"$type": "com.test.bytes", "key": {"$bytes": %S}}|}
+            base64 ) )
+  in
+  List.iter
+    (fun pad ->
+      List.iter
+        (fun length ->
+          let name = Printf.sprintf "%d bytes, padded: %b" length pad in
+          let result =
+            validate (Base64.encode_string ~pad (String.make length 'a'))
+          in
+          if length < 32 then check_err "minLength" result
+          else if length > 34 then check_err "maxLength" result
+          else check_ok name result )
+        [0; 29; 30; 31; 32; 33; 34; 35; 36; 37] )
+    [true; false] ;
+  check_err "invalid base64" (validate (String.make 45 'A')) ;
+  check_err "invalid base64" (validate (String.make 43 'A' ^ "!"))
+
 let () =
   run "record_validator"
     [ ( "formats"
@@ -452,6 +504,7 @@ let () =
         ; ("integer out of range", `Quick, test_integer_out_of_range)
         ; ("bad datetime", `Quick, test_bad_datetime_format)
         ; ("wrong type", `Quick, test_wrong_type)
+        ; ("bytes", `Quick, test_validate_bytes)
         ; ("extra fields ignored", `Quick, test_extra_fields_ignored) ] )
     ; ( "compound"
       , [ ("array + local ref", `Quick, test_array_and_local_ref_ok)

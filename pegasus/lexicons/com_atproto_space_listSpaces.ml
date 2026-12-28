@@ -4,7 +4,7 @@ type space_view =
   {
     space: string;
     repo_rev: string option [@key "repoRev"] [@default None];
-    data: bytes option [@default None];
+    data: Hermes.lex_bytes option [@default None];
     space_rev: string option [@key "spaceRev"] [@default None];
   }
 [@@deriving yojson {strict= false}]

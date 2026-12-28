@@ -121,13 +121,14 @@
 (package
  (name ipld)
  (synopsis "A DASL-compliant implementation of some IPLD formats")
- (description "Currently includes DAG-CBOR, CIDv1, and CARv1")
+ (description
+  "Currently includes DAG-CBOR, CIDv1, CARv1, STAR archives, and LtHash")
  (allow_empty)
  (depends
   (ocaml (= 5.4.1))
   (dune (>= 3.23))
   lwt
-  (digestif (>= 1.2.0))
+  (digestif (>= 1.4.2))
   (multibase (>= 0.1.0))
   (yojson (>= 3.0.0))
   (lwt_ppx (>= 5.9.1))

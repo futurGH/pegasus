@@ -582,6 +582,37 @@ let test_gen_procedure_bytes_input () =
     (contains code "Hermes.procedure_bytes") ;
   check bool "has content_type" true (contains code "application/vnd.ipld.car")
 
+(* bytes are {"$bytes": ...} in json, which the plain bytes type doesn't do *)
+let test_gen_bytes_fields () =
+  let bytes_type =
+    Lexicon_types.Bytes {min_length= None; max_length= None; description= None}
+  in
+  let list_type =
+    Lexicon_types.Array
+      {items= bytes_type; min_length= None; max_length= None; description= None}
+  in
+  let doc nsid =
+    make_lexicon nsid
+      [ make_def "main"
+          (Lexicon_types.Object
+             (make_object_spec
+                [ ("data", make_property bytes_type)
+                ; ("sig", make_property bytes_type)
+                ; ("proofs", make_property list_type) ]
+                ["data"; "proofs"] ) ) ]
+  in
+  let code = Codegen.gen_lexicon_module (doc "com.example.bytes") in
+  check bool "required" true (contains code "data: Hermes.lex_bytes;") ;
+  check bool "optional" true (contains code "sig_: Hermes.lex_bytes option") ;
+  check bool "list" true (contains code "proofs: Hermes.lex_bytes list;") ;
+  let merged =
+    Codegen.gen_merged_lexicon_module
+      [doc "com.example.bytes"; doc "com.example.other"]
+  in
+  check bool "merged" true (contains merged "data: Hermes.lex_bytes;") ;
+  check bool "no plain bytes" false
+    (contains (code ^ merged) ": bytes" || contains merged "Bytes.")
+
 (** tests *)
 
 let object_tests =
@@ -591,7 +622,8 @@ let object_tests =
   ; ("empty object", `Quick, test_gen_empty_object)
   ; ("nullable fields", `Quick, test_gen_nullable_fields)
   ; ("external ref", `Quick, test_gen_external_ref)
-  ; ("record type", `Quick, test_gen_record) ]
+  ; ("record type", `Quick, test_gen_record)
+  ; ("bytes fields", `Quick, test_gen_bytes_fields) ]
 
 let union_tests =
   [ ("open union", `Quick, test_gen_union_type)

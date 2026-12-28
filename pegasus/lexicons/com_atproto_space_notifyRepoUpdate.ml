@@ -12,7 +12,7 @@ module Main = struct
       space: string;
       repo: string;
       repo_rev: string [@key "repoRev"];
-      data: bytes;
+      data: Hermes.lex_bytes;
     }
   [@@deriving yojson {strict= false}]
 
