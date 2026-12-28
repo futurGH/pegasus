@@ -3,6 +3,8 @@ open Lexicons
 
 let is_private_source_address = Remote.is_private_address
 
+let create_account = Ops.create_account
+
 (* helper to serialize session with pds_uri guaranteed to be set *)
 let session_to_yojson_with_pds ~old_pds session =
   let session_with_pds =
@@ -188,7 +190,7 @@ let transition_to_plc_token_step ctx ~old_client ~old_pds ~did ~handle ~email
                     confirmation code."
                  ~error:
                    ( "Note: Could not automatically request PLC signature: " ^ e
-                   ^ ". You may need to request it manually from your old PDS."
+                   ^ " You may need to request it manually from your old PDS."
                    )
                  () )
       | Ok () ->
@@ -489,6 +491,13 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                     (fun k -> not (List.mem k old_pds_keys))
                     current_keys
                 in
+                (* accounts that lived here before might not have one yet *)
+                let%lwt () =
+                  Data_store.add_kem_key ctx.db ~did:state.did
+                    ~kem_key:
+                      Kleidos.P256.(
+                        generate_keypair () |> fst |> privkey_to_multikey )
+                in
                 match%lwt
                   Data_store.get_actor_by_identifier state.did ctx.db
                 with
@@ -499,7 +508,7 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                 | Some actor -> (
                     let credentials =
                       Plc.get_recommended_credentials ~handle:actor.handle
-                        ~signing_key:actor.signing_key
+                        ~signing_key:actor.signing_key ~kem_key:actor.kem_key
                         ~extra_rotation_keys:keys_to_preserve ()
                     in
                     match%lwt
@@ -517,7 +526,8 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                         |> fun r ->
                         Lwt_result.bind r (fun op ->
                             Ops.submit_plc_operation ~did:state.did
-                              ~handle:state.handle ~operation:op ctx.db )
+                              ~handle:state.handle ~kem_key:actor.kem_key
+                              ~operation:op ctx.db )
                       with
                       | Error e ->
                           render_err ~step:"enter_plc_token" ~did:state.did

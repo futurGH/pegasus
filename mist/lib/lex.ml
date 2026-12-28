@@ -46,12 +46,12 @@ let rec to_ipld (v : value) : Dag_cbor.value =
 
 let rec of_ipld (v : Dag_cbor.value) : value =
   match v with
-  | `Map m ->
-      if
-        (String_map.mem "$type" m && String_map.find "$type" m = `String "blob")
-        || (String_map.mem "cid" m && String_map.mem "mimeType" m)
-      then `BlobRef (Blob_ref.of_ipld (`Map m))
-      else `LexMap (String_map.map of_ipld m)
+  | `Map m -> (
+    match Blob_ref.of_ipld v with
+    | blob ->
+        `BlobRef blob
+    | exception Invalid_argument _ ->
+        `LexMap (String_map.map of_ipld m) )
   | `Array a ->
       `LexArray (Array.map of_ipld a)
   | `Boolean b ->
@@ -75,7 +75,25 @@ let to_cbor_block obj =
   let cid = Cid.create Dcbor encoded in
   (cid, encoded)
 
-let of_yojson (v : Yojson.Safe.t) : value = of_ipld (Dag_cbor.of_yojson v)
+(* raises invalid_arg if something claims to be a blob but isn't. of_ipld doesn't
+   mind, so that records which already have one can be read *)
+let rec check_blobs (v : value) =
+  match v with
+  | `LexMap m ->
+      ( match String_map.find_opt "$type" m with
+      | Some (`String "blob") ->
+          invalid_arg "invalid blob"
+      | _ ->
+          () ) ;
+      String_map.iter (fun _ v -> check_blobs v) m
+  | `LexArray a ->
+      Array.iter check_blobs a
+  | _ ->
+      ()
+
+let of_yojson (v : Yojson.Safe.t) : value =
+  let value = of_ipld (Dag_cbor.of_yojson v) in
+  check_blobs value ; value
 
 let to_yojson (v : value) : Yojson.Safe.t = Dag_cbor.to_yojson (to_ipld v)
 
@@ -83,11 +101,16 @@ type repo_record =
   (value String_map.t
   [@of_yojson
     fun v ->
-      match of_yojson v with
-      | `LexMap m ->
-          Ok m
-      | _ ->
-          Error "decoded non-map value"]
+      try
+        match Dag_cbor.of_yojson v with
+        | `Map m ->
+            (* a record can't be a blob itself, even if it looks like one *)
+            let record = String_map.map of_ipld m in
+            check_blobs (`LexMap record) ;
+            Ok record
+        | _ ->
+            Error "decoded non-map value"
+      with Invalid_argument msg -> Error msg]
   [@to_yojson fun v -> to_yojson (`LexMap v)] )
 [@@deriving yojson]
 

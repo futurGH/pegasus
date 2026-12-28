@@ -95,68 +95,25 @@ let blocks_to_car (root : Cid.t) (blocks : block_stream) : bytes Lwt.t =
 let read_car_stream (stream : stream) : (Cid.t list * block_stream) Lwt.t =
   let open Lwt.Infix in
   let max_section_size = 64 * 1024 * 1024 in
-  let source = ref stream in
-  let buf = ref Bytes.empty in
-  let pos = ref 0 in
-  let len = ref 0 in
-  let eof = ref false in
-  let rec refill () =
-    if !pos < !len || !eof then Lwt.return_unit
-    else
-      !source ()
-      >>= function
-      | Lwt_seq.Nil ->
-          eof := true ;
-          buf := Bytes.empty ;
-          pos := 0 ;
-          len := 0 ;
-          Lwt.return_unit
-      | Lwt_seq.Cons (chunk, rest) ->
-          source := rest ;
-          buf := chunk ;
-          pos := 0 ;
-          len := Bytes.length chunk ;
-          if !len = 0 then refill () else Lwt.return_unit
-  in
-  let read_byte () =
-    refill ()
-    >>= fun () ->
-    if !pos < !len then (
-      let b = Bytes.get_uint8 !buf !pos in
-      pos := !pos + 1 ;
-      Lwt.return_some b )
-    else Lwt.return_none
-  in
+  let reader = Byte_reader.of_stream stream in
   let read_exact n =
     if n < 0 || n > max_section_size then
       Lwt.fail_with
         (Printf.sprintf "invalid CAR section size %d (maximum %d)" n
            max_section_size )
     else
-      let out = Bytes.create n in
-      let rec loop offset remaining =
-        if remaining = 0 then Lwt.return out
-        else
-          refill ()
-          >>= fun () ->
-          if !pos >= !len && !eof then
-            Lwt.fail_with "unexpected end of car stream"
-          else
-            let avail = !len - !pos in
-            let take = if avail < remaining then avail else remaining in
-            if take = 0 then loop offset remaining
-            else (
-              Bytes.blit !buf !pos out offset take ;
-              pos := !pos + take ;
-              loop (offset + take) (remaining - take) )
-      in
-      loop 0 n
+      Byte_reader.read_exact reader n
+      >>= function
+      | Some out ->
+          Lwt.return out
+      | None ->
+          Lwt.fail_with "unexpected end of car stream"
   in
   let read_varint_stream () =
     let rec aux res shift =
       if shift >= 63 then Lwt.fail_with "could not decode varint"
       else
-        read_byte ()
+        Byte_reader.read_byte reader
         >>= function
         | None ->
             if shift = 0 then Lwt.return_none

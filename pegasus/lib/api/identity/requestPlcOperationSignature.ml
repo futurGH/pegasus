@@ -1,9 +1,11 @@
 let handler =
   Xrpc.handler ~auth:Authorization (fun {auth; db; _} ->
+      Auth.assert_identity_scope auth ~attr:Oauth.Scopes.Any ;
       let did = Auth.get_authed_did_exn auth in
-      let code = Util.make_code () in
-      let expires_at = Util.Time.now_ms () + (60 * 60 * 1000) in
-      let%lwt () = Data_store.set_auth_code ~did ~code ~expires_at db in
+      let%lwt code =
+        Auth_code.create ~purpose:Sign_plc_operation ~did ~ttl_ms:Util.Time.hour
+          db
+      in
       let%lwt {email; handle; _} =
         Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
       in

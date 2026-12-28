@@ -158,10 +158,12 @@ let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
           Lwt.return_error @@ InvalidToken "jwt issuer does not match did"
         else
           match lxm with
-          | Some l when l <> nsid && l <> "*" ->
+          | None ->
+              Lwt.return_error @@ InvalidToken "missing jwt lxm"
+          | Some l when l <> nsid ->
               Lwt.return_error
               @@ InvalidToken ("jwt lxm " ^ l ^ " does not match " ^ nsid)
-          | _ -> (
+          | Some _ -> (
               let did = Option.value did ~default:iss_did in
               match%lwt Id_resolver.Did.resolve did with
               | Error e ->

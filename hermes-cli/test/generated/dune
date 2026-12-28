@@ -1,0 +1,31 @@
+(executable
+ (name gen)
+ (modules gen)
+ (libraries hermes_cli))
+
+(rule
+ (with-stdout-to
+  single.ml
+  (run ./gen.exe single)))
+
+(rule
+ (with-stdout-to
+  record.ml
+  (run ./gen.exe record)))
+
+(rule
+ (with-stdout-to
+  merged.ml
+  (run ./gen.exe merged)))
+
+(rule
+ (with-stdout-to
+  shared.ml
+  (run ./gen.exe shared)))
+
+(test
+ (name test_generated)
+ (modules test_generated single record merged shared)
+ (libraries alcotest hermes yojson lwt)
+ (preprocess
+  (pps hermes_ppx ppx_deriving_yojson)))

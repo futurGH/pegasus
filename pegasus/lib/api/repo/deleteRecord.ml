@@ -20,17 +20,18 @@ let handler =
       Auth.assert_repo_scope ctx.auth ~collection:input.collection
         ~action:Oauth.Scopes.Delete ;
       let%lwt did = Xrpc.resolve_repo_did_authed ctx input.repo in
+      let swap_record = Repository.parse_swap "swapRecord" input.swap_record in
+      let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let write : Repository.repo_write =
         Delete
           { type'= Repository.Write_op.delete
           ; collection= input.collection
           ; rkey= input.rkey
-          ; swap_record= Option.map Cid.as_cid input.swap_record }
+          ; swap_record }
       in
       let%lwt {commit= commit_cid, {rev; _}; results} =
-        Repository.apply_writes repo [write]
-          (Option.map Cid.as_cid input.swap_commit)
+        Repository.apply_writes repo [write] swap_commit
       in
       match List.hd results with
       | Delete _ ->

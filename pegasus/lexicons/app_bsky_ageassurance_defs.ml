@@ -154,9 +154,11 @@ let rules_item_to_yojson = function
 
 type config_region =
   {
+    platforms: string list option [@default None];
     country_code: string [@key "countryCode"];
     region_code: string option [@key "regionCode"] [@default None];
     min_access_age: int [@key "minAccessAge"];
+    additional_verification_methods: string list option [@key "additionalVerificationMethods"] [@default None];
     rules: rules_item list;
   }
 [@@deriving yojson {strict= false}]

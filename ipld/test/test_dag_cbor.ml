@@ -437,6 +437,100 @@ let test_yojson_roundtrip () =
   let decoded = Dag_cbor.decode_to_yojson encoded in
   Alcotest.(check yojson_testable) "yojson roundtrip" record decoded
 
+let test_yojson_bytes () =
+  let read base64 = Dag_cbor.of_yojson (`Assoc [("$bytes", `String base64)]) in
+  List.iter
+    (fun (base64, expected) ->
+      Alcotest.(check bool)
+        base64 true
+        (read base64 = `Bytes (Bytes.of_string expected)) )
+    [ ("", "")
+    ; ("YQ", "a")
+    ; ("YQ=", "a")
+    ; ("YQ==", "a")
+    ; ("nA=", "\x9c")
+    ; ("8+AAzw=", "\xf3\xe0\x00\xcf")
+    ; ("YWI", "ab")
+    ; ("YWI=", "ab")
+    ; ("YWJj", "abc") ] ;
+  (* these used to be read as something shorter *)
+  List.iter
+    (fun base64 ->
+      Alcotest.(check bool)
+        ("rejects " ^ base64) true
+        ( match read base64 with
+        | _ ->
+            false
+        | exception Invalid_argument _ ->
+            true ) )
+    [ "="
+    ; "=="
+    ; "==="
+    ; "===="
+    ; "A"
+    ; "A="
+    ; "A=="
+    ; "A==="
+    ; "AAAAA"
+    ; "YQ==="
+    ; "YWI=="
+    ; "YWJj="
+    ; "YWJj=="
+    ; "Y=Q="
+    ; "YQ==YQ=="
+    ; "Y!"
+    ; "YQ\n" ]
+
+(* the messages are shown to whoever sent the json *)
+let test_yojson_unrepresentable () =
+  let rejects message json =
+    Alcotest.check_raises (Yojson.Safe.show json) (Invalid_argument message)
+      (fun () -> ignore (Dag_cbor.of_yojson (`List [`Assoc [("a", json)]])) )
+  in
+  rejects "invalid base64 in $bytes" (`Assoc [("$bytes", `String "A")]) ;
+  rejects "invalid cid in $link" (`Assoc [("$link", `String "a")]) ;
+  List.iter
+    (rejects "integer out of range")
+    [ `Int 9007199254740992
+    ; `Int (-9007199254740992)
+    ; `Int max_int
+    ; `Int min_int
+    ; `Intlit "9223372036854775807"
+    ; `Intlit "-9223372036854775808"
+    ; `Intlit "123456789012345678901234567890" ] ;
+  List.iter
+    (rejects "number out of range")
+    [`Float nan; `Float infinity; `Float neg_infinity; `Float 1e400] ;
+  Alcotest.(check bool)
+    "limits" true
+    ( Dag_cbor.of_yojson
+        (`List [`Int 9007199254740991; `Int (-9007199254740991)])
+    = `Array [|`Integer 9007199254740991L; `Integer (-9007199254740991L)|] )
+
+let test_yojson_floats () =
+  let reads text expected =
+    Alcotest.(check string)
+      text
+      (to_base_16 (Dag_cbor.encode expected))
+      (to_base_16 (Dag_cbor.encode_yojson (Yojson.Safe.from_string text)))
+  in
+  reads "1.5" (`Float 1.5) ;
+  reads "1e300" (`Float 1e300) ;
+  reads "9007199254740992.0" (`Float 9007199254740992.) ;
+  (* the same as in javascript, where these are equal *)
+  reads "5.0" (`Integer 5L) ;
+  reads "1e3" (`Integer 1000L) ;
+  reads "-0.0" (`Integer 0L) ;
+  reads "9007199254740991.0" (`Integer 9007199254740991L) ;
+  (* json has no way to write these, but cbor does *)
+  List.iter
+    (fun float ->
+      Alcotest.(check string)
+        (string_of_float float) {|[null,1.5]|}
+        ( Dag_cbor.encode (`Array [|`Float float; `Float 1.5|])
+        |> Dag_cbor.decode_to_yojson |> Yojson.Safe.to_string ) )
+    [nan; infinity; neg_infinity]
+
 let () =
   Alcotest.run "dag-cbor"
     [ ( "dag-cbor encoding"
@@ -446,4 +540,7 @@ let () =
         ; ("invalid_numbers", `Quick, test_invalid_numbers)
         ; ("uint32_arguments", `Quick, test_uint32_arguments)
         ; ("decode_multiple", `Quick, test_decode_multiple_objects)
-        ; ("yojson_roundtrip", `Quick, test_yojson_roundtrip) ] ) ]
+        ; ("yojson_roundtrip", `Quick, test_yojson_roundtrip)
+        ; ("yojson_bytes", `Quick, test_yojson_bytes)
+        ; ("yojson unrepresentable values", `Quick, test_yojson_unrepresentable)
+        ; ("yojson floats", `Quick, test_yojson_floats) ] ) ]

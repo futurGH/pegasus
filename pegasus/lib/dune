@@ -8,6 +8,8 @@
   caqti-driver-sqlite3
   cohttp
   cohttp-lwt-unix
+  conduit-lwt
+  conduit-lwt-unix
   core_unix
   dns-client-lwt
   dream
@@ -16,6 +18,7 @@
   hermes
   hermes_cli
   html_of_jsx
+  ipaddr
   ipld
   kleidos
   letters

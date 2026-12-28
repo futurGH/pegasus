@@ -110,6 +110,164 @@ let test_trims_top_on_delete () =
     "root cid after delete" l0root (Cid.to_string root_after) ;
   Lwt.return_ok ()
 
+let test_trims_empty_nodes_on_delete () =
+  let store = Storage.Memory_blockstore.create () in
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let* mst = Mem_mst.create_empty store in
+  (* level 2 *)
+  let%lwt mst = Mem_mst.add mst "com.example.record/3jqfcqzm3fx2j" cid1 in
+  let root_before = Cid.to_string mst.root in
+  (* level 0; linked to by an otherwise empty level 1 node *)
+  let%lwt mst = Mem_mst.add mst "com.example.record/3jqfcqzm3fo2j" cid1 in
+  (* delete level 0 entry, expect level 1 node to be removed with it *)
+  let%lwt mst = Mem_mst.delete mst "com.example.record/3jqfcqzm3fo2j" in
+  Alcotest.(check string)
+    "root cid after delete" root_before (Cid.to_string mst.root) ;
+  Lwt.return_ok ()
+
+(* the first key after [after] that belongs in the given layer *)
+let find_key ~layer ~after =
+  let rec aux i =
+    let key = Printf.sprintf "com.example.record/%06d" i in
+    if key > after && Util.leading_zeros_on_hash key = layer then key
+    else aux (i + 1)
+  in
+  aux 0
+
+(* older versions could leave an empty node behind after a delete; adding a key above the rest of
+   the tree has to work out where it goes without relying on that edge of the tree *)
+let test_adds_above_leftover_empty_node () =
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let persist store raw =
+    let bytes = Dag_cbor.encode (Mst.encode_node_raw raw) in
+    let cid = Cid.create Dcbor bytes in
+    let%lwt _ = Storage.Memory_blockstore.put_block store cid bytes in
+    Lwt.return cid
+  in
+  let low = find_key ~layer:3 ~after:"" in
+  let mid = find_key ~layer:2 ~after:low in
+  let high = find_key ~layer:3 ~after:mid in
+  let check name ~added ~raw =
+    let store = Storage.Memory_blockstore.create () in
+    let%lwt empty = persist store {l= None; e= []} in
+    let%lwt root = persist store (raw empty) in
+    let%lwt mst = Mem_mst.add (Mem_mst.create store root) added cid1 in
+    let%lwt leaves = Mem_mst.leaves_of_root mst in
+    let expected = List.sort String.compare [mid; added] in
+    Alcotest.(check (list string))
+      (name ^ ": keys") expected (List.map fst leaves) ;
+    let%lwt canonical =
+      Mem_mst.of_assoc store (List.map (fun k -> (k, cid1)) expected)
+    in
+    Alcotest.(check string)
+      (name ^ ": root")
+      (Cid.to_string canonical.root)
+      (Cid.to_string mst.root) ;
+    let%lwt mst = Mem_mst.delete mst added in
+    let%lwt leaves = Mem_mst.leaves_of_root mst in
+    Alcotest.(check (list string))
+      (name ^ ": keys after deleting it")
+      [mid] (List.map fst leaves) ;
+    Lwt.return_unit
+  in
+  let entry t : Mst.entry_raw = {p= 0; k= Bytes.of_string mid; v= cid1; t} in
+  let on_left empty : Mst.node_raw = {l= Some empty; e= [entry None]} in
+  let on_right empty : Mst.node_raw = {l= None; e= [entry (Some empty)]} in
+  let%lwt () = check "empty left, added after" ~added:high ~raw:on_left in
+  let%lwt () = check "empty left, added before" ~added:low ~raw:on_left in
+  let%lwt () = check "empty right, added after" ~added:high ~raw:on_right in
+  let%lwt () = check "empty right, added before" ~added:low ~raw:on_right in
+  Lwt.return_ok ()
+
+(* consumers can't load a proof that contains an empty node *)
+let test_leaves_leftover_empty_node_out_of_proof () =
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let persist store raw =
+    let bytes = Dag_cbor.encode (Mst.encode_node_raw raw) in
+    let cid = Cid.create Dcbor bytes in
+    let%lwt _ = Storage.Memory_blockstore.put_block store cid bytes in
+    Lwt.return cid
+  in
+  let key = find_key ~layer:2 ~after:"" in
+  let check name raw =
+    let store = Storage.Memory_blockstore.create () in
+    let%lwt empty = persist store {l= None; e= []} in
+    let%lwt root = persist store (raw empty) in
+    let mst = Mem_mst.create store root in
+    let%lwt proof = Mem_mst.proof_for_keys mst root [key] in
+    Alcotest.(check (list string))
+      name
+      [Cid.to_string root]
+      (List.map
+         (fun (cid, _) -> Cid.to_string cid)
+         (Storage.Block_map.entries proof) ) ;
+    Lwt.return_unit
+  in
+  let entry t : Mst.entry_raw = {p= 0; k= Bytes.of_string key; v= cid1; t} in
+  let%lwt () = check "on the left" (fun c -> {l= Some c; e= [entry None]}) in
+  let%lwt () = check "on the right" (fun c -> {l= None; e= [entry (Some c)]}) in
+  Lwt.return_ok ()
+
+(* losing track of a block mustn't turn into losing the records below it *)
+let test_missing_node_is_an_error () =
+  let cid1 =
+    cid_of_string_exn
+      "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+  in
+  let keys = List.init 300 (Printf.sprintf "com.example.record/%06d") in
+  let store = Storage.Memory_blockstore.create () in
+  let%lwt mst = Mem_mst.of_assoc store (List.map (fun k -> (k, cid1)) keys) in
+  let%lwt nodes, _, _ = Mem_mst.collect_nodes_and_leaves mst in
+  let%lwt failures =
+    Lwt_list.map_s
+      (fun (missing, _) ->
+        let store = Storage.Memory_blockstore.create () in
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun (cid, bytes) ->
+              if Cid.equal cid missing then Lwt.return_unit
+              else
+                let%lwt _ =
+                  Storage.Memory_blockstore.put_block store cid bytes
+                in
+                Lwt.return_unit )
+            nodes
+        in
+        let mst = Mem_mst.create store mst.root in
+        Lwt_list.filter_map_s
+          (fun key ->
+            match%lwt Mem_mst.delete mst key with
+            | exception Failure _ ->
+                Lwt.return_some key
+            | mst ->
+                (* the missing node was elsewhere in the tree, so it's still linked to *)
+                let%lwt mst_nodes =
+                  match%lwt Mem_mst.collect_nodes_and_leaves mst with
+                  | exception Failure _ ->
+                      Lwt.return_none
+                  | nodes ->
+                      Lwt.return_some nodes
+                in
+                if mst_nodes <> None then
+                  Alcotest.failf "deleting %s dropped a missing node" key ;
+                Lwt.return_none )
+          (List.filteri (fun i _ -> i mod 10 = 0) keys) )
+      nodes
+  in
+  Alcotest.(check bool)
+    "some deletes needed the missing node" true
+    (List.exists (fun l -> l <> []) failures) ;
+  Lwt.return_ok ()
+
 let test_insertion_splits_two_layers_down () =
   let store = Storage.Memory_blockstore.create () in
   let cid1 =
@@ -927,6 +1085,14 @@ let () =
     ; ( "interop edge cases"
       , [ test_case "trims top of tree on delete" `Quick (fun () ->
               run_test test_trims_top_on_delete )
+        ; test_case "trims empty nodes on delete" `Quick (fun () ->
+              run_test test_trims_empty_nodes_on_delete )
+        ; test_case "adds above a leftover empty node" `Quick (fun () ->
+              run_test test_adds_above_leftover_empty_node )
+        ; test_case "leaves a leftover empty node out of proofs" `Quick
+            (fun () -> run_test test_leaves_leftover_empty_node_out_of_proof )
+        ; test_case "missing node is an error" `Quick (fun () ->
+              run_test test_missing_node_is_an_error )
         ; test_case "insertion splits two layers down" `Quick (fun () ->
               run_test test_insertion_splits_two_layers_down )
         ; test_case "new layers two higher than existing" `Quick (fun () ->

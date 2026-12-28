@@ -5,10 +5,9 @@ let request_email_confirmation (actor : Data_store.Types.actor) db =
   | Some _ ->
       Lwt.return_error AlreadyConfirmed
   | None ->
-      let code = Util.make_code () in
-      let expires_at = Util.Time.now_ms () + (10 * 60 * 1000) in
-      let%lwt () =
-        Data_store.set_auth_code ~did:actor.did ~code ~expires_at db
+      let%lwt code =
+        Auth_code.create ~purpose:Confirm_email ~did:actor.did
+          ~ttl_ms:(10 * Util.Time.minute) db
       in
       let%lwt () =
         Util.send_email_or_log ~recipients:[To actor.email]

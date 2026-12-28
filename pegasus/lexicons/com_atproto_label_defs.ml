@@ -10,7 +10,7 @@ type label =
     neg: bool option [@default None];
     cts: string;
     exp: string option [@default None];
-    sig_: bytes option [@key "sig"] [@default None];
+    sig_: Hermes.lex_bytes option [@key "sig"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 

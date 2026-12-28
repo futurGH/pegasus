@@ -730,9 +730,26 @@ let rec retry_backfill ~delay t : unit Lwt.t =
   | _ ->
       Lwt.return_unit
 
-(* a did becomes part of a file name *)
+(* a did becomes part of a file name. the only percent-encoded character dids need
+   is the colon before a did:web's port *)
 let db_location did =
-  if Record_validator.is_did did then Util.Constants.user_db_location did
+  let rec is_safe i =
+    match did.[i] with
+    | exception Invalid_argument _ ->
+        true
+    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | ':' | '-' ->
+        is_safe (i + 1)
+    | '%' -> (
+      match String.sub did i 3 |> String.uppercase_ascii with
+      | "%3A" ->
+          is_safe (i + 3)
+      | _ | (exception Invalid_argument _) ->
+          false )
+    | _ ->
+        false
+  in
+  if Util.Syntax.is_did did && is_safe 0 then
+    Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
 let connect ?create did : t Lwt.t =

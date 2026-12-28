@@ -8,7 +8,12 @@ open struct
     | Error (`Msg msg) ->
         failwith (Format.sprintf "failed to encode key as multikey: %s" msg)
 
+  (* more than any key we support needs *)
+  let max_multikey_length = 128
+
   let bytes_of_multikey multikey : bytes =
+    if String.length multikey > max_multikey_length then
+      failwith "multikey is too long" ;
     match Multibase.decode multikey with
     | Ok (_, k) ->
         Bytes.of_string k

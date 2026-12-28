@@ -67,6 +67,10 @@ type oauth_request =
 type oauth_code =
   { code: string
   ; request_id: string
+  ; scope: string option [@default None]
+        (** what the user was shown; none if it can't be granted *)
+  ; shown_to: string option [@default None]
+        (** the account that was described to them as granting it *)
   ; authorized_by: string option [@default None]
   ; authorized_at: int option [@default None]
   ; authorized_ip: string option [@default None]

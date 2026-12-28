@@ -33,6 +33,7 @@ type main =
     labels: labels option [@default None];
     joined_via_starter_pack: Com_atproto_repo_strongRef.main option [@key "joinedViaStarterPack"] [@default None];
     pinned_post: Com_atproto_repo_strongRef.main option [@key "pinnedPost"] [@default None];
+    links: Com_atproto_repo_strongRef.main list option [@default None];
     created_at: string option [@key "createdAt"] [@default None];
   }
 [@@deriving yojson {strict= false}]

@@ -10,6 +10,7 @@ module Main = struct
     cid: string option [@default None];
     limit: int option [@default None];
     cursor: string option [@default None];
+    sort: string option [@default None];
   }
 [@@xrpc_query]
 
@@ -27,8 +28,9 @@ module Main = struct
       ?cid
       ?limit
       ?cursor
+      ?sort
       (client : Hermes.client) : output Lwt.t =
-    let params : params = {uri; cid; limit; cursor} in
+    let params : params = {uri; cid; limit; cursor; sort} in
     Hermes.query client nsid (params_to_yojson params) output_of_yojson
 end
 

@@ -3,18 +3,20 @@ open Lexicons.Com.Atproto.Server.ConfirmEmail.Main
 type confirm_error = InvalidToken | ExpiredToken | EmailMismatch
 
 let confirm_email ~email ~token (actor : Data_store.Types.actor) db =
+  let did = actor.did in
+  let purpose = Auth_code.Confirm_email in
   let email = String.lowercase_ascii email in
   if String.lowercase_ascii actor.email <> email then
     Lwt.return_error EmailMismatch
   else
-    match (actor.auth_code, actor.auth_code_expires_at) with
-    | Some auth_code, Some expires_at
-      when auth_code = token && Util.Time.now_ms () < expires_at ->
-        let%lwt () = Data_store.confirm_email ~did:actor.did db in
+    match%lwt Auth_code.check ~purpose ~code:token ~did db with
+    | Ok () ->
+        let%lwt () = Data_store.confirm_email ~did db in
+        let%lwt () = Auth_code.clear ~purpose ~did db in
         Lwt.return_ok ()
-    | Some _, Some expires_at when Util.Time.now_ms () >= expires_at ->
+    | Error Expired ->
         Lwt.return_error ExpiredToken
-    | _ ->
+    | Error Invalid ->
         Lwt.return_error InvalidToken
 
 let handler =

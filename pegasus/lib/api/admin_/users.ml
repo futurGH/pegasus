@@ -158,11 +158,17 @@ let post_handler =
                             let signing_key, signing_pubkey =
                               Kleidos.K256.generate_keypair ()
                             in
+                            let kem_key, kem_pubkey =
+                              Kleidos.P256.generate_keypair ()
+                            in
                             let sk_did =
                               Kleidos.K256.pubkey_to_did_key signing_pubkey
                             in
                             match%lwt
-                              Plc.submit_genesis Env.rotation_key sk_did handle
+                              Plc.submit_genesis Env.rotation_key sk_did
+                                ~kem_did_key:
+                                  (Kleidos.P256.pubkey_to_did_key kem_pubkey)
+                                handle
                             with
                             | Error e ->
                                 render_page
@@ -175,6 +181,8 @@ let post_handler =
                                 let%lwt () =
                                   Data_store.create_actor ~did:new_did ~handle
                                     ~email ~password ~signing_key:sk_priv_mk
+                                    ~kem_key:
+                                      (Kleidos.P256.privkey_to_multikey kem_key)
                                     ctx.db
                                 in
                                 let () =

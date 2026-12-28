@@ -32,8 +32,8 @@ let insert_auth_code conn code =
   @@ [%rapper
        execute
          {sql|
-        INSERT INTO oauth_codes (code, request_id, authorized_by, authorized_at, expires_at, used)
-        VALUES (%string{code}, %string{request_id}, %string?{authorized_by}, %int?{authorized_at}, %int{expires_at}, 0)
+        INSERT INTO oauth_codes (code, request_id, scope, shown_to, authorized_by, authorized_at, expires_at, used)
+        VALUES (%string{code}, %string{request_id}, %string?{scope}, %string?{shown_to}, %string?{authorized_by}, %int?{authorized_at}, %int{expires_at}, 0)
       |sql}
          record_in]
        code
@@ -43,7 +43,7 @@ let get_auth_code conn code =
   @@ [%rapper
        get_opt
          {sql|
-        SELECT @string{code}, @string{request_id}, @string?{authorized_by},
+        SELECT @string{code}, @string{request_id}, @string?{scope}, @string?{shown_to}, @string?{authorized_by},
                @int?{authorized_at}, @string?{authorized_ip},
                @string?{authorized_user_agent}, @int{expires_at}, @bool{used}
         FROM oauth_codes
@@ -75,7 +75,7 @@ let consume_auth_code conn code =
         UPDATE oauth_codes
         SET used = 1
         WHERE code = %string{code} AND used = 0
-        RETURNING @string{code}, @string{request_id}, @string?{authorized_by},
+        RETURNING @string{code}, @string{request_id}, @string?{scope}, @string?{shown_to}, @string?{authorized_by},
                   @int?{authorized_at}, @string?{authorized_ip},
                   @string?{authorized_user_agent}, @int{expires_at}, @bool{used}
       |sql}

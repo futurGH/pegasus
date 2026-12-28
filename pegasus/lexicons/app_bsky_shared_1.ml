@@ -1,44 +1,77 @@
-(* shared module for lexicons: app.bsky.actor.defs, app.bsky.embed.record, app.bsky.embed.recordWithMedia, app.bsky.feed.defs, app.bsky.graph.defs, app.bsky.labeler.defs *)
+(* shared module for lexicons: app.bsky.actor.defs, app.bsky.embed.external, app.bsky.embed.record, app.bsky.embed.recordWithMedia, app.bsky.feed.defs, app.bsky.graph.defs, app.bsky.labeler.defs *)
 
-type actor_embed =
-  | ExternalView of App_bsky_embed_external.view
+type view_gallery_image =
+  {
+    thumbnail: string;
+    fullsize: string;
+    alt: string option [@default None];
+    aspect_ratio: App_bsky_embed_defs.aspect_ratio option [@key "aspectRatio"] [@default None];
+  }
+[@@deriving yojson {strict= false}]
+
+type items_item =
+  | ViewGalleryImage of view_gallery_image
   | Unknown of Yojson.Safe.t
 
-let actor_embed_of_yojson json =
+let items_item_of_yojson json =
   let open Yojson.Safe.Util in
   try
     match json |> member "$type" |> to_string with
-    | "app.bsky.embed.external#view" ->
-        (match App_bsky_embed_external.view_of_yojson json with
-         | Ok v -> Ok (ExternalView v)
+    | "app.bsky.embed.external#viewGalleryImage" ->
+        (match view_gallery_image_of_yojson json with
+         | Ok v -> Ok (ViewGalleryImage v)
          | Error e -> Error e)
     | _ -> Ok (Unknown json)
   with _ -> Error "failed to parse union"
 
-let actor_embed_to_yojson = function
-  | ExternalView v ->
-      (match App_bsky_embed_external.view_to_yojson v with
-       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#view") :: fields)
+let items_item_to_yojson = function
+  | ViewGalleryImage v ->
+      (match view_gallery_image_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#viewGalleryImage") :: fields)
        | other -> other)
   | Unknown j -> j
 
-type status_view =
+type view_article_publication_theme =
   {
-    uri: string option [@default None];
-    cid: string option [@default None];
-    status: string;
-    record: Yojson.Safe.t;
-    embed: actor_embed option [@default None];
-    labels: Com_atproto_label_defs.label list option [@default None];
-    expires_at: string option [@key "expiresAt"] [@default None];
-    is_active: bool option [@key "isActive"] [@default None];
-    is_disabled: bool option [@key "isDisabled"] [@default None];
+    background: string option [@default None];
+    foreground: string option [@default None];
+    accent: string option [@default None];
+    accent_foreground: string option [@key "accentForeground"] [@default None];
+  }
+[@@deriving yojson {strict= false}]
+
+type color_r_g_b =
+  {
+    r: int;
+    g: int;
+    b: int;
+  }
+[@@deriving yojson {strict= false}]
+
+type view_external_source_theme =
+  {
+    background_r_g_b: color_r_g_b option [@key "backgroundRGB"] [@default None];
+    foreground_r_g_b: color_r_g_b option [@key "foregroundRGB"] [@default None];
+    accent_r_g_b: color_r_g_b option [@key "accentRGB"] [@default None];
+    accent_foreground_r_g_b: color_r_g_b option [@key "accentForegroundRGB"] [@default None];
+  }
+[@@deriving yojson {strict= false}]
+
+type view_external_source =
+  {
+    uri: string;
+    icon: string option [@default None];
+    title: string;
+    description: string option [@default None];
+    theme: view_external_source_theme option [@default None];
   }
 [@@deriving yojson {strict= false}]
 
 type verification_view =
   {
     issuer: string;
+    issuer_display_name: string option [@key "issuerDisplayName"] [@default None];
+    issuer_handle: string option [@key "issuerHandle"] [@default None];
     uri: string;
     is_valid: bool [@key "isValid"];
     created_at: string [@key "createdAt"];
@@ -57,6 +90,7 @@ type list_viewer_state =
   {
     muted: bool option [@default None];
     blocked: string option [@default None];
+    reference_list_opt_out: string option [@key "referenceListOptOut"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 
@@ -97,6 +131,7 @@ type profile_associated_activity_subscription =
 type profile_associated_chat =
   {
     allow_incoming: string [@key "allowIncoming"];
+    allow_group_invites: string option [@key "allowGroupInvites"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 
@@ -112,12 +147,22 @@ type profile_associated =
   }
 [@@deriving yojson {strict= false}]
 
-type profile_view_basic = {
+type data =
+  | ViewArticle of view_article
+  | ViewArticlePublication of view_article_publication
+  | ViewGallery of view_gallery
+  | ViewLivestream of view_livestream
+  | Unknown of Yojson.Safe.t
+and actor_embed =
+  | ExternalView of external_view
+  | Unknown of Yojson.Safe.t
+and profile_view_basic = {
   did: string;
   handle: string;
   display_name: string option [@key "displayName"] [@default None];
   pronouns: string option [@default None];
   avatar: string option [@default None];
+  banner: string option [@default None];
   associated: profile_associated option [@default None];
   viewer: actor_viewer_state option [@default None];
   labels: Com_atproto_label_defs.label list option [@default None];
@@ -126,8 +171,119 @@ type profile_view_basic = {
   status: status_view option [@default None];
   debug: Yojson.Safe.t option [@default None];
 }
+and status_view = {
+  uri: string option [@default None];
+  cid: string option [@default None];
+  status: string;
+  record: Yojson.Safe.t;
+  embed: actor_embed option [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  expires_at: string option [@key "expiresAt"] [@default None];
+  is_active: bool option [@key "isActive"] [@default None];
+  is_disabled: bool option [@key "isDisabled"] [@default None];
+}
+and external_view = {
+  external_: view_external [@key "external"];
+  data: data option [@default None];
+}
+and view_livestream = {
+  provider_id: string option [@key "providerId"] [@default None];
+  uri: string;
+  title: string;
+  description: string;
+  created_at: string option [@key "createdAt"] [@default None];
+  updated_at: string option [@key "updatedAt"] [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  associated_profiles: profile_view_basic list option [@key "associatedProfiles"] [@default None];
+  image: string option [@default None];
+  active: bool;
+  started_at: string option [@key "startedAt"] [@default None];
+  ended_at: string option [@key "endedAt"] [@default None];
+  last_seen_at: string option [@key "lastSeenAt"] [@default None];
+}
+and view_gallery = {
+  provider_id: string option [@key "providerId"] [@default None];
+  uri: string;
+  title: string;
+  description: string;
+  created_at: string option [@key "createdAt"] [@default None];
+  updated_at: string option [@key "updatedAt"] [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  associated_profiles: profile_view_basic list option [@key "associatedProfiles"] [@default None];
+  items: items_item list;
+  photo_count: int option [@key "photoCount"] [@default None];
+  viewer: view_gallery_viewer_state option [@default None];
+  like_count: int option [@key "likeCount"] [@default None];
+  likers: profile_view_basic list option [@default None];
+}
+and view_gallery_viewer_state = {
+  like: string option [@default None];
+  known_likers: profile_view_basic list option [@key "knownLikers"] [@default None];
+  known_liker_count: int option [@key "knownLikerCount"] [@default None];
+}
+and view_article_publication = {
+  provider_id: string option [@key "providerId"] [@default None];
+  uri: string;
+  title: string;
+  description: string;
+  created_at: string option [@key "createdAt"] [@default None];
+  updated_at: string option [@key "updatedAt"] [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  associated_profiles: profile_view_basic list option [@key "associatedProfiles"] [@default None];
+  logo: string option [@default None];
+  image: string option [@default None];
+  theme: view_article_publication_theme option [@default None];
+  viewer: view_article_publication_viewer_state option [@default None];
+  subscription_count: int option [@key "subscriptionCount"] [@default None];
+  subscribers: profile_view_basic list option [@default None];
+}
+and view_article_publication_viewer_state = {
+  subscription: string option [@default None];
+  known_subscribers: profile_view_basic list option [@key "knownSubscribers"] [@default None];
+  known_subscriber_count: int option [@key "knownSubscriberCount"] [@default None];
+}
+and view_article = {
+  provider_id: string option [@key "providerId"] [@default None];
+  uri: string;
+  title: string;
+  description: string;
+  created_at: string option [@key "createdAt"] [@default None];
+  updated_at: string option [@key "updatedAt"] [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  associated_profiles: profile_view_basic list option [@key "associatedProfiles"] [@default None];
+  image: string option [@default None];
+  publisher: view_article_publication option [@default None];
+  reading_time: int option [@key "readingTime"] [@default None];
+  viewer: view_article_viewer_state option [@default None];
+  like_count: int option [@key "likeCount"] [@default None];
+  likers: profile_view_basic list option [@default None];
+}
+and view_article_viewer_state = {
+  like: string option [@default None];
+  known_likers: profile_view_basic list option [@key "knownLikers"] [@default None];
+  known_liker_count: int option [@key "knownLikerCount"] [@default None];
+}
+and view_external = {
+  uri: string;
+  title: string;
+  description: string;
+  thumb: string option [@default None];
+  created_at: string option [@key "createdAt"] [@default None];
+  updated_at: string option [@key "updatedAt"] [@default None];
+  reading_time: int option [@key "readingTime"] [@default None];
+  labels: Com_atproto_label_defs.label list option [@default None];
+  source: view_external_source option [@default None];
+  associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  associated_profiles: profile_view_basic list option [@key "associatedProfiles"] [@default None];
+}
 and actor_viewer_state = {
   muted: bool option [@default None];
+  muted_only_reposts: bool option [@key "mutedOnlyReposts"] [@default None];
+  muted_only_quoteposts: bool option [@key "mutedOnlyQuoteposts"] [@default None];
   muted_by_list: list_view_basic option [@key "mutedByList"] [@default None];
   blocked_by: bool option [@key "blockedBy"] [@default None];
   blocking: string option [@default None];
@@ -142,7 +298,41 @@ and known_followers = {
   followers: profile_view_basic list;
 }
 
-let rec profile_view_basic_of_yojson json =
+let rec data_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    match json |> member "$type" |> to_string with
+    | "app.bsky.embed.external#viewArticle" ->
+        (match view_article_of_yojson json with
+         | Ok v -> Ok (ViewArticle v)
+         | Error e -> Error e)
+    | "app.bsky.embed.external#viewArticlePublication" ->
+        (match view_article_publication_of_yojson json with
+         | Ok v -> Ok (ViewArticlePublication v)
+         | Error e -> Error e)
+    | "app.bsky.embed.external#viewGallery" ->
+        (match view_gallery_of_yojson json with
+         | Ok v -> Ok (ViewGallery v)
+         | Error e -> Error e)
+    | "app.bsky.embed.external#viewLivestream" ->
+        (match view_livestream_of_yojson json with
+         | Ok v -> Ok (ViewLivestream v)
+         | Error e -> Error e)
+    | _ -> Ok (Unknown json)
+  with _ -> Error "failed to parse union"
+
+and actor_embed_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    match json |> member "$type" |> to_string with
+    | "app.bsky.embed.external#view" ->
+        (match external_view_of_yojson json with
+         | Ok v -> Ok (ExternalView v)
+         | Error e -> Error e)
+    | _ -> Ok (Unknown json)
+  with _ -> Error "failed to parse union"
+
+and profile_view_basic_of_yojson json =
   let open Yojson.Safe.Util in
   try
     let did = json |> member "did" |> to_string in
@@ -150,6 +340,7 @@ let rec profile_view_basic_of_yojson json =
     let display_name = json |> member "displayName" |> to_option to_string in
     let pronouns = json |> member "pronouns" |> to_option to_string in
     let avatar = json |> member "avatar" |> to_option to_string in
+    let banner = json |> member "banner" |> to_option to_string in
     let associated = json |> member "associated" |> to_option (fun x -> match profile_associated_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let viewer = json |> member "viewer" |> to_option (fun x -> match actor_viewer_state_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
@@ -157,13 +348,164 @@ let rec profile_view_basic_of_yojson json =
     let verification = json |> member "verification" |> to_option (fun x -> match verification_state_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let status = json |> member "status" |> to_option (fun x -> match status_view_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let debug = json |> member "debug" |> to_option (fun j -> j) in
-    Ok { did; handle; display_name; pronouns; avatar; associated; viewer; labels; created_at; verification; status; debug }
+    Ok { did; handle; display_name; pronouns; avatar; banner; associated; viewer; labels; created_at; verification; status; debug }
+  with e -> Error (Printexc.to_string e)
+
+and status_view_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let uri = json |> member "uri" |> to_option to_string in
+    let cid = json |> member "cid" |> to_option to_string in
+    let status = json |> member "status" |> to_string in
+    let record = json |> member "record" |> (fun j -> j) in
+    let embed = json |> member "embed" |> to_option (fun x -> match actor_embed_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let expires_at = json |> member "expiresAt" |> to_option to_string in
+    let is_active = json |> member "isActive" |> to_option to_bool in
+    let is_disabled = json |> member "isDisabled" |> to_option to_bool in
+    Ok { uri; cid; status; record; embed; labels; expires_at; is_active; is_disabled }
+  with e -> Error (Printexc.to_string e)
+
+and external_view_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let external_ = json |> member "external" |> view_external_of_yojson |> Result.get_ok in
+    let data = json |> member "data" |> to_option (fun x -> match data_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    Ok { external_; data }
+  with e -> Error (Printexc.to_string e)
+
+and view_livestream_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let provider_id = json |> member "providerId" |> to_option to_string in
+    let uri = json |> member "uri" |> to_string in
+    let title = json |> member "title" |> to_string in
+    let description = json |> member "description" |> to_string in
+    let created_at = json |> member "createdAt" |> to_option to_string in
+    let updated_at = json |> member "updatedAt" |> to_option to_string in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_refs = json |> member "associatedRefs" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_repo_strongRef.main_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_profiles = json |> member "associatedProfiles" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let image = json |> member "image" |> to_option to_string in
+    let active = json |> member "active" |> to_bool in
+    let started_at = json |> member "startedAt" |> to_option to_string in
+    let ended_at = json |> member "endedAt" |> to_option to_string in
+    let last_seen_at = json |> member "lastSeenAt" |> to_option to_string in
+    Ok { provider_id; uri; title; description; created_at; updated_at; labels; associated_refs; associated_profiles; image; active; started_at; ended_at; last_seen_at }
+  with e -> Error (Printexc.to_string e)
+
+and view_gallery_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let provider_id = json |> member "providerId" |> to_option to_string in
+    let uri = json |> member "uri" |> to_string in
+    let title = json |> member "title" |> to_string in
+    let description = json |> member "description" |> to_string in
+    let created_at = json |> member "createdAt" |> to_option to_string in
+    let updated_at = json |> member "updatedAt" |> to_option to_string in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_refs = json |> member "associatedRefs" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_repo_strongRef.main_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_profiles = json |> member "associatedProfiles" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let items = json |> member "items" |> (fun j -> to_list j |> List.filter_map (fun x -> match items_item_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let photo_count = json |> member "photoCount" |> to_option to_int in
+    let viewer = json |> member "viewer" |> to_option (fun x -> match view_gallery_viewer_state_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let like_count = json |> member "likeCount" |> to_option to_int in
+    let likers = json |> member "likers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    Ok { provider_id; uri; title; description; created_at; updated_at; labels; associated_refs; associated_profiles; items; photo_count; viewer; like_count; likers }
+  with e -> Error (Printexc.to_string e)
+
+and view_gallery_viewer_state_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let like = json |> member "like" |> to_option to_string in
+    let known_likers = json |> member "knownLikers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let known_liker_count = json |> member "knownLikerCount" |> to_option to_int in
+    Ok { like; known_likers; known_liker_count }
+  with e -> Error (Printexc.to_string e)
+
+and view_article_publication_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let provider_id = json |> member "providerId" |> to_option to_string in
+    let uri = json |> member "uri" |> to_string in
+    let title = json |> member "title" |> to_string in
+    let description = json |> member "description" |> to_string in
+    let created_at = json |> member "createdAt" |> to_option to_string in
+    let updated_at = json |> member "updatedAt" |> to_option to_string in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_refs = json |> member "associatedRefs" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_repo_strongRef.main_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_profiles = json |> member "associatedProfiles" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let logo = json |> member "logo" |> to_option to_string in
+    let image = json |> member "image" |> to_option to_string in
+    let theme = json |> member "theme" |> to_option (fun x -> match view_article_publication_theme_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let viewer = json |> member "viewer" |> to_option (fun x -> match view_article_publication_viewer_state_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let subscription_count = json |> member "subscriptionCount" |> to_option to_int in
+    let subscribers = json |> member "subscribers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    Ok { provider_id; uri; title; description; created_at; updated_at; labels; associated_refs; associated_profiles; logo; image; theme; viewer; subscription_count; subscribers }
+  with e -> Error (Printexc.to_string e)
+
+and view_article_publication_viewer_state_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let subscription = json |> member "subscription" |> to_option to_string in
+    let known_subscribers = json |> member "knownSubscribers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let known_subscriber_count = json |> member "knownSubscriberCount" |> to_option to_int in
+    Ok { subscription; known_subscribers; known_subscriber_count }
+  with e -> Error (Printexc.to_string e)
+
+and view_article_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let provider_id = json |> member "providerId" |> to_option to_string in
+    let uri = json |> member "uri" |> to_string in
+    let title = json |> member "title" |> to_string in
+    let description = json |> member "description" |> to_string in
+    let created_at = json |> member "createdAt" |> to_option to_string in
+    let updated_at = json |> member "updatedAt" |> to_option to_string in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_refs = json |> member "associatedRefs" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_repo_strongRef.main_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_profiles = json |> member "associatedProfiles" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let image = json |> member "image" |> to_option to_string in
+    let publisher = json |> member "publisher" |> to_option (fun x -> match view_article_publication_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let reading_time = json |> member "readingTime" |> to_option to_int in
+    let viewer = json |> member "viewer" |> to_option (fun x -> match view_article_viewer_state_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let like_count = json |> member "likeCount" |> to_option to_int in
+    let likers = json |> member "likers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    Ok { provider_id; uri; title; description; created_at; updated_at; labels; associated_refs; associated_profiles; image; publisher; reading_time; viewer; like_count; likers }
+  with e -> Error (Printexc.to_string e)
+
+and view_article_viewer_state_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let like = json |> member "like" |> to_option to_string in
+    let known_likers = json |> member "knownLikers" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let known_liker_count = json |> member "knownLikerCount" |> to_option to_int in
+    Ok { like; known_likers; known_liker_count }
+  with e -> Error (Printexc.to_string e)
+
+and view_external_of_yojson json =
+  let open Yojson.Safe.Util in
+  try
+    let uri = json |> member "uri" |> to_string in
+    let title = json |> member "title" |> to_string in
+    let description = json |> member "description" |> to_string in
+    let thumb = json |> member "thumb" |> to_option to_string in
+    let created_at = json |> member "createdAt" |> to_option to_string in
+    let updated_at = json |> member "updatedAt" |> to_option to_string in
+    let reading_time = json |> member "readingTime" |> to_option to_int in
+    let labels = json |> member "labels" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_label_defs.label_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let source = json |> member "source" |> to_option (fun x -> match view_external_source_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
+    let associated_refs = json |> member "associatedRefs" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match Com_atproto_repo_strongRef.main_of_yojson x with Ok v -> Some v | _ -> None)) in
+    let associated_profiles = json |> member "associatedProfiles" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match profile_view_basic_of_yojson x with Ok v -> Some v | _ -> None)) in
+    Ok { uri; title; description; thumb; created_at; updated_at; reading_time; labels; source; associated_refs; associated_profiles }
   with e -> Error (Printexc.to_string e)
 
 and actor_viewer_state_of_yojson json =
   let open Yojson.Safe.Util in
   try
     let muted = json |> member "muted" |> to_option to_bool in
+    let muted_only_reposts = json |> member "mutedOnlyReposts" |> to_option to_bool in
+    let muted_only_quoteposts = json |> member "mutedOnlyQuoteposts" |> to_option to_bool in
     let muted_by_list = json |> member "mutedByList" |> to_option (fun x -> match list_view_basic_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let blocked_by = json |> member "blockedBy" |> to_option to_bool in
     let blocking = json |> member "blocking" |> to_option to_string in
@@ -172,7 +514,7 @@ and actor_viewer_state_of_yojson json =
     let followed_by = json |> member "followedBy" |> to_option to_string in
     let known_followers = json |> member "knownFollowers" |> to_option (fun x -> match known_followers_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
     let activity_subscription = json |> member "activitySubscription" |> to_option (fun x -> match App_bsky_notification_defs.activity_subscription_of_yojson x with Ok v -> Some v | _ -> None) |> Option.join in
-    Ok { muted; muted_by_list; blocked_by; blocking; blocking_by_list; following; followed_by; known_followers; activity_subscription }
+    Ok { muted; muted_only_reposts; muted_only_quoteposts; muted_by_list; blocked_by; blocking; blocking_by_list; following; followed_by; known_followers; activity_subscription }
   with e -> Error (Printexc.to_string e)
 
 and known_followers_of_yojson json =
@@ -183,6 +525,32 @@ and known_followers_of_yojson json =
     Ok { count; followers }
   with e -> Error (Printexc.to_string e)
 
+and data_to_yojson = function
+  | ViewArticle v ->
+      (match view_article_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#viewArticle") :: fields)
+       | other -> other)
+  | ViewArticlePublication v ->
+      (match view_article_publication_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#viewArticlePublication") :: fields)
+       | other -> other)
+  | ViewGallery v ->
+      (match view_gallery_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#viewGallery") :: fields)
+       | other -> other)
+  | ViewLivestream v ->
+      (match view_livestream_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#viewLivestream") :: fields)
+       | other -> other)
+  | Unknown j -> j
+
+and actor_embed_to_yojson = function
+  | ExternalView v ->
+      (match external_view_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#view") :: fields)
+       | other -> other)
+  | Unknown j -> j
+
 and profile_view_basic_to_yojson (r : profile_view_basic) =
   `Assoc [
     ("did", (fun s -> `String s) r.did);
@@ -190,6 +558,7 @@ and profile_view_basic_to_yojson (r : profile_view_basic) =
     ("displayName", match r.display_name with Some v -> (fun s -> `String s) v | None -> `Null);
     ("pronouns", match r.pronouns with Some v -> (fun s -> `String s) v | None -> `Null);
     ("avatar", match r.avatar with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("banner", match r.banner with Some v -> (fun s -> `String s) v | None -> `Null);
     ("associated", match r.associated with Some v -> profile_associated_to_yojson v | None -> `Null);
     ("viewer", match r.viewer with Some v -> actor_viewer_state_to_yojson v | None -> `Null);
     ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
@@ -199,9 +568,140 @@ and profile_view_basic_to_yojson (r : profile_view_basic) =
     ("debug", match r.debug with Some v -> (fun j -> j) v | None -> `Null)
   ]
 
+and status_view_to_yojson (r : status_view) =
+  `Assoc [
+    ("uri", match r.uri with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("cid", match r.cid with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("status", (fun s -> `String s) r.status);
+    ("record", (fun j -> j) r.record);
+    ("embed", match r.embed with Some v -> actor_embed_to_yojson v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("expiresAt", match r.expires_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("isActive", match r.is_active with Some v -> (fun b -> `Bool b) v | None -> `Null);
+    ("isDisabled", match r.is_disabled with Some v -> (fun b -> `Bool b) v | None -> `Null)
+  ]
+
+and external_view_to_yojson (r : external_view) =
+  `Assoc [
+    ("external", view_external_to_yojson r.external_);
+    ("data", match r.data with Some v -> data_to_yojson v | None -> `Null)
+  ]
+
+and view_livestream_to_yojson (r : view_livestream) =
+  `Assoc [
+    ("providerId", match r.provider_id with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("uri", (fun s -> `String s) r.uri);
+    ("title", (fun s -> `String s) r.title);
+    ("description", (fun s -> `String s) r.description);
+    ("createdAt", match r.created_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("updatedAt", match r.updated_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("associatedRefs", match r.associated_refs with Some v -> (fun l -> `List (List.map Com_atproto_repo_strongRef.main_to_yojson l)) v | None -> `Null);
+    ("associatedProfiles", match r.associated_profiles with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("image", match r.image with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("active", (fun b -> `Bool b) r.active);
+    ("startedAt", match r.started_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("endedAt", match r.ended_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("lastSeenAt", match r.last_seen_at with Some v -> (fun s -> `String s) v | None -> `Null)
+  ]
+
+and view_gallery_to_yojson (r : view_gallery) =
+  `Assoc [
+    ("providerId", match r.provider_id with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("uri", (fun s -> `String s) r.uri);
+    ("title", (fun s -> `String s) r.title);
+    ("description", (fun s -> `String s) r.description);
+    ("createdAt", match r.created_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("updatedAt", match r.updated_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("associatedRefs", match r.associated_refs with Some v -> (fun l -> `List (List.map Com_atproto_repo_strongRef.main_to_yojson l)) v | None -> `Null);
+    ("associatedProfiles", match r.associated_profiles with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("items", (fun l -> `List (List.map items_item_to_yojson l)) r.items);
+    ("photoCount", match r.photo_count with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("viewer", match r.viewer with Some v -> view_gallery_viewer_state_to_yojson v | None -> `Null);
+    ("likeCount", match r.like_count with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("likers", match r.likers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null)
+  ]
+
+and view_gallery_viewer_state_to_yojson (r : view_gallery_viewer_state) =
+  `Assoc [
+    ("like", match r.like with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("knownLikers", match r.known_likers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("knownLikerCount", match r.known_liker_count with Some v -> (fun i -> `Int i) v | None -> `Null)
+  ]
+
+and view_article_publication_to_yojson (r : view_article_publication) =
+  `Assoc [
+    ("providerId", match r.provider_id with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("uri", (fun s -> `String s) r.uri);
+    ("title", (fun s -> `String s) r.title);
+    ("description", (fun s -> `String s) r.description);
+    ("createdAt", match r.created_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("updatedAt", match r.updated_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("associatedRefs", match r.associated_refs with Some v -> (fun l -> `List (List.map Com_atproto_repo_strongRef.main_to_yojson l)) v | None -> `Null);
+    ("associatedProfiles", match r.associated_profiles with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("logo", match r.logo with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("image", match r.image with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("theme", match r.theme with Some v -> view_article_publication_theme_to_yojson v | None -> `Null);
+    ("viewer", match r.viewer with Some v -> view_article_publication_viewer_state_to_yojson v | None -> `Null);
+    ("subscriptionCount", match r.subscription_count with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("subscribers", match r.subscribers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null)
+  ]
+
+and view_article_publication_viewer_state_to_yojson (r : view_article_publication_viewer_state) =
+  `Assoc [
+    ("subscription", match r.subscription with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("knownSubscribers", match r.known_subscribers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("knownSubscriberCount", match r.known_subscriber_count with Some v -> (fun i -> `Int i) v | None -> `Null)
+  ]
+
+and view_article_to_yojson (r : view_article) =
+  `Assoc [
+    ("providerId", match r.provider_id with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("uri", (fun s -> `String s) r.uri);
+    ("title", (fun s -> `String s) r.title);
+    ("description", (fun s -> `String s) r.description);
+    ("createdAt", match r.created_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("updatedAt", match r.updated_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("associatedRefs", match r.associated_refs with Some v -> (fun l -> `List (List.map Com_atproto_repo_strongRef.main_to_yojson l)) v | None -> `Null);
+    ("associatedProfiles", match r.associated_profiles with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("image", match r.image with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("publisher", match r.publisher with Some v -> view_article_publication_to_yojson v | None -> `Null);
+    ("readingTime", match r.reading_time with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("viewer", match r.viewer with Some v -> view_article_viewer_state_to_yojson v | None -> `Null);
+    ("likeCount", match r.like_count with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("likers", match r.likers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null)
+  ]
+
+and view_article_viewer_state_to_yojson (r : view_article_viewer_state) =
+  `Assoc [
+    ("like", match r.like with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("knownLikers", match r.known_likers with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null);
+    ("knownLikerCount", match r.known_liker_count with Some v -> (fun i -> `Int i) v | None -> `Null)
+  ]
+
+and view_external_to_yojson (r : view_external) =
+  `Assoc [
+    ("uri", (fun s -> `String s) r.uri);
+    ("title", (fun s -> `String s) r.title);
+    ("description", (fun s -> `String s) r.description);
+    ("thumb", match r.thumb with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("createdAt", match r.created_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("updatedAt", match r.updated_at with Some v -> (fun s -> `String s) v | None -> `Null);
+    ("readingTime", match r.reading_time with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("labels", match r.labels with Some v -> (fun l -> `List (List.map Com_atproto_label_defs.label_to_yojson l)) v | None -> `Null);
+    ("source", match r.source with Some v -> view_external_source_to_yojson v | None -> `Null);
+    ("associatedRefs", match r.associated_refs with Some v -> (fun l -> `List (List.map Com_atproto_repo_strongRef.main_to_yojson l)) v | None -> `Null);
+    ("associatedProfiles", match r.associated_profiles with Some v -> (fun l -> `List (List.map profile_view_basic_to_yojson l)) v | None -> `Null)
+  ]
+
 and actor_viewer_state_to_yojson (r : actor_viewer_state) =
   `Assoc [
     ("muted", match r.muted with Some v -> (fun b -> `Bool b) v | None -> `Null);
+    ("mutedOnlyReposts", match r.muted_only_reposts with Some v -> (fun b -> `Bool b) v | None -> `Null);
+    ("mutedOnlyQuoteposts", match r.muted_only_quoteposts with Some v -> (fun b -> `Bool b) v | None -> `Null);
     ("mutedByList", match r.muted_by_list with Some v -> list_view_basic_to_yojson v | None -> `Null);
     ("blockedBy", match r.blocked_by with Some v -> (fun b -> `Bool b) v | None -> `Null);
     ("blocking", match r.blocking with Some v -> (fun s -> `String s) v | None -> `Null);
@@ -226,6 +726,7 @@ type profile_view =
     pronouns: string option [@default None];
     description: string option [@default None];
     avatar: string option [@default None];
+    banner: string option [@default None];
     associated: profile_associated option [@default None];
     indexed_at: string option [@key "indexedAt"] [@default None];
     created_at: string option [@key "createdAt"] [@default None];
@@ -234,6 +735,17 @@ type profile_view =
     verification: verification_state option [@default None];
     status: status_view option [@default None];
     debug: Yojson.Safe.t option [@default None];
+  }
+[@@deriving yojson {strict= false}]
+
+type profile_link_view =
+  {
+    uri: string;
+    cid: string;
+    url: string;
+    title: string option [@default None];
+    icon: string option [@default None];
+    labels: Com_atproto_label_defs.label list option [@default None];
   }
 [@@deriving yojson {strict= false}]
 
@@ -271,6 +783,7 @@ type profile_view_detailed =
     viewer: actor_viewer_state option [@default None];
     labels: Com_atproto_label_defs.label list option [@default None];
     pinned_post: Com_atproto_repo_strongRef.main option [@key "pinnedPost"] [@default None];
+    links: profile_link_view list option [@default None];
     verification: verification_state option [@default None];
     status: status_view option [@default None];
     debug: Yojson.Safe.t option [@default None];
@@ -398,6 +911,8 @@ type bsky_app_progress_guide =
 type bsky_app_state_pref =
   {
     active_progress_guide: bsky_app_progress_guide option [@key "activeProgressGuide"] [@default None];
+    hide_post_view_counts: bool option [@key "hidePostViewCounts"] [@default None];
+    is_beta_user: bool option [@key "isBetaUser"] [@default None];
     queued_nudges: string list option [@key "queuedNudges"] [@default None];
     nuxs: nux list option [@default None];
   }
@@ -434,6 +949,7 @@ type muted_words_pref =
 
 type interests_pref =
   {
+    updated_at: string option [@key "updatedAt"] [@default None];
     tags: string list;
   }
 [@@deriving yojson {strict= false}]
@@ -669,6 +1185,22 @@ let preferences_of_yojson json =
   Ok (to_list json |> List.filter_map (fun x -> match preferences_item_of_yojson x with Ok v -> Some v | _ -> None))
 let preferences_to_yojson l = `List (List.map preferences_item_to_yojson l)
 
+type external_ =
+  {
+    uri: string;
+    title: string;
+    description: string;
+    thumb: Hermes.blob option [@default None];
+    associated_refs: Com_atproto_repo_strongRef.main list option [@key "associatedRefs"] [@default None];
+  }
+[@@deriving yojson {strict= false}]
+
+type external_main =
+  {
+    external_: external_ [@key "external"];
+  }
+[@@deriving yojson {strict= false}]
+
 type record_main =
   {
     record: Com_atproto_repo_strongRef.main;
@@ -767,7 +1299,8 @@ type view_not_found =
 type record_with_media_media =
   | Images of App_bsky_embed_images.main
   | Video of App_bsky_embed_video.main
-  | External of App_bsky_embed_external.main
+  | Gallery of App_bsky_embed_gallery.main
+  | External of external_main
   | Unknown of Yojson.Safe.t
 
 let record_with_media_media_of_yojson json =
@@ -782,8 +1315,12 @@ let record_with_media_media_of_yojson json =
         (match App_bsky_embed_video.main_of_yojson json with
          | Ok v -> Ok (Video v)
          | Error e -> Error e)
+    | "app.bsky.embed.gallery" ->
+        (match App_bsky_embed_gallery.main_of_yojson json with
+         | Ok v -> Ok (Gallery v)
+         | Error e -> Error e)
     | "app.bsky.embed.external" ->
-        (match App_bsky_embed_external.main_of_yojson json with
+        (match external_main_of_yojson json with
          | Ok v -> Ok (External v)
          | Error e -> Error e)
     | _ -> Ok (Unknown json)
@@ -798,8 +1335,12 @@ let record_with_media_media_to_yojson = function
       (match App_bsky_embed_video.main_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.video") :: fields)
        | other -> other)
+  | Gallery v ->
+      (match App_bsky_embed_gallery.main_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.gallery") :: fields)
+       | other -> other)
   | External v ->
-      (match App_bsky_embed_external.main_to_yojson v with
+      (match external_main_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external") :: fields)
        | other -> other)
   | Unknown j -> j
@@ -807,7 +1348,8 @@ let record_with_media_media_to_yojson = function
 type embeds_item =
   | ImagesView of App_bsky_embed_images.view
   | VideoView of App_bsky_embed_video.view
-  | ExternalView of App_bsky_embed_external.view
+  | GalleryView of App_bsky_embed_gallery.view
+  | ExternalView of external_view
   | RecordView of record_view
   | RecordWithMediaView of record_with_media_view
   | Unknown of Yojson.Safe.t
@@ -834,8 +1376,11 @@ and view_record = {
   repost_count: int option [@key "repostCount"] [@default None];
   like_count: int option [@key "likeCount"] [@default None];
   quote_count: int option [@key "quoteCount"] [@default None];
+  op_thread_post_index: int option [@key "opThreadPostIndex"] [@default None];
+  op_thread_post_count: int option [@key "opThreadPostCount"] [@default None];
   embeds: embeds_item list option [@default None];
   indexed_at: string [@key "indexedAt"];
+  edited_at: string option [@key "editedAt"] [@default None];
 }
 and record_with_media_view = {
   record: record_view;
@@ -854,8 +1399,12 @@ let rec embeds_item_of_yojson json =
         (match App_bsky_embed_video.view_of_yojson json with
          | Ok v -> Ok (VideoView v)
          | Error e -> Error e)
+    | "app.bsky.embed.gallery#view" ->
+        (match App_bsky_embed_gallery.view_of_yojson json with
+         | Ok v -> Ok (GalleryView v)
+         | Error e -> Error e)
     | "app.bsky.embed.external#view" ->
-        (match App_bsky_embed_external.view_of_yojson json with
+        (match external_view_of_yojson json with
          | Ok v -> Ok (ExternalView v)
          | Error e -> Error e)
     | "app.bsky.embed.record#view" ->
@@ -927,9 +1476,12 @@ and view_record_of_yojson json =
     let repost_count = json |> member "repostCount" |> to_option to_int in
     let like_count = json |> member "likeCount" |> to_option to_int in
     let quote_count = json |> member "quoteCount" |> to_option to_int in
+    let op_thread_post_index = json |> member "opThreadPostIndex" |> to_option to_int in
+    let op_thread_post_count = json |> member "opThreadPostCount" |> to_option to_int in
     let embeds = json |> member "embeds" |> to_option (fun j -> to_list j |> List.filter_map (fun x -> match embeds_item_of_yojson x with Ok v -> Some v | _ -> None)) in
     let indexed_at = json |> member "indexedAt" |> to_string in
-    Ok { uri; cid; author; value; labels; reply_count; repost_count; like_count; quote_count; embeds; indexed_at }
+    let edited_at = json |> member "editedAt" |> to_option to_string in
+    Ok { uri; cid; author; value; labels; reply_count; repost_count; like_count; quote_count; op_thread_post_index; op_thread_post_count; embeds; indexed_at; edited_at }
   with e -> Error (Printexc.to_string e)
 
 and record_with_media_view_of_yojson json =
@@ -949,8 +1501,12 @@ and embeds_item_to_yojson = function
       (match App_bsky_embed_video.view_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.video#view") :: fields)
        | other -> other)
+  | GalleryView v ->
+      (match App_bsky_embed_gallery.view_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.gallery#view") :: fields)
+       | other -> other)
   | ExternalView v ->
-      (match App_bsky_embed_external.view_to_yojson v with
+      (match external_view_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#view") :: fields)
        | other -> other)
   | RecordView v ->
@@ -1014,8 +1570,11 @@ and view_record_to_yojson (r : view_record) =
     ("repostCount", match r.repost_count with Some v -> (fun i -> `Int i) v | None -> `Null);
     ("likeCount", match r.like_count with Some v -> (fun i -> `Int i) v | None -> `Null);
     ("quoteCount", match r.quote_count with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("opThreadPostIndex", match r.op_thread_post_index with Some v -> (fun i -> `Int i) v | None -> `Null);
+    ("opThreadPostCount", match r.op_thread_post_count with Some v -> (fun i -> `Int i) v | None -> `Null);
     ("embeds", match r.embeds with Some v -> (fun l -> `List (List.map embeds_item_to_yojson l)) v | None -> `Null);
-    ("indexedAt", (fun s -> `String s) r.indexed_at)
+    ("indexedAt", (fun s -> `String s) r.indexed_at);
+    ("editedAt", match r.edited_at with Some v -> (fun s -> `String s) v | None -> `Null)
   ]
 
 and record_with_media_view_to_yojson (r : record_with_media_view) =
@@ -1040,6 +1599,13 @@ type threadgate_view =
   }
 [@@deriving yojson {strict= false}]
 
+type known_likers =
+  {
+    count: int;
+    actors: profile_view_basic list;
+  }
+[@@deriving yojson {strict= false}]
+
 type feed_viewer_state =
   {
     repost: string option [@default None];
@@ -1049,13 +1615,15 @@ type feed_viewer_state =
     reply_disabled: bool option [@key "replyDisabled"] [@default None];
     embedding_disabled: bool option [@key "embeddingDisabled"] [@default None];
     pinned: bool option [@default None];
+    known_likers: known_likers option [@key "knownLikers"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 
 type feed_embed =
   | ImagesView of App_bsky_embed_images.view
   | VideoView of App_bsky_embed_video.view
-  | ExternalView of App_bsky_embed_external.view
+  | GalleryView of App_bsky_embed_gallery.view
+  | ExternalView of external_view
   | RecordView of record_view
   | RecordWithMediaView of record_with_media_view
   | Unknown of Yojson.Safe.t
@@ -1072,8 +1640,12 @@ let feed_embed_of_yojson json =
         (match App_bsky_embed_video.view_of_yojson json with
          | Ok v -> Ok (VideoView v)
          | Error e -> Error e)
+    | "app.bsky.embed.gallery#view" ->
+        (match App_bsky_embed_gallery.view_of_yojson json with
+         | Ok v -> Ok (GalleryView v)
+         | Error e -> Error e)
     | "app.bsky.embed.external#view" ->
-        (match App_bsky_embed_external.view_of_yojson json with
+        (match external_view_of_yojson json with
          | Ok v -> Ok (ExternalView v)
          | Error e -> Error e)
     | "app.bsky.embed.record#view" ->
@@ -1096,8 +1668,12 @@ let feed_embed_to_yojson = function
       (match App_bsky_embed_video.view_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.video#view") :: fields)
        | other -> other)
+  | GalleryView v ->
+      (match App_bsky_embed_gallery.view_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.gallery#view") :: fields)
+       | other -> other)
   | ExternalView v ->
-      (match App_bsky_embed_external.view_to_yojson v with
+      (match external_view_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external#view") :: fields)
        | other -> other)
   | RecordView v ->
@@ -1122,7 +1698,9 @@ type post_view =
     repost_count: int option [@key "repostCount"] [@default None];
     like_count: int option [@key "likeCount"] [@default None];
     quote_count: int option [@key "quoteCount"] [@default None];
+    view_count: int option [@key "viewCount"] [@default None];
     indexed_at: string [@key "indexedAt"];
+    edited_at: string option [@key "editedAt"] [@default None];
     viewer: feed_viewer_state option [@default None];
     labels: Com_atproto_label_defs.label list option [@default None];
     threadgate: threadgate_view option [@default None];
@@ -1287,6 +1865,8 @@ type feed_view_post =
   {
     post: post_view;
     reply: reply_ref option [@default None];
+    op_thread_post_index: int option [@key "opThreadPostIndex"] [@default None];
+    op_thread_post_count: int option [@key "opThreadPostCount"] [@default None];
     reason: feed_reason option [@default None];
     feed_context: string option [@key "feedContext"] [@default None];
     req_id: string option [@key "reqId"] [@default None];
@@ -1379,6 +1959,8 @@ type interaction =
   {
     item: string option [@default None];
     event: string option [@default None];
+    view_context: string option [@key "viewContext"] [@default None];
+    payload: Yojson.Safe.t option [@default None];
     feed_context: string option [@key "feedContext"] [@default None];
     req_id: string option [@key "reqId"] [@default None];
   }
@@ -1426,10 +2008,17 @@ let interaction_quote = "app.bsky.feed.defs#interactionQuote"
 (** User shared the feed item *)
 let interaction_share = "app.bsky.feed.defs#interactionShare"
 
+(** User followed the author of the feed item *)
+let interaction_follow = "app.bsky.feed.defs#interactionFollow"
+
+(** Application-defined interaction with the feed item *)
+let interaction_unspecced = "app.bsky.feed.defs#interactionUnspecced"
+
 type list_item_view =
   {
     uri: string;
     subject: profile_view;
+    subject_opted_out: bool option [@key "subjectOptedOut"] [@default None];
   }
 [@@deriving yojson {strict= false}]
 
