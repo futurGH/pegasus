@@ -31,17 +31,19 @@ let extract_signature_components signature =
     let s = Bytes.sub signature 32 32 in
     (r, s)
 
-let sign_jwt ?(typ = "JWT") ~signing_key payload =
+(* the alg that goes with a key *)
+let alg_of_key ((_, (module Curve)) : Kleidos.key) =
+  match Curve.name with
+  | "K256" ->
+      "ES256K"
+  | "P256" ->
+      "ES256"
+  | _ ->
+      failwith "invalid curve"
+
+let sign_jwt ?(typ = "JWT") ?kid ~signing_key payload =
   let _, (module Curve : Kleidos.CURVE) = signing_key in
-  let alg =
-    match Curve.name with
-    | "K256" ->
-        "ES256K"
-    | "P256" ->
-        "ES256"
-    | _ ->
-        failwith "invalid curve"
-  in
+  let alg = alg_of_key signing_key in
   let crv =
     match Curve.name with
     | "K256" ->
@@ -52,7 +54,9 @@ let sign_jwt ?(typ = "JWT") ~signing_key payload =
         failwith "invalid curve"
   in
   let header_json =
-    `Assoc [("alg", `String alg); ("crv", `String crv); ("typ", `String typ)]
+    `Assoc
+      ( [("alg", `String alg); ("crv", `String crv); ("typ", `String typ)]
+      @ match kid with Some kid -> [("kid", `String kid)] | None -> [] )
   in
   let encoded_header = header_json |> Yojson.Safe.to_string |> b64_encode in
   let encoded_payload = payload |> Yojson.Safe.to_string |> b64_encode in
@@ -63,29 +67,52 @@ let sign_jwt ?(typ = "JWT") ~signing_key payload =
   let encoded_signature = b64_encode (Bytes.to_string signature) in
   signing_input ^ "." ^ encoded_signature
 
+(* the header and payload are always objects *)
 let decode_jwt jwt =
   match String.split_on_char '.' jwt with
   | [header_b64; payload_b64; _] -> (
     try
       let header = Yojson.Safe.from_string (b64_decode header_b64) in
       let payload = Yojson.Safe.from_string (b64_decode payload_b64) in
-      Ok (header, payload)
+      match (header, payload) with
+      | `Assoc _, `Assoc _ ->
+          Ok (header, payload)
+      | _ ->
+          Error "invalid jwt"
     with _ -> Error "invalid jwt" )
   | _ ->
       Error "invalid jwt format"
 
-let verify_jwt jwt ~pubkey =
-  match String.split_on_char '.' jwt with
-  | [header_b64; payload_b64; signature_b64] ->
-      let signature = Bytes.of_string (b64_decode signature_b64) in
-      let signing_input = header_b64 ^ "." ^ payload_b64 in
-      let verified =
-        Kleidos.verify ~pubkey ~msg:(Bytes.of_string signing_input) ~signature
-      in
-      if verified then decode_jwt jwt
+(* this doesn't look at the token's typ, which callers that can be given more
+   than one kind of token need to check.
+   signatures come in two forms that are both valid, and atproto uses the one with
+   a low s. the other is never accepted from a K-256 key, but is from a P-256 one
+   unless require_low_s is set, since many libraries make either *)
+let verify_jwt ?(require_low_s = false) jwt ~pubkey =
+  let verify_signature ~signing_input signature_b64 =
+    let _, (module Curve : Kleidos.CURVE) = pubkey in
+    let signature = Bytes.of_string (b64_decode signature_b64) in
+    Bytes.length signature = 64
+    && ( (not require_low_s)
+       || Bytes.equal signature (Curve.low_s_normalize_signature signature) )
+    && Kleidos.verify ~pubkey ~msg:(Bytes.of_string signing_input) ~signature
+  in
+  match (String.split_on_char '.' jwt, decode_jwt jwt) with
+  | [header_b64; payload_b64; signature_b64], Ok (`Assoc header, payload) ->
+      if List.assoc_opt "alg" header <> Some (`String (alg_of_key pubkey)) then
+        Error "jwt alg does not match the signing key"
+      else if
+        try
+          verify_signature
+            ~signing_input:(header_b64 ^ "." ^ payload_b64)
+            signature_b64
+        with _ -> false
+      then Ok (`Assoc header, payload)
       else Error "jwt signature verification failed"
+  | _, Error e ->
+      Error e
   | _ ->
-      Error "invalid jwt format"
+      Error "invalid jwt"
 
 let generate_jwt did =
   let now_s = int_of_float (Unix.gettimeofday ()) in
@@ -133,11 +160,29 @@ type verify_jwt_error =
   | InvalidToken of string
   | InternalError of string
 
+(* kinds of token that are never service tokens, whoever signed them *)
+let other_token_types =
+  [ "at+jwt"
+  ; "refresh+jwt"
+  ; "dpop+jwt"
+  ; "atproto-space-delegation+jwt"
+  ; "atproto-space-credential+jwt"
+  ; "atproto-client-attestation+jwt" ]
+
+let is_other_token_type header =
+  match Yojson.Safe.Util.member "typ" header with
+  | `String typ ->
+      List.mem (String.lowercase_ascii typ) other_token_types
+  | _ ->
+      false
+
 (* if no did is provided, iss did will be assumed to be correct *)
 let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
   match decode_jwt token with
   | Error e ->
       Lwt.return_error @@ AuthRequired e
+  | Ok (header, _) when is_other_token_type header ->
+      Lwt.return_error @@ InvalidToken "jwt is not a service token"
   | Ok (_header, payload) -> (
     try
       let open Yojson.Safe.Util in

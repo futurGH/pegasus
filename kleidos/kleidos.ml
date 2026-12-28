@@ -239,3 +239,73 @@ let derive_pubkey privkey : key =
 let privkey_to_multikey privkey : string =
   let privkey, (module Curve : CURVE) = privkey in
   Curve.privkey_to_multikey privkey
+
+let did_key_prefix = "did:key:"
+
+(* the compressed public key in a p256 did:key, or none if it's anything else.
+   private keys are refused, unlike in parse_multikey_str *)
+let p256_of_did_key did_key : bytes option =
+  (* decoding base58 is slow for long input, and a p256 key is always 57 long *)
+  if
+    String.length did_key <> 57
+    || not (String.starts_with ~prefix:(did_key_prefix ^ "z") did_key)
+  then None
+  else
+    let start = String.length did_key_prefix in
+    match
+      bytes_of_multikey
+        (String.sub did_key start (String.length did_key - start))
+    with
+    | exception _ ->
+        None
+    | bytes ->
+        let key = Bytes.sub bytes 2 (max 0 (Bytes.length bytes - 2)) in
+        if
+          Bytes.length bytes = 35
+          && Bytes.equal (Bytes.sub bytes 0 2) P256.public_prefix
+          && Option.is_some (Hacl_star.Hacl.P256.compressed_to_raw key)
+        then Some key
+        else None
+
+(* the shared secret that a server and a reader use to authenticate one response
+   from a space, established with the account's #atproto_kem key *)
+module Kem = struct
+  module Curve = Hacl_star.Hacl.P256
+
+  let info = Bytes.of_string "atproto-mac"
+
+  let raw_of_did_key did_key =
+    Option.bind (p256_of_did_key did_key) Curve.compressed_to_raw
+
+  let derive ~privkey ~peer ~enc ~recipient =
+    match Curve.dh_responder ~sk:privkey ~pk:peer with
+    | None ->
+        Error "key exchange failed"
+    | Some point ->
+        Ok
+          (Hpke.export_secret ~info ~dh:(Bytes.sub point 0 32)
+             ~enc:(Curve.raw_to_uncompressed enc)
+             ~recipient:(Curve.raw_to_uncompressed recipient) )
+
+  (* the server's side, given the one-time public key that the reader sent *)
+  let decapsulate ~privkey ~key_share : (bytes, string) result =
+    if Bytes.length privkey <> 32 || not (Curve.valid_sk ~sk:privkey) then
+      Error "invalid KEM private key"
+    else
+      match (raw_of_did_key key_share, Curve.dh_initiator ~sk:privkey) with
+      | Some enc, Some recipient ->
+          derive ~privkey ~peer:enc ~enc ~recipient
+      | _ ->
+          Error "KEM key must be a P-256 did:key"
+
+  (* the reader's side, which returns the one-time public key to send, along with
+     the secret. every request needs a new pair *)
+  let encapsulate ~recipient : (string * bytes, string) result =
+    let privkey, pubkey = P256.generate_keypair () in
+    match (raw_of_did_key recipient, Curve.compressed_to_raw pubkey) with
+    | Some recipient, Some enc ->
+        derive ~privkey ~peer:recipient ~enc ~recipient
+        |> Result.map (fun secret -> (P256.pubkey_to_did_key pubkey, secret))
+    | _ ->
+        Error "KEM key must be a P-256 did:key"
+end
