@@ -444,6 +444,49 @@ let test_union_open_known_still_validated () =
   let result = Lwt_main.run (validate_json ~nsid:"com.test.openu" body) in
   check_err "string" result
 
+let test_validate_bytes () =
+  let lexicon =
+    {|{
+      "lexicon": 1,
+      "id": "com.test.bytes",
+      "defs": {
+        "main": {
+          "type": "record",
+          "key": "tid",
+          "record": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {
+              "key": { "type": "bytes", "minLength": 32, "maxLength": 34 }
+            }
+          }
+        }
+      }
+    }|}
+  in
+  setup_schema_cache "com.test.bytes" lexicon ;
+  let validate base64 =
+    Lwt_main.run
+      (validate_json ~nsid:"com.test.bytes"
+         (Printf.sprintf {|{"$type": "com.test.bytes", "key": {"$bytes": %S}}|}
+            base64 ) )
+  in
+  List.iter
+    (fun pad ->
+      List.iter
+        (fun length ->
+          let name = Printf.sprintf "%d bytes, padded: %b" length pad in
+          let result =
+            validate (Base64.encode_string ~pad (String.make length 'a'))
+          in
+          if length < 32 then check_err "minLength" result
+          else if length > 34 then check_err "maxLength" result
+          else check_ok name result )
+        [0; 29; 30; 31; 32; 33; 34; 35; 36; 37] )
+    [true; false] ;
+  check_err "invalid base64" (validate (String.make 45 'A')) ;
+  check_err "invalid base64" (validate (String.make 43 'A' ^ "!"))
+
 let () =
   run "record_validator"
     [ ( "formats"
@@ -461,6 +504,7 @@ let () =
         ; ("integer out of range", `Quick, test_integer_out_of_range)
         ; ("bad datetime", `Quick, test_bad_datetime_format)
         ; ("wrong type", `Quick, test_wrong_type)
+        ; ("bytes", `Quick, test_validate_bytes)
         ; ("extra fields ignored", `Quick, test_extra_fields_ignored) ] )
     ; ( "compound"
       , [ ("array + local ref", `Quick, test_array_and_local_ref_ok)

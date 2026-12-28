@@ -74,10 +74,14 @@ let handler =
         | Some false | None ->
             Lwt.return "unknown"
       in
-      let%lwt repo = Repository.load did in
       let value =
-        Result.get_ok @@ Repository.Lex.repo_record_of_yojson input.record
+        match Repository.Lex.repo_record_of_yojson input.record with
+        | Ok value ->
+            value
+        | Error e ->
+            Errors.invalid_request ("invalid record: " ^ e)
       in
+      let%lwt repo = Repository.load did in
       let path = input.collection ^ "/" ^ input.rkey in
       let swap_record = Option.map Cid.as_cid input.swap_record in
       let swap_commit = Option.map Cid.as_cid input.swap_commit in

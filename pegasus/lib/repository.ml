@@ -36,34 +36,36 @@ type repo_write =
 
 let repo_write_of_yojson (json : Yojson.Safe.t) =
   let open Yojson.Safe.Util in
+  let ( let* ) = Result.bind in
   let type' = member "$type" json |> to_string in
   let collection = member "collection" json |> to_string in
   let rkey = match member "rkey" json with `String s -> Some s | _ -> None in
-  try
-    let swap_record =
-      match member "swapRecord" json with
-      | `String s ->
-          s |> Cid.of_string |> Result.get_ok |> Option.some
-      | _ ->
-          None
-    in
-    match type' with
-    | "com.atproto.repo.applyWrites#create" ->
-        let value =
-          member "value" json |> Lex.repo_record_of_yojson |> Result.get_ok
-        in
-        Ok (Create {type'; collection; rkey; value})
-    | "com.atproto.repo.applyWrites#update" ->
-        let value =
-          member "value" json |> Lex.repo_record_of_yojson |> Result.get_ok
-        in
-        Ok
-          (Update {type'; collection; rkey= Option.get rkey; value; swap_record})
-    | "com.atproto.repo.applyWrites#delete" ->
-        Ok (Delete {type'; collection; rkey= Option.get rkey; swap_record})
+  let required_rkey () = Option.to_result ~none:"missing rkey" rkey in
+  let value () =
+    member "value" json |> Lex.repo_record_of_yojson
+    |> Result.map_error (( ^ ) "invalid record: ")
+  in
+  let* swap_record =
+    match member "swapRecord" json with
+    | `String s ->
+        Cid.of_string s |> Result.map Option.some
+        |> Result.map_error (fun _ -> "invalid swapRecord")
     | _ ->
-        Error "invalid applyWrites write $type"
-  with Invalid_argument e -> Error ("invalid property " ^ e)
+        Ok None
+  in
+  match type' with
+  | "com.atproto.repo.applyWrites#create" ->
+      let* value = value () in
+      Ok (Create {type'; collection; rkey; value})
+  | "com.atproto.repo.applyWrites#update" ->
+      let* rkey = required_rkey () in
+      let* value = value () in
+      Ok (Update {type'; collection; rkey; value; swap_record})
+  | "com.atproto.repo.applyWrites#delete" ->
+      let* rkey = required_rkey () in
+      Ok (Delete {type'; collection; rkey; swap_record})
+  | _ ->
+      Error "invalid applyWrites write $type"
 
 let repo_write_to_yojson = function
   | Create {type'; collection; rkey; value} ->

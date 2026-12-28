@@ -96,6 +96,150 @@ let test_swap_record_without_record () =
     ("update, swap " ^ Cid.to_string swap)
     (plan ~existing:None ~swap_record:swap (color 251))
 
+let did = "did:plc:putrecordtest"
+
+let temp_db store =
+  let path = Filename.temp_file "pegasus-put-record-test" ".db" in
+  let%lwt db =
+    Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+  in
+  let%lwt () = Migrations.run_migrations store db in
+  let cleanup () =
+    let%lwt () = Caqti_lwt_unix.Pool.drain db in
+    List.iter
+      (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+      [""; "-wal"; "-shm"] ;
+    Lwt.return_unit
+  in
+  Lwt.return (db, cleanup)
+
+let with_repo f () =
+  List.iter
+    (fun name ->
+      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+        ~points:35000 )
+    ["repo-write-hour"; "repo-write-day"] ;
+  Lwt_main.run
+    (let%lwt db, remove_db = temp_db Data_store in
+     let%lwt user_db, remove_user_db = temp_db User_store in
+     let store = User_store.{did; db= user_db} in
+     Lwt.finalize
+       (fun () ->
+         Data_store.pool := Some db ;
+         Hashtbl.replace User_store.pool_cache did store ;
+         let%lwt () =
+           Data_store.create_actor db ~did ~handle:"put-record-test.invalid"
+             ~email:"test@example.invalid" ~password:"test-only"
+             ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+         in
+         let%lwt repo = Repository.load did in
+         let%lwt _ = Repository.put_initial_commit repo in
+         f db store )
+       (fun () ->
+         Data_store.pool := None ;
+         Hashtbl.remove User_store.pool_cache did ;
+         let%lwt () = remove_db () in
+         remove_user_db () ) )
+
+let post db handler nsid body =
+  let access_token, _ = Jwt.generate_jwt did in
+  let req =
+    Dream.request ~method_:`POST ~target:("/xrpc/" ^ nsid)
+      ~headers:
+        [ ("Authorization", "Bearer " ^ access_token)
+        ; ("Content-Type", "application/json") ]
+      body
+  in
+  let%lwt response = handler ({req; db} : Xrpc.init) in
+  let%lwt body = Dream.body response in
+  Lwt.return (Dream.status_to_int (Dream.status response), body)
+
+(* writes [record], which is json, with each of the methods that can *)
+let write_with_all db record =
+  let write name =
+    Printf.sprintf
+      {|{"$type": "com.atproto.repo.applyWrites#%s", "collection": "%s",
+         "rkey": "%s", "value": %s}|}
+      name collection
+  in
+  let create = Printf.sprintf {|{"repo": "%s", "collection": "%s", %s}|} in
+  Lwt_list.map_s
+    (fun (name, handler, nsid, body) ->
+      let%lwt status, body = post db handler nsid body in
+      Lwt.return (name, status, body) )
+    [ ( "createRecord"
+      , Api.Repo.CreateRecord.handler
+      , "com.atproto.repo.createRecord"
+      , create did collection (Printf.sprintf {|"record": %s|} record) )
+    ; ( "putRecord"
+      , PutRecord.handler
+      , "com.atproto.repo.putRecord"
+      , create did collection
+          (Printf.sprintf {|"rkey": "put", "record": %s|} record) )
+    ; ( "applyWrites create"
+      , Api.Repo.ApplyWrites.handler
+      , "com.atproto.repo.applyWrites"
+      , Printf.sprintf {|{"repo": "%s", "writes": [%s, %s]}|} did
+          (write "create" "before" "{}")
+          (write "create" "after" record) )
+    ; ( "applyWrites update"
+      , Api.Repo.ApplyWrites.handler
+      , "com.atproto.repo.applyWrites"
+      , Printf.sprintf {|{"repo": "%s", "writes": [%s]}|} did
+          (write "update" "put" record) ) ]
+
+let test_malformed_records =
+  with_repo (fun db store ->
+      let cid = Cid.to_string commit_a in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun value ->
+            let record = Printf.sprintf {|{"a": [{"b": %s}]}|} value in
+            let%lwt responses = write_with_all db record in
+            List.iter
+              (fun (name, status, body) ->
+                let name = Printf.sprintf "%s with %s" name value in
+                check int (name ^ ": " ^ body) 400 status ;
+                check string name "InvalidRequest"
+                  Yojson.Safe.Util.(
+                    Yojson.Safe.from_string body |> member "error" |> to_string ) )
+              responses ;
+            (* not even the valid write that was sent with it *)
+            let%lwt count = User_store.count_records store in
+            check int "nothing was written" 0 count ;
+            Lwt.return_unit )
+          [ {|{"$bytes": "A"}|}
+          ; {|{"$bytes": "="}|}
+          ; {|{"$bytes": "YQ="}|}
+          ; {|{"$bytes": "AAAAA"}|}
+          ; {|{"$bytes": "_-_-"}|}
+          ; {|{"$link": ""}|}
+          ; {|{"$link": "bafyreinope"}|}
+          ; Printf.sprintf {|{"$link": "%s!"}|} (String.sub cid 0 58)
+          ; {|{"$type": "blob"}|}
+          ; {|{"$type": "blob", "ref": {"$link": "a"}, "mimeType": "a/b", "size": 1}|}
+          ; {|{"cid": "a", "mimeType": "a/b"}|}
+          ; "9007199254740992"
+          ; "-9007199254740992"
+          ; "9223372036854775807"
+          ; "-9223372036854775808"
+          ; "123456789012345678901234567890" ]
+      in
+      let%lwt responses =
+        write_with_all db
+          (Printf.sprintf
+             {|{"padded": {"$bytes": "YQ=="}, "unpadded": {"$bytes": "YQ"},
+                "link": {"$link": "%s"}, "large": 9007199254740991,
+                "small": -9007199254740991}|}
+             cid )
+      in
+      List.iter
+        (fun (name, status, body) -> check int (name ^ ": " ^ body) 200 status)
+        responses ;
+      let%lwt count = User_store.count_records store in
+      check int "everything was written" 4 count ;
+      Lwt.return_unit )
+
 let () =
   run "put record"
     [ ( "plan"
@@ -113,4 +257,6 @@ let () =
         ; test_case "stale swapCommit is written" `Quick
             test_stale_swap_commit_is_written
         ; test_case "swapRecord without a record" `Quick
-            test_swap_record_without_record ] ) ]
+            test_swap_record_without_record ] )
+    ; ("handlers", [test_case "malformed records" `Quick test_malformed_records])
+    ]

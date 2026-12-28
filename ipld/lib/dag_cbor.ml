@@ -55,16 +55,28 @@ let decode_base64 s : (bytes, string) result =
     | Error _ ->
         Error "invalid base64"
 
+let max_integer = 9007199254740991L
+
+(* raises invalid_arg if a value can't be represented *)
 let rec of_yojson (json : Yojson.Safe.t) : value =
+  let integer i =
+    if Int64.abs i > max_integer || i = Int64.min_int then
+      invalid_arg "integer out of range"
+    else `Integer i
+  in
   match json with
   | `Assoc [("$bytes", `String s)] -> (
     match decode_base64 s with
     | Ok bytes ->
         `Bytes bytes
     | Error e ->
-        invalid_arg ("of_yojson: " ^ e) )
-  | `Assoc [("$link", `String s)] ->
-      `Link (Result.get_ok (Cid.of_string s))
+        invalid_arg (e ^ " in $bytes") )
+  | `Assoc [("$link", `String s)] -> (
+    match Cid.of_string s with
+    | Ok cid ->
+        `Link cid
+    | Error _ ->
+        invalid_arg "invalid cid in $link" )
   | `Assoc assoc_list ->
       `Map
         (String_map.of_list
@@ -74,9 +86,13 @@ let rec of_yojson (json : Yojson.Safe.t) : value =
   | `Bool b ->
       `Boolean b
   | `Int i ->
-      `Integer (Int64.of_int i)
-  | `Intlit s ->
-      `Integer (Int64.of_string s)
+      integer (Int64.of_int i)
+  | `Intlit s -> (
+    match Int64.of_string_opt s with
+    | Some i ->
+        integer i
+    | None ->
+        invalid_arg "integer out of range" )
   | `Float f ->
       `Float f
   | `String s ->

@@ -47,22 +47,27 @@ let handler =
                   | Ok () ->
                       Lwt.return (Some "valid")
                   | Error msg ->
-                      Errors.invalid_request
-                        ("record validation failed: " ^ msg) )
+                      Errors.invalid_request ("record validation failed: " ^ msg)
+                  )
                 | Delete _ ->
                     Lwt.return None )
               input.writes
         | Some false | None ->
             Lwt.return (List.map (fun _ -> Some "unknown") input.writes)
       in
-      let%lwt repo = Repository.load did in
       let repo_writes =
         List.map
           (fun w ->
-            w |> writes_item_to_yojson |> Repository.repo_write_of_yojson
-            |> Result.get_ok )
+            match
+              w |> writes_item_to_yojson |> Repository.repo_write_of_yojson
+            with
+            | Ok write ->
+                write
+            | Error e ->
+                Errors.invalid_request e )
           input.writes
       in
+      let%lwt repo = Repository.load did in
       let%lwt {commit= commit_cid, {rev; _}; results= aw_results} =
         Repository.apply_writes repo repo_writes
           (Option.map Cid.as_cid input.swap_commit)

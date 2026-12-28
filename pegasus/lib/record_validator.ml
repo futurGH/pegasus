@@ -208,22 +208,16 @@ let validate_boolean (spec : Types.boolean_spec) json =
       ()
 
 let validate_bytes (spec : Types.bytes_spec) json =
-  let b64 =
+  let byte_len =
     match json with
-    | `Assoc [("$bytes", `String s)] ->
-        s
+    | `Assoc [("$bytes", `String s)] -> (
+      match Dag_cbor.decode_base64 s with
+      | Ok bytes ->
+          Bytes.length bytes
+      | Error e ->
+          fail "%s in $bytes" e )
     | _ ->
         fail "expected bytes object with $bytes field"
-  in
-  let byte_len =
-    (* 3 bytes per 4 b64 chars minus padding *)
-    let n = String.length b64 in
-    let pad =
-      if n >= 2 && String.sub b64 (n - 2) 2 = "==" then 2
-      else if n >= 1 && String.sub b64 (n - 1) 1 = "=" then 1
-      else 0
-    in
-    (n / 4 * 3) - pad
   in
   ( match spec.min_length with
   | Some n when byte_len < n ->

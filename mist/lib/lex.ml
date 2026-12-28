@@ -87,7 +87,9 @@ type repo_record =
       | `LexMap m ->
           Ok m
       | _ ->
-          Error "decoded non-map value"]
+          Error "decoded non-map value"
+      | exception Invalid_argument msg ->
+          Error msg]
   [@to_yojson fun v -> to_yojson (`LexMap v)] )
 [@@deriving yojson]
 
