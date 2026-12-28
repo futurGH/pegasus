@@ -5,6 +5,7 @@ module Rapper = Rapper_
 module Types = Types
 module Sqlite = Sqlite_
 module Time = Time
+module Key_lock = Key_lock
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff

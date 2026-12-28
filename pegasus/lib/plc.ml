@@ -1,4 +1,3 @@
-open Cohttp
 open Cohttp_lwt
 open Util.Types
 
@@ -122,6 +121,38 @@ let signed_operation_of_yojson (json : Yojson.Safe.t) =
   | typ ->
       Error ("unexpected operation type " ^ typ)
 
+(* the first operation of dids made before 2023 can have an older form, which the
+   directory treats like this *)
+let normalize_legacy_operation (json : Yojson.Safe.t) : Yojson.Safe.t =
+  let open Yojson.Safe.Util in
+  match member "type" json with
+  | `String "create" ->
+      let field name = json |> member name |> to_string in
+      let add_prefix prefix value =
+        if String.starts_with ~prefix value then value else prefix ^ value
+      in
+      let endpoint =
+        let service = field "service" in
+        if String.starts_with ~prefix:"http://" service then service
+        else add_prefix "https://" service
+      in
+      let signing_key = `String (field "signingKey") in
+      `Assoc
+        [ ("type", `String "plc_operation")
+        ; ("rotationKeys", `List [`String (field "recoveryKey"); signing_key])
+        ; ("verificationMethods", `Assoc [("atproto", signing_key)])
+        ; ("alsoKnownAs", `List [`String (add_prefix "at://" (field "handle"))])
+        ; ( "services"
+          , `Assoc
+              [ ( "atproto_pds"
+                , `Assoc
+                    [ ("type", `String "AtprotoPersonalDataServer")
+                    ; ("endpoint", `String endpoint) ] ) ] )
+        ; ("prev", member "prev" json)
+        ; ("sig", member "sig" json) ]
+  | _ ->
+      json
+
 type audit_log_operation =
   { signature: string [@key "sig"]
   ; prev: string_or_null
@@ -131,6 +162,13 @@ type audit_log_operation =
   ; rotation_keys: string list [@key "rotationKeys"]
   ; verification_methods: method_map [@key "verificationMethods"] }
 [@@deriving yojson {strict= false}]
+
+let audit_log_operation_of_yojson json =
+  match normalize_legacy_operation json with
+  | json ->
+      audit_log_operation_of_yojson json
+  | exception Yojson.Safe.Util.Type_error (e, _) ->
+      Error e
 
 type audit_log_entry =
   { did: string
@@ -167,10 +205,23 @@ let sign_operation (key : Kleidos.key) operation : signed_operation =
   | Tombstone {type'; prev} ->
       Tombstone {type'; prev; signature= sig_str}
 
-let submit_operation ?(endpoint = default_endpoint) did operation :
+(* one change to an identity at a time: an operation names the one it follows, so
+   if two are made from the same one, the directory refuses the second *)
+let updating = Util.Key_lock.create ()
+
+let with_update_lock did f = Util.Key_lock.with_lock updating did f
+
+(* [if_latest] is the cid of the operation this one follows. with it, the
+   directory refuses this one if there's a later one already. without it, this one
+   undoes any later ones that were signed with a lower priority key *)
+let submit_operation ?(endpoint = default_endpoint) ?if_latest did operation :
     (unit, int * string) Lwt_result.t =
   let endpoint = Uri.(with_path (of_string endpoint) did) in
-  let headers = Header.of_list [("Content-Type", "application/json")] in
+  let headers =
+    Util.Http.make_headers
+      [ ("Content-Type", Some "application/json")
+      ; ("If-Match", Option.map (Printf.sprintf "\"%s\"") if_latest) ]
+  in
   let body =
     operation |> signed_operation_to_yojson |> Yojson.Safe.to_string
     |> Body.of_string
@@ -351,3 +402,106 @@ let get_audit_log ?endpoint did : (audit_log, string) Lwt_result.t =
       Lwt.return_error
       @@ Format.sprintf "error %d while fetching audit log; %s"
            (Http.Status.to_int s) body
+
+type directory_error =
+  | Unavailable of string  (** it may work later *)
+  | Outdated of string  (** the operation doesn't follow the latest one *)
+  | Refused of string
+
+let directory_error_to_string (Unavailable e | Outdated e | Refused e) = e
+
+let directory_error_of_response status body =
+  let message =
+    match Yojson.Safe.(from_string body |> Util.member "message") with
+    | `String message ->
+        Printf.sprintf "%s (HTTP %d)" message status
+    | _ | (exception _) ->
+        (* could be a whole page *)
+        Printf.sprintf "it answered with HTTP %d" status
+  in
+  match status with
+  | 400 | 413 ->
+      Refused message
+  | 409 | 412 ->
+      Outdated message
+  | _ ->
+      Unavailable message
+
+let directory_error_of_exn exn =
+  Unavailable
+    ( match exn with
+    | Lwt_unix.Timeout ->
+        "it took too long to answer"
+    | Unix.Unix_error (error, _, _) ->
+        Unix.error_message error
+    | Failure message ->
+        message
+    | exn ->
+        Printexc.to_string exn )
+
+type latest_operation = {cid: string; operation: signed_operation}
+
+let latest_of_audit_log json =
+  let open Yojson.Safe.Util in
+  let current =
+    to_list json
+    |> List.filter (fun op -> not (op |> member "nullified" |> to_bool))
+  in
+  match List.rev current with
+  | [] ->
+      Error "there are no operations"
+  | latest :: _ -> (
+      let cid = latest |> member "cid" |> to_string in
+      let operation = member "operation" latest in
+      let normalized = normalize_legacy_operation operation in
+      match signed_operation_of_yojson normalized with
+      | Ok parsed
+      (* an operation that's made from this one has to keep all of it *)
+        when Cid.(create Dcbor (Dag_cbor.encode_yojson operation) |> to_string)
+             = cid
+             && Yojson.Safe.equal normalized (signed_operation_to_yojson parsed)
+        ->
+          Ok {cid; operation= parsed}
+      | Ok _ ->
+          Error "the latest operation has something unknown in it"
+      | Error e ->
+          Error e )
+
+(* none if the directory doesn't know the did *)
+let get_latest_operation ?(endpoint = default_endpoint) did :
+    (latest_operation option, directory_error) Lwt_result.t =
+  let uri = Uri.of_string (Printf.sprintf "%s/%s/log/audit" endpoint did) in
+  let headers = Http.Header.init_with "Accept" "application/json" in
+  match%lwt
+    Util.Http.fetch ~timeout:30. ~max_size:(10 * 1024 * 1024) ~headers uri
+  with
+  | `OK, body -> (
+    match latest_of_audit_log (Yojson.Safe.from_string body) with
+    | Ok latest ->
+        Lwt.return_ok (Some latest)
+    | Error e | (exception (Failure e | Yojson.Safe.Util.Type_error (e, _))) ->
+        Lwt.return_error
+          (Refused
+             ("the account's history in the PLC directory can't be read: " ^ e)
+          )
+    | exception Yojson.Json_error _ ->
+        Lwt.return_error (Unavailable "its answer isn't json") )
+  | `Not_found, _ ->
+      Lwt.return_ok None
+  | status, body ->
+      Lwt.return_error
+        (directory_error_of_response (Http.Status.to_int status) body)
+  | exception exn ->
+      Lwt.return_error (directory_error_of_exn exn)
+
+(* does nothing if there's an operation after [latest], unless the directory is too
+   old to know how to check that *)
+let submit_after ?endpoint ~latest did operation :
+    (unit, directory_error) Lwt_result.t =
+  match%lwt submit_operation ?endpoint ~if_latest:latest.cid did operation with
+  | Ok () ->
+      Lwt.return_ok ()
+  | Error (status, body) ->
+      Lwt.return_error (directory_error_of_response status body)
+  | exception exn ->
+      Lwt.return_error (directory_error_of_exn exn)

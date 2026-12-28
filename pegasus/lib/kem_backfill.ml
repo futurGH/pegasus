@@ -1,0 +1,611 @@
+(* accounts created before spaces don't have a KEM key in their DID document. this
+   adds it, for accounts that an admin or the first use of a space asks for.
+   see docs/kem-key-backfill.md for what can go wrong *)
+
+module Types = struct
+  type state =
+    | Queued
+    (* an operation may have been submitted without us knowing how that went *)
+    | Submitting
+    | Published
+    | Skipped
+    | Failed
+
+  type publication =
+    { did: string
+    ; state: state
+    ; detail: string option (* why it was skipped, or what went wrong *)
+    ; attempts: int
+    ; next_attempt_at: int option
+    ; updated_at: int }
+
+  (* why a key can't be added to an account's document *)
+  type obstacle =
+    | Did_web
+    | Deactivated
+    | Changing
+    | Unregistered
+    | Tombstoned
+    | Moved
+    | No_rotation_key
+    | Foreign_key
+end
+
+open Types
+
+module State : Rapper.CUSTOM with type t = state = struct
+  type t = state
+
+  let names =
+    [ (Queued, "queued")
+    ; (Submitting, "submitting")
+    ; (Published, "published")
+    ; (Skipped, "skipped")
+    ; (Failed, "failed") ]
+
+  let t =
+    let encode state = Ok (List.assoc state names) in
+    let decode name =
+      match List.find_opt (fun (_, n) -> n = name) names with
+      | Some (state, _) ->
+          Ok state
+      | None ->
+          Error ("unknown state " ^ name)
+    in
+    Caqti_type.(custom ~encode ~decode string)
+end
+
+module Queries = struct
+  let get =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{did}, @State{state}, @string?{detail}, @int{attempts}, @int?{next_attempt_at}, @int{updated_at}
+              FROM kem_publication WHERE did = %string{did}
+        |sql}
+        record_out]
+
+  (* one that may have been submitted has to be resolved before a new one *)
+  let request =
+    [%rapper
+      execute
+        {sql| INSERT INTO kem_publication (did, state, next_attempt_at, updated_at)
+              VALUES (%string{did}, 'queued', %int{now}, %int{now})
+              ON CONFLICT (did) DO UPDATE SET
+                state = CASE state WHEN 'submitting' THEN state ELSE 'queued' END,
+                detail = NULL,
+                attempts = 0,
+                next_attempt_at = excluded.next_attempt_at,
+                updated_at = excluded.updated_at
+        |sql}]
+
+  let withdraw =
+    [%rapper
+      get_opt
+        {sql| DELETE FROM kem_publication
+              WHERE did = %string{did} AND state = 'queued'
+              RETURNING @string{did}
+        |sql}]
+
+  let next_due =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{did} FROM kem_publication
+              WHERE next_attempt_at <= %int{now}
+              AND did IN (SELECT did FROM actors)
+              ORDER BY next_attempt_at, updated_at LIMIT 1
+        |sql}]
+
+  let postpone_due =
+    [%rapper
+      execute
+        {sql| UPDATE kem_publication
+              SET next_attempt_at = %int{until}, detail = %string{detail}, updated_at = %int{now}
+              WHERE next_attempt_at <= %int{now}
+        |sql}]
+
+  let start_attempt =
+    [%rapper
+      get_opt
+        {sql| UPDATE kem_publication
+              SET attempts = attempts + 1, updated_at = %int{now}
+              WHERE did = %string{did} AND next_attempt_at IS NOT NULL
+              RETURNING @State{state}, @int{attempts}
+        |sql}]
+
+  let start_submitting =
+    [%rapper
+      get_opt
+        {sql| UPDATE kem_publication SET state = 'submitting', updated_at = %int{now}
+              WHERE did = %string{did} AND next_attempt_at IS NOT NULL
+              RETURNING @string{did}
+        |sql}]
+
+  let retry_later =
+    [%rapper
+      execute
+        {sql| UPDATE kem_publication
+              SET next_attempt_at = %int{next_attempt_at}, detail = %string{detail}, updated_at = %int{now}
+              WHERE did = %string{did}
+        |sql}]
+
+  let finish =
+    [%rapper
+      execute
+        {sql| UPDATE kem_publication
+              SET state = %State{state}, detail = %string?{detail}, next_attempt_at = NULL, updated_at = %int{now}
+              WHERE did = %string{did}
+        |sql}]
+end
+
+(* the account's owner was given a signed operation, which doesn't work anymore
+   once we've submitted one *)
+let held_off : unit Ttl_cache.String_cache.t =
+  Ttl_cache.String_cache.create Util.Time.hour ()
+
+let hold_off ~did = Ttl_cache.String_cache.set held_off did ()
+
+let is_changing ~did db =
+  if Ttl_cache.String_cache.mem held_off did then Lwt.return_true
+  else Auth_code.is_pending ~purpose:Sign_plc_operation ~did db
+
+type finding =
+  | Listed  (** the document has the account's key already *)
+  | Addable of
+      { latest: Plc.latest_operation
+      ; operation: Plc.signed_operation option
+            (** adds the key; none if the account doesn't have one yet *) }
+  | Blocked of obstacle
+
+let is_served_here (services : Plc.service_map) =
+  let normalize endpoint =
+    match String.lowercase_ascii endpoint with
+    | "" ->
+        ""
+    | e when String.ends_with ~suffix:"/" e ->
+        String.sub e 0 (String.length e - 1)
+    | e ->
+        e
+  in
+  match List.assoc_opt "atproto_pds" services with
+  | Some {endpoint; _} ->
+      normalize endpoint = normalize Env.host_endpoint
+  | None ->
+      false
+
+let add_key ~kem_did_key ~cid (op : Plc.signed_operation_op) =
+  Plc.sign_operation Env.rotation_key
+    (Operation
+       { type'= op.type'
+       ; rotation_keys= op.rotation_keys
+       ; verification_methods=
+           op.verification_methods @ [(Plc.kem_method, kem_did_key)]
+       ; also_known_as= op.also_known_as
+       ; services= op.services
+       ; prev= Some cid } )
+
+(* a last look at exactly what's going to be sent: apart from the new key, it has
+   to say the same as the operation it follows *)
+let only_adds_key ~kem_did_key ~(latest : Plc.latest_operation) operation =
+  match
+    ( latest.operation
+    , Plc.signed_operation_to_yojson operation
+      |> Yojson.Safe.to_string |> Yojson.Safe.from_string
+      |> Plc.signed_operation_of_yojson )
+  with
+  | Operation before, Ok (Operation after) ->
+      let sort map = List.sort compare map in
+      after.prev = Some latest.cid
+      && after.rotation_keys = before.rotation_keys
+      && after.also_known_as = before.also_known_as
+      && sort after.services = sort before.services
+      && sort after.verification_methods
+         = sort ((Plc.kem_method, kem_did_key) :: before.verification_methods)
+  | _ ->
+      false
+
+let find_in_plc ?endpoint (actor : Data_store.Types.actor) =
+  let held = Option.map Plc.did_key_of_multikey actor.kem_key in
+  let signing_key = Plc.did_key_of_multikey actor.signing_key in
+  let rotation_key =
+    Env.rotation_key |> Kleidos.derive_pubkey |> Kleidos.pubkey_to_did_key
+  in
+  Lwt_result.bind_result (Plc.get_latest_operation ?endpoint actor.did)
+  @@ function
+  | None ->
+      Ok (Blocked Unregistered)
+  | Some {operation= Tombstone _; _} ->
+      Ok (Blocked Tombstoned)
+  | Some ({operation= Operation op; cid; _} as latest) -> (
+      if
+        List.assoc_opt "atproto" op.verification_methods <> Some signing_key
+        || not (is_served_here op.services)
+      then Ok (Blocked Moved)
+      else
+        match List.assoc_opt Plc.kem_method op.verification_methods with
+        | Some _ as listed when listed = held ->
+            Ok Listed
+        | Some _ ->
+            Ok (Blocked Foreign_key)
+        | None when not (List.mem rotation_key op.rotation_keys) ->
+            Ok (Blocked No_rotation_key)
+        | None -> (
+          match held with
+          | None ->
+              Ok (Addable {latest; operation= None})
+          | Some kem_did_key ->
+              let operation = add_key ~kem_did_key ~cid op in
+              if only_adds_key ~kem_did_key ~latest operation then
+                Ok (Addable {latest; operation= Some operation})
+              else
+                Error
+                  (Plc.Refused
+                     "adding the KEM key would have changed something else too"
+                  ) ) )
+
+let find_in_document (actor : Data_store.Types.actor) =
+  let held = Option.map Plc.did_key_of_multikey actor.kem_key in
+  let%lwt document = Id_resolver.Did.resolve ~skip_cache:true actor.did in
+  match document with
+  | Ok document
+    when held <> None
+         && Id_resolver.Did.Document.get_verification_key document
+              ("#" ^ Plc.kem_method)
+            |> Option.map (( ^ ) "did:key:")
+            = held ->
+      Lwt.return Listed
+  | _ ->
+      Lwt.return (Blocked Did_web)
+
+(* only reads *)
+let inspect ?endpoint (actor : Data_store.Types.actor) db :
+    (finding, Plc.directory_error) Lwt_result.t =
+  let open Lwt_result.Syntax in
+  let* () =
+    match
+      List.map Plc.did_key_of_multikey
+        (actor.signing_key :: Option.to_list actor.kem_key)
+    with
+    | _ ->
+        Lwt.return_ok ()
+    | exception _ ->
+        Lwt.return_error
+          (Plc.Refused "its keys in this server's database can't be read")
+  in
+  let* finding =
+    if String.starts_with ~prefix:"did:plc:" actor.did then
+      find_in_plc ?endpoint actor
+    else Lwt_result.ok (find_in_document actor)
+  in
+  match finding with
+  | Listed ->
+      Lwt.return_ok Listed
+  | _ when actor.deactivated_at <> None ->
+      (* it could be in the middle of moving *)
+      Lwt.return_ok (Blocked Deactivated)
+  | Addable _ ->
+      if%lwt is_changing ~did:actor.did db then Lwt.return_ok (Blocked Changing)
+      else Lwt.return_ok finding
+  | Blocked _ ->
+      Lwt.return_ok finding
+
+type outcome =
+  | Done
+  | Obstructed of obstacle
+  | Rejected of string
+  | Postponed of {reason: string; directory: bool}
+      (** [directory] is whether it would be the same for other accounts *)
+  | Withdrawn
+
+let new_key () = Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+
+let postponed_by_directory e =
+  Postponed
+    { reason=
+        "the PLC directory isn't available: " ^ Plc.directory_error_to_string e
+    ; directory= true }
+
+(* [submitted] is whether an operation of ours could be in the directory without
+   anyone having been told. every step can be done again, so whatever interrupts
+   this, it can start over *)
+let rec attempt ?endpoint ?(tries = 3) ~submitted ~did db : outcome Lwt.t =
+  let find () =
+    match%lwt Data_store.get_actor_by_identifier did db with
+    | None ->
+        Lwt.return_none
+    | Some actor ->
+        inspect ?endpoint actor db |> Lwt.map Option.some
+  in
+  let announce ~submitted =
+    Ttl_cache.String_cache.remove Id_resolver.Did.cache did ;
+    let%lwt () =
+      if submitted then Lwt.map ignore (Sequencer.sequence_identity db ~did ())
+      else Lwt.return_unit
+    in
+    Lwt.return Done
+  in
+  match%lwt find () with
+  | None ->
+      Lwt.return Withdrawn
+  | Some (Error (Refused e)) ->
+      Lwt.return (Rejected e)
+  | Some (Error e) ->
+      Lwt.return (postponed_by_directory e)
+  | Some (Ok Listed) ->
+      announce ~submitted
+  | Some (Ok (Blocked obstacle)) ->
+      Lwt.return (Obstructed obstacle)
+  | Some (Ok (Addable _)) when tries = 0 ->
+      Lwt.return
+        (Postponed
+           {reason= "the account's identity keeps changing"; directory= false}
+        )
+  | Some (Ok (Addable {operation= None; _})) ->
+      Lwt.return (Postponed {reason= "the account has no key"; directory= false})
+  | Some (Ok (Addable {latest; operation= Some operation})) -> (
+      let start_over () =
+        attempt ?endpoint ~tries:(tries - 1) ~submitted ~did db
+      in
+      (* asking the directory again is the only way to tell whether it has our
+         operation, except for when it says that it does *)
+      let submit () =
+        match%lwt Plc.submit_after ?endpoint ~latest did operation with
+        | Error (Unavailable _ as e) ->
+            Lwt.return (postponed_by_directory e)
+        | Error (Outdated _) ->
+            start_over ()
+        | Error (Refused reason) -> (
+          match%lwt find () with
+          | Some (Ok Listed) ->
+              announce ~submitted:true
+          | Some (Ok (Addable {latest= {cid; _}; _})) when cid <> latest.cid ->
+              start_over ()
+          | _ ->
+              Lwt.return (Rejected ("the PLC directory refused it: " ^ reason))
+          )
+        | Ok () -> (
+          match%lwt find () with
+          | Some (Ok Listed) ->
+              announce ~submitted:true
+          | Some (Error e) ->
+              Lwt.return (postponed_by_directory e)
+          | _ ->
+              Lwt.return
+                (Postponed
+                   { reason=
+                       "the directory accepted the key, but doesn't list it yet"
+                   ; directory= false } ) )
+      in
+      let now = Util.Time.now_ms () in
+      match%lwt
+        Util.Sqlite.use_pool db (fun conn ->
+            Util.Sqlite.commit_to_disk conn (Queries.start_submitting ~did ~now) )
+      with
+      | None ->
+          Lwt.return Withdrawn
+      | Some _ -> (
+        (* the last chance to notice a change by someone else *)
+        match%lwt
+          find ()
+        with
+        | Some (Ok (Addable {latest= {cid; _}; _})) when cid = latest.cid ->
+            submit ()
+        | _ ->
+            start_over () ) )
+
+let obstacle_to_string = function
+  | Did_web ->
+      "its owner has to add the key to their DID document"
+  | Deactivated ->
+      "it's deactivated"
+  | Changing ->
+      "its owner is changing or moving the account's identity"
+  | Unregistered ->
+      "the PLC directory doesn't know its DID"
+  | Tombstoned ->
+      "its DID was deleted"
+  | Moved ->
+      "its DID document belongs to another server"
+  | No_rotation_key ->
+      "this server's rotation key isn't in its DID document, so only its owner \
+       can add the key"
+  | Foreign_key ->
+      "its DID document has a KEM key that isn't ours"
+
+(* a minute, doubling up to an hour *)
+let retry_delay ~attempts =
+  min Util.Time.hour (Util.Time.minute * (1 lsl min 10 (max 0 (attempts - 1))))
+
+let get ~did db = Util.Sqlite.use_pool db @@ Queries.get ~did
+
+(* tries one account that's due, and records how that went *)
+let process ?endpoint ~did db : outcome Lwt.t =
+  let query q = Util.Sqlite.use_pool db q in
+  match%lwt query (Queries.start_attempt ~did ~now:(Util.Time.now_ms ())) with
+  | None ->
+      Lwt.return Withdrawn
+  | Some (state, attempts) ->
+      let%lwt outcome =
+        try%lwt
+          let%lwt () =
+            match%lwt Data_store.get_actor_by_identifier did db with
+            | Some {kem_key= None; _} ->
+                Data_store.add_kem_key ~did ~kem_key:(new_key ()) db
+            | _ ->
+                Lwt.return_unit
+          in
+          Plc.with_update_lock did (fun () ->
+              attempt ?endpoint ~submitted:(state = Submitting) ~did db )
+        with exn ->
+          Lwt.return
+            (Postponed {reason= Printexc.to_string exn; directory= false})
+      in
+      let now = Util.Time.now_ms () in
+      let finish state detail =
+        query (Queries.finish ~did ~state ~detail ~now)
+      in
+      let%lwt () =
+        match outcome with
+        | Done ->
+            Log.info (fun log -> log "%s has its KEM key in its document" did) ;
+            finish Published None
+        | Obstructed obstacle ->
+            let reason = obstacle_to_string obstacle in
+            Log.info (fun log -> log "no KEM key added for %s: %s" did reason) ;
+            finish Skipped (Some reason)
+        | Rejected reason ->
+            Log.err (fun log ->
+                log "failed to add a KEM key for %s: %s" did reason ) ;
+            finish Failed (Some reason)
+        | Postponed {reason; _} ->
+            Log.warn (fun log ->
+                log "couldn't add a KEM key for %s yet: %s" did reason ) ;
+            query
+              (Queries.retry_later ~did ~detail:reason ~now
+                 ~next_attempt_at:(now + retry_delay ~attempts) )
+        | Withdrawn ->
+            Lwt.return_unit
+      in
+      Lwt.return outcome
+
+let requested : unit Lwt_condition.t = Lwt_condition.create ()
+
+(* [did]'s key will be published in the background, even if that was tried before *)
+let request_now ~did db =
+  let%lwt () =
+    Util.Sqlite.use_pool db @@ Queries.request ~did ~now:(Util.Time.now_ms ())
+  in
+  Lwt.return (Lwt_condition.broadcast requested ())
+
+(* for when an account uses a space. returns without waiting for the directory, and
+   can be called every time: an account that couldn't get its key may be able to
+   by now, but that isn't checked more than once an hour *)
+let request ~did db =
+  match%lwt get ~did db with
+  | Some {state= Queued | Submitting | Published; _} ->
+      Lwt.return_unit
+  | Some {updated_at; _} when Util.Time.now_ms () - updated_at < Util.Time.hour
+    ->
+      Lwt.return_unit
+  | _ ->
+      request_now ~did db
+
+(* true if it wasn't too late to stop *)
+let withdraw ~did db =
+  Util.Sqlite.use_pool db @@ Queries.withdraw ~did |> Lwt.map Option.is_some
+
+(* handles requests one at a time, including ones that another process puts in the
+   database. waits longer and longer while the directory has trouble *)
+let run ?endpoint ?(poll_interval = 5.) ?(spacing = 1.) db =
+  let rec loop ~failures ~paused_until ~reason =
+    let now = Util.Time.now_ms () in
+    match%lwt Util.Sqlite.use_pool db @@ Queries.next_due ~now with
+    | None ->
+        let%lwt () =
+          Lwt.pick [Lwt_unix.sleep poll_interval; Lwt_condition.wait requested]
+        in
+        loop ~failures ~paused_until ~reason
+    | Some _ when now < paused_until ->
+        let%lwt () =
+          Util.Sqlite.use_pool db
+          @@ Queries.postpone_due ~now ~until:paused_until ~detail:reason
+        in
+        loop ~failures ~paused_until ~reason
+    | Some did -> (
+        let%lwt outcome = process ?endpoint ~did db in
+        let%lwt () = Lwt_unix.sleep spacing in
+        match outcome with
+        | Postponed {directory= true; reason} ->
+            let failures = failures + 1 in
+            let paused_until =
+              Util.Time.now_ms () + retry_delay ~attempts:failures
+            in
+            loop ~failures ~paused_until ~reason
+        | _ ->
+            loop ~failures:0 ~paused_until:0 ~reason:"" )
+  in
+  let rec restart () =
+    let%lwt () =
+      try%lwt loop ~failures:0 ~paused_until:0 ~reason:""
+      with exn ->
+        Log.err (fun log ->
+            log "adding KEM keys was interrupted: %s" (Printexc.to_string exn) ) ;
+        Lwt_unix.sleep 60.
+    in
+    restart ()
+  in
+  restart ()
+
+let start db = Lwt.async (fun () -> run db)
+
+let rec fold_accounts ?(cursor = "") f acc db =
+  match%lwt Data_store.list_actors_filtered ~cursor ~filter:"" db with
+  | [] ->
+      Lwt.return acc
+  | actors ->
+      let%lwt acc = Lwt_list.fold_left_s f acc actors in
+      fold_accounts ~cursor:(List.hd (List.rev actors)).did f acc db
+
+(* gives a key to every account that doesn't have one, without publishing any.
+   returns how many there were *)
+let generate_keys db =
+  fold_accounts
+    (fun count (actor : Data_store.Types.actor) ->
+      if actor.kem_key <> None then Lwt.return count
+      else
+        let%lwt () =
+          Data_store.add_kem_key ~did:actor.did ~kem_key:(new_key ()) db
+        in
+        Lwt.return (count + 1) )
+    0 db
+
+(* the accounts whose key isn't in a copy of the database *)
+let missing_from_backup ~path db =
+  let read database =
+    let keys = Hashtbl.create 64 in
+    let add row = Hashtbl.replace keys row.(0) row.(1) in
+    match
+      Sqlite3.exec_no_headers database
+        ~cb:(fun row -> if Array.for_all Option.is_some row then add row)
+        "SELECT did, kem_key FROM actors"
+    with
+    | OK ->
+        Ok keys
+    | _ ->
+        Error (Sqlite3.errmsg database)
+  in
+  let keys =
+    (* otherwise sqlite would put new files next to it *)
+    let immutable =
+      match Unix.stat (path ^ "-wal") with
+      | {st_size; _} ->
+          st_size = 0
+      | exception Unix.Unix_error _ ->
+          true
+    in
+    let uri =
+      Printf.sprintf "file:%s?immutable=%d"
+        (Uri.pct_encode ~component:`Path path)
+        (Bool.to_int immutable)
+    in
+    match Sqlite3.db_open ~mode:`READONLY ~uri:true uri with
+    | database ->
+        Fun.protect
+          ~finally:(fun () -> ignore (Sqlite3.db_close database))
+          (fun () -> read database)
+    | exception Sqlite3.Error e ->
+        Error e
+  in
+  match keys with
+  | Error e ->
+      Lwt.return_error e
+  | Ok keys ->
+      fold_accounts
+        (fun missing (actor : Data_store.Types.actor) ->
+          Lwt.return
+            ( if
+                actor.kem_key = None
+                || Hashtbl.find_opt keys (Some actor.did) = Some actor.kem_key
+              then missing
+              else actor :: missing ) )
+        [] db
+      |> Lwt.map (fun missing -> Ok (List.rev missing))

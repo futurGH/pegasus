@@ -59,6 +59,8 @@ let update_handle ~did ~handle db =
         let%lwt () = Data_store.update_actor_handle ~did ~handle db in
         let%lwt plc_result =
           if String.starts_with ~prefix:"did:plc:" did then
+            Plc.with_update_lock did
+            @@ fun () ->
             match%lwt Plc.get_audit_log did with
             | Error e ->
                 Lwt.return_error

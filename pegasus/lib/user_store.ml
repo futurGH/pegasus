@@ -594,24 +594,9 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
 (* locks for the accounts whose pools are being created. they can take a while to
    be ready, which shouldn't hold up other accounts *)
-let connecting : (string, Lwt_mutex.t) Hashtbl.t = Hashtbl.create 64
+let connecting = Util.Key_lock.create ()
 
-let with_connect_lock did f =
-  let mutex =
-    match Hashtbl.find_opt connecting did with
-    | Some mutex ->
-        mutex
-    | None ->
-        let mutex = Lwt_mutex.create () in
-        Hashtbl.replace connecting did mutex ;
-        mutex
-  in
-  Lwt.finalize
-    (fun () -> Lwt_mutex.with_lock mutex f)
-    (fun () ->
-      (* it's still locked if someone else was waiting for it *)
-      if not (Lwt_mutex.is_locked mutex) then Hashtbl.remove connecting did ;
-      Lwt.return_unit )
+let with_connect_lock did f = Util.Key_lock.with_lock connecting did f
 
 (* like Util.find_blob_refs, but something that only looks like a blob is skipped,
    where Lex.of_cbor would refuse the whole record *)

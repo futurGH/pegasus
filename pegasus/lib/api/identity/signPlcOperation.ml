@@ -18,7 +18,11 @@ let handler =
             ~did db
         with
         | Ok () -> (
-          match%lwt Plc.get_audit_log did with
+          match%lwt
+            Plc.with_update_lock did (fun () ->
+                (* it can only be submitted if nothing else is before that *)
+                Kem_backfill.hold_off ~did ; Plc.get_audit_log did )
+          with
           | Ok log ->
               let latest = Mist.Util.last log |> Option.get in
               let input_vm =

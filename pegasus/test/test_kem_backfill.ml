@@ -1,0 +1,1205 @@
+open Alcotest
+open Pegasus
+open Kem_backfill.Types
+
+let () = Mirage_crypto_rng_unix.use_default ()
+
+(* so that announcing an identity doesn't make a request to a relay *)
+let () = Sequencer.Bus.last_notified := Util.Time.now_ms ()
+
+let db_path = Filename.temp_file "pegasus-kem-backfill-test" ".db"
+
+let db =
+  Lwt_main.run
+    (let%lwt db =
+       Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ db_path))
+     in
+     let%lwt () = Migrations.run_migrations Data_store db in
+     Lwt.return db )
+
+(* like another process that uses the same database *)
+let sql ?(path = db_path) query =
+  let database = Sqlite3.db_open path in
+  Sqlite3.busy_timeout database 5000 ;
+  ignore (Sqlite3.exec database "PRAGMA foreign_keys=ON") ;
+  let rows = ref [] in
+  let result =
+    Sqlite3.exec_no_headers database query ~cb:(fun row ->
+        rows :=
+          List.map (Option.value ~default:"null") (Array.to_list row) :: !rows )
+  in
+  if result <> OK then failf "%s: %s" query (Sqlite3.errmsg database) ;
+  ignore (Sqlite3.db_close database) ;
+  List.rev !rows
+
+let run_sql ?path query = ignore (sql ?path query)
+
+(* stands in for the plc directory, with the rules that matter here *)
+module Directory = struct
+  type entry = {cid: string; operation: Yojson.Safe.t; nullified: bool}
+
+  type request = Read | Submit
+
+  (* [answer] handles the request like the directory would *)
+  type interceptor = request -> answer:(unit -> int * string) -> int * string
+
+  type t =
+    { logs: (string, entry list) Hashtbl.t  (** the latest operation is first *)
+    ; mutable requests: (request * string) list
+    ; mutable intercept: interceptor }
+
+  let cid_of operation =
+    Cid.(create Dcbor (Dag_cbor.encode_yojson operation) |> to_string)
+
+  let log t did = Option.value (Hashtbl.find_opt t.logs did) ~default:[]
+
+  let latest t did = List.find (fun entry -> not entry.nullified) (log t did)
+
+  let append ?(nullified = false) t did operation =
+    Hashtbl.replace t.logs did
+      ({cid= cid_of operation; operation; nullified} :: log t did)
+
+  let count t request =
+    List.length (List.filter (fun (r, _) -> r = request) t.requests)
+
+  let error status message =
+    (status, Yojson.Safe.to_string (`Assoc [("message", `String message)]))
+
+  let is_signed ~rotation_keys operation =
+    let open Yojson.Safe.Util in
+    let signature =
+      operation |> member "sig" |> to_string
+      |> Base64.decode_exn ~pad:false ~alphabet:Base64.uri_safe_alphabet
+      |> Bytes.of_string
+    in
+    let msg =
+      `Assoc (List.remove_assoc "sig" (to_assoc operation))
+      |> Dag_cbor.encode_yojson
+    in
+    Util.sig_matches_some_did_key ~did_keys:rotation_keys ~signature ~msg
+
+  let submit t did ~if_match operation =
+    let open Yojson.Safe.Util in
+    match latest t did with
+    | exception Not_found ->
+        error 404 "DID not registered"
+    | {cid; _} when if_match <> Some (Printf.sprintf "%S" cid) ->
+        error 412 "Not the latest operation"
+    | {cid; _} when member "prev" operation <> `String cid ->
+        error 409 "Conflict"
+    | {operation= previous; _} ->
+        let rotation_keys =
+          Plc.normalize_legacy_operation previous
+          |> member "rotationKeys" |> convert_each to_string
+        in
+        if is_signed ~rotation_keys operation then (
+          append t did operation ; (200, "") )
+        else error 400 "Invalid signature"
+
+  let read t did =
+    match log t did with
+    | [] ->
+        error 404 "DID not registered"
+    | log ->
+        ( 200
+        , `List
+            (List.rev_map
+               (fun {cid; operation; nullified} ->
+                 `Assoc
+                   [ ("did", `String did)
+                   ; ("operation", operation)
+                   ; ("cid", `String cid)
+                   ; ("nullified", `Bool nullified)
+                   ; ("createdAt", `String "2023-01-01T00:00:00.000Z") ] )
+               log )
+          |> Yojson.Safe.to_string )
+
+  let callback t _conn req body =
+    let%lwt body = Cohttp_lwt.Body.to_string body in
+    let kind, did, answer =
+      match
+        ( Cohttp.Request.meth req
+        , String.split_on_char '/' (Uri.path (Cohttp.Request.uri req)) )
+      with
+      | `GET, [""; did; "log"; "audit"] ->
+          (Read, did, fun () -> read t did)
+      | `POST, [""; did] ->
+          let if_match =
+            Cohttp.Header.get (Cohttp.Request.headers req) "if-match"
+          in
+          ( Submit
+          , did
+          , fun () -> submit t did ~if_match (Yojson.Safe.from_string body) )
+      | _ ->
+          fail "unexpected request"
+    in
+    t.requests <- (kind, did) :: t.requests ;
+    let status, body = t.intercept kind ~answer in
+    Cohttp_lwt_unix.Server.respond_string
+      ~status:(Cohttp.Code.status_of_code status)
+      ~body ()
+
+  let as_usual _ ~answer = answer ()
+
+  (* changes the answer to the [nth] request of this kind from now on *)
+  let on ?(nth = 1) t kind f =
+    let seen = ref 0 in
+    t.intercept <-
+      (fun k ~answer ->
+        if k = kind then incr seen ;
+        if k = kind && !seen = nth then f answer else answer () )
+
+  let always t kind f =
+    t.intercept <- (fun k ~answer -> if k = kind then f answer else answer ())
+
+  let start () =
+    let t = {logs= Hashtbl.create 16; requests= []; intercept= as_usual} in
+    let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+    let%lwt () =
+      Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    Lwt_unix.listen socket 5 ;
+    let port =
+      match Lwt_unix.getsockname socket with
+      | ADDR_INET (_, port) ->
+          port
+      | ADDR_UNIX _ ->
+          fail "expected an inet socket"
+    in
+    let stop, stopper = Lwt.wait () in
+    let server =
+      Cohttp_lwt_unix.Server.create ~stop
+        ~mode:(`TCP (`Socket socket))
+        (Cohttp_lwt_unix.Server.make ~callback:(callback t) ())
+    in
+    let stop () = Lwt.wakeup stopper () ; server in
+    Lwt.return (t, Printf.sprintf "http://127.0.0.1:%d" port, stop)
+end
+
+let with_directory f () =
+  run_sql "DELETE FROM actors; DELETE FROM firehose; DELETE FROM email_codes" ;
+  Lwt_main.run
+    (let%lwt directory, endpoint, stop = Directory.start () in
+     Lwt.finalize (fun () -> f ~endpoint directory) stop )
+
+let pds_key =
+  Env.rotation_key |> Kleidos.derive_pubkey |> Kleidos.pubkey_to_did_key
+
+let new_did_key () =
+  Kleidos.P256.(generate_keypair () |> snd |> pubkey_to_did_key)
+
+(* the directory's operations aren't always ours to sign *)
+let sign (op : Plc.unsigned_operation_op) : Plc.signed_operation =
+  if List.mem pds_key op.rotation_keys then
+    Plc.sign_operation Env.rotation_key (Operation op)
+  else
+    Operation
+      { type'= op.type'
+      ; rotation_keys= op.rotation_keys
+      ; verification_methods= op.verification_methods
+      ; also_known_as= op.also_known_as
+      ; services= op.services
+      ; prev= op.prev
+      ; signature= "AAAA" }
+
+let insert_actor ?signing_key ?kem_key ~did name =
+  let quote = function Some s -> "'" ^ s ^ "'" | None -> "NULL" in
+  run_sql
+    (Printf.sprintf
+       {|INSERT INTO actors
+           (did, handle, email, password_hash, signing_key, kem_key, preferences, created_at)
+         VALUES
+           ('%s', '%s.invalid', '%s@example.invalid', '', '%s', %s, '[]', 0)|}
+       did name name
+       (Option.value signing_key ~default:"")
+       (quote kem_key) )
+
+(* registers an account from before KEM keys, and returns its did. [change] makes
+   its operation something other than what this server would have made it *)
+let new_account ?(change = Fun.id) directory name =
+  let signing_key, signing_pubkey = Kleidos.K256.generate_keypair () in
+  let operation : Plc.unsigned_operation_op =
+    change
+      { Plc.type'= "plc_operation"
+      ; rotation_keys= [pds_key]
+      ; verification_methods=
+          [("atproto", Kleidos.K256.pubkey_to_did_key signing_pubkey)]
+      ; also_known_as= ["at://" ^ name ^ ".invalid"]
+      ; services=
+          [ ( "atproto_pds"
+            , {type'= "AtprotoPersonalDataServer"; endpoint= Env.host_endpoint}
+            ) ]
+      ; prev= None }
+  in
+  let signed = sign operation in
+  let did = Plc.did_of_operation signed in
+  Directory.append directory did (Plc.signed_operation_to_yojson signed) ;
+  insert_actor ~did name
+    ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key) ;
+  did
+
+let latest directory did : Plc.signed_operation_op =
+  match
+    (Directory.latest directory did).operation |> Plc.signed_operation_of_yojson
+  with
+  | Ok (Operation op) ->
+      op
+  | _ ->
+      fail "expected a regular operation"
+
+(* what someone other than the backfill does in the meantime *)
+let change directory did f =
+  let {cid; _} : Directory.entry = Directory.latest directory did in
+  let op = latest directory did in
+  let next : Plc.unsigned_operation_op =
+    f
+      { Plc.type'= op.type'
+      ; rotation_keys= op.rotation_keys
+      ; verification_methods= op.verification_methods
+      ; also_known_as= op.also_known_as
+      ; services= op.services
+      ; prev= Some cid }
+  in
+  sign next |> Plc.signed_operation_to_yojson |> Directory.append directory did
+
+let rename directory did handle =
+  change directory did (fun op -> {op with also_known_as= ["at://" ^ handle]})
+
+let get_actor did =
+  match%lwt Data_store.get_actor_by_identifier did db with
+  | Some actor ->
+      Lwt.return actor
+  | None ->
+      fail "actor not found"
+
+let held_key did =
+  let%lwt actor = get_actor did in
+  Lwt.return (Option.map Plc.did_key_of_multikey actor.kem_key)
+
+let published_key directory did =
+  List.assoc_opt "atproto_kem" (latest directory did).verification_methods
+
+let events did =
+  sql "SELECT data FROM firehose WHERE t = '#identity'"
+  |> List.filter (fun row ->
+      let data = List.hd row in
+      match Str.search_forward (Str.regexp_string did) data 0 with
+      | _ ->
+          true
+      | exception Not_found ->
+          false )
+  |> List.length
+
+let row did =
+  match
+    sql
+      (Printf.sprintf
+         "SELECT state, coalesce(detail, ''), next_attempt_at IS NULL FROM \
+          kem_publication WHERE did = '%s'"
+         did )
+  with
+  | [[state; detail; is_finished]] ->
+      (state, detail, is_finished = "1")
+  | [] ->
+      ("none", "", true)
+  | _ ->
+      fail "expected one row"
+
+let row_testable = triple string string bool
+
+let show_outcome : Kem_backfill.outcome -> string = function
+  | Done ->
+      "done"
+  | Obstructed obstacle ->
+      "obstructed: " ^ Kem_backfill.obstacle_to_string obstacle
+  | Rejected reason ->
+      "rejected: " ^ reason
+  | Postponed {reason; directory} ->
+      Printf.sprintf "postponed%s: %s"
+        (if directory then " for everyone" else "")
+        reason
+  | Withdrawn ->
+      "withdrawn"
+
+let show_finding : (Kem_backfill.finding, Plc.directory_error) result -> string
+    = function
+  | Ok Listed ->
+      "listed"
+  | Ok (Addable {operation= None; _}) ->
+      "needs a key"
+  | Ok (Addable {operation= Some _; _}) ->
+      "addable"
+  | Ok (Blocked obstacle) ->
+      "blocked: " ^ Kem_backfill.obstacle_to_string obstacle
+  | Error (Unavailable e) ->
+      "unavailable: " ^ e
+  | Error (Outdated e) ->
+      "outdated: " ^ e
+  | Error (Refused e) ->
+      "refused: " ^ e
+
+let inspect ~endpoint did =
+  let%lwt actor = get_actor did in
+  Kem_backfill.inspect ~endpoint actor db |> Lwt.map show_finding
+
+(* asks for a key like an admin does, and has the server handle that *)
+let publish ~endpoint did =
+  let%lwt () = Kem_backfill.request_now ~did db in
+  Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
+
+let process ~endpoint did =
+  Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
+
+(* the account ended up with one key, added once, and everyone was told once *)
+let check_published ?(operations = 2) directory did =
+  let%lwt held = held_key did in
+  check bool "has a key" true (held <> None) ;
+  check (option string) "lists the key that's held" held
+    (published_key directory did) ;
+  check int "operations" operations (List.length (Directory.log directory did)) ;
+  check int "identity events" 1 (events did) ;
+  check row_testable "recorded" ("published", "", true) (row did) ;
+  Lwt.return_unit
+
+let test_publish ~endpoint directory =
+  let did =
+    new_account directory "alice" ~change:(fun op ->
+        { op with
+          rotation_keys= [new_did_key (); pds_key; new_did_key ()]
+        ; verification_methods=
+            (("zz", new_did_key ()) :: op.verification_methods)
+            @ [("a", new_did_key ())]
+        ; also_known_as= "https://alice.example/\xc3\xa9" :: op.also_known_as
+        ; services=
+            ("other", {Plc.type'= "Other"; endpoint= "https://x.invalid/?a=b&c"})
+            :: op.services
+            @ [("empty", {Plc.type'= ""; endpoint= ""})] } )
+  in
+  let before = latest directory did in
+  let%lwt found = inspect ~endpoint did in
+  check string "found without a key" "needs a key" found ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "outcome" "done" outcome ;
+  let%lwt () = check_published directory did in
+  let%lwt held = held_key did in
+  let after = latest directory did in
+  let methods = list (pair string string) in
+  check (list string) "rotation keys" before.rotation_keys after.rotation_keys ;
+  check (list string) "aliases" before.also_known_as after.also_known_as ;
+  check methods "verification methods"
+    (before.verification_methods @ [("atproto_kem", Option.get held)])
+    after.verification_methods ;
+  check bool "services" true (before.services = after.services) ;
+  (* asking again changes nothing *)
+  let%lwt outcome = publish ~endpoint did in
+  check string "again" "done" outcome ;
+  check int "submitted" 1 (Directory.count directory Submit) ;
+  let%lwt found = inspect ~endpoint did in
+  check string "found afterwards" "listed" found ;
+  check_published directory did
+
+(* accounts that have to be left alone *)
+let test_obstacles ~endpoint directory =
+  let deactivate did =
+    run_sql
+      (Printf.sprintf "UPDATE actors SET deactivated_at = 1 WHERE did = '%s'"
+         did ) ;
+    Lwt.return_unit
+  in
+  let nothing _ = Lwt.return_unit in
+  let service endpoint (op : Plc.unsigned_operation_op) =
+    { op with
+      services=
+        [("atproto_pds", {Plc.type'= "AtprotoPersonalDataServer"; endpoint})] }
+  in
+  let cases :
+      ( string
+      * obstacle
+      * (Plc.unsigned_operation_op -> Plc.unsigned_operation_op)
+      * (string -> unit Lwt.t) )
+      list =
+    [ ( "other-signing-key"
+      , Moved
+      , (fun op -> {op with verification_methods= [("atproto", new_did_key ())]})
+      , nothing )
+    ; ( "no-signing-key"
+      , Moved
+      , (fun op -> {op with verification_methods= []})
+      , nothing )
+    ; ("other-server", Moved, service "https://elsewhere.invalid", nothing)
+    ; ( "similar-server"
+      , Moved
+      , service (Env.host_endpoint ^ ".example.invalid")
+      , nothing )
+    ; ("no-server", Moved, (fun op -> {op with services= []}), nothing)
+    ; ( "foreign-key"
+      , Foreign_key
+      , (fun op ->
+          { op with
+            verification_methods=
+              op.verification_methods @ [("atproto_kem", new_did_key ())] } )
+      , nothing )
+    ; ( "no-rotation-key"
+      , No_rotation_key
+      , (fun op -> {op with rotation_keys= [new_did_key ()]})
+      , nothing )
+    ; ("deactivated", Deactivated, Fun.id, deactivate)
+    ; ( "asked-for-code"
+      , Changing
+      , Fun.id
+      , fun did ->
+          Auth_code.create ~purpose:Sign_plc_operation ~did
+            ~ttl_ms:Util.Time.hour db
+          |> Lwt.map ignore )
+    ; ( "was-given-operation"
+      , Changing
+      , Fun.id
+      , fun did -> Kem_backfill.hold_off ~did ; Lwt.return_unit ) ]
+  in
+  let check_blocked ~did name obstacle =
+    let reason = Kem_backfill.obstacle_to_string obstacle in
+    let before = Directory.log directory did in
+    let%lwt found = inspect ~endpoint did in
+    check string (name ^ " found") ("blocked: " ^ reason) found ;
+    let%lwt outcome = publish ~endpoint did in
+    check string (name ^ " outcome") ("obstructed: " ^ reason) outcome ;
+    check row_testable (name ^ " recorded") ("skipped", reason, true) (row did) ;
+    check bool (name ^ " untouched") true (before = Directory.log directory did) ;
+    Lwt.return_unit
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, obstacle, change, prepare) ->
+        let did = new_account directory name ~change in
+        let%lwt () = prepare did in
+        check_blocked ~did name obstacle )
+      cases
+  in
+  let did = new_account directory "tombstoned" in
+  Plc.sign_operation Env.rotation_key
+    (Tombstone
+       {type'= "plc_tombstone"; prev= (Directory.latest directory did).cid} )
+  |> Plc.signed_operation_to_yojson
+  |> Directory.append directory did ;
+  let%lwt () = check_blocked ~did "tombstoned" Tombstoned in
+  let signing_key =
+    Kleidos.K256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  let insert did name =
+    insert_actor ~signing_key ~did name ;
+    did
+  in
+  let%lwt () =
+    check_blocked "unregistered" Unregistered
+      ~did:(insert "did:plc:unregistered" "unregistered")
+  in
+  let%lwt () =
+    check_blocked "did:web" Did_web ~did:(insert "did:web:web.invalid" "web")
+  in
+  check int "submitted" 0 (Directory.count directory Submit) ;
+  Lwt.return_unit
+
+let test_corrupt_keys ~endpoint directory =
+  let reason = "its keys in this server's database can't be read" in
+  Lwt_list.iter_s
+    (fun (name, column, value) ->
+      let did = new_account directory name in
+      run_sql
+        (Printf.sprintf "UPDATE actors SET %s = '%s' WHERE did = '%s'" column
+           value did ) ;
+      let%lwt found = inspect ~endpoint did in
+      check string (name ^ " found") ("refused: " ^ reason) found ;
+      let%lwt outcome = publish ~endpoint did in
+      check string (name ^ " outcome") ("rejected: " ^ reason) outcome ;
+      check row_testable (name ^ " recorded") ("failed", reason, true) (row did) ;
+      check int (name ^ " requests") 0 (List.length directory.requests) ;
+      Lwt.return_unit )
+    [ ("no-signing-key", "signing_key", "")
+    ; ("bad-signing-key", "signing_key", "zzz")
+    ; ("no-kem-key", "kem_key", "")
+    ; ("bad-kem-key", "kem_key", "z42tbad!") ]
+
+(* the same server written differently, and a key that's there already even though
+   the account couldn't get one now *)
+let test_not_obstacles ~endpoint directory =
+  let did =
+    new_account directory "same-server" ~change:(fun op ->
+        { op with
+          services=
+            [ ( "atproto_pds"
+              , { Plc.type'= "AtprotoPersonalDataServer"
+                ; endpoint= String.uppercase_ascii Env.host_endpoint ^ "/" } )
+            ] } )
+  in
+  let%lwt outcome = publish ~endpoint did in
+  check string "same server" "done" outcome ;
+  run_sql "UPDATE actors SET deactivated_at = 1" ;
+  Kem_backfill.hold_off ~did ;
+  change directory did (fun op -> {op with rotation_keys= [new_did_key ()]}) ;
+  let%lwt found = inspect ~endpoint did in
+  check string "has its key" "listed" found ;
+  Lwt.return_unit
+
+(* the first accounts' operations, whose format has since changed *)
+let test_legacy ~endpoint directory =
+  let signing_key, signing_pubkey = Kleidos.K256.generate_keypair () in
+  let signing_did_key = Kleidos.K256.pubkey_to_did_key signing_pubkey in
+  let did = "did:plc:legacy" in
+  let legacy service =
+    `Assoc
+      [ ("type", `String "create")
+      ; ("signingKey", `String signing_did_key)
+      ; ("recoveryKey", `String pds_key)
+      ; ("handle", `String "legacy.invalid")
+      ; ("service", `String service)
+      ; ("prev", `Null)
+      ; ("sig", `String "AAAA") ]
+  in
+  Directory.append directory did (legacy Env.hostname) ;
+  insert_actor ~did "legacy"
+    ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key) ;
+  let first = Directory.latest directory did in
+  let%lwt outcome = publish ~endpoint did in
+  check string "outcome" "done" outcome ;
+  let%lwt () = check_published directory did in
+  let%lwt held = held_key did in
+  let op = latest directory did in
+  check (option string) "follows it" (Some first.cid) op.prev ;
+  check (list string) "rotation keys" [pds_key; signing_did_key]
+    op.rotation_keys ;
+  check
+    (list (pair string string))
+    "verification methods"
+    [("atproto", signing_did_key); ("atproto_kem", Option.get held)]
+    op.verification_methods ;
+  check (list string) "aliases" ["at://legacy.invalid"] op.also_known_as ;
+  check bool "services" true
+    ( op.services
+    = [ ( "atproto_pds"
+        , {type'= "AtprotoPersonalDataServer"; endpoint= Env.host_endpoint} ) ]
+    ) ;
+  (* what handle changes use *)
+  let%lwt log = Plc.get_audit_log ~endpoint did in
+  check bool "readable for other updates" true (Result.is_ok log) ;
+  let endpoint_of service =
+    Yojson.Safe.Util.(
+      Plc.normalize_legacy_operation (legacy service)
+      |> member "services" |> member "atproto_pds" |> member "endpoint"
+      |> to_string )
+  in
+  check string "http service" "http://x.invalid"
+    (endpoint_of "http://x.invalid") ;
+  check string "https service" "https://x.invalid"
+    (endpoint_of "https://x.invalid") ;
+  check bool "incomplete" true
+    (Result.is_error
+       (Plc.audit_log_operation_of_yojson
+          (`Assoc [("type", `String "create"); ("handle", `Int 1)]) ) ) ;
+  Lwt.return_unit
+
+(* histories that can't be built on *)
+let test_unreadable ~endpoint directory =
+  let did = new_account directory "alice" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let entry = Directory.latest directory did in
+  let with_field name value =
+    match entry.operation with
+    | `Assoc fields ->
+        `Assoc ((name, value) :: List.remove_assoc name fields)
+    | _ ->
+        fail "expected an object"
+  in
+  let try_answer name expected answer =
+    Directory.always directory Read (fun _ -> answer) ;
+    let%lwt found = inspect ~endpoint did in
+    check string name expected found ;
+    let%lwt _ = publish ~endpoint did in
+    check int (name ^ " submitted") 0 (Directory.count directory Submit) ;
+    Lwt.return_unit
+  in
+  let try_operation name expected operation =
+    Hashtbl.replace directory.logs did [] ;
+    Directory.append directory did operation ;
+    let answer = Directory.read directory did in
+    let%lwt () = try_answer name expected answer in
+    let state, _, _ = row did in
+    check string (name ^ " recorded") "failed" state ;
+    Lwt.return_unit
+  in
+  let refused reason =
+    "refused: the account's history in the PLC directory can't be read: "
+    ^ reason
+  in
+  let unknown = refused "the latest operation has something unknown in it" in
+  let%lwt () =
+    try_operation "unknown field" unknown (with_field "new" (`String "x"))
+  in
+  let%lwt () =
+    try_operation "unknown field in a service" unknown
+      (with_field "services"
+         (`Assoc
+            [ ( "atproto_pds"
+              , `Assoc
+                  [ ("type", `String "AtprotoPersonalDataServer")
+                  ; ("endpoint", `String Env.host_endpoint)
+                  ; ("new", `String "x") ] ) ] ) )
+  in
+  let%lwt () =
+    try_operation "unknown type"
+      (refused "unexpected operation type plc_new")
+      (with_field "type" (`String "plc_new"))
+  in
+  Hashtbl.replace directory.logs did [{entry with cid= Directory.cid_of `Null}] ;
+  let%lwt () = try_answer "wrong cid" unknown (Directory.read directory did) in
+  let%lwt () =
+    try_answer "no operations" (refused "there are no operations") (200, "[]")
+  in
+  let%lwt () =
+    try_answer "not json" "unavailable: its answer isn't json"
+      (200, "<html></html>")
+  in
+  let%lwt () =
+    try_answer "maintenance page" "unavailable: it answered with HTTP 503"
+      (503, "<html></html>")
+  in
+  let%lwt () =
+    try_answer "overloaded" "unavailable: slow down (HTTP 429)"
+      (Directory.error 429 "slow down")
+  in
+  (* an operation that was undone doesn't count *)
+  directory.intercept <- Directory.as_usual ;
+  Hashtbl.replace directory.logs did [entry] ;
+  rename directory did "undone.invalid" ;
+  Hashtbl.replace directory.logs did
+    [{(Directory.latest directory did) with nullified= true}; entry] ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "after an undone operation" "done" outcome ;
+  check (option string) "follows the current one" (Some entry.cid)
+    (latest directory did).prev ;
+  check_published ~operations:3 directory did
+
+let lost = (504, "<html>timeout</html>")
+
+(* the ways to be interrupted, after each of which starting over has to work *)
+let test_interrupted ~endpoint directory =
+  let resume ?(state = "submitting") did =
+    let%lwt () = Kem_backfill.request_now ~did db in
+    run_sql
+      (Printf.sprintf "UPDATE kem_publication SET state = '%s' WHERE did = '%s'"
+         state did ) ;
+    process ~endpoint did
+  in
+  (* stopped right before submitting *)
+  let did = new_account directory "before" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt outcome = resume did in
+  check string "before submitting" "done" outcome ;
+  let%lwt () = check_published directory did in
+  (* stopped while the operation was on its way *)
+  let did = new_account directory "after" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt held = held_key did in
+  let add_held_key () =
+    change directory did (fun op ->
+        { op with
+          verification_methods=
+            op.verification_methods @ [("atproto_kem", Option.get held)] } )
+  in
+  add_held_key () ;
+  let submitted = Directory.count directory Submit in
+  let%lwt outcome = resume did in
+  check string "after submitting" "done" outcome ;
+  let%lwt () = check_published directory did in
+  check int "not submitted again" submitted (Directory.count directory Submit) ;
+  (* the owner did it, so it's been announced already *)
+  run_sql "DELETE FROM firehose" ;
+  let%lwt outcome = resume ~state:"queued" did in
+  check string "by the owner" "done" outcome ;
+  check int "not announced again" 0 (events did) ;
+  Lwt.return_unit
+
+let test_uncertain_answers ~endpoint directory =
+  let try_once ?(submitted = 1) ?(state = "submitting") name request answer
+      ~expected =
+    let did = new_account directory name in
+    let before = Directory.count directory Submit in
+    Directory.on directory request answer ;
+    let%lwt outcome = publish ~endpoint did in
+    check string name expected outcome ;
+    let recorded, detail, is_finished = row did in
+    check string (name ^ " can continue") state recorded ;
+    check bool (name ^ " says why") true (detail <> "" && not is_finished) ;
+    check int (name ^ " not announced") 0 (events did) ;
+    directory.intercept <- Directory.as_usual ;
+    let%lwt outcome = process ~endpoint did in
+    check string (name ^ " afterwards") "done" outcome ;
+    check int (name ^ " submitted") submitted
+      (Directory.count directory Submit - before) ;
+    check_published directory did
+  in
+  let postponed =
+    "postponed for everyone: the PLC directory isn't available: "
+  in
+  let%lwt () =
+    try_once "accepted-but-lost" Submit
+      (fun answer ->
+        ignore (answer ()) ;
+        lost )
+      ~expected:(postponed ^ "it answered with HTTP 504")
+  in
+  let%lwt () =
+    try_once "not-accepted" Submit
+      (fun _ -> Directory.error 429 "slow down")
+      ~submitted:2
+      ~expected:(postponed ^ "slow down (HTTP 429)")
+  in
+  try_once "unavailable-at-first" Read
+    (fun _ -> lost)
+    ~state:"queued"
+    ~expected:(postponed ^ "it answered with HTTP 504")
+
+let test_refused ~endpoint directory =
+  let did = new_account directory "alice" in
+  let refusal _ = Directory.error 400 "Too many verification methods" in
+  Directory.always directory Submit refusal ;
+  let%lwt outcome = publish ~endpoint did in
+  let reason =
+    "the PLC directory refused it: Too many verification methods (HTTP 400)"
+  in
+  check string "refused" ("rejected: " ^ reason) outcome ;
+  check row_testable "recorded" ("failed", reason, true) (row did) ;
+  check int "tried once" 1 (Directory.count directory Submit) ;
+  check int "not announced" 0 (events did) ;
+  (* a refusal that isn't one *)
+  Directory.always directory Submit (fun answer ->
+      ignore (answer ()) ;
+      refusal () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "accepted after all" "done" outcome ;
+  check_published directory did
+
+(* the owner changes something at the worst moment *)
+let test_late_changes ~endpoint directory =
+  let try_change ?(nth = 1) name request =
+    let did = new_account directory name in
+    let%lwt _ = Kem_backfill.generate_keys db in
+    Directory.on directory request ~nth (fun answer ->
+        rename directory did "renamed.invalid" ;
+        answer () ) ;
+    let%lwt outcome = publish ~endpoint did in
+    check string name "done" outcome ;
+    check (list string) (name ^ " kept") ["at://renamed.invalid"]
+      (latest directory did).also_known_as ;
+    check_published ~operations:3 directory did
+  in
+  let%lwt () = try_change "before-the-second-look" Read ~nth:2 in
+  let%lwt () = try_change "after-the-second-look" Submit in
+  (* moving away at that moment *)
+  let did = new_account directory "leaving" in
+  Directory.on directory Submit (fun answer ->
+      change directory did (fun op ->
+          {op with verification_methods= [("atproto", new_did_key ())]} ) ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "moved"
+    ("obstructed: " ^ Kem_backfill.obstacle_to_string Moved)
+    outcome ;
+  check int "moved without a key" 2 (List.length (Directory.log directory did)) ;
+  (* gives up at some point *)
+  let did = new_account directory "restless" in
+  let before = Directory.count directory Submit in
+  let renames = ref 0 in
+  Directory.always directory Submit (fun answer ->
+      incr renames ;
+      rename directory did (Printf.sprintf "renamed%d.invalid" !renames) ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "keeps changing"
+    "postponed: the account's identity keeps changing" outcome ;
+  check int "tries" 3 (Directory.count directory Submit - before) ;
+  check (option string) "no key" None (published_key directory did) ;
+  Lwt.return_unit
+
+(* another update by this server has to finish first *)
+let test_update_lock ~endpoint directory =
+  let did = new_account directory "alice" in
+  let started, start = Lwt.wait () in
+  let finished, finish = Lwt.wait () in
+  let update =
+    Plc.with_update_lock did (fun () ->
+        Lwt.wakeup start () ;
+        let%lwt () = finished in
+        rename directory did "renamed.invalid" ;
+        Lwt.return_unit )
+  in
+  let%lwt () = started in
+  let publishing = publish ~endpoint did in
+  let%lwt () = Lwt_unix.sleep 0.1 in
+  check int "waits" 0 (List.length directory.requests) ;
+  Lwt.wakeup finish () ;
+  let%lwt () = update in
+  let%lwt outcome = publishing in
+  check string "outcome" "done" outcome ;
+  check (list string) "kept" ["at://renamed.invalid"]
+    (latest directory did).also_known_as ;
+  check_published ~operations:3 directory did
+
+let test_withdrawn ~endpoint directory =
+  let withdraw did = Kem_backfill.withdraw ~did db in
+  let did = new_account directory "alice" in
+  let%lwt () = Kem_backfill.request_now ~did db in
+  let%lwt withdrawn = withdraw did in
+  check bool "in time" true withdrawn ;
+  let%lwt withdrawn = withdraw did in
+  check bool "nothing to withdraw" false withdrawn ;
+  let%lwt outcome = process ~endpoint did in
+  check string "ignored" "withdrawn" outcome ;
+  check int "no requests" 0 (List.length directory.requests) ;
+  (* while the directory is being asked *)
+  Directory.on directory Read (fun answer ->
+      run_sql "DELETE FROM kem_publication" ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "during the first look" "withdrawn" outcome ;
+  check int "nothing submitted" 0 (Directory.count directory Submit) ;
+  (* too late *)
+  Directory.on directory Submit (fun answer ->
+      let row = row did in
+      check row_testable "about to submit" ("submitting", "", false) row ;
+      check bool "too late" true
+        ( sql "DELETE FROM kem_publication WHERE state = 'queued' RETURNING did"
+        = [] ) ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "too late" "done" outcome ;
+  let%lwt () = check_published directory did in
+  (* the account goes away *)
+  let did = new_account directory "bob" in
+  Directory.on directory Read (fun answer ->
+      run_sql (Printf.sprintf "DELETE FROM actors WHERE did = '%s'" did) ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "deleted" "withdrawn" outcome ;
+  check row_testable "forgotten" ("none", "", true) (row did) ;
+  check (option string) "no key" None (published_key directory did) ;
+  Lwt.return_unit
+
+(* what the first use of a space does *)
+let test_request ~endpoint:_ directory =
+  let did = new_account directory "alice" in
+  let request () = Kem_backfill.request ~did db in
+  let set fields =
+    run_sql ("UPDATE kem_publication SET next_attempt_at = NULL, " ^ fields)
+  in
+  let minutes_ago n = Util.Time.now_ms () - (n * Util.Time.minute) in
+  let state () =
+    let state, _, _ = row did in
+    state
+  in
+  let%lwt () = request () in
+  check row_testable "queued" ("queued", "", false) (row did) ;
+  run_sql "UPDATE kem_publication SET attempts = 3, detail = 'x'" ;
+  let%lwt () = request () in
+  check row_testable "already queued" ("queued", "x", false) (row did) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, age, expected) ->
+        set
+          (Printf.sprintf "state = '%s', updated_at = %d" name (minutes_ago age)) ;
+        let%lwt () = request () in
+        check string
+          (Printf.sprintf "%s %d minutes ago" name age)
+          expected (state ()) ;
+        Lwt.return_unit )
+      [ ("published", 1000, "published")
+      ; ("submitting", 1000, "submitting")
+      ; ("skipped", 59, "skipped")
+      ; ("skipped", 61, "queued")
+      ; ("failed", 59, "failed")
+      ; ("failed", 61, "queued") ]
+  in
+  (* an admin doesn't have to wait. what may have been submitted stays that way *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, expected) ->
+        set
+          (Printf.sprintf "state = '%s', detail = 'x', updated_at = %d" name
+             (minutes_ago 0) ) ;
+        let%lwt () = Kem_backfill.request_now ~did db in
+        check row_testable (name ^ " for an admin") (expected, "", false)
+          (row did) ;
+        Lwt.return_unit )
+      [ ("published", "queued")
+      ; ("submitting", "submitting")
+      ; ("skipped", "queued")
+      ; ("failed", "queued") ]
+  in
+  check int "without asking the directory" 0 (List.length directory.requests) ;
+  Lwt.return_unit
+
+let rec until ?(tries = 1000) name condition =
+  if condition () then Lwt.return_unit
+  else if tries = 0 then fail ("never happened: " ^ name)
+  else
+    let%lwt () = Lwt_unix.sleep 0.01 in
+    until ~tries:(tries - 1) name condition
+
+let test_worker ~endpoint directory =
+  let run () = Kem_backfill.run ~endpoint ~poll_interval:0.05 ~spacing:0. db in
+  let has_state state did =
+    let s, _, _ = row did in
+    s = state
+  in
+  let names = ["a"; "b"; "c"] in
+  let dids = List.map (new_account directory) names in
+  let blocked =
+    new_account directory "blocked" ~change:(fun op -> {op with services= []})
+  in
+  (* trouble with the directory pauses everything *)
+  Directory.always directory Read (fun _ -> Directory.error 429 "slow down") ;
+  let%lwt () =
+    Lwt_list.iter_s (fun did -> Kem_backfill.request_now ~did db) dids
+  in
+  let start = Util.Time.now_ms () in
+  let%lwt () =
+    Lwt.pick
+      [ run ()
+      ; (let%lwt () =
+           until "everything is paused" (fun () ->
+               List.for_all
+                 (fun did ->
+                   let _, detail, _ = row did in
+                   detail <> "" )
+                 dids )
+         in
+         Lwt_unix.sleep 0.3 ) ]
+  in
+  check int "requests during the pause" 1 (List.length directory.requests) ;
+  let next =
+    sql "SELECT min(next_attempt_at) FROM kem_publication"
+    |> List.hd |> List.hd |> int_of_string
+  in
+  check bool "for about a minute" true
+    (next - start >= 59_000 && next - start < 80_000) ;
+  (* after a restart, one at a time. requests from another process are noticed *)
+  directory.intercept <- Directory.as_usual ;
+  run_sql "UPDATE kem_publication SET next_attempt_at = 0" ;
+  (* by an account that was deleted by hand *)
+  run_sql
+    "PRAGMA foreign_keys=OFF; INSERT INTO kem_publication (did, state, \
+     next_attempt_at, updated_at) VALUES ('did:plc:gone', 'queued', 0, 0)" ;
+  let late = new_account directory "late" in
+  let%lwt () =
+    Lwt.pick
+      [ run ()
+      ; (let%lwt () =
+           until "all are published" (fun () ->
+               List.for_all (has_state "published") dids )
+         in
+         run_sql
+           (Printf.sprintf
+              "INSERT INTO kem_publication (did, state, next_attempt_at, \
+               updated_at) VALUES ('%s', 'queued', 0, 0), ('%s', 'queued', 1, \
+               1)"
+              blocked late ) ;
+         until "the late ones are handled" (fun () ->
+             has_state "skipped" blocked && has_state "published" late ) ) ]
+  in
+  let%lwt () = Lwt_list.iter_s (check_published directory) (late :: dids) in
+  check int "submitted" 4 (Directory.count directory Submit) ;
+  run_sql "DELETE FROM kem_publication" ;
+  Lwt.return_unit
+
+let test_retry_delay () =
+  check (list int) "minutes"
+    [1; 1; 2; 4; 32; 60; 60; 60]
+    (List.map
+       (fun attempts -> Kem_backfill.retry_delay ~attempts / Util.Time.minute)
+       [0; 1; 2; 3; 6; 7; 100; max_int] )
+
+let test_generate ~endpoint:_ directory =
+  let first = new_account directory "first" in
+  let%lwt () = Kem_backfill.generate_keys db |> Lwt.map (check int "one" 1) in
+  let%lwt before = held_key first in
+  (* more than are looked up at once *)
+  let count = 250 in
+  List.init count (fun i ->
+      Printf.sprintf
+        "('did:plc:many%d', 'many%d.invalid', 'many%d@example.invalid', '', \
+         '', '[]', 0, %s)"
+        i i i
+        (if i mod 2 = 0 then "NULL" else "1") )
+  |> String.concat ", "
+  |> ( ^ )
+       "INSERT INTO actors (did, handle, email, password_hash, signing_key, \
+        preferences, created_at, deactivated_at) VALUES "
+  |> run_sql ;
+  let%lwt made = Kem_backfill.generate_keys db in
+  check int "the others" count made ;
+  let%lwt made = Kem_backfill.generate_keys db in
+  check int "again" 0 made ;
+  let%lwt after = held_key first in
+  check (option string) "never replaced" before after ;
+  check
+    (list (list string))
+    "all different"
+    [[string_of_int (count + 1); string_of_int (count + 1)]]
+    (sql "SELECT count(kem_key), count(DISTINCT kem_key) FROM actors") ;
+  check int "nothing was published" 0 (List.length directory.requests) ;
+  check
+    (list (list string))
+    "nothing was asked for" []
+    (sql "SELECT did FROM kem_publication") ;
+  Lwt.return_unit
+
+let test_backup ~endpoint:_ directory =
+  let missing path =
+    Kem_backfill.missing_from_backup ~path db
+    |> Lwt.map
+         (Result.map
+            (List.map (fun (actor : Data_store.Types.actor) -> actor.handle)) )
+  in
+  let accounts = result (list string) string in
+  let _ = new_account directory "alice" in
+  let _ = new_account directory "bob" in
+  let dir = Filename.temp_dir "pegasus-kem-backup" " 100%?#x" in
+  let copy = Filename.concat dir "copy.db" in
+  let take_copy () =
+    if Sys.file_exists copy then Sys.remove copy ;
+    run_sql (Printf.sprintf "VACUUM INTO '%s'" copy)
+  in
+  take_copy () ;
+  let%lwt none = missing copy in
+  check accounts "no keys yet" (Ok []) none ;
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt both = missing copy in
+  check
+    (result (slist string compare) string)
+    "made before the keys"
+    (Ok ["alice.invalid"; "bob.invalid"])
+    both ;
+  take_copy () ;
+  let%lwt none = missing copy in
+  check accounts "complete" (Ok []) none ;
+  run_sql ~path:copy
+    "UPDATE actors SET kem_key = 'x' WHERE handle = 'bob.invalid'" ;
+  let%lwt bob = missing copy in
+  check accounts "other key" (Ok ["bob.invalid"]) bob ;
+  check (list string) "nothing left behind" ["copy.db"]
+    (Array.to_list (Sys.readdir dir)) ;
+  let write contents =
+    Out_channel.with_open_bin copy (fun file ->
+        Out_channel.output_string file contents )
+  in
+  let is_error name path =
+    let%lwt result = missing path in
+    check bool name true (Result.is_error result) ;
+    Lwt.return_unit
+  in
+  write "" ;
+  let%lwt () = is_error "empty" copy in
+  write (String.make 5000 'x') ;
+  let%lwt () = is_error "not a database" copy in
+  Sys.remove copy ;
+  let%lwt () = is_error "no file" copy in
+  check bool "none was made" false (Sys.file_exists copy) ;
+  Sys.rmdir dir ;
+  Lwt.return_unit
+
+let test_did_web_keys ~endpoint:_ _ =
+  let signing_key =
+    Kleidos.K256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  let did = "did:web:web.invalid" in
+  insert_actor ~signing_key ~did "web" ;
+  let check_methods expected =
+    let%lwt actor = get_actor did in
+    let methods =
+      Api.Account_.Identity.did_web_keys_json actor
+      |> Yojson.Safe.from_string
+      |> Yojson.Safe.Util.member "verificationMethod"
+      |> Yojson.Safe.Util.convert_each (fun json ->
+          match Id_resolver.Did.Document.verification_method_of_yojson json with
+          | Ok {id; type'; controller; public_key_multibase} ->
+              check string "type" "Multikey" type' ;
+              check string "controller" did controller ;
+              (id, "did:key:" ^ Option.get public_key_multibase)
+          | Error e ->
+              fail e )
+    in
+    check (list (pair string string)) "methods" expected methods ;
+    Lwt.return_unit
+  in
+  let signing_method =
+    (did ^ "#atproto", Plc.did_key_of_multikey signing_key)
+  in
+  let%lwt () = check_methods [signing_method] in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt held = held_key did in
+  check_methods [signing_method; (did ^ "#atproto_kem", Option.get held)]
+
+let test_key_lock () =
+  let locks = Util.Key_lock.create () in
+  let order = ref [] in
+  let step name = order := name :: !order in
+  let hold name key =
+    Util.Key_lock.with_lock locks key (fun () ->
+        step (name ^ " starts") ;
+        let%lwt () = Lwt_unix.sleep 0.02 in
+        step (name ^ " ends") ;
+        Lwt.return_unit )
+  in
+  Lwt_main.run
+    (let all = Lwt_list.iter_p (fun (name, key) -> hold name key) in
+     let%lwt () = all [("a", "x"); ("b", "x"); ("c", "x")] in
+     check (list string) "one at a time"
+       ["a starts"; "a ends"; "b starts"; "b ends"; "c starts"; "c ends"]
+       (List.rev !order) ;
+     order := [] ;
+     let%lwt () = all [("a", "x"); ("b", "y")] in
+     check (list string) "others don't wait"
+       ["a starts"; "b starts"; "a ends"; "b ends"]
+       (List.rev !order) ;
+     let%lwt () =
+       match%lwt
+         Util.Key_lock.with_lock locks "x" (fun () -> failwith "oops")
+       with
+       | () ->
+           fail "expected an exception"
+       | exception Failure _ ->
+           Lwt.return_unit
+     in
+     check int "nothing left behind" 0 (Hashtbl.length locks) ;
+     hold "a" "x" )
+
+let () =
+  at_exit (fun () ->
+      List.iter
+        (fun suffix ->
+          try Sys.remove (db_path ^ suffix) with Sys_error _ -> () )
+        [""; "-wal"; "-shm"] ) ;
+  let test name f = (name, `Quick, with_directory f) in
+  run "kem backfill"
+    [ ( "accounts"
+      , [ test "nothing else is changed" test_publish
+        ; test "accounts to leave alone" test_obstacles
+        ; test "accounts that only look like that" test_not_obstacles
+        ; test "corrupt keys" test_corrupt_keys
+        ; test "legacy operations" test_legacy
+        ; test "unreadable histories" test_unreadable ] )
+    ; ( "trouble"
+      , [ test "interrupted" test_interrupted
+        ; test "uncertain answers" test_uncertain_answers
+        ; test "refused" test_refused
+        ; test "late changes" test_late_changes
+        ; test "other updates" test_update_lock
+        ; test "withdrawn" test_withdrawn ] )
+    ; ( "requests"
+      , [ test "first use of a space" test_request
+        ; test "worker" test_worker
+        ; ("retry delay", `Quick, test_retry_delay) ] )
+    ; ( "keys"
+      , [ test "generate" test_generate
+        ; test "check a backup" test_backup
+        ; test "did:web" test_did_web_keys
+        ; ("key lock", `Quick, test_key_lock) ] ) ]

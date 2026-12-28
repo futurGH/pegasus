@@ -39,7 +39,10 @@ let handler =
                   (Operation op) )
           with
           | Ok () -> (
-            match%lwt Plc.submit_operation did (Operation op) with
+            match%lwt
+              Plc.with_update_lock did (fun () ->
+                  Plc.submit_operation did (Operation op) )
+            with
             | Ok () ->
                 let%lwt _ = Sequencer.sequence_identity db ~did () in
                 let%lwt _ = Id_resolver.Did.resolve did in

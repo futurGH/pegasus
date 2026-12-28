@@ -1,101 +1,90 @@
 # Adding the KEM key to existing accounts
 
-Status: design only. Nothing in pegasus generates or publishes a KEM key for an existing account yet.
-
-## Background
-
 [Atproto spaces](https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data) need a second key in every account's DID document: a dedicated P-256 key, published as the `#atproto_kem` verification method. The account's PDS holds the private half and uses it to prove to syncers that space data came from the account's host.
 
-Accounts created on this version of pegasus, or migrated to it, get the key automatically. That includes accounts returning to a server they once left: the migration page gives them a key if they don't have one. The key is stored in `actors.kem_key`, named in the genesis operation or in the credentials recommended during a migration, and protected by `Plc.validate_kem_key`. Other accounts that already existed have `kem_key = NULL` and behave exactly as before. This document covers how to bring them up to date.
+Accounts created on this version of pegasus, or migrated to it, get the key automatically. Accounts from before that have `actors.kem_key = NULL`, or a key that isn't in their document yet, and keep working as they always have. This document is about bringing them up to date. The code is in [`kem_backfill.ml`](../lib/kem_backfill.ml), and the admin's commands are in [`kem_keys.ml`](../../bin/kem_keys.ml).
 
-A new account's genesis operation is submitted before its keys are saved, as has always been the case for the signing key. If the server stops in between, the DID is orphaned and its owner has to sign up again. That's acceptable for an account that doesn't exist yet, but not for one that does.
+Publishing a key never starts because of an upgrade. It happens for accounts that an admin asks for with `pegasus kem-keys publish`, and is meant to happen for an account that starts to use spaces (`Kem_backfill.request`; nothing calls that yet).
+
+## Running it
+
+Use these in order. With Docker, put `docker compose exec pds` in front of them. The server has to be up to date and running, since it's what publishes the keys.
+
+1. `pegasus kem-keys check` is a dry run. It looks up every account in the PLC directory and shows which ones need a key, which ones can't get one, and why. It changes nothing. Add `--operations` to see exactly what would be submitted.
+2. `pegasus kem-keys generate` makes the missing keys and saves them. Nothing is published.
+3. Back up `pegasus.db`, while the server is stopped or with `sqlite3 pegasus.db ".backup <file>"`, so that it can't change halfway. Then run `pegasus kem-keys check-backup <file>` on the copy to see that every key is in it.
+4. `pegasus kem-keys publish <account>` publishes the key of one account. Start with a throwaway account, then your own. After each of these steps, check that the accounts still resolve, can post, and appear on the firehose.
+5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
+6. `pegasus kem-keys publish --all` does the rest.
+
+Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others. Later runs leave that account out, until it's published by itself.
+
+The owners of `did:web` accounts have to add the key to their document themselves. `/account/identity` shows them what to add, and `pegasus kem-keys check` shows the key too.
 
 ## What can go wrong
 
-Each update is a signed operation in a public, append-only log, against the identity of an account we don't own. The design is built around these failures:
+Each update is a signed operation in a public, append-only log, against the identity of an account we don't own. These are the failures that the procedure is built around:
 
 | Failure | Consequence | Prevention |
 | --- | --- | --- |
-| A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | Commit the key to the database, make sure it's on disk, and back it up before publishing |
-| A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | Build the operation from the latest one, and name its CID as `prev` |
-| Another field changes by accident | The account could lose its handle, repo or recovery key | Copy every field from the latest operation; add only `atproto_kem` |
-| We update an account that has moved away | We interfere with another host's account | Check that the document still names our signing key and rotation key |
-| Two workers, or a restart, race | Duplicate operations, or two different keys | Write the key only where it's `NULL`; recheck the directory before every publish |
-| Every PDS updates at once | The PLC directory is overloaded or rate limits us | Random start delay, one account at a time, back off globally |
+| A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | The key is on disk before it's published, and can be backed up before that |
+| A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | The operation is made from the latest one, names it as `prev`, and is submitted with `If-Match` |
+| Another field changes by accident | The account could lose its handle, repo or recovery key | Every field is copied, and the result is compared with the original before it's submitted |
+| We update an account that has moved away | We interfere with another host's account | The document has to name our signing key, rotation key and address |
+| An account's owner is changing or moving their identity | The operation they were given is refused | The account is left alone while they have a code for an operation, and for an hour after they got one |
+| Two updates, or a restart, race | Duplicate operations, or two different keys | A key is only saved where there was none. One update per account at a time, and one published key at a time |
+| Many keys at once | The PLC directory is overloaded or rate limits us | One account at a time with a second in between, and a pause for all of them if the directory has trouble |
 
-## Procedure
+## How it works
 
-The backfill has two separate phases. The first is local and reversible. The second is public.
+### Generating keys
 
-### Phase 1: generate keys
+A key is only ever saved where `kem_key` is `NULL`, and what's published is whatever is in the database at that time. This includes deactivated and `did:web` accounts, and involves no network requests.
 
-For each account without a key, generate a P-256 key and store it:
+It has one visible effect: `getRecommendedDidCredentials` starts returning the key, so an account owner who submits the recommended credentials publishes it themselves. That's safe, because the key is already stored.
 
-```sql
-UPDATE actors SET kem_key = :key WHERE did = :did AND kem_key IS NULL
-```
+The database runs in WAL mode with `synchronous = NORMAL`, so a power cut can undo a transaction that was already committed. Keys are therefore saved with `synchronous = FULL`. `kem-keys generate` also moves everything from the WAL to `pegasus.db` itself, so that a copy of only that file has the keys.
 
-Then read the row back and use whatever it holds, so that a racing worker can't leave us publishing a key we didn't keep. This includes deactivated and `did:web` accounts, and involves no network requests.
+### Publishing keys
 
-Phase 1 has a visible effect: `getRecommendedDidCredentials` starts returning the key, so an account owner who submits the recommended credentials publishes it themselves. That's safe, because the key is already stored.
+Requests go in the `kem_publication` table, which has one row for each account that a key was asked for: its state, what went wrong, the number of attempts and when to try again. The running server handles them one at a time. Other processes, such as `pegasus kem-keys`, only add requests and watch what becomes of them. They can't announce identity changes, because the firehose's recent events and the DID document cache are in the server's memory.
 
-The database runs in WAL mode with `synchronous = NORMAL`, so a power cut can undo a transaction that was already committed. Run `PRAGMA wal_checkpoint(TRUNCATE)` after phase 1, and check that it succeeded, before relying on the keys being there. Then take a full backup of the main database, and confirm that it contains the keys.
+For each account, the server:
 
-### Phase 2: publish keys
-
-For each active account, one at a time:
-
-1. Read the latest non-nullified operation, and its CID, from the PLC directory. Never use the DID document cache. The oldest accounts can have a legacy `create` operation in their log, which `Plc.get_audit_log` can't parse yet. If it's their latest one, its fields have to be converted to a regular operation first.
-2. Classify the account using the table below. Stop unless it is *publishable*.
-3. Copy the latest operation, set `verificationMethods.atproto_kem` to our key and `prev` to its CID, and sign it with the PDS rotation key.
-4. Compare the new operation with the latest one. Abort if anything differs other than `atproto_kem`, `prev` and `sig`.
-5. Submit it. The directory rejects an operation whose `prev` is no longer the latest, unless it's signed by a rotation key with higher priority than the one that signed the operation it replaces. In that case it would *nullify* the newer operation, so repeat step 1 immediately before submitting and give up on any mismatch.
-6. Read the directory again and confirm that it lists our key.
-7. Evict the DID from `Id_resolver.Did.cache`, and sequence an `#identity` event so that relays and apps refresh the document.
-8. Record the account as published.
+1. Reads the latest operation that wasn't nullified, and its CID, from the PLC directory, never from the DID document cache. The operation is refused if its CID doesn't match its contents, or if it has anything in it that we don't know, since that would be lost.
+2. Stops unless the key can be added, going by the table below.
+3. Copies the operation, adds our key to `verificationMethods`, sets `prev`, and signs it with the PDS rotation key. Nothing else may differ.
+4. Records on disk that it's about to submit something, and reads the directory again. If the latest operation has changed, it starts over.
+5. Submits the operation, with the CID of the latest one in `If-Match`. Without that, the directory would accept an operation made from an older one if it's signed by a rotation key with higher priority than the newer one's, and *nullify* the newer one.
+6. Reads the directory again to confirm that it lists our key.
+7. Evicts the DID from the document cache, and sequences an `#identity` event so that relays and apps refresh the document.
+8. Records the account as published.
 
 | State | Test | Action |
 | --- | --- | --- |
-| Published | Document lists our key | Skip to step 7. This recovers from a crash between steps 5 and 8 |
-| Publishable | `did:plc`, names our signing key, includes our rotation key, no KEM key | Continue |
-| Foreign key | Document lists a KEM key that isn't ours | Don't replace it. Report it to the operator |
-| Moved | Document names another signing key | Skip permanently |
+| Published | The document lists our key | Go to step 7 if an earlier attempt may have submitted it without getting that far, otherwise to step 8 |
+| Ready | `did:plc`, names our signing key and address, includes our rotation key, no KEM key | Continue |
+| Foreign key | The document lists a KEM key that isn't ours | Skip. It's never replaced |
+| Moved | The document names another signing key or server | Skip |
 | No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key |
-| Tombstoned | Latest operation is a tombstone | Skip permanently |
-| `did:web` | Not in the PLC directory | Skip. Show the owner the key to add |
-| Deactivated | `deactivated_at` is set | Wait for activation, since the account may be mid-migration |
+| Tombstoned | The latest operation is a tombstone | Skip |
+| Unregistered | The directory doesn't know the DID | Skip |
+| `did:web` | Not in the PLC directory | Skip, unless its document lists our key |
+| Deactivated | `deactivated_at` is set | Skip, since the account may be in the middle of a migration |
+| Changing | The owner has asked for a code to sign an operation with, or was given one in the last hour | Skip |
 
-Progress goes in its own table, one row per account: state, attempts, last error, next attempt and published time. Every step can be repeated, so an interrupted run resumes by starting the account over.
+An account that was skipped is looked at again when its key is next asked for. For the use of a space, that's at most once an hour.
 
-Leave at least a second between accounts, after a random delay of up to a day. On a 429, a 5xx or a timeout, pause the whole run with exponential backoff. An uncertain result, such as a timeout after submitting, is resolved by returning to step 1, never by resubmitting.
+Whatever interrupts this, starting over is safe, because every step can be repeated. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, all accounts wait for a minute, then for two, and so on up to an hour. An operation that the directory refuses isn't tried again by itself.
 
-## Operating it
-
-Phase 2 must never start because of an upgrade. It should be an explicit admin action with these modes, used in order:
-
-1. **Dry run** (the default). Performs steps 1 to 4 for every account, prints the state counts and the exact operations, and submits nothing.
-2. **Single account.** Publishes for one named DID. Start with a throwaway account, then the operator's own.
-3. **Batch.** Publishes for a limited number of accounts and stops at the first unexpected error.
-4. **All.** Runs the rest, and can be paused.
-
-After each stage, check that the affected accounts still resolve, can post, and appear on the firehose.
+Handle changes and operations that owners submit take the same lock on the account, so the server never makes two operations from the same one.
 
 ## Undoing it
 
-An unused KEM key is harmless, so the usual response to a problem is to pause. To remove a published key, submit another operation without it. Keep the private key regardless, since syncers may have the old document cached. `validate_kem_key` refuses such an operation through the ordinary endpoints, so removal needs its own admin path.
+An unused KEM key is harmless, so the usual response to a problem is to stop. To remove a published key, submit another operation without it. Keep the private key regardless, since syncers may have the old document cached. `validate_kem_key` refuses such an operation through the ordinary endpoints, so removal needs its own admin path, which doesn't exist yet.
 
-If an operation damages an identity, a higher-priority rotation key can replace it within the PLC directory's 72 hour recovery window. Most accounts here list the PDS key first and have no other, in which case the only fix is a new operation restoring the previous values. That is why step 4 is a hard stop.
+If an operation damages an identity, a higher-priority rotation key can replace it within the PLC directory's 72 hour recovery window. Most accounts here list the PDS key first and have no other, in which case the only fix is a new operation restoring the previous values. That is why step 3 compares every field.
 
-## Tests needed before running it
+## Testing changes to it
 
-- Run against a local PLC directory, never the real one.
-- Every state in the table above.
-- An operation that preserves unknown verification methods, extra services and the order of rotation keys.
-- A crash after each step, followed by a resumed run that ends with exactly one key and one published operation.
-- A handle change that lands between reading and submitting.
-- A 429, and a timeout where the operation was in fact accepted.
-
-## Open questions
-
-- Pegasus can't yet reserve a KEM key before an account exists (`com.atproto.server.reserveKemKey`). It isn't needed for the backfill, but outside migration tools may call it.
-- How to publish the key when an account first uses a space, for accounts that a sweep missed. The same steps apply, including the checkpoint, but the user is waiting for the result.
+Use a local PLC directory, never the real one. `pegasus/test/test_kem_backfill.ml` has a small stand-in for it, and covers every state above, being interrupted at each step, answers that get lost, and changes at the worst moment. The [real directory server](https://github.com/did-method-plc/did-method-plc) can be run locally too.
