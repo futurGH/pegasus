@@ -210,15 +210,27 @@ let test_malformed_records =
             Lwt.return_unit )
           [ {|{"$bytes": "A"}|}
           ; {|{"$bytes": "="}|}
-          ; {|{"$bytes": "YQ="}|}
+          ; {|{"$bytes": "YWJj="}|}
           ; {|{"$bytes": "AAAAA"}|}
           ; {|{"$bytes": "_-_-"}|}
           ; {|{"$link": ""}|}
           ; {|{"$link": "bafyreinope"}|}
           ; Printf.sprintf {|{"$link": "%s!"}|} (String.sub cid 0 58)
+          ; Printf.sprintf {|{"$link": "z%s"}|} (String.make 58 '0')
           ; {|{"$type": "blob"}|}
           ; {|{"$type": "blob", "ref": {"$link": "a"}, "mimeType": "a/b", "size": 1}|}
-          ; {|{"cid": "a", "mimeType": "a/b"}|}
+          ; Printf.sprintf
+              {|{"$type": "blob", "ref": {"$link": "%s"}, "mimeType": "a/b",
+                 "size": 1, "name": "x"}|}
+              cid
+          ; Printf.sprintf
+              {|{"$type": "blob", "ref": {"$link": "%s"}, "mimeType": "a/b"}|}
+              cid
+          ; "1e400"
+          ; "-1e999"
+          ; "NaN"
+          ; "Infinity"
+          ; "-Infinity"
           ; "9007199254740992"
           ; "-9007199254740992"
           ; "9223372036854775807"
@@ -240,6 +252,308 @@ let test_malformed_records =
       check int "everything was written" 4 count ;
       Lwt.return_unit )
 
+let query db handler nsid params =
+  let req =
+    Dream.request
+      ~target:
+        (Printf.sprintf "/xrpc/%s?%s" nsid
+           (Dream.to_form_urlencoded (("repo", did) :: params)) )
+      ""
+  in
+  let%lwt response = handler ({req; db} : Xrpc.init) in
+  let%lwt body = Dream.body response in
+  check int
+    (nsid ^ ": " ^ body)
+    200
+    (Dream.status_to_int (Dream.status response)) ;
+  Lwt.return (Yojson.Safe.from_string body)
+
+(* reads all records with both of the methods that can, checking that they agree *)
+let read_records db collection =
+  let open Yojson.Safe.Util in
+  let%lwt list =
+    query db Api.Repo.ListRecords.handler "com.atproto.repo.listRecords"
+      [("collection", collection)]
+  in
+  Lwt_list.map_s
+    (fun record ->
+      let rkey =
+        member "uri" record |> to_string |> String.split_on_char '/' |> List.rev
+        |> List.hd
+      in
+      let%lwt one =
+        query db Api.Repo.GetRecord.handler "com.atproto.repo.getRecord"
+          [("collection", collection); ("rkey", rkey)]
+      in
+      check string "same record"
+        (Yojson.Safe.to_string record)
+        (Yojson.Safe.to_string one) ;
+      Lwt.return (rkey, member "cid" record |> to_string, member "value" record) )
+    (member "records" list |> to_list)
+
+(* objects can have the same properties as a blob without being one *)
+let test_blob_lookalikes =
+  with_repo (fun db _ ->
+      let blob =
+        Cid.to_string (Cid.create Raw (Bytes.of_string "not uploaded"))
+      in
+      let wrap = Printf.sprintf {|{"$type": "%s", "a": [{"b": %s}]}|} in
+      let records =
+        [ Printf.sprintf
+            {|{"$type": "%s", "cid": "%s", "mimeType": "text/plain",
+               "name": "x"}|}
+            collection blob
+        ; Printf.sprintf {|{"$type": "%s", "cid": "%s", "mimeType": "a/b"}|}
+            collection blob ]
+        @ List.map (wrap collection)
+            [ Printf.sprintf
+                {|{"$type": "com.example.file", "cid": "%s", "mimeType": "a/b",
+                   "name": "x"}|}
+                blob
+            ; Printf.sprintf {|{"cid": "%s", "mimeType": "a/b", "name": "x"}|}
+                blob
+            ; Printf.sprintf {|{"cid": {"$link": "%s"}, "mimeType": "a/b"}|}
+                blob
+            ; Printf.sprintf {|{"cid": "%s", "mimeType": 1}|} blob
+            ; Printf.sprintf {|{"cid": "%s", "mimeType": ""}|} blob
+            ; Printf.sprintf {|{"cid": "z%s", "mimeType": "a/b"}|}
+                (String.make 58 '0')
+            ; {|{"cid": "a", "mimeType": "a/b"}|}
+            ; {|{"cid": 1, "mimeType": "a/b"}|}
+              (* these are blobs, and shouldn't change either *)
+            ; Printf.sprintf {|{"cid": "%s", "mimeType": "a/b"}|} blob
+            ; Printf.sprintf
+                {|{"$type": "blob", "ref": {"$link": "%s"}, "mimeType": "a/b",
+                   "size": 5}|}
+                blob ]
+      in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i record ->
+            let%lwt status, body =
+              post db PutRecord.handler "com.atproto.repo.putRecord"
+                (Printf.sprintf
+                   {|{"repo": "%s", "collection": "%s", "rkey": "%d",
+                      "record": %s}|}
+                   did collection i record )
+            in
+            check int (record ^ ": " ^ body) 200 status ;
+            Lwt.return_unit )
+          records
+      in
+      let%lwt stored = read_records db collection in
+      check int "all of them" (List.length records) (List.length stored) ;
+      List.iter
+        (fun (rkey, cid, value) ->
+          let json =
+            Yojson.Safe.from_string (List.nth records (int_of_string rkey))
+          in
+          check string "same json"
+            (Yojson.Safe.to_string (Yojson.Safe.sort json))
+            (Yojson.Safe.to_string (Yojson.Safe.sort value)) ;
+          check string "same cid"
+            (Cid.to_string (Cid.create Dcbor (Dag_cbor.encode_yojson json)))
+            cid )
+        stored ;
+      (* "size": 5.0 is the same number *)
+      let%lwt status, body =
+        post db PutRecord.handler "com.atproto.repo.putRecord"
+          (Printf.sprintf
+             {|{"repo": "%s", "collection": "%s", "rkey": "%d", "record": %s}|}
+             did collection
+             (List.length records - 1)
+             (wrap collection
+                (Printf.sprintf
+                   {|{"$type": "blob", "ref": {"$link": "%s"},
+                      "mimeType": "a/b", "size": 5.0}|}
+                   blob ) ) )
+      in
+      check int body 200 status ;
+      check bool "unchanged" true
+        Yojson.Safe.Util.(
+          Yojson.Safe.from_string body |> member "commit" = `Null ) ;
+      Lwt.return_unit )
+
+(* records from before these checks, or from other servers. one of them can't make
+   the others unavailable *)
+let test_reads_odd_records =
+  with_repo (fun db store ->
+      let put rkey value =
+        let data = Dag_cbor.encode value in
+        User_store.put_record_raw store
+          ~path:(collection ^ "/" ^ rkey)
+          ~cid:(Cid.create Dcbor data) ~data ~since:rkey
+      in
+      let map fields = `Map (Dag_cbor.String_map.of_list fields) in
+      let blob size : Dag_cbor.value =
+        map
+          [ ( "file"
+            , map
+                [ ("$type", `String "blob")
+                ; ("ref", `Link (Cid.create Raw Bytes.empty))
+                ; ("mimeType", `String "a/b")
+                ; ("size", size) ] ) ]
+      in
+      let%lwt () = put "0" (map [("v", `Integer 1L)]) in
+      let%lwt () = put "1" (map [("v", `Float infinity)]) in
+      let%lwt () = put "2" (map [("v", `Float nan)]) in
+      let%lwt () = put "3" (blob `Null) in
+      let%lwt () = put "4" (map [("file", map [("$type", `String "blob")])]) in
+      let%lwt records = read_records db collection in
+      let link = Cid.to_string (Cid.create Raw Bytes.empty) in
+      check
+        (list (pair string string))
+        "records"
+        [ ("0", {|{"v":1}|})
+        ; ("1", {|{"v":null}|})
+        ; ("2", {|{"v":null}|})
+        ; ( "3"
+          , Printf.sprintf
+              {|{"file":{"$type":"blob","mimeType":"a/b","ref":{"$link":"%s"},"size":null}}|}
+              link )
+        ; ("4", {|{"file":{"$type":"blob"}}|}) ]
+        ( List.map
+            (fun (rkey, _, value) -> (rkey, Yojson.Safe.to_string value))
+            records
+        |> List.sort compare ) ;
+      Lwt.return_unit )
+
+let apply_writes db ?(more = "") writes =
+  post db Api.Repo.ApplyWrites.handler "com.atproto.repo.applyWrites"
+    (Printf.sprintf {|{"repo": "%s", "writes": [%s]%s}|} did
+       (String.concat ", " writes)
+       more )
+
+let write ?(value = "{}") action collection rkey =
+  Printf.sprintf
+    {|{"$type": "com.atproto.repo.applyWrites#%s", "collection": "%s",
+       "rkey": "%s", "value": %s}|}
+    action collection rkey value
+
+let test_invalid_paths =
+  with_repo (fun db store ->
+      let refused name (status, body) =
+        check int (name ^ ": " ^ body) 400 status ;
+        check string name "InvalidRequest"
+          Yojson.Safe.Util.(
+            Yojson.Safe.from_string body |> member "error" |> to_string ) ;
+        let%lwt count = User_store.count_records store in
+        check int (name ^ " writes nothing") 0 count ;
+        Lwt.return_unit
+      in
+      let single collection rkey =
+        Printf.sprintf
+          {|{"repo": "%s", "collection": "%s", "rkey": "%s", "record": {}}|} did
+          collection rkey
+      in
+      let refuses_create collection rkey =
+        let name = Printf.sprintf "%S/%S" collection rkey in
+        let%lwt () =
+          apply_writes db
+            [ write "create" "com.example.good" "good"
+            ; write "create" collection rkey ]
+          |> Fun.flip Lwt.bind (refused name)
+        in
+        let%lwt () =
+          post db Api.Repo.CreateRecord.handler "com.atproto.repo.createRecord"
+            (single collection rkey)
+          |> Fun.flip Lwt.bind (refused (name ^ " with createRecord"))
+        in
+        post db PutRecord.handler "com.atproto.repo.putRecord"
+          (single collection rkey)
+        |> Fun.flip Lwt.bind (refused (name ^ " with putRecord"))
+      in
+      let%lwt () =
+        Lwt_list.iter_s
+          (refuses_create "com.example.good")
+          [ "a/b/c"
+          ; ""
+          ; "."
+          ; ".."
+          ; "a b"
+          ; "e\\u0301"
+          ; "é"
+          ; "a?b"
+          ; "it's"
+          ; "a\\n"
+          ; String.make 513 'a' ]
+      in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun collection -> refuses_create collection "a")
+          [""; "x"; "com.example"; "a/b/c"; "com.example.a b"; "com.example.%"]
+      in
+      Lwt_list.iter_s
+        (fun action ->
+          apply_writes db
+            [ write "create" "com.example.good" "good"
+            ; write action "com.example.good" "a/b/c" ]
+          |> Fun.flip Lwt.bind (refused action) )
+        ["update"; "delete"] )
+
+(* a swap that can't match isn't a server error *)
+let test_malformed_swaps =
+  with_repo (fun db store ->
+      let%lwt status, _ =
+        apply_writes db [write "create" collection "existing"]
+      in
+      check int "created" 200 status ;
+      let%lwt commit = User_store.get_commit store in
+      Lwt_list.iter_s
+        (fun swap ->
+          let single more =
+            Printf.sprintf
+              {|{"repo": "%s", "collection": "%s", "rkey": "existing",
+                 "record": {"new": true}, "%s": "%s"}|}
+              did collection more swap
+          in
+          let refused name (status, body) =
+            let name = Printf.sprintf "%s with %S" name swap in
+            check int (name ^ ": " ^ body) 400 status ;
+            let%lwt after = User_store.get_commit store in
+            check bool (name ^ " writes nothing") true
+              (Option.map fst commit = Option.map fst after) ;
+            Lwt.return_unit
+          in
+          let ( >>= ) = Lwt.bind in
+          let%lwt () =
+            apply_writes db
+              ~more:(Printf.sprintf {|, "swapCommit": "%s"|} swap)
+              [write "create" collection "new"]
+            >>= refused "applyWrites"
+          in
+          let%lwt () =
+            post db Api.Repo.CreateRecord.handler
+              "com.atproto.repo.createRecord" (single "swapCommit")
+            >>= refused "createRecord"
+          in
+          Lwt_list.iter_s
+            (fun property ->
+              let%lwt () =
+                post db PutRecord.handler "com.atproto.repo.putRecord"
+                  (single property)
+                >>= refused ("putRecord " ^ property)
+              in
+              post db Api.Repo.DeleteRecord.handler
+                "com.atproto.repo.deleteRecord" (single property)
+              >>= refused ("deleteRecord " ^ property) )
+            ["swapCommit"; "swapRecord"] )
+        [""; "nope"; "z" ^ String.make 58 '0'] )
+
+(* these could be created before, so there has to be a way to get rid of them *)
+let test_odd_paths_can_be_deleted =
+  with_repo (fun db store ->
+      let%lwt _ = User_store.put_record store (`LexMap (color 1)) "x/.." in
+      let%lwt repo = Repository.load did in
+      let%lwt _ = Repository.rebuild_mst repo |> Lwt_result.get_exn in
+      let%lwt status, body =
+        apply_writes db [write "update" "x" ".."; write "delete" "x" ".."]
+      in
+      check int body 200 status ;
+      let%lwt count = User_store.count_records store in
+      check int "deleted" 0 count ;
+      Lwt.return_unit )
+
 let () =
   run "put record"
     [ ( "plan"
@@ -258,5 +572,11 @@ let () =
             test_stale_swap_commit_is_written
         ; test_case "swapRecord without a record" `Quick
             test_swap_record_without_record ] )
-    ; ("handlers", [test_case "malformed records" `Quick test_malformed_records])
-    ]
+    ; ( "handlers"
+      , [ test_case "malformed records" `Quick test_malformed_records
+        ; test_case "objects that look like blobs" `Quick test_blob_lookalikes
+        ; test_case "reading odd records" `Quick test_reads_odd_records
+        ; test_case "invalid paths" `Quick test_invalid_paths
+        ; test_case "malformed swaps" `Quick test_malformed_swaps
+        ; test_case "deleting odd paths" `Quick test_odd_paths_can_be_deleted ]
+      ) ]

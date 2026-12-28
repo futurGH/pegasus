@@ -221,9 +221,33 @@ let record_with_type collection (value : Lex.repo_record) : Lex.repo_record =
   if String_map.mem "$type" value then value
   else String_map.add "$type" (`String collection) value
 
+(* parses the swapCommit or swapRecord of a request *)
+let parse_swap name : string option -> Cid.t option =
+  Option.map (fun cid ->
+      match Cid.of_string cid with
+      | Ok cid ->
+          cid
+      | Error _ ->
+          Errors.invalid_request ("invalid " ^ name) )
+
+let check_path (write : repo_write) =
+  match write with
+  | Create {collection; rkey; _} ->
+      if not (Util.Syntax.is_nsid collection) then
+        Errors.invalid_request "invalid collection" ;
+      if not (Option.fold ~none:true ~some:Util.Syntax.is_record_key rkey) then
+        Errors.invalid_request "invalid rkey"
+  | Update {collection; rkey; _} | Delete {collection; rkey; _} ->
+      (* less strict, because records that already have an odd path should still be
+         possible to change or get rid of *)
+      if not (Mist.Util.is_valid_mst_key (collection ^ "/" ^ rkey)) then
+        Errors.invalid_request "invalid collection or rkey"
+
 let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
     : write_result Lwt.t =
   let open Sequencer.Types in
+  (* the writes are saved one by one, so check all of them before the first *)
+  List.iter check_path writes ;
   let%lwt prev_commit =
     match%lwt User_store.get_commit t.db with
     | Some (_, commit) ->

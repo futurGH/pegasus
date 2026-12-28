@@ -81,10 +81,10 @@ let handler =
         | Error e ->
             Errors.invalid_request ("invalid record: " ^ e)
       in
+      let swap_record = Repository.parse_swap "swapRecord" input.swap_record in
+      let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let path = input.collection ^ "/" ^ input.rkey in
-      let swap_record = Option.map Cid.as_cid input.swap_record in
-      let swap_commit = Option.map Cid.as_cid input.swap_commit in
       let%lwt existing = User_store.get_record_cid repo.db path in
       let respond ~uri ~cid ~commit =
         (* an omitted commit is left out rather than sent as null *)

@@ -177,7 +177,11 @@ let test_lex_bytes () =
         "reads padded"
         (Ok (Bytes.of_string bytes))
         (of_string (Printf.sprintf {|{"$bytes":"%s"}|} base64)) )
-    [("a", "YQ=="); ("ab", "YWI="); ("abcd", "YWJjZA==")] ;
+    [ ("a", "YQ==")
+    ; ("a", "YQ=")
+    ; ("ab", "YWI=")
+    ; ("abcd", "YWJjZA==")
+    ; ("abcd", "YWJjZA=") ] ;
   List.iter
     (fun json ->
       check bool ("rejects " ^ json) true (Result.is_error (of_string json)) )
@@ -195,7 +199,6 @@ let test_lex_bytes () =
     ; {|{"$bytes":"A==="}|}
     ; {|{"$bytes":"AAAAA"}|}
     ; {|{"$bytes":"AAAA="}|}
-    ; {|{"$bytes":"YQ="}|}
     ; {|{"$bytes":"YQ==="}|}
     ; {|{"$bytes":"YWI=="}|}
     ; {|{"$bytes":"Y=Q="}|}

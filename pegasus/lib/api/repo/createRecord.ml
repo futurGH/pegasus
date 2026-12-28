@@ -41,6 +41,7 @@ let handler =
         | Error e ->
             Errors.invalid_request ("invalid record: " ^ e)
       in
+      let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let write : Repository.repo_write =
         Create
@@ -50,8 +51,7 @@ let handler =
           ; value }
       in
       let%lwt {commit= commit_cid, {rev; _}; results} =
-        Repository.apply_writes repo [write]
-          (Option.map Cid.as_cid input.swap_commit)
+        Repository.apply_writes repo [write] swap_commit
       in
       match List.hd results with
       | Create {uri; cid; _} | Update {uri; cid; _} ->

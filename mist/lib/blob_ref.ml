@@ -73,61 +73,20 @@ let to_ipld blob : Dag_cbor.value String_map.t =
     ; ("mimeType", `String blob.mime_type)
     ; ("size", `Integer blob.size) ]
 
+(* anything that doesn't have exactly these properties isn't a blob, and should be
+   left as it is. raises invalid_arg *)
 let of_ipld (ipld : Dag_cbor.value) =
-  match ipld with
-  | `Map m -> (
-    try
-      if String_map.mem "$type" m then
-        let type' =
-          match String_map.find "$type" m with
-          | `String "blob" ->
-              "blob"
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref $type"
-        in
-        let ref =
-          match String_map.find "ref" m with
-          | `Link ref ->
-              ref
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref ref"
-        in
-        let mime_type =
-          match String_map.find "mimeType" m with
-          | `String mime_type ->
-              mime_type
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref mimeType"
-        in
-        let size =
-          match String_map.find "size" m with
-          | `Integer size ->
-              size
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref size"
-        in
-        of_json_ref (Typed {type'; ref; mime_type; size})
-      else if String_map.mem "cid" m then
-        let cid =
-          match String_map.find "cid" m with
-          | `String cid ->
-              cid
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref cid"
-        in
-        let mime_type =
-          match String_map.find "mimeType" m with
-          | `String mime_type ->
-              mime_type
-          | _ ->
-              invalid_arg "of_ipld: invalid blob ref mimeType"
-        in
-        of_json_ref (Untyped {cid; mime_type})
-      else invalid_arg "of_ipld: invalid blob ref"
-    with
-    | Not_found ->
-        invalid_arg "of_ipld: incomplete blob ref"
-    | _ ->
-        invalid_arg "of_ipld: invalid blob ref" )
+  let properties =
+    match ipld with `Map map -> String_map.bindings map | _ -> []
+  in
+  match properties with
+  | [ ("$type", `String ("blob" as type'))
+    ; ("mimeType", `String mime_type)
+    ; ("ref", `Link ref)
+    ; ("size", `Integer size) ] ->
+      of_json_ref (Typed {type'; ref; mime_type; size})
+  | [("cid", `String cid); ("mimeType", `String mime_type)]
+    when mime_type <> "" && Result.is_ok (Cid.of_string cid) ->
+      of_json_ref (Untyped {cid; mime_type})
   | _ ->
       invalid_arg "of_ipld: invalid blob ref"

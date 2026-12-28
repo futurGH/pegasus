@@ -234,6 +234,16 @@ let test_decode_empty_string () =
   Alcotest.(check bytes) "digest" (bytes_from_list []) cid.digest.contents ;
   Alcotest.(check bytes) "bytes" (bytes_from_list [1; 113; 18; 0]) cid.bytes
 
+let test_of_invalid_string () =
+  List.iter
+    (fun str ->
+      Alcotest.(check bool) str true (Result.is_error (Cid.of_string str)) )
+    ( [""; "b"; "bafkrei"; String.make 8 '\x00'; String.make 59 '\xff']
+    @ List.map
+        (* one for each encoding, of the only length that's checked further *)
+        (fun prefix -> prefix ^ String.make 58 '!' )
+        ["b"; "B"; "c"; "f"; "m"; "u"; "v"; "z"; "Z"; "?"] )
+
 let test_create () =
   let cid = Cid.(create Dcbor (Bytes.of_string "abc") |> to_string) in
   Alcotest.(check string)
@@ -253,7 +263,8 @@ let () =
         ; ("encode_empty_string", `Quick, test_encode_empty_string) ] )
     ; ( "cid decoding"
       , [ ("decode", `Quick, test_decode)
-        ; ("decode_empty_string", `Quick, test_decode_empty_string) ] )
+        ; ("decode_empty_string", `Quick, test_decode_empty_string)
+        ; ("invalid strings", `Quick, test_of_invalid_string) ] )
     ; ( "cid creation"
       , [ ("create", `Quick, test_create)
         ; ("create_empty_string", `Quick, test_create_empty_string) ] ) ]

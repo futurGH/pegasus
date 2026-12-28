@@ -67,10 +67,10 @@ let handler =
                 Errors.invalid_request e )
           input.writes
       in
+      let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let%lwt {commit= commit_cid, {rev; _}; results= aw_results} =
-        Repository.apply_writes repo repo_writes
-          (Option.map Cid.as_cid input.swap_commit)
+        Repository.apply_writes repo repo_writes swap_commit
       in
       let results =
         Option.some
