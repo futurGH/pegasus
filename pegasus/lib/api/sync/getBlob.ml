@@ -1,43 +1,50 @@
 open Lexicons.Com.Atproto.Sync.GetBlob.Main
 
+(* the same headers as the reference pds *)
+let headers_for ~cid ~mimetype =
+  [ ("Content-Type", Blob_store.content_type mimetype)
+  ; ("X-Content-Type-Options", "nosniff")
+  ; ( "Content-Disposition"
+    , Printf.sprintf {|attachment; filename="%s"|} (Cid.to_string cid) )
+  ; ("Content-Security-Policy", "default-src 'none'; sandbox") ]
+
 let handler =
   Xrpc.handler (fun ctx ->
       let {did; cid} = Xrpc.parse_query ctx.req params_of_yojson in
-      let cid_parsed = Cid.as_cid cid in
+      let cid_parsed =
+        match Cid.of_string cid with
+        | Ok cid ->
+            cid
+        | Error _ ->
+            Errors.invalid_request "invalid cid"
+      in
       let%lwt {db; _} = Repository.load did ~ensure_active:true in
-      let%lwt blob_meta = User_store.get_blob_metadata db cid_parsed in
+      let%lwt blob_meta = User_store.get_public_blob_metadata db cid_parsed in
       match blob_meta with
       | None ->
-          Errors.internal_error ~msg:"blob not found" ()
-      | Some {storage= Blob_store.S3; _} -> (
-        match Blob_store.cdn_redirect_url ~did ~cid with
-        | Some url ->
-            (* redirect to CDN *)
-            Lwt.return
-            @@ Dream.response ~status:`Found ~headers:[("Location", url)] ""
-        | None ->
-            (* no CDN, proxy from S3 *)
-            let%lwt blob =
-              match%lwt User_store.get_blob db cid_parsed with
-              | Some blob ->
-                  Lwt.return blob
-              | None ->
-                  Errors.internal_error ~msg:"blob data not found" ()
-            in
-            Lwt.return
-            @@ Dream.response
-                 ~headers:[("Content-Type", blob.mimetype)]
-                 (Bytes.to_string blob.data) )
-      | Some _ ->
-          (* return from local storage *)
-          let%lwt blob =
-            match%lwt User_store.get_blob db cid_parsed with
-            | Some blob ->
-                Lwt.return blob
-            | None ->
-                Errors.internal_error ~msg:"blob not found" ()
+          Errors.invalid_request ~name:"BlobNotFound" "blob not found"
+      | Some {storage; _} -> (
+          let cdn_url =
+            match storage with
+            | Blob_store.S3 ->
+                Blob_store.cdn_redirect_url ~did ~cid:cid_parsed
+            | Local ->
+                None
           in
-          Lwt.return
-          @@ Dream.response
-               ~headers:[("Content-Type", blob.mimetype)]
-               (Bytes.to_string blob.data) )
+          match cdn_url with
+          | Some url ->
+              (* redirect to CDN *)
+              Lwt.return
+              @@ Dream.response ~status:`Found ~headers:[("Location", url)] ""
+          | None -> (
+            (* no CDN, serve it ourselves *)
+            match%lwt
+              User_store.get_blob db cid_parsed
+            with
+            | Some {mimetype; data; _} ->
+                Lwt.return
+                @@ Dream.response
+                     ~headers:(headers_for ~cid:cid_parsed ~mimetype)
+                     (Bytes.to_string data)
+            | None ->
+                Errors.internal_error ~msg:"blob data not found" () ) ) )

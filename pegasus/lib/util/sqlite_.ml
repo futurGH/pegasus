@@ -80,9 +80,25 @@ let use_pool ?(timeout = 60.0) pool
   | Error e ->
       raise (Caqti_error.Exn e)
 
-let transact conn fn : (unit, 'e) Lwt_result.t =
+(* a transaction that reads before it writes should be [immediate]. sqlite fails
+   it at once if another connection is writing by then, rather than waiting *)
+let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
-  match%lwt C.start () with
+  let start () =
+    if immediate then
+      C.exec
+        Caqti_request.Infix.(
+          Caqti_type.(unit ->. unit) ~oneshot:true "BEGIN IMMEDIATE" )
+        ()
+    else C.start ()
+  in
+  (* sqlite rolls back by itself after some errors, like a full disk, which makes
+     this fail. the first error is the one that says what went wrong *)
+  let rollback e =
+    let%lwt _ = C.rollback () in
+    Lwt.return_error e
+  in
+  match%lwt start () with
   | Ok () -> (
     try%lwt
       match%lwt fn () with
@@ -90,33 +106,40 @@ let transact conn fn : (unit, 'e) Lwt_result.t =
         match%lwt C.commit () with
         | Ok () ->
             Lwt.return_ok ()
-        | Error e -> (
-          match%lwt C.rollback () with
-          | Ok () ->
-              Lwt.return_error e
-          | Error e ->
-              Lwt.return_error e ) )
-      | Error e -> (
-        match%lwt C.rollback () with
-        | Ok () ->
-            Lwt.return_error e
         | Error e ->
-            Lwt.return_error e )
-    with e -> (
-      match%lwt C.rollback () with
-      | Ok () ->
-          Lwt.return_error
-            ( match e with
-            | Caqti_error.Exn e ->
-                e
-            | e ->
-                Caqti_error.request_failed ~query:"unknown"
-                  ~uri:(Uri.of_string "//unknown")
-                  (Caqti_error.Msg (Printexc.to_string e)) )
+            rollback e )
       | Error e ->
-          Lwt.return_error e ) )
+          rollback e
+    with
+    | Caqti_error.Exn e ->
+        rollback e
+    | e ->
+        rollback
+          (Caqti_error.request_failed ~query:"unknown"
+             ~uri:(Uri.of_string "//unknown")
+             (Caqti_error.Msg (Printexc.to_string e)) ) )
   | Error e ->
       Lwt.return_error e
+
+(* the wal file keeps the space it needed for a large transaction, even one that
+   was rolled back. gives it back to the disk if that's possible right now *)
+let truncate_wal pool : unit Lwt.t =
+  let query =
+    Caqti_request.Infix.(
+      Caqti_type.(unit ->! t3 int int int)
+        ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
+  in
+  try%lwt
+    let%lwt _ =
+      use_pool pool (fun conn ->
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          C.find query () )
+    in
+    Lwt.return_unit
+  with exn ->
+    Logs.warn (fun m ->
+        m "failed to truncate the wal: %s" (Printexc.to_string exn) ) ;
+    Lwt.return_unit
 
 (* runs a bunch of queries in a transaction, catches duplicate insertion, returning how many succeeded *)
 let multi_query pool
