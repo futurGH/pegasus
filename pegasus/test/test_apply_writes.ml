@@ -146,7 +146,8 @@ let snapshot db (store : User_store.t) =
          record_path, blob_cid"
       ; "SELECT cid FROM blobs ORDER BY cid"
       ; "SELECT cid FROM mst ORDER BY cid"
-      ; "SELECT cid FROM repo_commit" ]
+      ; "SELECT cid FROM repo_commit"
+      ; "SELECT rev FROM pending_events" ]
   in
   let%lwt events = query db "SELECT seq || ' ' || t FROM firehose" in
   Lwt.return (events :: user)
@@ -561,6 +562,12 @@ let fails name f =
   | exception Caqti_error.Exn _ ->
       Lwt.return_unit
 
+let failing_trigger table event =
+  Printf.sprintf
+    "CREATE TRIGGER fail BEFORE %s ON %s BEGIN SELECT RAISE(ABORT, 'failed'); \
+     END"
+    event table
+
 let test_failure_while_saving =
   with_repo (fun db store ->
       let%lwt a = upload store "a" in
@@ -579,16 +586,10 @@ let test_failure_while_saving =
           (has_file a && has_file b) ;
         check_in_step name store
       in
-      let trigger table event =
-        Printf.sprintf
-          "CREATE TRIGGER fail BEFORE %s ON %s BEGIN SELECT RAISE(ABORT, \
-           'failed'); END"
-          event table
-      in
       let%lwt () =
         Lwt_list.iter_s
           (fun (table, event) ->
-            let%lwt () = execute store.db (trigger table event) in
+            let%lwt () = execute store.db (failing_trigger table event) in
             let%lwt () = unaffected (event ^ " " ^ table) in
             execute store.db "DROP TRIGGER fail" )
           [ ("mst", "INSERT")
@@ -597,12 +598,9 @@ let test_failure_while_saving =
           ; ("blobs_records", "INSERT")
           ; ("blobs_records", "DELETE")
           ; ("blobs", "DELETE")
-          ; ("repo_commit", "UPDATE") ]
+          ; ("repo_commit", "UPDATE")
+          ; ("pending_events", "INSERT") ]
       in
-      (* the event is a part of it *)
-      let%lwt () = execute db (trigger "firehose" "INSERT") in
-      let%lwt () = unaffected "event" in
-      let%lwt () = execute db "DROP TRIGGER fail" in
       (* a foreign key that's only checked at the very end *)
       let%lwt () =
         execute store.db
@@ -620,6 +618,69 @@ let test_failure_while_saving =
       let%lwt () = write_ writes in
       let%lwt () = check_in_step "afterwards" store in
       check_events "afterwards" db store )
+
+(* the firehose is in another database, which can fail on its own, or the process
+   can stop before it gets there *)
+let test_late_events =
+  with_repo (fun db store ->
+      let pending () = User_store.list_pending_events store in
+      let count_events () = commit_events db |> Lwt.map List.length in
+      let break () = execute db (failing_trigger "firehose" "INSERT") in
+      let repair () = execute db "DROP TRIGGER fail" in
+      let%lwt () = write_ [create "one"] in
+      let%lwt sub = Sequencer.Bus.subscribe () in
+      let%lwt () = break () in
+      (* it's saved, so it's a success *)
+      let%lwt () = write_ [create "two"] in
+      let%lwt () = check_in_step "saved" store in
+      let%lwt events = pending () in
+      check int "saved: one is pending" 1 (List.length events) ;
+      check bool "saved: nothing is published" true (Queue.is_empty sub.q) ;
+      (* later events can't go first *)
+      let%lwt before = snapshot db store in
+      let%lwt () = fails "refused" (fun () -> write [create "three"]) in
+      let%lwt after = snapshot db store in
+      check (list (list string)) "refused: nothing changes" before after ;
+      let%lwt () = repair () in
+      let%lwt () = write_ [create "four"] in
+      let%lwt () = check_events "next write" db store in
+      let%lwt count = count_events () in
+      check int "next write: events" 3 count ;
+      check int "next write: published" 2 (Queue.length sub.q) ;
+      let%lwt events = pending () in
+      check int "next write: none are pending" 0 (List.length events) ;
+      (* it doesn't take another write *)
+      let%lwt () = break () in
+      let%lwt () = write_ [create "five"] in
+      let%lwt () = repair () in
+      let%lwt repo = Repository.load did in
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt () = check_events "retried" db store in
+      let%lwt count = count_events () in
+      check int "retried: events" 4 count ;
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt again = count_events () in
+      check int "only announced once" count again ;
+      (* one that can't be read isn't in the way *)
+      let%lwt () =
+        execute store.db "INSERT INTO pending_events VALUES ('3zzz', 'junk')"
+      in
+      let%lwt () = write_ [create "six"] in
+      let%lwt events = pending () in
+      check int "unreadable: none are pending" 0 (List.length events) ;
+      let%lwt () = check_events "unreadable" db store in
+      (* deleted accounts don't have commits anymore *)
+      let%lwt () = break () in
+      let%lwt () = write_ [create "seven"] in
+      let%lwt () = repair () in
+      let%lwt () =
+        execute db (Printf.sprintf "DELETE FROM actors WHERE did = '%s'" did)
+      in
+      let%lwt count = count_events () in
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt after = count_events () in
+      check int "deleted: not announced" count after ;
+      Sequencer.Bus.unsubscribe sub )
 
 (* the locks don't keep out other processes, like the rebuild-mst command *)
 let test_other_process =
@@ -810,6 +871,7 @@ let () =
         ; test_case "moved blobs" `Quick test_moved_blobs
         ; test_case "unknown refs" `Quick test_unknown_refs
         ; test_case "failure while saving" `Quick test_failure_while_saving
+        ; test_case "late events" `Quick test_late_events
         ; test_case "already out of step" `Quick test_already_out_of_step ] )
     ; ( "simultaneous"
       , [ test_case "writes" `Quick test_simultaneous_writes

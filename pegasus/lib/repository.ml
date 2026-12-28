@@ -410,6 +410,44 @@ let commit_event_blocks {mst; ops; leaves; _} (commit_cid, commit_block) :
   |> Car.blocks_to_stream commit_cid
   |> Car.collect_stream
 
+(* tells the firehose about commits that it doesn't know of yet. needs the write
+   lock, so that they stay in order. one can be announced twice if this is cut
+   short, but consumers ignore a rev that they've already seen *)
+let announce_commits t ds : unit Lwt.t =
+  let%lwt events = User_store.list_pending_events t.db in
+  Lwt_list.iter_s
+    (fun (rev, data) ->
+      let%lwt () =
+        match Sequencer.Parse.parse_commit data with
+        | Ok evt ->
+            Sequencer.sequence_commit ds evt ~data |> Lwt.map ignore
+        | Error e ->
+            (* it could never be sent, and would be in the way of later ones *)
+            Log.err (fun log ->
+                log "skipping unreadable event for commit %s of %s: %s" rev
+                  t.did e ) ;
+            Lwt.return_unit
+      in
+      User_store.delete_pending_event t.db rev )
+    events
+
+(* the next write does this too, but that could take a while *)
+let rec retry_announcing ?(delay = 1.) t ds : unit Lwt.t =
+  let%lwt () = Lwt_unix.sleep delay in
+  match%lwt
+    User_store.with_write_lock t.db (fun () ->
+        match%lwt Data_store.get_actor_by_identifier t.did ds with
+        | Some _ ->
+            announce_commits t ds
+        | None ->
+            (* the account was deleted *)
+            Lwt.return_unit )
+  with
+  | () ->
+      Lwt.return_unit
+  | exception _ ->
+      retry_announcing ~delay:(Float.min 600. (delay *. 2.)) t ds
+
 (* like apply_writes, but [plan] decides what to write once nothing else can
    change the repo. it gets the cid of the current commit, and can run more than
    once. nothing is written if it returns an error *)
@@ -418,6 +456,8 @@ let apply_planned_writes (t : t)
     (swap_commit : Cid.t option) : (write_result, 'e) Lwt_result.t =
   let%lwt ds = Data_store.connect () in
   with_write_lock t (fun () ->
+      (* events have to be in the same order as their commits *)
+      let%lwt () = announce_commits t ds in
       let%lwt previous_cid, previous =
         match%lwt User_store.get_commit t.db with
         | Some commit ->
@@ -446,38 +486,30 @@ let apply_planned_writes (t : t)
           let%lwt event_blocks =
             commit_event_blocks prepared (commit_cid, commit_block)
           in
-          let event = ref None in
-          let append_event () =
-            let%lwt appended =
-              Sequencer.append_commit ds ~did:t.did ~commit:commit_cid
-                ~rev:commit.rev ~blocks:event_blocks ~ops ~since:previous.rev
-                ~prev_data:previous.data ()
-            in
-            event := Some appended ;
-            Lwt.return_unit
+          let event =
+            Sequencer.encode_commit ~did:t.did ~commit:commit_cid
+              ~rev:commit.rev ~blocks:event_blocks ~ops ~since:previous.rev
+              ~prev_data:previous.data ()
           in
           let%lwt committed =
-            try%lwt
-              User_store.commit_changes t.db ~expected:(Some previous_cid)
-                ~commit:(commit_cid, commit_block)
-                ~blocks:
-                  ( Cached_store.get_pending_writes mst.blockstore
-                  |> Block_map.entries )
-                ~records ~before_commit:append_event
-            with exn ->
-              (* the event would be for a commit that doesn't exist *)
-              let%lwt () =
-                Option.fold ~none:Lwt.return_unit
-                  ~some:(Sequencer.retract_commit ds) !event
-              in
-              Lwt.reraise exn
+            User_store.commit_changes t.db ~expected:(Some previous_cid)
+              ~commit:(commit_cid, commit_block)
+              ~blocks:
+                ( Cached_store.get_pending_writes mst.blockstore
+                |> Block_map.entries )
+              ~records ~event:(commit.rev, event)
           in
           if not committed then Lwt.return_none
           else (
             t.commit <- Some (commit_cid, commit) ;
             let%lwt () =
-              Option.fold ~none:Lwt.return_unit ~some:Sequencer.publish_commit
-                !event
+              try%lwt announce_commits t ds
+              with exn ->
+                Log.err (fun log ->
+                    log "commit %s of %s isn't in the firehose yet: %s"
+                      commit.rev t.did (Printexc.to_string exn) ) ;
+                Lwt.async (fun () -> retry_announcing t ds) ;
+                Lwt.return_unit
             in
             Lwt.return_some (Ok {commit= (commit_cid, commit); results}) ) )
 

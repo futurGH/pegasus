@@ -365,6 +365,22 @@ module Queries = struct
         |sql}]
       ~cids
 
+  let put_pending_event =
+    [%rapper
+      execute
+        {sql| INSERT INTO pending_events (rev, data)
+              VALUES (%string{rev}, %Blob{data})
+        |sql}]
+
+  let list_pending_events =
+    [%rapper
+      get_many
+        {sql| SELECT @string{rev}, @Blob{data} FROM pending_events ORDER BY rev |sql}]
+
+  let delete_pending_event =
+    [%rapper
+      execute {sql| DELETE FROM pending_events WHERE rev = %string{rev} |sql}]
+
   let list_blob_refs path =
     [%rapper
       get_many
@@ -1074,6 +1090,15 @@ let list_blobs_by_storage t ~storage ~limit ~cursor :
 
 (* changes to the repo *)
 
+(* events of commits that are saved, but maybe not in the firehose yet. that's in
+   another database, so if one is only added once its commit is saved, it could
+   get lost in between. by rev, so the oldest is first *)
+let list_pending_events t : (string * bytes) list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_pending_events ()
+
+let delete_pending_event t rev : unit Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.delete_pending_event ~rev
+
 type record_change =
   | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}
   | Remove
@@ -1081,10 +1106,9 @@ type record_change =
 (* moves the repo from the commit [expected] to [commit], along with everything
    that has to agree with it, or changes nothing at all. needs the write lock.
    returns false if the repo isn't at [expected], which only happens when another
-   process has written to it. [before_commit] runs last, and the changes are only
-   saved if it succeeds *)
-let commit_changes ?(replace_mst = false)
-    ?(before_commit = fun () -> Lwt.return_unit) t ~(expected : Cid.t option)
+   process has written to it. [event] is what the firehose has to be told about it,
+   see list_pending_events *)
+let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
     ~commit:(commit_cid, commit_data) ~(blocks : (Cid.t * bytes) list)
     ~(records : (string * record_change) list) : bool Lwt.t =
   let committed = ref false in
@@ -1130,7 +1154,13 @@ let commit_changes ?(replace_mst = false)
               let%lwt blobs = delete_unused_blobs unused conn in
               deleted_blobs := blobs ;
               let$! () = Queries.put_commit commit_cid commit_data conn in
-              let%lwt () = before_commit () in
+              let$! () =
+                match event with
+                | Some (rev, data) ->
+                    Queries.put_pending_event ~rev ~data conn
+                | None ->
+                    Lwt.return_ok ()
+              in
               committed := true ;
               Lwt.return_ok () ) )
   in
