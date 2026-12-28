@@ -125,25 +125,6 @@ let get_handler =
                       Errors.internal_error
                         ~msg:"failed to fetch client metadata" ()
                   in
-                  let code =
-                    "cod-"
-                    ^ Uuidm.to_string
-                        (Uuidm.v4_gen (Random.State.make_self_init ()) ())
-                  in
-                  let expires_at =
-                    Util.Time.now_ms () + Constants.code_expiry_ms
-                  in
-                  let%lwt () =
-                    Queries.insert_auth_code ctx.db
-                      { code
-                      ; request_id
-                      ; authorized_by= None
-                      ; authorized_at= None
-                      ; authorized_ip= None
-                      ; authorized_user_agent= None
-                      ; expires_at
-                      ; used= false }
-                  in
                   match%lwt Session.Raw.get_session ctx.req with
                   | None ->
                       login_redirect
@@ -162,45 +143,43 @@ let get_handler =
                         | _ ->
                             Lwt.return current_did
                       in
-                      match did with
+                      let%lwt _, logged_in_users =
+                        Session.list_logged_in_actors ctx.req ctx.db
+                      in
+                      match
+                        List.find_opt
+                          (fun (user : Session.actor) -> Some user.did = did)
+                          logged_in_users
+                      with
                       | None ->
                           login_redirect
-                      | Some _ ->
-                          (* parse and resolve permission sets for display *)
-                          let raw_scopes = String.split_on_char ' ' req.scope in
-                          let parsed_scopes =
-                            Oauth.Scopes.parse_scopes req.scope
+                      | Some ({did; _} as current_user) ->
+                          let%lwt request = Consent.resolve_request req.scope in
+                          let%lwt request, scope =
+                            Consent.describe_request ~did
+                              ~name_account:(Consent.name_account ~db:ctx.db)
+                              request
                           in
-                          let%lwt permission_sets =
-                            Lwt_list.filter_map_p
-                              (fun scope ->
-                                match scope with
-                                | Oauth.Scopes.Include inc -> (
-                                  match%lwt
-                                    Lexicon_resolver.resolve inc.nsid
-                                  with
-                                  | Error _ ->
-                                      Lwt.return_none
-                                  | Ok ps ->
-                                      let expanded =
-                                        Oauth.Scopes.expand_include_scope inc ps
-                                      in
-                                      Lwt.return_some
-                                        { Frontend.OauthAuthorizePage.nsid=
-                                            inc.nsid
-                                        ; title= ps.title
-                                        ; detail= ps.detail
-                                        ; expanded_scopes= expanded } )
-                                | _ ->
-                                    Lwt.return_none )
-                              parsed_scopes
+                          let code =
+                            "cod-"
+                            ^ Uuidm.to_string
+                                (Uuidm.v4_gen
+                                   (Random.State.make_self_init ())
+                                   () )
                           in
-                          (* separate include scopes from regular scopes for display *)
-                          let scopes =
-                            List.filter
-                              (fun s ->
-                                not (String.starts_with ~prefix:"include:" s) )
-                              raw_scopes
+                          let%lwt () =
+                            Queries.insert_auth_code ctx.db
+                              { code
+                              ; request_id
+                              ; scope
+                              ; shown_to= Some did
+                              ; authorized_by= None
+                              ; authorized_at= None
+                              ; authorized_ip= None
+                              ; authorized_user_agent= None
+                              ; expires_at=
+                                  Util.Time.now_ms () + Constants.code_expiry_ms
+                              ; used= false }
                           in
                           let csrf_token = Dream.csrf_token ctx.req in
                           let client_id_uri =
@@ -216,12 +195,9 @@ let get_handler =
                           in
                           let client_url = (host, path) in
                           let {client_name; logo_uri; _} = metadata in
-                          let%lwt current_user, logged_in_users =
-                            Session.list_logged_in_actors ctx.req ctx.db
-                          in
-                          let current_user =
-                            Option.value current_user
-                              ~default:(List.hd logged_in_users)
+                          let client_name =
+                            Option.bind client_name
+                              (Util.Syntax.display_text ~max_length:64)
                           in
                           Util.Html.render_page ~title:("Authorizing " ^ host)
                             (module Frontend.OauthAuthorizePage)
@@ -231,11 +207,14 @@ let get_handler =
                               ; logo_uri
                               ; logged_in_users
                               ; current_user
-                              ; scopes
-                              ; permission_sets
+                              ; request
                               ; code
                               ; request_uri
                               ; csrf_token } ) ) ) )
+
+(* the page shows these to the user *)
+let request_expired =
+  "This request has expired. Go back to the app and try again."
 
 let post_handler =
   Xrpc.handler (fun ctx ->
@@ -253,8 +232,7 @@ let post_handler =
                   (String.length request_uri - String.length prefix)
               in
               let%lwt req_record = Queries.get_par_request ctx.db request_id in
-              if req_record = None then
-                Errors.invalid_request "request not found"
+              if req_record = None then Errors.invalid_request request_expired
               else
                 let req_record = Option.get req_record in
                 match
@@ -277,9 +255,17 @@ let post_handler =
                             if code_rec.used then
                               Errors.invalid_request "code already used"
                             else if Util.Time.now_ms () > code_rec.expires_at
-                            then Errors.invalid_request "code expired"
+                            then Errors.invalid_request request_expired
                             else if code_rec.request_id <> request_id then
                               Errors.invalid_request "code not for this request"
+                            else if code_rec.scope = None then
+                              Errors.invalid_request
+                                "This request can't be authorized. Go back to \
+                                 the app and try again."
+                            else if code_rec.shown_to <> Some did then
+                              Errors.invalid_request
+                                "This page was for a different account. Reload \
+                                 it to continue."
                             else
                               let redirect () =
                                 consent_response ctx.req
@@ -324,6 +310,9 @@ let post_handler =
                            (denied_params req) ) )
           | _ ->
               Errors.invalid_request "invalid request" )
+      | `Wrong_session _ | `Expired _ | `Invalid_token _ | `Missing_token _ ->
+          Errors.invalid_request
+            "Your session has changed. Reload this page to continue."
       | _ ->
           Errors.invalid_request "invalid request" )
 

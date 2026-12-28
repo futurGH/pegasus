@@ -105,6 +105,9 @@ let of_string str =
         Error
           (Printf.sprintf "Unsupported multibase %s"
              (Multibase.Encoding.to_string t) )
+    | exception exn ->
+        (* it doesn't return an error for everything that's invalid *)
+        Error (Printf.sprintf "CID decode error: %s" (Printexc.to_string exn))
 
 let to_string cid =
   match Multibase.encode `Base32 (Bytes.to_string cid.bytes) with

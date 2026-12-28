@@ -1,5 +1,3 @@
-open Cohttp_lwt
-
 module Handle = struct
   let dns_client = Dns_client_lwt.create (Happy_eyeballs_lwt.create ())
 
@@ -8,17 +6,14 @@ module Handle = struct
       let uri =
         Uri.of_string ("https://" ^ handle ^ "/.well-known/atproto-did")
       in
-      let%lwt {status; _}, body = Util.Http.get uri in
-      match status with
-      | `OK ->
-          let%lwt did = Body.to_string body in
+      match%lwt Util.Http.fetch ~public_only:true uri with
+      | `OK, did ->
           if
             String.starts_with ~prefix:"did:plc:" did
             || String.starts_with ~prefix:"did:web:" did
           then Lwt.return_ok (String.trim did)
           else Lwt.return_error "invalid did in .well-known/atproto-did"
       | _ ->
-          let%lwt () = Body.drain_body body in
           Lwt.return_error "failed to resolve"
     with exn -> Lwt.return_error (Printexc.to_string exn)
 
@@ -174,16 +169,13 @@ module Did = struct
           Uri.make ~scheme:"https" ~host:"plc.directory"
             ~path:(Uri.pct_encode did) ()
         in
-        let%lwt {status; _}, body =
-          Util.Http.get uri
+        match%lwt
+          Util.Http.fetch uri
             ~headers:(Cohttp.Header.of_list [("Accept", "application/json")])
-        in
-        match status with
-        | `OK ->
-            let%lwt body = Body.to_string body in
+        with
+        | `OK, body ->
             body |> Yojson.Safe.from_string |> Document.of_yojson |> Lwt.return
         | _ ->
-            let%lwt () = Body.drain_body body in
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)
 
@@ -196,16 +188,13 @@ module Did = struct
           Uri.make ~scheme:"https" ~host:(Str.string_after did 8)
             ~path:"/.well-known/did.json" ()
         in
-        let%lwt {status; _}, body =
-          Util.Http.get uri
+        match%lwt
+          Util.Http.fetch uri ~public_only:true
             ~headers:(Cohttp.Header.of_list [("Accept", "application/json")])
-        in
-        match status with
-        | `OK ->
-            let%lwt body = Body.to_string body in
+        with
+        | `OK, body ->
             body |> Yojson.Safe.from_string |> Document.of_yojson |> Lwt.return
         | _ ->
-            let%lwt () = Body.drain_body body in
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)
 

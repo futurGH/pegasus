@@ -11,7 +11,8 @@ let dune_file =
 let find_json_files path =
   let rec aux acc p =
     if Sys.is_directory p then
-      Sys.readdir p |> Array.to_list
+      (* readdir order varies between machines; keep the output stable *)
+      Sys.readdir p |> Array.to_list |> List.sort String.compare
       |> List.map (Filename.concat p)
       |> List.fold_left aux acc
     else if Filename.check_suffix p ".json" then p :: acc

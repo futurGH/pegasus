@@ -58,9 +58,9 @@ let handler =
           let client = Hermes.make_client ~service:pds () in
           try%lwt
             let%lwt record =
-              Lexicons.([%xrpc get "com.atproto.repo.getRecord"])
-                ~repo:input_did ~collection:input.collection ~rkey:input.rkey
-                client
+              Util.Http.Public_xrpc.query client nsid
+                (params_to_yojson {input with repo= input_did; cid= None})
+                output_of_yojson
             in
             record |> output_to_yojson |> Yojson.Safe.to_string |> Dream.json
           with _ ->

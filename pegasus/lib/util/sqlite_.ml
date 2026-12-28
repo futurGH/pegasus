@@ -12,6 +12,10 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   let open Lwt_result.Syntax in
   let open Caqti_request.Infix in
   let open Caqti_type in
+  (* first, because the next one can already have to wait for other connections *)
+  let* _ =
+    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
+  in
   let* _ =
     Db.find (((unit ->! string) ~oneshot:true) "PRAGMA journal_mode=WAL") ()
   in
@@ -21,10 +25,21 @@ let _init_connection (module Db : Rapper_helper.CONNECTION) :
   let* _ =
     Db.exec (((unit ->. unit) ~oneshot:true) "PRAGMA synchronous=NORMAL") ()
   in
-  let* _ =
-    Db.find (((unit ->! int) ~oneshot:true) "PRAGMA busy_timeout=5000") ()
-  in
   Lwt.return_ok ()
+
+(* makes sure that what [f] commits survives a power cut, which synchronous=NORMAL
+   doesn't *)
+let commit_to_disk (module Db : Rapper_helper.CONNECTION) f =
+  let set_synchronous mode =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    Db.exec (((unit ->. unit) ~oneshot:true) ("PRAGMA synchronous=" ^ mode)) ()
+  in
+  let open Lwt_result.Syntax in
+  let* () = set_synchronous "FULL" in
+  let%lwt result = f (module Db : Rapper_helper.CONNECTION) in
+  let* () = set_synchronous "NORMAL" in
+  Lwt.return result
 
 (* creates an sqlite pool *)
 let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =
@@ -65,9 +80,25 @@ let use_pool ?(timeout = 60.0) pool
   | Error e ->
       raise (Caqti_error.Exn e)
 
-let transact conn fn : (unit, 'e) Lwt_result.t =
+(* a transaction that reads before it writes should be [immediate]. sqlite fails
+   it at once if another connection is writing by then, rather than waiting *)
+let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
-  match%lwt C.start () with
+  let start () =
+    if immediate then
+      C.exec
+        Caqti_request.Infix.(
+          Caqti_type.(unit ->. unit) ~oneshot:true "BEGIN IMMEDIATE" )
+        ()
+    else C.start ()
+  in
+  (* sqlite rolls back by itself after some errors, like a full disk, which makes
+     this fail. the first error is the one that says what went wrong *)
+  let rollback e =
+    let%lwt _ = C.rollback () in
+    Lwt.return_error e
+  in
+  match%lwt start () with
   | Ok () -> (
     try%lwt
       match%lwt fn () with
@@ -75,33 +106,40 @@ let transact conn fn : (unit, 'e) Lwt_result.t =
         match%lwt C.commit () with
         | Ok () ->
             Lwt.return_ok ()
-        | Error e -> (
-          match%lwt C.rollback () with
-          | Ok () ->
-              Lwt.return_error e
-          | Error e ->
-              Lwt.return_error e ) )
-      | Error e -> (
-        match%lwt C.rollback () with
-        | Ok () ->
-            Lwt.return_error e
         | Error e ->
-            Lwt.return_error e )
-    with e -> (
-      match%lwt C.rollback () with
-      | Ok () ->
-          Lwt.return_error
-            ( match e with
-            | Caqti_error.Exn e ->
-                e
-            | e ->
-                Caqti_error.request_failed ~query:"unknown"
-                  ~uri:(Uri.of_string "//unknown")
-                  (Caqti_error.Msg (Printexc.to_string e)) )
+            rollback e )
       | Error e ->
-          Lwt.return_error e ) )
+          rollback e
+    with
+    | Caqti_error.Exn e ->
+        rollback e
+    | e ->
+        rollback
+          (Caqti_error.request_failed ~query:"unknown"
+             ~uri:(Uri.of_string "//unknown")
+             (Caqti_error.Msg (Printexc.to_string e)) ) )
   | Error e ->
       Lwt.return_error e
+
+(* the wal file keeps the space it needed for a large transaction, even one that
+   was rolled back. gives it back to the disk if that's possible right now *)
+let truncate_wal pool : unit Lwt.t =
+  let query =
+    Caqti_request.Infix.(
+      Caqti_type.(unit ->! t3 int int int)
+        ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
+  in
+  try%lwt
+    let%lwt _ =
+      use_pool pool (fun conn ->
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          C.find query () )
+    in
+    Lwt.return_unit
+  with exn ->
+    Logs.warn (fun m ->
+        m "failed to truncate the wal: %s" (Printexc.to_string exn) ) ;
+    Lwt.return_unit
 
 (* runs a bunch of queries in a transaction, catches duplicate insertion, returning how many succeeded *)
 let multi_query pool

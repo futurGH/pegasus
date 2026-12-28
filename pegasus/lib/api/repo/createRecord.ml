@@ -34,19 +34,24 @@ let handler =
         | Some false | None ->
             Lwt.return "unknown"
       in
+      let value =
+        match Repository.Lex.repo_record_of_yojson input.record with
+        | Ok value ->
+            value
+        | Error e ->
+            Errors.invalid_request ("invalid record: " ^ e)
+      in
+      let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let write : Repository.repo_write =
         Create
           { type'= Repository.Write_op.create
           ; collection= input.collection
           ; rkey= input.rkey
-          ; value=
-              Result.get_ok @@ Repository.Lex.repo_record_of_yojson input.record
-          }
+          ; value }
       in
       let%lwt {commit= commit_cid, {rev; _}; results} =
-        Repository.apply_writes repo [write]
-          (Option.map Cid.as_cid input.swap_commit)
+        Repository.apply_writes repo [write] swap_commit
       in
       match List.hd results with
       | Create {uri; cid; _} | Update {uri; cid; _} ->

@@ -41,14 +41,13 @@ let handler =
           let password_hash = actor.password_hash |> Bcrypt.hash_of_string in
           if not (Bcrypt.verify password password_hash) then
             Errors.auth_required "invalid did or password" ;
-          match (actor.auth_code, actor.auth_code_expires_at) with
-          | Some auth_code, Some auth_expires_at
-            when String.starts_with ~prefix:"del-" auth_code
-                 && token = auth_code
-                 && Util.Time.now_ms () < auth_expires_at ->
+          match%lwt
+            Auth_code.check ~purpose:Delete_account ~code:token ~did db
+          with
+          | Ok () ->
               let%lwt _ = delete_account ~did db in
               Dream.empty `OK
-          | None, _ | _, None ->
+          | Error Invalid ->
               Errors.invalid_request ~name:"InvalidToken" "token is invalid"
-          | _ ->
+          | Error Expired ->
               Errors.invalid_request ~name:"ExpiredToken" "token is expired" ) )

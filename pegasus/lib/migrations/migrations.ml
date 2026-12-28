@@ -72,6 +72,10 @@ let run_migration db (id, name, sql) =
 
 type migration_type = Data_store | User_store
 
+(* migrations that can't be written in sql have ids from here on, so that a new
+   sql file never gets the id of one that has already run *)
+let first_code_migration = 10_000
+
 let run_migrations typ conn =
   let read_migration, file_list =
     match typ with
@@ -89,6 +93,8 @@ let run_migrations typ conn =
     List.filter_map
       (fun filename ->
         match parse_migration_filename filename with
+        | Some (id, _) when id >= first_code_migration ->
+            failwith ("migration id is too high: " ^ filename)
         | Some (id, name) when not (List.mem id applied) ->
           begin match read_migration filename with
           | Some sql ->
@@ -109,3 +115,27 @@ let run_migrations typ conn =
         failwith ("failed to run migrations: " ^ Caqti_error.show e)
     | exn ->
         failwith ("failed to run migrations: " ^ Printexc.to_string exn) )
+
+(* runs after the sql migrations. [f] runs in the same transaction that marks the
+   migration as applied *)
+let run_code_migration db ~id ~name f =
+  if id < first_code_migration then invalid_arg "run_code_migration" ;
+  let open Lwt_result.Infix in
+  let is_applied conn =
+    Queries.get_applied_migrations conn
+    >|= List.exists (fun (m : migration) -> m.id = id)
+  in
+  if%lwt Util.Sqlite.use_pool db is_applied then Lwt.return_unit
+  else
+    Util.Sqlite.use_pool ~timeout:600. db (fun conn ->
+        Util.Sqlite.transact ~immediate:true conn (fun () ->
+            is_applied conn
+            >>= function
+            | true ->
+                (* by another process, while we waited for our turn to write *)
+                Lwt.return_ok ()
+            | false ->
+                f conn
+                >>= fun () ->
+                Queries.record_migration ~id ~name
+                  ~applied_at:(Util.Time.now_ms ()) conn ) )

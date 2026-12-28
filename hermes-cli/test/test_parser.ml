@@ -366,12 +366,68 @@ let error_tests =
   [ ("invalid json", `Quick, test_parse_invalid_json)
   ; ("missing field", `Quick, test_parse_missing_field) ]
 
+(* parsing space type *)
+let space_doc ?(name = "main") fields =
+  Printf.sprintf
+    {|{"lexicon": 1, "id": "com.atmoboards.forum",
+       "defs": {"%s": {"type": "space", %s}}}|}
+    name fields
+
+let test_parse_space () =
+  match
+    Parser.parse_string
+      (space_doc
+         {|"description": "A discussion forum",
+           "key": "any",
+           "title": "AtmoBoards Forum",
+           "title:lang": {"es": "Foro AtmoBoards"},
+           "collections": ["com.atmoboards.thread", "org.example.reaction"]|} )
+  with
+  | Ok {defs= [{name= "main"; type_def= Space spec}]; _} ->
+      check test_string "key" "any" spec.key ;
+      check (option test_string) "title" (Some "AtmoBoards Forum") spec.title ;
+      check
+        (option (list (pair test_string test_string)))
+        "localized title"
+        (Some [("es", "Foro AtmoBoards")])
+        spec.title_lang ;
+      check (list test_string) "collections"
+        ["com.atmoboards.thread"; "org.example.reaction"]
+        spec.collections ;
+      check (option test_string) "description" (Some "A discussion forum")
+        spec.description
+  | Ok _ ->
+      fail "expected a space type"
+  | Error e ->
+      fail ("parse failed: " ^ e)
+
+let test_parse_invalid_space () =
+  let accepts name doc =
+    check bool name true (Result.is_ok (Parser.parse_string doc))
+  in
+  let rejects name doc =
+    check bool name true (Result.is_error (Parser.parse_string doc))
+  in
+  accepts "literal key" (space_doc {|"key": "literal:self", "collections": []|}) ;
+  rejects "missing key" (space_doc {|"collections": []|}) ;
+  rejects "invalid key" (space_doc {|"key": "bogus", "collections": []|}) ;
+  rejects "missing collections" (space_doc {|"key": "any"|}) ;
+  rejects "wildcard collection"
+    (space_doc {|"key": "any", "collections": ["*"]|}) ;
+  rejects "not the main definition"
+    (space_doc ~name:"other" {|"key": "any", "collections": []|})
+
 let permission_set_tests =
   [("parse permission-set", `Quick, test_parse_permission_set)]
+
+let space_tests =
+  [ ("parse space", `Quick, test_parse_space)
+  ; ("reject invalid space", `Quick, test_parse_invalid_space) ]
 
 let () =
   run "Parser"
     [ ("objects", object_tests)
     ; ("complex_types", complex_type_tests)
     ; ("errors", error_tests)
-    ; ("permission-set", permission_set_tests) ]
+    ; ("permission-set", permission_set_tests)
+    ; ("space", space_tests) ]

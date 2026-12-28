@@ -1,5 +1,11 @@
 (* generated from app.bsky.feed.post *)
 
+type topic =
+  {
+    value: string;
+  }
+[@@deriving yojson {strict= false}]
+
 type reply_ref =
   {
     root: Com_atproto_repo_strongRef.main;
@@ -47,6 +53,7 @@ let labels_to_yojson = function
 type embed =
   | Images of App_bsky_embed_images.main
   | Video of App_bsky_embed_video.main
+  | Gallery of App_bsky_embed_gallery.main
   | External of App_bsky_embed_external.main
   | Record of App_bsky_embed_record.main
   | RecordWithMedia of App_bsky_embed_recordWithMedia.main
@@ -63,6 +70,10 @@ let embed_of_yojson json =
     | "app.bsky.embed.video" ->
         (match App_bsky_embed_video.main_of_yojson json with
          | Ok v -> Ok (Video v)
+         | Error e -> Error e)
+    | "app.bsky.embed.gallery" ->
+        (match App_bsky_embed_gallery.main_of_yojson json with
+         | Ok v -> Ok (Gallery v)
          | Error e -> Error e)
     | "app.bsky.embed.external" ->
         (match App_bsky_embed_external.main_of_yojson json with
@@ -88,6 +99,10 @@ let embed_to_yojson = function
       (match App_bsky_embed_video.main_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.video") :: fields)
        | other -> other)
+  | Gallery v ->
+      (match App_bsky_embed_gallery.main_to_yojson v with
+       | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.gallery") :: fields)
+       | other -> other)
   | External v ->
       (match App_bsky_embed_external.main_to_yojson v with
        | `Assoc fields -> `Assoc (("$type", `String "app.bsky.embed.external") :: fields)
@@ -112,6 +127,7 @@ type main =
     langs: string list option [@default None];
     labels: labels option [@default None];
     tags: string list option [@default None];
+    topic: topic option [@default None];
     created_at: string [@key "createdAt"];
   }
 [@@deriving yojson {strict= false}]

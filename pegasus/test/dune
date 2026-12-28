@@ -1,17 +1,22 @@
 (tests
  (names
+  test_public_blobs
   test_sequencer
   test_scopes
+  test_consent
   test_kem
   test_structured_field
   test_space_auth
   test_record_validator
   test_oauth_redirect
   test_oauth_client
+  test_space_uri
   test_migration_util
   test_oauth_sessions
   test_sync_blocks
-  test_put_record)
+  test_put_record
+  test_kem_key
+  test_access_control)
  (package pegasus)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)
  (preprocess

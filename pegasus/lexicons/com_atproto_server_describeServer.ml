@@ -24,6 +24,7 @@ module Main = struct
   {
     invite_code_required: bool option [@key "inviteCodeRequired"] [@default None];
     phone_verification_required: bool option [@key "phoneVerificationRequired"] [@default None];
+    blob_upload_limit: int option [@key "blobUploadLimit"] [@default None];
     available_user_domains: string list [@key "availableUserDomains"];
     links: links option [@default None];
     contact: contact option [@default None];
