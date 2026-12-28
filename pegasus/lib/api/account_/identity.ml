@@ -22,9 +22,10 @@ let get_handler =
               let%lwt credentials_json =
                 if is_plc then
                   match%lwt Data_store.get_actor_by_identifier did ctx.db with
-                  | Some {handle; signing_key; _} ->
+                  | Some {handle; signing_key; kem_key; _} ->
                       Lwt.return_some
-                        ( Plc.get_recommended_credentials ~handle ~signing_key ()
+                        ( Plc.get_recommended_credentials ~handle ~signing_key
+                            ~kem_key ()
                         |> Plc.credentials_to_yojson
                         |> Yojson.Safe.pretty_to_string )
                   | None ->
@@ -109,8 +110,14 @@ let post_handler =
                                       {error= Some "Actor not found"} ) )
                           | Some actor -> (
                             match
-                              Plc.validate_operation ~handle:actor.handle
-                                ~signing_key:actor.signing_key signed_op
+                              Result.bind
+                                (Plc.validate_operation ~handle:actor.handle
+                                   ~signing_key:actor.signing_key signed_op )
+                                (fun () ->
+                                  Plc.validate_kem_key ~kem_key:actor.kem_key
+                                    ~published_methods:
+                                      latest.operation.verification_methods
+                                    signed_op )
                             with
                             | Error e ->
                                 Dream.json ~status:`Bad_Request

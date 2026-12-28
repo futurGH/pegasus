@@ -77,9 +77,12 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Kleidos.K256.generate_keypair ()
                 in
                 let sk_priv_mk = Kleidos.K256.privkey_to_multikey signing_key in
+                let kem_key, _ = Kleidos.P256.generate_keypair () in
                 let%lwt () =
                   Data_store.create_actor ~did ~handle ~email ~password
-                    ~signing_key:sk_priv_mk db
+                    ~signing_key:sk_priv_mk
+                    ~kem_key:(Kleidos.P256.privkey_to_multikey kem_key)
+                    db
                 in
                 let%lwt () = Data_store.deactivate_actor did db in
                 let () =
@@ -228,12 +231,17 @@ let activate_account did db =
   let%lwt _ = Sequencer.sequence_identity ~did db () in
   Lwt.return_unit
 
-let submit_plc_operation ~did ~handle ~(operation : Plc.signed_operation) db =
+let submit_plc_operation ~did ~handle ~kem_key
+    ~(operation : Plc.signed_operation) db =
   match operation with
   | Tombstone _ ->
       Lwt.return_error "Cannot submit tombstone operation during migration"
   | Operation op -> (
-    match Plc.validate_operation ~handle (Operation op) with
+    match
+      Result.bind (Plc.validate_operation ~handle (Operation op)) (fun () ->
+          (* this is what publishes our key, so there's none to drop yet *)
+          Plc.validate_kem_key ~kem_key ~published_methods:[] operation )
+    with
     | Ok () -> (
       match%lwt Plc.submit_operation did operation with
       | Ok () ->

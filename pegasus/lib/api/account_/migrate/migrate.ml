@@ -499,7 +499,7 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                 | Some actor -> (
                     let credentials =
                       Plc.get_recommended_credentials ~handle:actor.handle
-                        ~signing_key:actor.signing_key
+                        ~signing_key:actor.signing_key ~kem_key:actor.kem_key
                         ~extra_rotation_keys:keys_to_preserve ()
                     in
                     match%lwt
@@ -517,7 +517,8 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                         |> fun r ->
                         Lwt_result.bind r (fun op ->
                             Ops.submit_plc_operation ~did:state.did
-                              ~handle:state.handle ~operation:op ctx.db )
+                              ~handle:state.handle ~kem_key:actor.kem_key
+                              ~operation:op ctx.db )
                       with
                       | Error e ->
                           render_err ~step:"enter_plc_token" ~did:state.did

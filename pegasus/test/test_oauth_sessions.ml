@@ -63,6 +63,8 @@ let with_db f () =
            Data_store.create_actor db ~did ~handle:"oauth-test.invalid"
              ~email:"test@example.invalid" ~password:"test-only"
              ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+             ~kem_key:
+               Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
          f db )
        (fun () ->
