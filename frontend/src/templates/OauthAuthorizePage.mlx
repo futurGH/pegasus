@@ -17,6 +17,13 @@ type permission_set_display =
   ; expanded_scopes: string list }
 [@@deriving json]
 
+type space_display =
+  { name: string
+  ; space_type: string option [@default None]
+  ; details: string list
+  ; broad: bool }
+[@@deriving json]
+
 type props =
   { client_url: string * string (* (host, path) *)
   ; client_name: string option [@default None]
@@ -25,6 +32,7 @@ type props =
   ; logged_in_users: actor list
   ; scopes: string list
   ; permission_sets: permission_set_display list [@default []]
+  ; spaces: space_display list [@default []]
   ; code: string
   ; request_uri: string
   ; csrf_token: string }
@@ -438,7 +446,7 @@ module ScopesTable = struct
     , !has_chat
     , !unknowns )
 
-  let[@react.component] make ~scopes ?(permission_sets = []) () =
+  let[@react.component] make ~scopes ?(permission_sets = []) ?(spaces = []) () =
     let email, identity, repos, rpcs, blobs, has_bluesky, has_chat, unknowns =
       merge_parsed_scopes scopes
     in
@@ -754,6 +762,43 @@ module ScopesTable = struct
             </div>
           </div>
         else null )
+      ( spaces
+      |> List.mapi (fun i space ->
+          <div
+            key=(string_of_int i) className="flex items-start gap-3 p-3 rounded-lg">
+            <div
+              className="flex-shrink-0 w-8 h-8 flex items-center \
+                         justify-center rounded-full bg-mist-20/50 \
+                         text-mist-80">
+              <UsersRoundIcon className="w-4 h-4" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="font-serif text-mana-100">
+                (string space.name)
+              </div>
+              ( match space.space_type with
+              | Some nsid ->
+                  <div className="text-xs text-mist-80 break-all">
+                    (string nsid)
+                  </div>
+              | None ->
+                  null )
+              <div className="text-sm text-mist-100">
+                ( space.details
+                |> List.map (fun s ->
+                    <span key=s className="block break-words">(string s)</span> )
+                |> Array.of_list |> array )
+              </div>
+              ( if space.broad then
+                  <div className="text-sm text-phoenix-100 mt-1">
+                    (string
+                       "This covers every private space you're part of. Only \
+                        continue if you fully trust this app." )
+                  </div>
+                else null )
+            </div>
+          </div> )
+      |> Array.of_list |> array )
       ( if List.length unknowns > 0 then
           <div className="flex items-start gap-3 p-3 rounded-lg">
             <div
@@ -877,6 +922,7 @@ let[@react.component] make
        ; logged_in_users
        ; scopes
        ; permission_sets
+       ; spaces
        ; code
        ; request_uri
        ; csrf_token } :
@@ -1020,7 +1066,7 @@ let[@react.component] make
       />
       (string " and granting it the following permissions:")
     </span>
-    <ScopesTable scopes permission_sets />
+    <ScopesTable scopes permission_sets spaces />
     <div className="w-full flex flex-row items-center justify-between mt-6">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
       <input type_="hidden" name="code" value=code />

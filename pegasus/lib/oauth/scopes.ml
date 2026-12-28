@@ -36,6 +36,31 @@ type accept_pattern =
 
 type blob_permission = {accept: accept_pattern list}
 
+(* read covers every repo in a space, read_self only the user's own *)
+type space_action = SpaceReadSelf | SpaceRead | SpaceWrite of repo_action
+
+type space_type = AnySpaceType | SpaceType of string
+
+type space_authority =
+  | SelfAuthority  (** the granting user; resolved when a token is issued *)
+  | AnyAuthority
+  | Authority of string
+
+type space_key = AnySpaceKey | SpaceKey of string
+
+type space_collections =
+  | DeclaredCollections
+      (** whatever the space type's lexicon declares when the grant is used *)
+  | SpaceCollections of repo_collection list
+
+type space_permission =
+  { space_type: space_type
+  ; authority: space_authority
+  ; skey: space_key
+  ; collections: space_collections
+  ; actions: space_action list
+  ; manage: repo_action list }
+
 type include_scope = {nsid: string; aud: string option}
 
 type static_scope =
@@ -51,6 +76,7 @@ type scope =
   | Repo of repo_permission
   | Rpc of rpc_permission
   | Blob of blob_permission
+  | Space of space_permission
   | Include of include_scope
 
 let is_valid_nsid s =
@@ -67,6 +93,35 @@ let is_valid_nsid s =
   in
   List.length segments >= 3 && List.for_all valid_segment segments
 
+let is_valid_did s =
+  match String.split_on_char ':' s with
+  | "did" :: method_ :: (_ :: _ as id) ->
+      String.length method_ > 0
+      && String.for_all (fun c -> c >= 'a' && c <= 'z') method_
+      && List.for_all
+           (String.for_all (function
+             | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | '-' | '%' ->
+                 true
+             | _ ->
+                 false ))
+           id
+      && (not (String.ends_with ~suffix:":" s))
+      && not (String.ends_with ~suffix:"%" s)
+  | _ ->
+      false
+
+(* space keys have the same syntax as record keys *)
+let is_valid_space_key s =
+  let len = String.length s in
+  len > 0 && len <= 512 && s <> "." && s <> ".."
+  && String.for_all
+       (function
+         | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '_' | ':' | '~' | '-' ->
+             true
+         | _ ->
+             false )
+       s
+
 (* check if permission_nsid is under include_nsid's authority *)
 let is_parent_authority_of ~include_nsid ~permission_nsid =
   let include_authority = Util.Syntax.nsid_authority include_nsid in
@@ -78,14 +133,15 @@ let parse_params s =
   if s = "" then []
   else
     String.split_on_char '&' s
-    |> List.filter_map (fun pair ->
-        match String.split_on_char '=' pair with
-        | [k; v] ->
-            Some (Uri.pct_decode k, Uri.pct_decode v)
-        | [k] ->
-            Some (Uri.pct_decode k, "")
-        | _ ->
-            None )
+    |> List.filter (fun pair -> pair <> "")
+    |> List.map (fun pair ->
+        match String.index_opt pair '=' with
+        | Some i ->
+            ( Uri.pct_decode (String.sub pair 0 i)
+            , Uri.pct_decode
+                (String.sub pair (i + 1) (String.length pair - i - 1)) )
+        | None ->
+            (Uri.pct_decode pair, "") )
 
 let get_all_params key params =
   List.filter_map (fun (k, v) -> if k = key then Some v else None) params
@@ -296,6 +352,208 @@ let parse_blob_permission positional params =
       let accepts = List.filter_map parse_accept_pattern accept_strs in
       if accepts = [] then None else Some {accept= accepts}
 
+let default_space_actions =
+  [SpaceRead; SpaceWrite Create; SpaceWrite Update; SpaceWrite Delete]
+
+let parse_space_action = function
+  | "read_self" ->
+      Some SpaceReadSelf
+  | "read" ->
+      Some SpaceRead
+  | s ->
+      Option.map (fun a -> SpaceWrite a) (parse_repo_action s)
+
+(* unlike the other resources, a space scope with any unknown or invalid
+   parameter is rejected as a whole. dropping only the bad part could leave a
+   broader grant than was asked for, since omitted parameters have defaults *)
+let parse_space_permission positional params =
+  let ( let* ) = Option.bind in
+  let known =
+    ["spaceType"; "authority"; "skey"; "collection"; "action"; "manage"]
+  in
+  let single key ~default parse =
+    match get_all_params key params with
+    | [] ->
+        default
+    | [v] ->
+        parse v
+    | _ ->
+        None
+  in
+  let multi key ~default parse =
+    match get_all_params key params with
+    | [] ->
+        Some default
+    | values ->
+        let parsed = List.filter_map parse values in
+        if List.compare_lengths parsed values = 0 then
+          Some (List.sort_uniq compare parsed)
+        else None
+  in
+  let parse_type = function
+    | "*" ->
+        Some AnySpaceType
+    | s when is_valid_nsid s ->
+        Some (SpaceType s)
+    | _ ->
+        None
+  in
+  if List.exists (fun (k, _) -> not (List.mem k known)) params then None
+  else
+    let* space_type =
+      match (positional, get_all_params "spaceType" params) with
+      | Some s, [] | None, [s] ->
+          parse_type s
+      | _ ->
+          None
+    in
+    let* authority =
+      single "authority" ~default:(Some SelfAuthority) (function
+        | "self" ->
+            Some SelfAuthority
+        | "*" ->
+            Some AnyAuthority
+        | s when is_valid_did s ->
+            Some (Authority s)
+        | _ ->
+            None )
+    in
+    let* skey =
+      single "skey" ~default:(Some AnySpaceKey) (function
+        | "*" ->
+            Some AnySpaceKey
+        | s when is_valid_space_key s ->
+            Some (SpaceKey s)
+        | _ ->
+            None )
+    in
+    let* collections = multi "collection" ~default:[] parse_repo_collection in
+    let collections =
+      if collections = [] then DeclaredCollections
+      else if List.mem All collections then SpaceCollections [All]
+      else SpaceCollections collections
+    in
+    let* actions =
+      multi "action" ~default:default_space_actions parse_space_action
+    in
+    let* manage = multi "manage" ~default:[] parse_repo_action in
+    Some {space_type; authority; skey; collections; actions; manage}
+
+let show_space_action = function
+  | SpaceReadSelf ->
+      "read_self"
+  | SpaceRead ->
+      "read"
+  | SpaceWrite action ->
+      show_repo_action action
+
+let show_repo_collection = function All -> "*" | Collection c -> c
+
+let space_permission_to_string perm =
+  let params =
+    ( match perm.authority with
+      | SelfAuthority ->
+          []
+      | AnyAuthority ->
+          [("authority", "*")]
+      | Authority did ->
+          [("authority", did)] )
+    @ ( match perm.skey with
+      | AnySpaceKey ->
+          []
+      | SpaceKey skey ->
+          [("skey", skey)] )
+    @ ( match perm.collections with
+      | DeclaredCollections ->
+          []
+      | SpaceCollections collections ->
+          List.map (fun c -> ("collection", show_repo_collection c)) collections
+      )
+    @ ( if perm.actions = default_space_actions then []
+        else List.map (fun a -> ("action", show_space_action a)) perm.actions )
+    @ List.map (fun a -> ("manage", show_repo_action a)) perm.manage
+  in
+  let space_type =
+    match perm.space_type with AnySpaceType -> "*" | SpaceType t -> t
+  in
+  "space:" ^ space_type
+  ^
+  if params = [] then ""
+  else
+    "?"
+    ^ String.concat "&"
+        (List.map (fun (k, v) -> k ^ "=" ^ Uri.pct_encode v) params)
+
+(* explain a space grant in plain words, one line per kind of access.
+   [authority_name] is how to refer to the authority if it's a specific did *)
+let describe_space_permission ?authority_name perm =
+  let where =
+    ( match perm.authority with
+      | SelfAuthority ->
+          "your own spaces"
+      | AnyAuthority ->
+          "any of your spaces, including ones hosted by others"
+      | Authority did ->
+          "spaces hosted by " ^ Option.value authority_name ~default:did )
+    ^
+    match perm.skey with
+    | AnySpaceKey ->
+        ""
+    | SpaceKey skey ->
+        Printf.sprintf " (only \"%s\")" skey
+  in
+  let show_actions actions =
+    String.concat ", " (List.map show_repo_action actions)
+    |> String.capitalize_ascii
+  in
+  let read =
+    if List.mem SpaceRead perm.actions then ["Read everything in " ^ where]
+    else if List.mem SpaceReadSelf perm.actions then
+      ["Read only your own records in " ^ where]
+    else []
+  in
+  let write =
+    let actions =
+      List.filter_map
+        (function SpaceWrite a -> Some a | _ -> None)
+        perm.actions
+    in
+    let what =
+      match (perm.collections, perm.space_type) with
+      | SpaceCollections collections, _ when List.mem All collections ->
+          Some "any of your records"
+      | SpaceCollections collections, _ ->
+          Some
+            ( "your "
+            ^ String.concat ", " (List.map show_repo_collection collections)
+            ^ " records" )
+      | DeclaredCollections, SpaceType _ ->
+          Some "the records this kind of space uses"
+      | DeclaredCollections, AnySpaceType ->
+          None
+    in
+    match (actions, what) with
+    | [], _ | _, None ->
+        []
+    | _, Some what ->
+        [Printf.sprintf "%s %s in %s" (show_actions actions) what where]
+  in
+  let manage =
+    match perm.manage with
+    | [] ->
+        []
+    | actions ->
+        [Printf.sprintf "%s the spaces themselves" (show_actions actions)]
+  in
+  read @ write @ manage
+
+let resolve_space_authority ~did perm =
+  match perm.authority with
+  | SelfAuthority ->
+      {perm with authority= Authority did}
+  | _ ->
+      perm
+
 let parse_include_scope positional params =
   match positional with
   | None ->
@@ -344,6 +602,10 @@ let parse_scope s =
           Option.map (fun p -> Rpc p) (parse_rpc_permission positional params)
       | "blob" ->
           Option.map (fun p -> Blob p) (parse_blob_permission positional params)
+      | "space" ->
+          Option.map
+            (fun p -> Space p)
+            (parse_space_permission positional params)
       | "include" ->
           Option.map
             (fun p -> Include p)
@@ -368,6 +630,15 @@ type rpc_match = {lxm: string; aud: string}
 
 type blob_match = {mime: string}
 
+type space_operation =
+  | ReadOwnRepo
+  | ReadSpace
+  | WriteRecord of repo_action * string  (** action, collection *)
+  | ManageSpace of repo_action
+
+type space_match =
+  {space_type: string; authority: string; skey: string; op: space_operation}
+
 let account_permission_matches (perm : account_permission) (opts : account_match)
     =
   perm.attr = opts.attr
@@ -377,7 +648,7 @@ let identity_permission_matches (perm : identity_permission)
     (opts : identity_match) =
   perm.attr = Any || perm.attr = opts.attr
 
-let repo_permission_matches perm (opts : repo_match) =
+let repo_permission_matches (perm : repo_permission) (opts : repo_match) =
   List.mem opts.action perm.actions
   && ( List.mem All perm.collections
      || List.mem (Collection opts.collection) perm.collections )
@@ -410,6 +681,33 @@ let accept_matches_mime pattern mime =
 
 let blob_permission_matches perm (opts : blob_match) =
   List.exists (fun pat -> accept_matches_mime pat opts.mime) perm.accept
+
+(* [declared] is the collections listed by the lexicon of the space's type *)
+let space_permission_matches (perm : space_permission) ~declared
+    (opts : space_match) =
+  (perm.space_type = AnySpaceType || perm.space_type = SpaceType opts.space_type)
+  && (perm.authority = AnyAuthority || perm.authority = Authority opts.authority)
+  && (perm.skey = AnySpaceKey || perm.skey = SpaceKey opts.skey)
+  &&
+  match opts.op with
+  | ReadOwnRepo ->
+      List.mem SpaceRead perm.actions || List.mem SpaceReadSelf perm.actions
+  | ReadSpace ->
+      List.mem SpaceRead perm.actions
+  | WriteRecord (action, collection) -> (
+      List.mem (SpaceWrite action) perm.actions
+      &&
+      match (perm.collections, perm.space_type) with
+      | SpaceCollections collections, _ ->
+          List.mem All collections
+          || List.mem (Collection collection) collections
+      | DeclaredCollections, SpaceType _ ->
+          List.mem collection declared
+      | DeclaredCollections, AnySpaceType ->
+          (* no single declaration to draw a default from *)
+          false )
+  | ManageSpace action ->
+      List.mem action perm.manage
 
 type t = scope list
 
@@ -463,6 +761,17 @@ let allows_blob scopes opts =
       match scope with
       | Blob perm ->
           blob_permission_matches perm opts
+      | _ ->
+          false )
+    scopes
+
+(* transition scopes never grant access to spaces *)
+let allows_space scopes ~declared opts =
+  List.exists
+    (fun scope ->
+      match scope with
+      | Space perm ->
+          space_permission_matches perm ~declared opts
       | _ ->
           false )
     scopes
@@ -551,6 +860,26 @@ let permission_to_scope ~include_aud (perm : Lexicon_resolver.permission) =
     | Some accepts ->
         Some (List.map (fun accept -> Printf.sprintf "blob:%s" accept) accepts)
     )
+  | "space" -> (
+    match (perm.space_type, perm.collection, perm.action, perm.manage) with
+    | None, _, _, _
+    | Some "*", _, _, _
+    | _, Some [], _, _
+    | _, _, Some [], _
+    | _, _, _, Some [] ->
+        (* sets must name a space type, and empty lists aren't valid *)
+        None
+    | Some space_type, collection, action, manage ->
+        let single key = Option.fold ~none:[] ~some:(fun v -> [(key, v)]) in
+        let multi key =
+          Option.fold ~none:[] ~some:(List.map (fun v -> (key, v)))
+        in
+        parse_space_permission (Some space_type)
+          ( single "authority" perm.authority
+          @ single "skey" perm.skey
+          @ multi "collection" collection
+          @ multi "action" action @ multi "manage" manage )
+        |> Option.map (fun p -> [space_permission_to_string p]) )
   | "account" | "identity" ->
       (* account and identity permissions can't be granted via permission sets *)
       None
@@ -561,7 +890,7 @@ let permission_to_scope ~include_aud (perm : Lexicon_resolver.permission) =
    validating authority for each permission nsid & applying inheritAud *)
 let expand_include_scope (inc : include_scope)
     (ps : Lexicon_resolver.permission_set) =
-  let allowed_resources = ["rpc"; "repo"] in
+  let allowed_resources = ["rpc"; "repo"; "space"] in
   ps.permissions
   |> List.filter (fun (p : Lexicon_resolver.permission) ->
       List.mem p.resource allowed_resources )
@@ -574,6 +903,9 @@ let expand_include_scope (inc : include_scope)
             (* filter out wildcards from collection validation *)
             Option.value p.collection ~default:[]
             |> List.filter (fun c -> c <> "*" && is_valid_nsid c)
+        | "space" ->
+            (* collections may be under any authority *)
+            Option.to_list p.space_type
         | _ ->
             []
       in
@@ -586,8 +918,9 @@ let expand_include_scope (inc : include_scope)
       if all_valid then permission_to_scope ~include_aud:inc.aud p else None )
   |> List.flatten
 
-(* expand all scopes, resolving includes, to expanded scope string *)
-let expand_scopes (scopes : scope list) : string list Lwt.t =
+(* expand all scopes, resolving includes, to expanded scope string.
+   did is the granting user, whom an authority of "self" refers to *)
+let expand_scopes ~did (scopes : scope list) : string list Lwt.t =
   let%lwt expanded =
     Lwt_list.map_p
       (fun scope ->
@@ -599,7 +932,16 @@ let expand_scopes (scopes : scope list) : string list Lwt.t =
                   l "failed to resolve permission set %s: %s" inc.nsid e ) ;
               Lwt.return []
           | Ok ps ->
-              Lwt.return (expand_include_scope inc ps) )
+              Lwt.return
+                (List.map
+                   (fun s ->
+                     match parse_scope s with
+                     | Some (Space perm) ->
+                         space_permission_to_string
+                           (resolve_space_authority ~did perm)
+                     | _ ->
+                         s )
+                   (expand_include_scope inc ps) ) )
         | Static Atproto ->
             Lwt.return ["atproto"]
         | Static TransitionEmail ->
@@ -658,7 +1000,10 @@ let expand_scopes (scopes : scope list) : string list Lwt.t =
                       t ^ "/" ^ s )
                 perm.accept
             in
-            Lwt.return (List.map (fun a -> Printf.sprintf "blob:%s" a) accepts) )
+            Lwt.return (List.map (fun a -> Printf.sprintf "blob:%s" a) accepts)
+        | Space perm ->
+            Lwt.return
+              [space_permission_to_string (resolve_space_authority ~did perm)] )
       scopes
   in
   Lwt.return (List.flatten expanded |> List.sort_uniq String.compare)

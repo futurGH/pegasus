@@ -86,6 +86,50 @@ let redirect_hop params =
     ()
   |> Uri.to_string
 
+(* refer to a space authority by its handle, if the handle points back at it *)
+let name_authority did =
+  let%lwt handle =
+    match%lwt Id_resolver.Did.resolve did with
+    | Ok {also_known_as= Some (aka :: _); _}
+      when String.starts_with ~prefix:"at://" aka -> (
+        let handle = String.sub aka 5 (String.length aka - 5) in
+        match%lwt Id_resolver.Handle.resolve handle with
+        | Ok resolved when resolved = did ->
+            Lwt.return ("@" ^ handle)
+        | _ ->
+            Lwt.return "an unverified account" )
+    | _ ->
+        Lwt.return "an unverified account"
+  in
+  Lwt.return (Printf.sprintf "%s (%s)" handle did)
+
+let display_space (perm : Oauth.Scopes.space_permission) =
+  let%lwt authority_name =
+    match perm.authority with
+    | Authority did ->
+        Lwt.map Option.some (name_authority did)
+    | SelfAuthority | AnyAuthority ->
+        Lwt.return_none
+  in
+  let%lwt name, space_type =
+    match perm.space_type with
+    | AnySpaceType ->
+        Lwt.return ("spaces of any kind", None)
+    | SpaceType nsid -> (
+      match%lwt Lexicon_resolver.resolve_space nsid with
+      | Ok {title= Some title; _} ->
+          Lwt.return (title, Some nsid)
+      | Ok _ | Error _ ->
+          Lwt.return (nsid, None) )
+  in
+  Lwt.return
+    { Frontend.OauthAuthorizePage.name
+    ; space_type
+    ; details= Oauth.Scopes.describe_space_permission ?authority_name perm
+    ; broad=
+        perm.space_type = AnySpaceType
+        && perm.authority = Oauth.Scopes.AnyAuthority }
+
 let get_handler =
   Xrpc.handler (fun ctx ->
       let login_redirect =
@@ -195,12 +239,36 @@ let get_handler =
                                     Lwt.return_none )
                               parsed_scopes
                           in
-                          (* separate include scopes from regular scopes for display *)
+                          (* separate include and space scopes from regular scopes for display *)
                           let scopes =
                             List.filter
                               (fun s ->
-                                not (String.starts_with ~prefix:"include:" s) )
+                                (not (String.starts_with ~prefix:"include:" s))
+                                &&
+                                match Oauth.Scopes.parse_scope s with
+                                | Some (Space _) ->
+                                    false
+                                | _ ->
+                                    true )
                               raw_scopes
+                          in
+                          (* including those granted by permission sets *)
+                          let%lwt spaces =
+                            raw_scopes
+                            @ List.concat_map
+                                (fun (ps :
+                                       Frontend.OauthAuthorizePage
+                                       .permission_set_display ) ->
+                                  ps.expanded_scopes )
+                                permission_sets
+                            |> Oauth.Scopes.of_list
+                            |> List.filter_map (function
+                              | Oauth.Scopes.Space perm ->
+                                  Some perm
+                              | _ ->
+                                  None )
+                            |> List.sort_uniq compare
+                            |> Lwt_list.map_p display_space
                           in
                           let csrf_token = Dream.csrf_token ctx.req in
                           let client_id_uri =
@@ -233,6 +301,7 @@ let get_handler =
                               ; current_user
                               ; scopes
                               ; permission_sets
+                              ; spaces
                               ; code
                               ; request_uri
                               ; csrf_token } ) ) ) )

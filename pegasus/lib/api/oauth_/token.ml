@@ -71,7 +71,9 @@ let post_handler =
                             (* expand scopes before creating token *)
                             let%lwt expanded_scopes =
                               let parsed = Scopes.parse_scopes orig_req.scope in
-                              let%lwt expanded = Scopes.expand_scopes parsed in
+                              let%lwt expanded =
+                                Scopes.expand_scopes ~did parsed
+                              in
                               Lwt.return (Scopes.scopes_to_string expanded)
                             in
                             let session_id = Oauth_token.next_token_id "ses-" in

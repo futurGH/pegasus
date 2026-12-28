@@ -5,7 +5,11 @@ type permission =
   ; inherit_aud: bool option [@key "inheritAud"] [@default None]
   ; collection: string list option [@default None]
   ; action: string list option [@default None]
-  ; accept: string list option [@default None] }
+  ; accept: string list option [@default None]
+  ; space_type: string option [@key "spaceType"] [@default None]
+  ; authority: string option [@default None]
+  ; skey: string option [@default None]
+  ; manage: string list option [@default None] }
 [@@deriving yojson {strict= false}]
 
 type permission_set =
@@ -155,5 +159,26 @@ let resolve_schema nsid =
           Ttl_cache.String_cache.set schema_cache nsid doc ;
           Lwt.return_ok doc
         with Failure e -> Lwt.return_error ("lexicon parse failed: " ^ e) ) ) )
+
+(* resolve the declaration of a space type *)
+let resolve_space nsid :
+    (Hermes_cli.Lexicon_types.space_spec, string) Lwt_result.t =
+  match%lwt resolve_schema nsid with
+  | Error e ->
+      Lwt.return_error e
+  | Ok doc -> (
+    match
+      List.find_map
+        (function
+          | {Hermes_cli.Lexicon_types.name= "main"; type_def= Space spec} ->
+              Some spec
+          | _ ->
+              None )
+        doc.defs
+    with
+    | Some spec ->
+        Lwt.return_ok spec
+    | None ->
+        Lwt.return_error ("not a space lexicon: " ^ nsid) )
 
 let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid
