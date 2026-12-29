@@ -1091,7 +1091,6 @@ let test_media_of_other_copies db =
     in
     match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.return car) with
     | Ok {db= us; _} ->
-        let%lwt () = User_store.delete_dropped_blobs us in
         User_store.wait_for_tidying us
     | Error e ->
         Lwt.reraise e
@@ -1124,17 +1123,31 @@ let test_media_of_other_copies db =
   let%lwt () = check_blobs "newer" us ~kept:both ~served:both in
   let%lwt () = import newer in
   let%lwt () = check_blobs "again" us ~kept:both ~served:both in
-  let%lwt () =
+  let import_from_other_host () =
     import from_other_host
       ~key:(Kleidos.derive_pubkey (Kleidos.parse_multikey_str other_key))
   in
+  let%lwt () = import_from_other_host () in
   let%lwt () = check_records "from another host" ["one"] in
   let%lwt () = check_blobs "from another host" us ~kept:both ~served:["a"] in
   let%lwt () = import newer in
   let%lwt () = check_blobs "undone" us ~kept:both ~served:both in
   let%lwt () = import newest in
   let%lwt () = check_records "newest" ["one"] in
-  check_blobs "newest" us ~kept:["a"] ~served:["a"]
+  let%lwt () = check_blobs "newest" us ~kept:["a"] ~served:["a"] in
+  (* the identity can be here before the account is active. until then, the other
+     host's copy counts *)
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = put_blobs us ["b"] in
+  let%lwt () = import newer in
+  let%lwt () = import_from_other_host () in
+  let%lwt () = check_blobs "not active" us ~kept:both ~served:["a"] in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "not active, undone" us ~kept:both ~served:both in
+  let%lwt () = import_from_other_host () in
+  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt () = User_store.wait_for_tidying us in
+  check_blobs "active again" us ~kept:["a"] ~served:["a"]
 
 (* somebody with many moves from a slow PDS can't keep everyone else waiting *)
 let test_turns () =

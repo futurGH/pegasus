@@ -916,6 +916,7 @@ let import_car ?(signing_keys = published_signing_keys)
     let is_older_than current_bytes =
       (not has_current_signature) && lives_here && compare_rev current_bytes < 0
     in
+    let is_active = t.actor.deactivated_at = None in
     let is_outdated = ref false in
     let%lwt () =
       User_store.with_write_lock t.db (fun () ->
@@ -972,9 +973,11 @@ let import_car ?(signing_keys = published_signing_keys)
                         in
                         (* an older copy doesn't say that anything was deleted, and
                            a newer one can still replace it. neither does one from
-                           a host that the account has left *)
+                           a host that the account has left, unless it isn't active
+                           here yet *)
                         let is_newer =
-                          (has_current_signature || not lives_here)
+                          ( has_current_signature || (not lives_here)
+                          || not is_active )
                           && Option.fold current ~none:false
                                ~some:(fun (_, data) -> compare_rev data > 0 )
                         in
@@ -983,6 +986,13 @@ let import_car ?(signing_keys = published_signing_keys)
                             User_store.add_dropped_blobs
                               (Cid.Set.elements (Cid.Set.inter dropped unused))
                               conn
+                          else Lwt.return_unit
+                        in
+                        (* here already, so that nothing's left if the server
+                           stops right after this *)
+                        let%lwt () =
+                          if is_active then
+                            User_store.delete_dropped_blobs_in_transaction conn
                           else Lwt.return_unit
                         in
                         Lwt.return_ok () ) )

@@ -2139,20 +2139,21 @@ let add_dropped_blobs cids conn : unit Lwt.t =
       Lwt.return_unit )
 
 (* the ones that lost their last record when the repo was replaced. only for active
-   accounts. if it fails, that's no reason to fail what it's a part of *)
+   accounts *)
+let delete_dropped_blobs_in_transaction conn : unit Lwt.t =
+  let$! cids = Queries.list_dropped_blobs conn in
+  let%lwt () = delete_unused_blobs cids conn in
+  let$! () = Queries.clear_dropped_blobs conn in
+  Lwt.return_unit
+
+(* if it fails, that's no reason to fail what it's a part of *)
 let delete_dropped_blobs t : unit Lwt.t =
   try%lwt
     match%lwt Util.Sqlite.use_pool t.db Queries.list_dropped_blobs with
     | [] ->
         Lwt.return_unit
     | _ ->
-        let%lwt () =
-          write_transaction t (fun conn ->
-              let$! cids = Queries.list_dropped_blobs conn in
-              let%lwt () = delete_unused_blobs cids conn in
-              let$! () = Queries.clear_dropped_blobs conn in
-              Lwt.return_unit )
-        in
+        let%lwt () = write_transaction t delete_dropped_blobs_in_transaction in
         tidy_blobs t ; Lwt.return_unit
   with exn ->
     Log.warn (fun log ->
