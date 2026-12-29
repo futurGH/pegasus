@@ -783,8 +783,9 @@ let connect_readonly ?create did =
   let location = db_location did in
   if create = Some true then
     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  (* runs the migrations, which can't be done without writing *)
+  let%lwt _ = connect ?create did in
   let%lwt db = Util.Sqlite.connect ?create ~write:false location in
-  let%lwt () = Migrations.run_migrations User_store db in
   Lwt.return {did; db}
 
 (* mst blocks; implements Writable_blockstore *)
@@ -1137,11 +1138,21 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                           let$! () =
                             Queries.put_record ~path ~cid ~data ~since conn
                           in
+                          (* some refs are to blobs that are only linked to, see
+                             backfill_blob_refs *)
+                          let linked =
+                            if List.is_empty old_blobs then []
+                            else
+                              let raw_cids = find_raw_cids data in
+                              List.filter
+                                (fun blob -> Cid.Set.mem blob raw_cids)
+                                old_blobs
+                          in
                           Lwt_list.iter_s
                             (fun blob ->
                               let$! () = Queries.put_blob_ref blob path conn in
                               Lwt.return_unit )
-                            blobs
+                            (blobs @ linked)
                       | Remove ->
                           let$! () = Queries.delete_record path conn in
                           Lwt.return_unit

@@ -608,6 +608,56 @@ let test_backfill_missing_blobs =
         |> List.sort compare ) ;
       Lwt.return_unit )
 
+(* a blob that's only linked to stays for as long as the link does *)
+let test_editing_linked_blobs =
+  with_repo ~backfilled:false (fun db store ->
+      let path = collection ^ "/old" in
+      let%lwt text = upload store "in text" in
+      let%lwt link = upload store "as a link" in
+      let%lwt typed_blob = upload store "blob" in
+      let value ?(title = "a") blobs =
+        `Assoc
+          [ ("$type", `String collection)
+          ; ("title", `String title)
+          ; ( "text"
+            , `String
+                (String.concat " "
+                   (List.map
+                      (fun cid -> "![](/getBlob?cid=" ^ Cid.to_string cid ^ ")")
+                      blobs ) ) )
+          ; ("links", `List (List.map Cid.to_yojson blobs)) ]
+      in
+      let edit value =
+        write
+          (Repository.Update
+             { type'= "com.atproto.repo.applyWrites#update"
+             ; collection
+             ; rkey= "old"
+             ; value= Repository.Lex.repo_record_of_yojson value |> Result.get_ok
+             ; swap_record= None } )
+      in
+      let%lwt () =
+        put_raw store path
+          (`Assoc
+             [ ("text", `String ("see " ^ Cid.to_string text))
+             ; ("link", Cid.to_yojson link)
+             ; ("blob", typed typed_blob) ] )
+      in
+      let%lwt () = backfill store in
+      let%lwt () = edit (value [text; link; typed_blob]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_served db typed_blob "blob" in
+      let%lwt () = edit (value ~title:"b" [text; link]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_not_found db typed_blob in
+      let%lwt () = edit (value [link]) in
+      let%lwt () = check_not_found db text in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = delete "old" in
+      check_not_found db link )
+
 (* repos where a server would look for them, for tests that connect to them *)
 let with_files dids f () =
   let remove did =
@@ -649,6 +699,30 @@ let forget_backfill store =
   execute store
     (Printf.sprintf "DELETE FROM schema_migrations WHERE id = %d"
        Migrations.first_code_migration )
+
+(* the first thing to open a repo after an update can be something that only reads
+   it, like getRepo *)
+let test_read_only_after_update =
+  with_file (fun did ->
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt () = execute store "DROP TABLE pending_events" in
+      let%lwt () =
+        execute store
+          "DELETE FROM schema_migrations WHERE name = 'pending_events'"
+      in
+      let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+      Hashtbl.remove User_store.pool_cache did ;
+      let%lwt store = User_store.connect_readonly did in
+      let%lwt events = User_store.list_pending_events store in
+      check int "is up to date" 0 (List.length events) ;
+      let%lwt () =
+        match%lwt User_store.delete_pending_event store "a" with
+        | () ->
+            fail "can write"
+        | exception Caqti_error.Exn _ ->
+            Lwt.return_unit
+      in
+      Caqti_lwt_unix.Pool.drain store.db )
 
 (* another process, like a backup, can be writing when the server starts *)
 let test_backfill_waits_for_lock =
@@ -914,6 +988,9 @@ let () =
         ; test_case "odd records" `Quick test_backfill_odd_records
         ; test_case "unreadable records" `Quick test_backfill_unreadable_records
         ; test_case "missing blobs" `Quick test_backfill_missing_blobs
+        ; test_case "editing linked blobs" `Quick test_editing_linked_blobs
+        ; test_case "opening read-only after an update" `Quick
+            test_read_only_after_update
         ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
         ; test_case "is retried" `Quick test_backfill_is_retried
         ; test_case "is retried after connecting" `Quick
