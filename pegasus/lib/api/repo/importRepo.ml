@@ -21,5 +21,7 @@ let handler =
           Dream.empty `OK
       | Error (Failure msg) ->
           Errors.invalid_request msg
+      | Error (Repository.Keys_unavailable msg) ->
+          Errors.internal_error ~msg ()
       | Error e ->
           Errors.internal_error ~msg:(Printexc.to_string e) () )

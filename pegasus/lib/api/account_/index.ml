@@ -146,10 +146,8 @@ let post_handler =
                       | Ok () ->
                           render_page ~success:"Changes saved." () )
                   | Some "reactivate" ->
-                      let%lwt () = Data_store.activate_actor did ctx.db in
-                      let%lwt _ =
-                        Sequencer.sequence_account ctx.db ~did ~active:true
-                          ~status:`Active ()
+                      let%lwt () =
+                        Server.ActivateAccount.activate_account ~did ctx.db
                       in
                       render_page ~success:"Your account has been reactivated."
                         ()

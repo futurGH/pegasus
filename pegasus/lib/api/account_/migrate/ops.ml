@@ -2,6 +2,16 @@
 
 let get_account_status = Server.CheckAccountStatus.get_account_status
 
+(* what the old PDS says is only used if it's an address *)
+let is_email_address email =
+  (not (String.exists (function '"' | '<' | ' ' -> true | _ -> false) email))
+  &&
+  match Emile.of_string email with
+  | Ok {name= None; _} ->
+      true
+  | Ok _ | Error _ ->
+      false
+
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
@@ -29,8 +39,8 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
           "RESUMABLE: An incomplete migration exists for this account."
     | Some _ ->
         Lwt.return_error
-          "An account with this DID already exists on this PDS. If you \
-           previously migrated here, try logging in instead."
+          "This account is still active on this PDS from before. Sign in here, \
+           deactivate it on your account page, and then start again."
     | None -> (
       match%lwt Data_store.get_actor_by_identifier handle db with
       | Some _ ->
@@ -72,11 +82,6 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                     ~password db
                 in
                 let%lwt () = Data_store.deactivate_actor did db in
-                let () =
-                  Util.mkfile_p
-                    (Util.Constants.user_db_filepath did)
-                    ~perm:0o644
-                in
                 let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
                 let%lwt _ =
                   Sequencer.sequence_account db ~did ~active:false
@@ -85,95 +90,343 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                 Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) )
 
 let friendly_exception = function
-  | Failure message | Invalid_argument message ->
+  | Failure message
+  | Invalid_argument message
+  | Repository.Keys_unavailable message ->
       message
   | exn ->
       Printexc.to_string exn
 
-let import_repo ~did ~car_stream =
-  let started = Unix.gettimeofday () in
-  try%lwt
-    let%lwt repo = Repository.load ~create:true did in
-    match%lwt Repository.import_car repo car_stream with
-    | Ok _ ->
-        Log.info (fun log ->
-            log "migration %s: repository imported in %.3fs" did
-              (Unix.gettimeofday () -. started) ) ;
-        Lwt.return_ok ()
-    | Error e ->
-        Log.err (fun log ->
-            log "migration %s: repository import failed after %.3fs: %s" did
-              (Unix.gettimeofday () -. started)
-              (Printexc.to_string e) ) ;
-        Lwt.return_error ("Failed to import repository: " ^ friendly_exception e)
-  with exn ->
-    Log.err (fun log ->
-        log "migration %s: repository import raised after %.3fs: %s" did
-          (Unix.gettimeofday () -. started)
-          (Printexc.to_string exn) ) ;
-    Lwt.return_error ("Failed to import repository: " ^ friendly_exception exn)
+let describe_commit ({commit; _} : Repository.t) =
+  Option.map
+    (fun (cid, commit) -> (Cid.to_string cid, commit.User_store.Types.rev))
+    commit
 
-let import_blobs_batch ~did ~cids client =
-  let%lwt user_db = User_store.connect ~create:true did in
+let get_local_commit did =
+  try%lwt Repository.load did |> Lwt.map describe_commit
+  with _ -> Lwt.return_none
+
+(* returns the cid and rev of the commit that's here now *)
+let import_repo ?signing_keys ?before_replacing ~did car_stream =
+  let started = Unix.gettimeofday () in
+  let%lwt result =
+    try%lwt
+      let%lwt repo = Repository.load did in
+      Repository.import_car ?signing_keys ?before_replacing repo car_stream
+    with exn -> Lwt.return_error exn
+  in
+  let elapsed = Unix.gettimeofday () -. started in
+  ( match result with
+  | Ok _ ->
+      Log.info (fun log ->
+          log "migration %s: repository imported in %.3fs" did elapsed )
+  | Error e ->
+      Log.err (fun log ->
+          log "migration %s: repository import failed after %.3fs: %s" did
+            elapsed (Printexc.to_string e) ) ) ;
+  Lwt.return (Result.map describe_commit result)
+
+let count_local_records did =
+  try%lwt
+    let%lwt {db= us; _} = Repository.load did in
+    User_store.count_records us
+  with _ -> Lwt.return 0
+
+(* the repo on the old PDS replaces the one that's here. that's wrong if records
+   went missing there, for example because an earlier move didn't copy them, and
+   nothing else tells that apart from the person having deleted them *)
+let is_much_smaller ~here ~there = 2 * there < here
+
+exception Much_smaller of State.local_repo
+
+type sync_result =
+  | Unchanged of State.t
+  | Imported of State.t
+  | Undecided of State.t  (** the person has to say which copy to use *)
+
+type sync_error =
+  | Failed of string
+  | Kept_copy_gone
+      (** the person chose the copy that was here, but it was replaced *)
+
+(* a did:web account doesn't have a history of keys, so the one it had when the
+   move was started has to do *)
+let signing_keys ~old_signing_key did =
+  let%lwt keys = Repository.published_signing_keys did in
+  match old_signing_key with
+  | Some key when String.starts_with ~prefix:"did:web:" did ->
+      let earlier () = Lwt.return [Kleidos.parse_multikey_str key] in
+      Lwt.return {keys with earlier}
+  | _ ->
+      Lwt.return keys
+
+(* moves take turns at what needs a lot of memory. nobody can have all of the turns,
+   or a slow old PDS would keep everyone else waiting *)
+module Turns = struct
+  type for_address = {turns: unit Lwt_pool.t; mutable users: int}
+
+  type t = {all: unit Lwt_pool.t; addresses: (string, for_address) Hashtbl.t}
+
+  let create () =
+    {all= Lwt_pool.create 4 Lwt.return; addresses= Hashtbl.create 16}
+
+  (* [address] is where the person is *)
+  let take {all; addresses} ~address f =
+    let used =
+      match Hashtbl.find_opt addresses address with
+      | Some used ->
+          used
+      | None ->
+          let used = {turns= Lwt_pool.create 2 Lwt.return; users= 0} in
+          Hashtbl.replace addresses address used ;
+          used
+    in
+    used.users <- used.users + 1 ;
+    Lwt.finalize
+      (fun () -> Lwt_pool.use used.turns (fun () -> Lwt_pool.use all f))
+      (fun () ->
+        used.users <- used.users - 1 ;
+        if used.users = 0 then Hashtbl.remove addresses address ;
+        Lwt.return_unit )
+end
+
+(* a repo is kept in memory until all of it is there *)
+let repo_imports = Turns.create ()
+
+(* like State.check_unfinished, but also makes sure that the account has a database.
+   it's missing if the move stopped right after the account was saved. the lock is
+   because an account that's being deleted shouldn't get a new one *)
+let check_unfinished (state : State.t) db =
+  let database = Util.Constants.user_db_filepath state.did in
+  if Sys.file_exists database then State.check_unfinished state db
+  else
+    User_store.with_account_lock state.did (fun () ->
+        match%lwt State.check_unfinished state db with
+        | Error e ->
+            Lwt.return_error e
+        | Ok actor -> (
+          match Util.mkfile_p database ~perm:0o644 with
+          | () ->
+              Lwt.return_ok actor
+          | exception exn ->
+              Log.err (fun log ->
+                  log "migration %s: failed to create the database: %s"
+                    state.did (Printexc.to_string exn) ) ;
+              Lwt.return_error
+                "This PDS can't save your data right now. Please try again \
+                 later, or contact its administrator." ) )
+
+(* makes the repo that's here the same as the one on the old PDS, unless the person
+   chose to keep it *)
+let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
+    (sync_result, sync_error) Lwt_result.t =
+  let did = state.did in
+  let signing_keys =
+    Option.value keys
+      ~default:(signing_keys ~old_signing_key:state.old_signing_key)
+  in
+  (* it can take minutes until all of the repo has arrived. by then, the account
+     could have been moved, used and deleted from another browser *)
+  let before_replacing ~record_count (commit : User_store.Types.signed_commit) =
+    let%lwt () =
+      match%lwt State.check_unfinished state db with
+      | Ok _ ->
+          Lwt.return_unit
+      | Error e ->
+          Lwt.fail_with e
+    in
+    ( match state.imported_rev with
+    | Some imported when commit.rev < imported ->
+        failwith
+          "your current PDS sent an older copy than it did before. Please try \
+           again in a moment."
+    | _ ->
+        () ) ;
+    if state.local_repo = Undecided then
+      let%lwt here = count_local_records did in
+      if is_much_smaller ~here ~there:record_count then
+        let%lwt commit = get_local_commit did in
+        let head = Option.fold ~none:"" ~some:fst commit in
+        Lwt.fail (Much_smaller (Ask {here; there= record_count; head}))
+      else Lwt.return_unit
+    else Lwt.return_unit
+  in
+  let import () =
+    Turns.take repo_imports ~address
+    @@ fun () ->
+    match%lwt Remote.fetch_repo ~did client with
+    | Error e ->
+        Lwt.return_error (Failed e)
+    | Ok car_stream -> (
+      match%lwt import_repo ~signing_keys ~before_replacing ~did car_stream with
+      | Ok commit ->
+          Lwt.return_ok
+            (Imported
+               { state with
+                 local_repo= Replace
+               ; imported_rev= Option.map snd commit
+               ; head= Option.map fst commit } )
+      | Error (Much_smaller local_repo) ->
+          Lwt.return_ok (Undecided {state with local_repo})
+      | Error e ->
+          Lwt.return_error
+            (Failed ("Failed to import repository: " ^ friendly_exception e)) )
+  in
+  match%lwt check_unfinished state db with
+  | Error e ->
+      Lwt.return_error (Failed e)
+  | Ok _ -> (
+      let%lwt local = get_local_commit did in
+      match (state.local_repo, local) with
+      | Keep {head}, Some (cid, _) when cid = head ->
+          Lwt.return_ok (Unchanged {state with head= Some head})
+      | Keep _, _ ->
+          Lwt.return_error Kept_copy_gone
+      | _, Some (cid, rev) -> (
+        match%lwt Remote.get_latest_commit ~did client with
+        | Ok there when there = cid ->
+            Lwt.return_ok
+              (Unchanged
+                 { state with
+                   local_repo= Replace
+                 ; imported_rev= Some rev
+                 ; head= Some cid } )
+        | Ok _ ->
+            import ()
+        | Error e ->
+            Log.warn (fun log -> log "migration %s: %s" did e) ;
+            import () )
+      | _, None ->
+          import () )
+
+type blob_batch =
+  { imported: int
+  ; bytes: int
+  ; last_tried: string  (** the ones after it weren't *)
+  ; problem: State.blob_problem option
+  ; wait_until: float option
+        (** if there were too many requests, when to go on *) }
+
+(* seconds until no more blobs are asked for. other people wait for their turn, and
+   browsers don't wait forever *)
+let max_batch_duration = ref 30.
+
+let blob_imports = Turns.create ()
+
+(* one batch at a time for each account, so that the same files aren't copied twice *)
+let importing_blobs = Util.Keyed_lock.create ()
+
+let import_blobs_batch ~address ~did ~cids client =
+  Util.Keyed_lock.with_lock importing_blobs did
+  @@ fun () ->
+  Turns.take blob_imports ~address
+  @@ fun () ->
   let cids = List.sort_uniq String.compare cids in
   let pool = Lwt_pool.create 6 (fun () -> Lwt.return_unit) in
+  let until = Unix.gettimeofday () +. !max_batch_duration in
+  let is_late () = Unix.gettimeofday () > until in
+  let wait_until = ref None in
+  let last_tried = ref "" in
+  let bytes = ref 0 in
+  (* another request can have copied it while this one waited for its turn *)
+  let is_here cid_str =
+    match Cid.of_string cid_str with
+    | Ok cid ->
+        let%lwt user_db = User_store.connect did in
+        User_store.get_blob_metadata user_db cid |> Lwt.map Option.is_some
+    | Error _ ->
+        Lwt.return_false
+  in
   let fetch_one cid_str =
     let rec attempt remaining =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
-      | Error _ when remaining > 1 ->
+      | Error (Wait_until time) ->
+          wait_until := Some time ;
+          Lwt.return_false
+      | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
           attempt (remaining - 1)
-      | Error e ->
+      | Error (Unavailable e) ->
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
-          Lwt.return_error cid_str
+          Lwt.return_false
       | Ok (data, mimetype) -> (
         match Cid.of_string cid_str with
         | Error e ->
             Log.warn (fun log ->
                 log "migration %s: source returned invalid blob CID %s: %s" did
                   cid_str e ) ;
-            Lwt.return_error cid_str
+            Lwt.return_false
         | Ok cid -> (
             let actual = Cid.create cid.codec data in
             if not (Cid.equal actual cid) then (
               Log.warn (fun log ->
                   log "migration %s: blob contents do not match CID %s" did
                     cid_str ) ;
-              Lwt.return_error cid_str )
+              Lwt.return_false )
             else
               try%lwt
+                let%lwt user_db = User_store.connect did in
                 let%lwt _ = User_store.put_blob user_db cid mimetype data in
-                Lwt.return_ok ()
+                bytes := !bytes + Bytes.length data ;
+                Lwt.return_true
               with exn ->
                 Log.warn (fun log ->
                     log "migration %s: failed to store blob %s: %s" did cid_str
                       (Printexc.to_string exn) ) ;
-                Lwt.return_error cid_str ) )
+                Lwt.return_false ) )
     in
-    Lwt_pool.use pool (fun () -> attempt 3)
+    Lwt_pool.use pool (fun () ->
+        if !wait_until <> None || is_late () then Lwt.return_false
+        else (
+          last_tried := cid_str ;
+          match%lwt is_here cid_str with
+          | true ->
+              Lwt.return_false
+          | false ->
+              attempt 3
+          | exception exn ->
+              (* the account can have been deleted *)
+              Log.warn (fun log ->
+                  log "migration %s: failed to look for blob %s: %s" did cid_str
+                    (Printexc.to_string exn) ) ;
+              Lwt.return_false ) )
   in
-  let%lwt results = Lwt_list.map_p fetch_one cids in
-  let imported = List.length (List.filter Result.is_ok results) in
-  let failed = List.length cids - imported in
+  let%lwt stored = Lwt_list.filter_p fetch_one cids in
+  let imported = List.length stored in
   Log.info (fun log ->
-      log "migration %s: blob batch complete imported=%d failed=%d" did imported
-        failed ) ;
-  Lwt.return (imported, failed)
+      log "migration %s: blob batch complete imported=%d missing=%d" did
+        imported
+        (List.length cids - imported) ) ;
+  let problem : State.blob_problem option =
+    if !wait_until <> None then Some Too_many_requests
+    else if is_late () then Some No_answer
+    else None
+  in
+  Lwt.return
+    { imported
+    ; bytes= !bytes
+    ; last_tried= !last_tried
+    ; problem
+    ; wait_until= !wait_until }
 
-let list_missing_blobs ~did ~limit ?cursor () =
+let list_missing_blobs ~did ~limit ~cursor =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
-    let cursor = Option.value ~default:"" cursor in
     let%lwt blobs = User_store.list_missing_blobs ~limit ~cursor us in
-    let cids = List.map (fun (_, cid) -> Cid.to_string cid) blobs in
-    let next_cursor =
-      if List.length blobs >= limit then List.nth_opt cids (List.length cids - 1)
-      else None
-    in
-    Lwt.return_ok (cids, next_cursor)
+    Lwt.return_ok (List.map (fun (_, cid) -> Cid.to_string cid) blobs)
   with exn ->
     Lwt.return_error ("Failed to list missing blobs: " ^ Printexc.to_string exn)
+
+let list_all_missing_blobs ~did =
+  let open Lwt_result.Syntax in
+  let limit = 1000 in
+  let rec go acc cursor =
+    let* cids = list_missing_blobs ~did ~limit ~cursor in
+    let acc = List.rev_append cids acc in
+    if List.length cids < limit then Lwt.return_ok acc else go acc (List.hd acc)
+  in
+  go [] ""
 
 let check_account_status ~did =
   try%lwt
@@ -186,21 +439,94 @@ let check_account_status ~did =
     Lwt.return_error
       ("Failed to check account status: " ^ Printexc.to_string exn)
 
-let count_missing_blobs ~did =
+let count_missing_blobs ?cursor ~did () =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
-    let%lwt count = User_store.count_missing_blobs us in
+    let%lwt count = User_store.count_missing_blobs ?cursor us in
     Lwt.return_ok count
   with exn ->
     Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)
 
-let activate_account did db =
-  let%lwt () = Data_store.activate_actor did db in
-  let%lwt _ =
-    Sequencer.sequence_account db ~did ~active:true ~status:`Active ()
+(* an account that was here before can have a new handle by now, and it can change
+   until the identity moves. returns the one to use, which is the one from before
+   if the DID document has none, or one that couldn't be chosen here *)
+let update_handle ~did ~handle db =
+  let handle = String.lowercase_ascii handle in
+  match%lwt
+    Lwt.both
+      (Data_store.get_actor_by_identifier did db)
+      (Data_store.get_actor_by_identifier handle db)
+  with
+  | None, _ ->
+      Lwt.return_error "Account not found"
+  | Some actor, _
+    when actor.handle = handle
+         || (not (Record_validator.is_handle handle))
+         || Result.is_error (Identity_util.validate_handle handle) ->
+      Lwt.return_ok actor.handle
+  | _, Some _ ->
+      Lwt.return_error
+        ( "The handle @" ^ handle
+        ^ " is already taken on this PDS. You may need to use a different \
+           handle." )
+  | Some _, None ->
+      let%lwt () = Data_store.update_actor_handle ~did ~handle db in
+      Lwt.return_ok handle
+
+type login_update =
+  { password_updated: bool
+  ; email_in_use: string option
+        (** the one from the old PDS, if another account here has it *) }
+
+(* accounts that move here get the login they have on their old PDS. one that was
+   here before still has its login from then. only for accounts whose identity
+   already points here, so errors are only logged *)
+let update_login ~did ~email ~new_password_hash db =
+  let ignore_errors what ~default f =
+    try%lwt f ()
+    with exn ->
+      Log.warn (fun log ->
+          log "migration %s: failed to update %s: %s" did what
+            (Printexc.to_string exn) ) ;
+      Lwt.return default
   in
-  let%lwt _ = Sequencer.sequence_identity ~did db () in
-  Lwt.return_unit
+  let%lwt password_updated =
+    match new_password_hash with
+    | Some password_hash ->
+        ignore_errors "password" ~default:false (fun () ->
+            let%lwt () =
+              Data_store.update_password_hash ~did ~password_hash db
+            in
+            Lwt.return_true )
+    | None ->
+        Lwt.return_false
+  in
+  let%lwt email_in_use =
+    ignore_errors "email" ~default:None (fun () ->
+        let email = String.lowercase_ascii email in
+        let%lwt actor, owner =
+          Lwt.both
+            (Data_store.get_actor_by_identifier did db)
+            (Data_store.get_actor_by_identifier email db)
+        in
+        match (actor, owner) with
+        | Some actor, _
+          when String.lowercase_ascii actor.email = email
+               (* what's used when the old PDS doesn't tell us the address *)
+               || String.starts_with
+                    ~prefix:(String.lowercase_ascii did ^ "@")
+                    email
+               || not (is_email_address email) ->
+            Lwt.return_none
+        | Some _, Some _ ->
+            Lwt.return_some email
+        | Some _, None ->
+            let%lwt () = Data_store.update_email ~did ~email db in
+            Lwt.return_none
+        | None, _ ->
+            Lwt.return_none )
+  in
+  Lwt.return {password_updated; email_in_use}
 
 let submit_plc_operation ~did ~handle ~kem_key
     ~(operation : Plc.signed_operation) db =

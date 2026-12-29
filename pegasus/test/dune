@@ -1,6 +1,7 @@
 (tests
  (names
   test_backup
+  test_account_move
   test_public_blobs
   test_sequencer
   test_scopes

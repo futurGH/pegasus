@@ -468,6 +468,30 @@ let assert_active ~did ds : unit Lwt.t =
 
 let check_active t ds : unit Lwt.t = assert_active ~did:t.did ds
 
+(* signs the repo again, as it is, and then runs [f] before anything can be written
+   to it. none if there's no repo *)
+let renew_commit t (f : Cid.t * signed_commit * bytes -> 'a Lwt.t) :
+    'a option Lwt.t =
+  let%lwt ds = Data_store.connect () in
+  with_write_lock t (fun () ->
+      let%lwt () = check_active t ds in
+      let%lwt () = announce_commits t ds in
+      match%lwt User_store.get_commit t.db with
+      | None ->
+          Lwt.return_some None
+      | Some (previous_cid, previous) ->
+          let cid, commit, block =
+            create_commit t ~previous:(Some previous) previous.data
+          in
+          if%lwt
+            User_store.commit_changes t.db ~expected:(Some previous_cid)
+              ~commit:(cid, block) ~blocks:[] ~records:[]
+          then (
+            t.commit <- Some (cid, commit) ;
+            let%lwt result = f (cid, commit, block) in
+            Lwt.return_some (Some result) )
+          else Lwt.return_none )
+
 (* like apply_writes, but [plan] decides what to write once nothing else can
    change the repo. it gets the cid of the current commit, and can run more than
    once. nothing is written if it returns an error *)
@@ -720,13 +744,16 @@ type signing_keys =
   ; earlier: unit -> Kleidos.key list Lwt.t
         (** only looked up if it isn't signed with the current one *) }
 
+(* the keys couldn't be looked up, which says nothing about the repo *)
+exception Keys_unavailable of string
+
 let published_signing_keys did : signing_keys Lwt.t =
   let%lwt did_doc =
     match%lwt Id_resolver.Did.resolve ~skip_cache:true did with
     | Ok doc ->
         Lwt.return doc
     | Error e ->
-        Lwt.fail_with ("could not resolve commit signer: " ^ e)
+        Lwt.fail (Keys_unavailable ("could not resolve commit signer: " ^ e))
   in
   let current =
     match Id_resolver.Did.Document.get_verification_key did_doc "#atproto" with
@@ -746,12 +773,16 @@ let published_signing_keys did : signing_keys Lwt.t =
             keys
           |> Lwt.return
       | Error e ->
-          Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+          Lwt.fail
+            (Keys_unavailable ("could not look up earlier signing keys: " ^ e))
   in
   Lwt.return {current; earlier}
 
-let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
-    : (t, exn) Lwt_result.t =
+(* [before_replacing] can refuse the new repo by raising. nothing else can write to
+   the account's repo while it runs, or between that and replacing it *)
+let import_car ?(signing_keys = published_signing_keys)
+    ?(before_replacing = fun ~record_count:_ _ -> Lwt.return_unit) t
+    (stream : Car.stream) : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
     let%lwt roots, blocks_seq = Car.read_car_stream stream in
@@ -864,6 +895,9 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
     let is_outdated = ref false in
     let%lwt () =
       User_store.with_write_lock t.db (fun () ->
+          let%lwt () =
+            before_replacing ~record_count:(List.length record_data) commit
+          in
           let%lwt () =
             Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
                 Util.Sqlite.transact ~immediate:true conn (fun () ->

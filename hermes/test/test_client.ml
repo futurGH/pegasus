@@ -284,6 +284,41 @@ let test_401_unauthorized () =
   in
   Lwt.return_unit
 
+let test_429_rate_limited () =
+  let limited_for headers =
+    run_lwt
+    @@ fun () ->
+    let response =
+      Mock_http.json_response ~status:`Too_many_requests ~headers (`Assoc [])
+    in
+    Test_utils.with_mock_responses [response] (fun (module C) client ->
+        let* () =
+          Lwt.catch
+            (fun () ->
+              let* _ = C.query_stream client "some.endpoint" (`Assoc []) in
+              fail "should have raised" )
+            (function
+              | Hermes.Xrpc_error {status= 429; _} ->
+                  Lwt.return_unit
+              | e ->
+                  Lwt.reraise e )
+        in
+        Lwt.return
+          (Option.map
+             (fun time -> Float.round (time -. Unix.gettimeofday ()))
+             (C.get_rate_limited_until client) ) )
+    |> Lwt.map fst
+  in
+  let check = check (option (float 1.5)) in
+  let reset = Printf.sprintf "%.0f" (Unix.gettimeofday () +. 100.) in
+  check "unix time" (Some 100.) (limited_for [("RateLimit-Reset", reset)]) ;
+  check "seconds" (Some 100.) (limited_for [("RateLimit-Reset", "100")]) ;
+  check "retry-after" (Some 100.)
+    (limited_for [("Retry-After", "100"); ("RateLimit-Reset", "5")]) ;
+  check "a date" None
+    (limited_for [("Retry-After", "Tue, 29 Dec 2026 07:28:00 GMT")]) ;
+  check "neither" None (limited_for [])
+
 let test_500_server_error () =
   run_lwt
   @@ fun () ->
@@ -380,6 +415,7 @@ let auth_tests =
 
 let error_tests =
   [ ("401 unauthorized", `Quick, test_401_unauthorized)
+  ; ("429 rate limited", `Quick, test_429_rate_limited)
   ; ("500 server error", `Quick, test_500_server_error)
   ; ("malformed error response", `Quick, test_malformed_error_response) ]
 

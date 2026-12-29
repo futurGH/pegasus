@@ -4,6 +4,7 @@ type t =
   { service: Uri.t
   ; mutable headers: (string * string) list
   ; mutable session: Types.session option
+  ; mutable rate_limited_until: float option
   ; on_request: (t -> unit Lwt.t) option
         (* called before each request for token refresh *) }
 
@@ -20,6 +21,8 @@ module type S = sig
   val get_session : t -> Types.session option
 
   val get_service : t -> Uri.t
+
+  val get_rate_limited_until : t -> float option
 
   val query :
        t
@@ -62,11 +65,19 @@ end
 module Make (Http : Http_backend.S) : S = struct
   let make ~service () =
     let service = Uri.of_string service in
-    {service; headers= []; session= None; on_request= None}
+    { service
+    ; headers= []
+    ; session= None
+    ; rate_limited_until= None
+    ; on_request= None }
 
   let make_with_interceptor ~service ~on_request () =
     let service = Uri.of_string service in
-    {service; headers= []; session= None; on_request= Some on_request}
+    { service
+    ; headers= []
+    ; session= None
+    ; rate_limited_until= None
+    ; on_request= Some on_request }
 
   let set_session t session =
     t.session <- Some session ;
@@ -81,6 +92,33 @@ module Make (Http : Http_backend.S) : S = struct
   let get_session t = t.session
 
   let get_service t = t.service
+
+  let get_rate_limited_until t = t.rate_limited_until
+
+  (* the status of a response. remembers when a service that has had too many
+     requests accepts more *)
+  let read_status t resp =
+    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    if status = 429 then begin
+      let now = Unix.gettimeofday () in
+      let seconds name =
+        Option.bind
+          (Cohttp.Header.get (Cohttp.Response.headers resp) name)
+          (fun value -> float_of_string_opt (String.trim value))
+      in
+      t.rate_limited_until <-
+        ( match (seconds "retry-after", seconds "ratelimit-reset") with
+        | Some seconds, _ ->
+            Some (now +. seconds)
+        (* atproto services send a unix time, others the number of seconds *)
+        | None, Some reset when reset > 1_000_000_000. ->
+            Some reset
+        | None, Some seconds ->
+            Some (now +. seconds)
+        | None, None ->
+            None )
+    end ;
+    status
 
   (* build query string from json params *)
   let params_to_query (params : Yojson.Safe.t) : (string * string list) list =
@@ -162,7 +200,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     let* body_str = read_body body in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
@@ -221,7 +259,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     let* body_str = read_body resp_body in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
@@ -269,7 +307,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     let* body_str = Cohttp_lwt.Body.to_string body in
     let body = Bytes.of_string body_str in
     if status >= 200 && status < 300 then
@@ -311,7 +349,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     if status >= 200 && status < 300 then
       let content_type =
         Cohttp.Response.headers resp
@@ -365,7 +403,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     let* body_str = Cohttp_lwt.Body.to_string resp_body in
     let body = Bytes.of_string body_str in
     if status >= 200 && status < 300 then
@@ -413,7 +451,7 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
+    let status = read_status t resp in
     let* body_str = read_body resp_body in
     if status >= 200 && status < 300 then
       let json = Yojson.Safe.from_string body_str in

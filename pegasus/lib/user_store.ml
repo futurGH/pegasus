@@ -322,7 +322,8 @@ module Queries = struct
       get_one
         {sql| SELECT @int{COUNT(DISTINCT blob_cid)}
               FROM blobs_records
-              WHERE NOT EXISTS (
+              WHERE blob_cid > %string{cursor}
+              AND NOT EXISTS (
                 SELECT 1 FROM blobs WHERE cid = blobs_records.blob_cid
               )
         |sql}]
@@ -1616,6 +1617,15 @@ let rec wait_for_tidying t : unit Lwt.t =
   | _ ->
       Lwt.return_unit
 
+(* for when the database is closed. what it's doing right now is finished first *)
+let stop_tidying t : unit =
+  match Hashtbl.find_opt tidying t.did with
+  | Some state when state.store == t ->
+      Hashtbl.remove tidying t.did ;
+      Lwt_condition.signal state.requested ()
+  | _ ->
+      ()
+
 let backfill_retry_delay = ref 5.
 
 (* a failure only leaves unused blobs public, which is better than making the
@@ -1689,6 +1699,36 @@ let connect ?create ?(is_migration = false) did : t Lwt.t =
                 Lwt.async (fun () ->
                     retry_backfill ~delay:!backfill_retry_delay t ) ;
               Lwt.return t )
+
+(* runs [f], which can delete the account's database. a pool that stayed open would
+   go on using the deleted file, and lose what's written to it if the account ever
+   comes back *)
+let with_closed did f =
+  let close {db; _} =
+    try%lwt Caqti_lwt_unix.Pool.drain db
+    with e -> Log.log_exn e ; Lwt.return_unit
+  in
+  with_connect_lock did (fun () ->
+      match Hashtbl.find_opt pool_cache did with
+      | None ->
+          f ()
+      | Some t ->
+          Hashtbl.remove pool_cache did ;
+          stop_tidying t ;
+          (* this waits for everyone who's using the database or waiting for it. if
+             that takes longer, it's closed later *)
+          let%lwt () = Lwt.choose [close t; Lwt_unix.sleep 5.] in
+          (* whoever still has it can open it again until [f] is done *)
+          (f ())
+            [%lwt.finally
+              Lwt.async (fun () -> close t) ;
+              Lwt.return_unit] )
+
+let delete_files did =
+  let db_file = Util.Constants.user_db_filepath did in
+  List.iter
+    (fun file -> try Sys.remove file with Sys_error _ -> ())
+    [db_file; db_file ^ "-wal"; db_file ^ "-shm"]
 
 let connect_readonly ?create did =
   (* runs the migrations, which can't be done without writing *)
@@ -1958,8 +1998,8 @@ let count_referenced_blobs t : int Lwt.t =
 let count_imported_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_imported_blobs ()
 
-let count_missing_blobs t : int Lwt.t =
-  Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ()
+let count_missing_blobs ?(cursor = "") t : int Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ~cursor
 
 (* the write lock is only held while the row is saved, so that a slow upload doesn't
    hold up other writes *)
