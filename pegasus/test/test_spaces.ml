@@ -171,7 +171,9 @@ let test_space_rev db =
   in
   let%lwt () = succeed db "deleteSpace" [("space", `String own)] >|= ignore in
   let%lwt own = create_space db "own" in
-  rev own >|= check (option string) "starts again" None
+  let%lwt again = rev own in
+  check bool "it goes on after that" true (again > next) ;
+  Lwt.return_unit
 
 let bad_spaces =
   [ ""
@@ -574,8 +576,7 @@ let test_clear db =
         let%lwt () = Lwt_unix.sleep 0.2 in
         let%lwt _ =
           Store.read store (fun conn ->
-              Store.apply_writes
-                {store; conn; changed_blobs= []; released_blobs= []}
+              Store.apply_writes (Store.new_tx store conn)
                 (Option.get (Util.Space_uri.parse_space empty))
                 [ Create
                     { collection= "com.example.like"
@@ -644,6 +645,9 @@ let test_own_repo_only db =
             [("space", `String space); ("policy", personal)]
             not_authorized ~auth
         in
+        let%lwt () =
+          refuse db "removeWriter" (in_repo space []) not_authorized ~auth
+        in
         refuse db "deleteSpace" [("space", `String space)] not_authorized ~auth )
       [ (Session other_did, space)
       ; (Session other_did, uri "never")
@@ -702,11 +706,19 @@ let test_authentication db =
     ; ("getLatestCommit", in_repo space [])
     ; ("listRepoOps", in_repo space [])
     ; ("getRepo", in_repo space [])
-    ; ("getDelegationToken", [("space", `String space)]) ]
+    ; ("getDelegationToken", [("space", `String space)])
+    ; ("removeWriter", in_repo space []) ]
   in
-  (* the other one is for those who don't have an account here *)
+  let for_others =
+    [ "authorizeSpaceSync"
+    ; "listWriters"
+    ; "notifyRepoUpdate"
+    ; "notifyCredentialsRevoked" ]
+  in
   check (list string) "every method"
-    (List.filter (( <> ) "authorizeSpaceSync") (List.map fst handlers))
+    (List.filter
+       (fun name -> not (List.mem name for_others))
+       (List.map fst handlers) )
     (List.map fst requests) ;
   let refuse_all what auth expected_status =
     Lwt_list.iter_s
@@ -1557,9 +1569,7 @@ let test_put_race db =
           let%lwt () = Lwt_unix.sleep 0.2 in
           let%lwt _ =
             Store.read store (fun conn ->
-                Store.apply_writes
-                  {store; conn; changed_blobs= []; released_blobs= []}
-                  parsed [write] )
+                Store.apply_writes (Store.new_tx store conn) parsed [write] )
           in
           Lwt.return result )
     in

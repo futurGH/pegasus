@@ -206,8 +206,9 @@ let is_for_other_appview req =
       false
 
 (* account management methods must be called directly by the user; they can't be
-   proxied or authorized using a service token. some servers ignore case in
-   method names *)
+   proxied or authorized using a service token. an account's notices about spaces are
+   only sent by its server, which doesn't need this to make a token. some servers
+   ignore case in method names *)
 let is_protected_method nsid =
   match String.lowercase_ascii nsid with
   | "com.atproto.admin.sendemail"
@@ -225,7 +226,9 @@ let is_protected_method nsid =
   | "com.atproto.server.requestemailconfirmation"
   | "com.atproto.server.requestemailupdate"
   | "com.atproto.server.revokeapppassword"
-  | "com.atproto.server.updateemail" ->
+  | "com.atproto.server.updateemail"
+  | "com.atproto.space.notifycredentialsrevoked"
+  | "com.atproto.space.notifyrepoupdate" ->
       true
   | _ ->
       false
@@ -269,11 +272,11 @@ let get_session_info identifier db =
     ; active
     ; status }
 
-(* for accounts that don't exist here yet; raises unless the token was issued
+(* for accounts that don't have to be here; raises unless the token was issued
    by [did] for this method *)
-let verify_did_ownership ~nsid ~did token =
+let verify_did_ownership ~nsid ~did ?audiences token =
   match%lwt
-    Jwt.verify_service_jwt ~nsid ~did
+    Jwt.verify_service_jwt ~nsid ~did ?audiences
       ~verify_sig:(fun _did pk ->
         Lwt.return
         @@ Jwt.verify_jwt token ~pubkey:(Kleidos.parse_multikey_str pk) )
@@ -728,6 +731,7 @@ module Verifiers = struct
     | OAuth
     | Refresh
     | Session
+    | SpaceCredential
     | SpaceRead
     | Authorization
     | AuthorizationOrSession
@@ -749,6 +753,8 @@ module Verifiers = struct
         refresh
     | Session ->
         session
+    | SpaceCredential ->
+        space_credential
     | SpaceRead ->
         space_read
     | Authorization ->

@@ -18,6 +18,14 @@ let consume_rate_limits kind ~did ~points =
     (fun name -> ignore (Xrpc.consume_shared_rate_limit ~name ~key:did ~points))
     [kind ^ "-hour"; kind ^ "-day"]
 
+(* for methods that anyone can call, for each address *)
+let rate_limit_by_address : Xrpc.rate_limit_rule =
+  Route
+    { duration_ms= 5 * Util.Time.minute
+    ; points= 3000
+    ; calc_key= None
+    ; calc_points= None }
+
 (* a cache must never give one account's answer to another *)
 let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
     ?(cache_control = "private") hdlr : Xrpc.init -> Dream.response Lwt.t =
@@ -129,6 +137,30 @@ let check_member_dids dids =
         Errors.invalid_request ("invalid did: " ^ did) )
     dids
 
+(* other servers *)
+
+(* checks that [did] has sent this request, to one of [audiences]. finding that out can
+   take a lookup, so everything that's faster to check should have been by then *)
+let assert_sent_by (ctx : Xrpc.context) ~nsid ~did ~audiences : unit Lwt.t =
+  let%lwt () =
+    match Auth.Verifiers.parse_bearer ctx.req with
+    | Error e ->
+        Errors.auth_required e
+    | Ok token ->
+        Auth.verify_did_ownership ~nsid ~did ~audiences token
+  in
+  List.iter
+    (fun (name, duration_ms, max_points) ->
+      Xrpc.consume_route_rate_limit
+        ~name:(nsid ^ "-" ^ name)
+        ~duration_ms ~key:did ~max_points ~consume_points:1
+      |> ignore )
+    [("hour", Util.Time.hour, 1500); ("day", Util.Time.day, 10_000)] ;
+  Lwt.return_unit
+
+(* how others refer to the server that an account's spaces are on *)
+let audiences_of_authority did = [did; Space.Token.audience_of_authority did]
+
 (* access *)
 
 let space_match ({authority; space_type; skey} : Space_uri.space) op :
@@ -193,9 +225,10 @@ let reader_address (ctx : Xrpc.context) =
 
 (* calls [f] with the store that has [repo], to read from it. that's for the account
    itself, and for those who the space's authority gave a credential. to anyone else,
-   it's as if the account had no repo in the space *)
-let with_repo (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) :
-    'a Lwt.t =
+   it's as if the account had no repo in the space. [not_found] is raised if the account
+   isn't here *)
+let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
+    (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
   check_did repo ;
   match ctx.auth with
   | SpaceCredential credential ->
@@ -215,7 +248,7 @@ let with_repo (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) :
               Errors.invalid_request ~name:"RepoDeactivated"
                 ("repository " ^ repo ^ " is deactivated")
           | None ->
-              repo_not_found repo )
+              not_found repo )
   | _ ->
       let did = Auth.get_authed_did_exn ctx.auth in
       if repo <> did then repo_not_found repo ;
@@ -224,13 +257,7 @@ let with_repo (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) :
 
 (* writing *)
 
-(* like Store.transact, but not for an account that was deactivated or deleted since
-   the request was authorized *)
-let transact (ctx : Xrpc.context) ~did (f : Store.tx -> 'a Lwt.t) : 'a Lwt.t =
-  let%lwt store = User_store.connect did in
-  Store.transact store (fun tx ->
-      let%lwt () = Repository.assert_active ~did ctx.db in
-      f tx )
+let transact (ctx : Xrpc.context) ~did f = Space.Changes.transact ~did ctx.db f
 
 (* others need an account's kem key to trust what it writes. ones from before spaces
    get theirs when they first use one, unless an admin was faster. the write is done

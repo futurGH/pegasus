@@ -8,48 +8,6 @@ open Space_requests
 module Client_keys = Oauth.Client_keys
 module Lookups = Pegasus.Lookups
 
-(* the server that they're on *)
-
-let answers : (string, Dream.request -> Dream.response Lwt.t) Hashtbl.t =
-  Hashtbl.create 10
-
-let requests : Dream.request list ref = ref []
-
-let path_of req = fst (Dream.split_target (Dream.target req))
-
-let serve () =
-  let socket = Unix.socket PF_INET SOCK_STREAM 0 in
-  Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) ;
-  let port =
-    match Unix.getsockname socket with ADDR_INET (_, port) -> port | _ -> 0
-  in
-  Unix.close socket ;
-  Lwt.async (fun () ->
-      Util.Http.serve ~interface:"127.0.0.1" ~port (fun req ->
-          requests := req :: !requests ;
-          match Hashtbl.find_opt answers (path_of req) with
-          | Some answer ->
-              answer req
-          | None ->
-              Dream.empty `Not_Found ) ) ;
-  let origin = Printf.sprintf "http://127.0.0.1:%d" port in
-  let rec wait () =
-    try%lwt Lwt.map ignore (Util.Http.fetch (Uri.of_string origin))
-    with _ ->
-      let%lwt () = Lwt_unix.sleep 0.01 in
-      wait ()
-  in
-  let%lwt () = wait () in
-  Lwt.return origin
-
-let respond ?(status = `OK) ?(content_type = "application/json") body _ =
-  Dream.respond ~status ~headers:[("Content-Type", content_type)] body
-
-let respond_json json = respond (Json.to_string json)
-
-let redirect_to url _ =
-  Dream.respond ~status:`Found ~headers:[("Location", url)] ""
-
 let count_requests path =
   List.length (List.filter (fun req -> path_of req = path) !requests)
 

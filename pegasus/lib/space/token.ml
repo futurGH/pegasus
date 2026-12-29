@@ -133,6 +133,15 @@ let create_credential ?(expires_in = credential_expiry_s) ~space ~key
            ; ("sub", `String space)
            ; ("cnf", `Assoc [("kid", `String key)]) ] )
 
+(* a credential's id, and when it expires in seconds *)
+let describe_credential token : string * int =
+  match Jwt.decode_jwt token with
+  | Ok (_, payload) ->
+      let open Yojson.Safe.Util in
+      (payload |> member "jti" |> to_string, payload |> member "exp" |> to_int)
+  | Error e ->
+      invalid_arg e
+
 open struct
   type claims =
     { iss: string
