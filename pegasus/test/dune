@@ -17,6 +17,7 @@
   test_sync_blocks
   test_put_record
   test_kem_key
+  test_identity_update
   test_reserved_keys
   test_access_control)
  (package pegasus)

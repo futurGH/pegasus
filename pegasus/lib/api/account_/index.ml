@@ -138,6 +138,9 @@ let post_handler =
                           render_page ~error:("Handle " ^ e) ()
                       | Error HandleTaken ->
                           render_page ~error:"Handle already taken" ()
+                      | Error CannotSign ->
+                          render_page ~error:Identity_util.cannot_change_handle
+                            ()
                       | Error (InternalServerError _) ->
                           render_page ~error:"Internal server error" ()
                       | Ok () ->

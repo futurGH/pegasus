@@ -8,6 +8,7 @@ module Time = Time
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
+module Keyed_lock = Keyed_lock
 
 (* returns all blob refs in a record. also includes blobs that are malformed, but
    say what they refer to, since imported records can have those *)
