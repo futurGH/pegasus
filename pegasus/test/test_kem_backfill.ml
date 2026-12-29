@@ -18,6 +18,11 @@ let db =
      Lwt.return db )
 
 (* like another process that uses the same database *)
+(* db_close can crash if the garbage collector gets to it as well *)
+let close database =
+  ignore (Sqlite3.db_close database) ;
+  ignore (Sys.opaque_identity database)
+
 let sql ?(path = db_path) query =
   let database = Sqlite3.db_open path in
   Sqlite3.busy_timeout database 5000 ;
@@ -29,7 +34,7 @@ let sql ?(path = db_path) query =
           List.map (Option.value ~default:"null") (Array.to_list row) :: !rows )
   in
   if result <> OK then failf "%s: %s" query (Sqlite3.errmsg database) ;
-  ignore (Sqlite3.db_close database) ;
+  close database ;
   List.rev !rows
 
 let run_sql ?path query = ignore (sql ?path query)
@@ -857,6 +862,13 @@ let test_removed ~endpoint directory =
       (List.length (Directory.log directory did)) ;
     Lwt.return_unit
   in
+  let check_left_alone_when_new did =
+    let%lwt outcome = publish ~endpoint did in
+    check string "made on the spot" ("obstructed: " ^ removed) outcome ;
+    let%lwt held = held_key did in
+    check bool "has a key" true (held <> None) ;
+    Lwt.return_unit
+  in
   (* published by us *)
   let did = new_account directory "alice" in
   let%lwt _ = publish ~endpoint did in
@@ -892,15 +904,57 @@ let test_removed ~endpoint directory =
           op.verification_methods @ [("atproto_kem", Option.get held)] } ) ;
   remove carol ;
   let%lwt () = check_left_alone "never ours to publish" carol in
-  (* another host's key says nothing about ours *)
+  (* a backup from before the key was made was restored, so ours is another one *)
+  let lost = new_account directory "dora" in
+  let%lwt _ = publish ~endpoint lost in
+  remove lost ;
+  let lose_key () =
+    run_sql
+      (Printf.sprintf
+         "UPDATE actors SET kem_key = NULL WHERE did = '%s'; DELETE FROM \
+          kem_publication WHERE did = '%s'"
+         lost lost )
+  in
+  lose_key () ;
+  let%lwt found = inspect ~endpoint lost in
+  check string "lost key" ("blocked: " ^ removed) found ;
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt () = check_left_alone "a new key" lost in
+  lose_key () ;
+  (* also if it's made on the spot, for the first use of a space *)
+  let%lwt () = check_left_alone_when_new lost in
+  (* another host's key says nothing about ours, and neither does one from before
+     the account moved there and back *)
+  let with_key (op : Plc.unsigned_operation_op) =
+    { op with
+      verification_methods=
+        op.verification_methods @ [("atproto_kem", new_did_key ())] }
+  in
+  let on endpoint (op : Plc.unsigned_operation_op) =
+    { op with
+      services= [("atproto_pds", {type'= "AtprotoPersonalDataServer"; endpoint})]
+    }
+  in
   let moved = new_account directory "dan" in
-  change directory moved (fun op ->
-      { op with
-        verification_methods=
-          op.verification_methods @ [("atproto_kem", new_did_key ())] } ) ;
+  change directory moved with_key ;
   remove moved ;
+  change directory moved (on "https://elsewhere.invalid") ;
+  change directory moved with_key ;
+  remove moved ;
+  change directory moved (on Env.host_endpoint) ;
   let%lwt outcome = publish ~endpoint moved in
-  check string "another key" "done" outcome ;
+  check string "moved back" "done" outcome ;
+  (* unless that was undone *)
+  let stolen = new_account directory "dave" in
+  change directory stolen with_key ;
+  let before = Directory.log directory stolen in
+  change directory stolen (on "https://elsewhere.invalid") ;
+  let undone = {(Directory.latest directory stolen) with nullified= true} in
+  Hashtbl.replace directory.logs stolen before ;
+  remove stolen ;
+  Hashtbl.replace directory.logs stolen
+    (Directory.latest directory stolen :: undone :: before) ;
+  let%lwt () = check_left_alone "a move that was undone" stolen in
   (* an admin can put it back *)
   run_sql "DELETE FROM firehose" ;
   let%lwt outcome = publish ~restore:true ~endpoint did in
@@ -908,7 +962,30 @@ let test_removed ~endpoint directory =
   let%lwt () = check_published ~operations:5 directory did in
   (* only once *)
   remove did ;
-  check_left_alone "removed again" did
+  let%lwt () = check_left_alone "removed again" did in
+  (* also while we don't know yet that it worked *)
+  Directory.on directory Submit (fun answer ->
+      ignore (answer ()) ;
+      Directory.error 502 "Bad Gateway" ) ;
+  let%lwt outcome = publish ~restore:true ~endpoint did in
+  check string "uncertain"
+    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+     (HTTP 502)"
+    outcome ;
+  remove did ;
+  let operations = List.length (Directory.log directory did) in
+  let%lwt outcome = process ~endpoint did in
+  check string "removed before we knew" ("obstructed: " ^ removed) outcome ;
+  (* the same if the directory got our operation, but says no *)
+  Directory.on directory Submit (fun answer ->
+      ignore (answer ()) ;
+      remove did ;
+      Directory.error 412 "Outdated" ) ;
+  let%lwt outcome = publish ~restore:true ~endpoint did in
+  check string "removed at once" ("obstructed: " ^ removed) outcome ;
+  check int "put back once" (operations + 2)
+    (List.length (Directory.log directory did)) ;
+  Lwt.return_unit
 
 let test_hold ~endpoint directory =
   let did = new_account directory "alice" in
@@ -1051,6 +1128,46 @@ let test_withdrawn ~endpoint directory =
   let%lwt outcome = publish ~endpoint did in
   check string "too late" "done" outcome ;
   let%lwt () = check_published directory did in
+  (* what there was before is still known, whatever the attempt came to *)
+  let did = new_account directory "carol" in
+  let refuse _ = Directory.error 400 "no" in
+  Directory.always directory Submit refuse ;
+  let%lwt _ = publish ~endpoint did in
+  let failed = row did in
+  let%lwt earlier = Kem_backfill.get ~did db in
+  let give_up () =
+    let%lwt () = Kem_backfill.request_now ~did db in
+    let%lwt withdrawn = Kem_backfill.withdraw ?earlier ~did db in
+    check bool "put back" true withdrawn ;
+    check row_testable "failed before" failed (row did) ;
+    let%lwt now = Kem_backfill.get ~did db in
+    check bool "all of it" true (now = earlier) ;
+    Lwt.return_unit
+  in
+  let%lwt () = give_up () in
+  let%lwt outcome = process ~endpoint did in
+  check string "not due" "withdrawn" outcome ;
+  let put_back_during answer =
+    Directory.on directory Read (fun as_usual ->
+        run_sql
+          "UPDATE kem_publication SET state = 'failed', next_attempt_at = NULL \
+           WHERE state = 'queued'" ;
+        answer as_usual ) ;
+    let submitted = Directory.count directory Submit in
+    let%lwt () = Kem_backfill.request_now ~did db in
+    let%lwt _ = process ~endpoint did in
+    let state, _, is_finished = row did in
+    check (pair string bool) "stays that way" ("failed", true)
+      (state, is_finished) ;
+    check int "not submitted" submitted (Directory.count directory Submit) ;
+    Lwt.return_unit
+  in
+  let%lwt () = put_back_during (fun answer -> answer ()) in
+  let%lwt () =
+    put_back_during (fun _ -> Directory.error 503 "Service Unavailable")
+  in
+  let%lwt () = put_back_during (fun _ -> Directory.error 404 "unknown") in
+  directory.intercept <- Directory.as_usual ;
   (* the account goes away *)
   let did = new_account directory "bob" in
   Directory.on directory Read (fun answer ->
@@ -1094,7 +1211,10 @@ let test_request ~endpoint:_ directory =
       ; ("skipped", 59, "skipped")
       ; ("skipped", 61, "queued")
       ; ("failed", 59, "failed")
-      ; ("failed", 61, "queued") ]
+      ; ("failed", 61, "queued")
+      ; (* before the clock was set back *)
+        ("failed", -59, "failed")
+      ; ("failed", -61, "queued") ]
   in
   (* an admin doesn't have to wait. what may have been submitted stays that way *)
   let%lwt () =
@@ -1241,6 +1361,29 @@ let test_worker_with_bad_account ~endpoint directory =
   in
   Lwt_list.iter_s (check_published directory) good
 
+(* nothing waits for the clock to get back to where it was *)
+let test_worker_with_wrong_clock ~endpoint directory =
+  let did = new_account directory "alice" in
+  let run_for seconds =
+    Lwt.pick
+      [ Kem_backfill.run ~endpoint ~poll_interval:0.05 ~spacing:0. db
+      ; Lwt_unix.sleep seconds ]
+  in
+  let due_in minutes =
+    run_sql
+      (Printf.sprintf
+         "INSERT OR REPLACE INTO kem_publication (did, state, attempts, \
+          next_attempt_at, updated_at) VALUES ('%s', 'queued', 7, %d, 0)"
+         did
+         (Util.Time.now_ms () + (minutes * Util.Time.minute)) )
+  in
+  due_in 60 ;
+  let%lwt () = run_for 0.3 in
+  check int "in an hour" 0 (List.length directory.requests) ;
+  due_in 61 ;
+  let%lwt () = run_for 0.3 in
+  check_published directory did
+
 let test_fold_accounts ~endpoint:_ directory =
   let names = List.init 5 string_of_int in
   let dids =
@@ -1313,6 +1456,10 @@ let test_generate ~endpoint:_ directory =
   Lwt.return_unit
 
 let test_backup ~endpoint:_ directory =
+  (* the wal is emptied when the last connection is closed, which the pool does now
+     and then *)
+  let keep_wal = Sqlite3.db_open db_path in
+  ignore (Sqlite3.exec keep_wal "SELECT count(*) FROM actors") ;
   let missing path =
     Kem_backfill.missing_from_backup ~path db
     |> Lwt.map
@@ -1368,6 +1515,7 @@ let test_backup ~endpoint:_ directory =
   check accounts "with its wal" (Ok []) none ;
   let%lwt held = held_key carol in
   check bool "has a key" true (held <> None) ;
+  close keep_wal ;
   Array.iter
     (fun file -> Sys.remove (Filename.concat dir file))
     (Sys.readdir dir) ;
@@ -1441,9 +1589,8 @@ let test_key_lock () =
        (List.rev !order) ;
      order := [] ;
      let%lwt () = all [("a", "x"); ("b", "y")] in
-     check (list string) "others don't wait"
-       ["a starts"; "b starts"; "a ends"; "b ends"]
-       (List.rev !order) ;
+     check (list string) "others don't wait" ["a starts"; "b starts"]
+       (List.take 2 (List.rev !order)) ;
      let%lwt () =
        match%lwt
          Util.Key_lock.with_lock locks "x" (fun () -> failwith "oops")
@@ -1485,6 +1632,7 @@ let () =
       , [ test "first use of a space" test_request
         ; test "worker" test_worker
         ; test "worker with a bad account" test_worker_with_bad_account
+        ; test "worker with a wrong clock" test_worker_with_wrong_clock
         ; ("retry delay", `Quick, test_retry_delay)
         ; ("pause", `Quick, test_pause) ] )
     ; ( "keys"

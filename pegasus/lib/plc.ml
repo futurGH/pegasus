@@ -442,23 +442,34 @@ let directory_error_of_exn exn =
 type latest_operation =
   { cid: string
   ; operation: signed_operation
-  ; past_kem_keys: string list
-        (** the KEM keys in the operations before it, or ones that were undone *)
-  }
+  ; past: past_operation list
+        (** from new to old, including ones that were nullified *) }
+
+and past_operation =
+  {kem_key: string option; pds: string option; nullified: bool}
 
 let cid_of_operation json =
   Cid.(create Dcbor (Dag_cbor.encode_yojson json) |> to_string)
 
 let latest_of_audit_log json =
   let open Yojson.Safe.Util in
-  let kem_key_of entry =
+  let past_operation entry =
     let operation = normalize_legacy_operation (member "operation" entry) in
-    match member "verificationMethods" operation with
-    | `Assoc methods ->
-        Option.bind (List.assoc_opt kem_method methods) to_string_option
-    | _ ->
-        (* a tombstone *)
-        None
+    (* a tombstone has none of these *)
+    let find path =
+      List.fold_left
+        (fun json name ->
+          match json with
+          | `Assoc fields ->
+              Option.value (List.assoc_opt name fields) ~default:`Null
+          | _ ->
+              `Null )
+        operation path
+      |> function `String value -> Some value | _ -> None
+    in
+    { kem_key= find ["verificationMethods"; kem_method]
+    ; pds= find ["services"; "atproto_pds"; "endpoint"]
+    ; nullified= entry |> member "nullified" |> to_bool }
   in
   let entries = to_list json in
   let current =
@@ -477,10 +488,10 @@ let latest_of_audit_log json =
         when cid_of_operation operation = cid
              && Yojson.Safe.equal normalized (signed_operation_to_yojson parsed)
         ->
-          let past_kem_keys =
-            List.filter (( <> ) latest) entries |> List.filter_map kem_key_of
+          let past =
+            List.filter (( <> ) latest) entries |> List.rev_map past_operation
           in
-          Ok {cid; operation= parsed; past_kem_keys}
+          Ok {cid; operation= parsed; past}
       | Ok _ ->
           Error "the latest operation has something unknown in it"
       | Error e ->

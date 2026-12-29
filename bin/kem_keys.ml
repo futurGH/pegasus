@@ -86,6 +86,9 @@ let in_a_while ms =
   | s ->
       Printf.sprintf "%d minutes" ((s + 59) / 60)
 
+(* [passing] is whether trying it again could help *)
+type trouble = {reason: string; passing: bool}
+
 (* how many accounts in a row the directory didn't answer for *)
 let unanswered = ref 0
 
@@ -106,10 +109,11 @@ let rec inspect ?(delay = 2) ?restore actor db =
           "The PLC directory isn't answering: %s. Nothing was changed; try \
            again later."
           reason ;
-      Lwt.return_error ("the PLC directory isn't answering: " ^ reason)
+      Lwt.return_error
+        {reason= "the PLC directory isn't answering: " ^ reason; passing= true}
   | Error (Refused reason) ->
       unanswered := 0 ;
-      Lwt.return_error reason
+      Lwt.return_error {reason; passing= false}
   | Ok finding ->
       unanswered := 0 ;
       Lwt.return_ok finding
@@ -180,7 +184,7 @@ let check_account ~operations counts (actor : actor) db =
   in
   let%lwt earlier = Kem_backfill.get ~did:actor.did db in
   match finding with
-  | Error reason ->
+  | Error {reason; _} ->
       show "error" (": " ^ reason) ;
       Lwt.return {counts with errors= counts.errors + 1}
   | Ok Listed ->
@@ -242,10 +246,20 @@ let check ?account ~operations () =
   print_newline () ;
   if counts = no_accounts then say "There are no accounts yet."
   else show_counts counts ;
-  if !is_safe = Some false then say "\n%s" unsafe ;
+  let has_addable = counts.ready + counts.without_key + counts.failed > 0 in
+  ( match !is_safe with
+  | Some false ->
+      say "\n%s" unsafe
+  | None when has_addable ->
+      say
+        "\n\
+         The PLC directory didn't say whether it can be used safely. Run this \
+         again before you publish any keys."
+  | _ ->
+      () ) ;
   if counts.without_key > 0 then
     say "\nNext, make the missing keys: pegasus kem-keys generate"
-  else if counts.ready > 0 && !is_safe <> Some false then
+  else if counts.ready > 0 && !is_safe = Some true then
     say
       "\n\
        Next, back up %s if you haven't since the keys were made, then publish \
@@ -317,7 +331,7 @@ let find_account_to_publish id db =
   let%lwt actor = find_account id db in
   let rec find ~restore =
     match%lwt inspect ~restore actor db with
-    | Error reason ->
+    | Error {reason; _} ->
         blocked actor reason
     | Ok Listed ->
         say "%s has a published key already." (name actor) ;
@@ -333,9 +347,9 @@ let find_account_to_publish id db =
         if restore then
           say
             "\n\
-             This key was in the DID document of %s before, and has been \
-             removed since. The account's owner may have done that on purpose, \
-             so ask them before you put it back."
+             The DID document of %s had a KEM key before, which has been \
+             removed. The account's owner may have done that on purpose, so \
+             ask them before you put it back."
             (name actor) ;
         Lwt.return ([actor], restore)
   in
@@ -371,8 +385,10 @@ let find_accounts_to_publish ~limit db =
               (Kem_backfill.obstacle_to_string Removed)
               to_put_back ;
             unchanged
-        | Error reason, _ ->
-            incr trouble ; leave_out actor reason "" ; unchanged
+        | Error {reason; passing}, _ ->
+            if passing then incr trouble ;
+            leave_out actor reason "" ;
+            unchanged
         | Ok (Listed | Blocked _), _ ->
             unchanged )
       ([], 0) db
@@ -487,7 +503,7 @@ let publish_one ~impatient ~restore (actor : actor) db =
         (* an app asked for this one, not us *)
         Lwt.return_false
     | _ ->
-        Kem_backfill.withdraw ~did db
+        Kem_backfill.withdraw ?earlier ~did db
   in
   let result = wait ~impatient ~did db in
   match%lwt
@@ -572,6 +588,14 @@ let publish ~yes target =
               incr published ;
               show "published" ;
               go (index + 1) 0 rest
+          | Some (Skipped reason)
+            when restore
+                 && reason = Kem_backfill.(obstacle_to_string Types.Removed) ->
+              stop
+                "The key was sent to the PLC directory, but it isn't in the \
+                 DID document of %s now. Either that didn't work, or it was \
+                 removed again. To try once more, run this again."
+                (name actor)
           | Some (Skipped reason) when not impatient ->
               blocked actor reason
           | Some (Skipped reason) ->

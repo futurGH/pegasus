@@ -17,9 +17,9 @@ Use these in order. With Docker, put `docker compose exec pds` in front of them.
 5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
 6. `pegasus kem-keys publish --all` does the rest.
 
-Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If there was trouble with any account, it says so at the end and exits with 1.
+Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If the directory had trouble with any account, it says so at the end and exits with 1. An account whose history can't be read is only left out.
 
-`--limit` and `--all` leave out accounts that the directory refused before, and accounts whose key was in their document once and has been removed since. Their owners may have done that on purpose. Publishing such an account by itself tries it again or puts the key back.
+`--limit` and `--all` leave out accounts that the directory refused before, and accounts whose document had a key before that has been removed since. Their owners may have done that on purpose. Publishing such an account by itself tries it again or puts the key back.
 
 The owners of `did:web` accounts have to add the key to their document themselves. `/account/identity` shows them what to add, and `pegasus kem-keys check` shows the key too.
 
@@ -31,7 +31,7 @@ Each update is a signed operation in a public, append-only log, against the iden
 | --- | --- | --- |
 | A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | The key is on disk before it's published, and can be backed up before that |
 | A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | The operation is made from the latest one, names it as `prev`, and is submitted with `If-Match`. Nothing is submitted to a directory that doesn't support that |
-| A key comes back after its owner removed it | We overrule an account's owner | The directory's log shows that the document had the key before. Only an admin can put it back, for one account at a time |
+| A key comes back after its owner removed it | We overrule an account's owner | The directory's log shows that the document had the key before. That also counts if it was another key, since ours can be new after a backup was restored. Only an admin can put it back, for one account at a time, and it's submitted once |
 | Another field changes by accident | The account could lose its handle, repo or recovery key | Every field is copied, and the result is compared with the original before it's submitted |
 | We update an account that has moved away | We interfere with another host's account | The document has to name our signing key, rotation key and address |
 | An account's owner is changing or moving their identity | The operation they were given is refused | The account is left alone while they have a code for an operation, and for an hour after they got one |
@@ -70,7 +70,7 @@ For each account, the server:
 | Foreign key | The document lists a KEM key that isn't ours | Skip. It's never replaced |
 | Moved | The document names another signing key or server | Skip |
 | No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key |
-| Removed | An earlier operation has our key, but the latest one doesn't | Skip, unless an admin publishes this account by itself |
+| Removed | An earlier operation has our key, or any KEM key since the account came to this server, but the latest one has none | Skip, unless an admin publishes this account by itself |
 | Tombstoned | The latest operation is a tombstone | Skip |
 | Unregistered | The directory doesn't know the DID | Skip |
 | `did:web` | Not in the PLC directory | Skip, unless its document lists our key |

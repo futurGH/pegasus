@@ -80,6 +80,15 @@ module Queries = struct
                 updated_at = excluded.updated_at
         |sql}]
 
+  let put_back =
+    [%rapper
+      get_opt
+        {sql| UPDATE kem_publication
+              SET state = %State{state}, detail = %string?{detail}, attempts = %int{attempts}, next_attempt_at = NULL, restore = 0, updated_at = %int{updated_at}
+              WHERE did = %string{did} AND state = 'queued'
+              RETURNING @string{did}
+        |sql}]
+
   let withdraw =
     [%rapper
       get_opt
@@ -88,12 +97,13 @@ module Queries = struct
               RETURNING @string{did}
         |sql}]
 
-  (* one that keeps failing doesn't hold up the others *)
+  (* one that keeps failing doesn't hold up the others. nothing is ever put off until
+     after [latest], so if it is, the clock was set back *)
   let next_due =
     [%rapper
       get_opt
         {sql| SELECT @string{did} FROM kem_publication
-              WHERE next_attempt_at <= %int{now}
+              WHERE (next_attempt_at <= %int{now} OR next_attempt_at > %int{latest})
               AND did IN (SELECT did FROM actors)
               ORDER BY attempts, next_attempt_at, updated_at LIMIT 1
         |sql}]
@@ -103,7 +113,7 @@ module Queries = struct
       execute
         {sql| UPDATE kem_publication
               SET next_attempt_at = %int{until}, detail = %string{detail}, updated_at = %int{now}
-              WHERE next_attempt_at <= %int{now}
+              WHERE (next_attempt_at <= %int{now} OR next_attempt_at > %int{latest})
         |sql}]
 
   let start_attempt =
@@ -115,20 +125,23 @@ module Queries = struct
               RETURNING @State{state}, @int{attempts}, @bool{restore}
         |sql}]
 
+  (* a removed key is only put back once. if it's gone when we look again, it may
+     have been removed again *)
   let start_submitting =
     [%rapper
       get_opt
-        {sql| UPDATE kem_publication SET state = 'submitting', updated_at = %int{now}
+        {sql| UPDATE kem_publication SET state = 'submitting', restore = 0, updated_at = %int{now}
               WHERE did = %string{did} AND next_attempt_at IS NOT NULL
               RETURNING @string{did}
         |sql}]
 
+  (* neither does anything if the request was withdrawn during the attempt *)
   let retry_later =
     [%rapper
       execute
         {sql| UPDATE kem_publication
               SET next_attempt_at = %int{next_attempt_at}, detail = %string{detail}, updated_at = %int{now}
-              WHERE did = %string{did}
+              WHERE did = %string{did} AND next_attempt_at IS NOT NULL
         |sql}]
 
   let finish =
@@ -136,7 +149,7 @@ module Queries = struct
       execute
         {sql| UPDATE kem_publication
               SET state = %State{state}, detail = %string?{detail}, next_attempt_at = NULL, updated_at = %int{now}
-              WHERE did = %string{did}
+              WHERE did = %string{did} AND next_attempt_at IS NOT NULL
         |sql}]
 
   let hold =
@@ -176,7 +189,7 @@ type finding =
             (** adds the key; none if the account doesn't have one yet *) }
   | Blocked of obstacle
 
-let is_served_here (services : Plc.service_map) =
+let is_this_server endpoint =
   let normalize endpoint =
     match String.lowercase_ascii endpoint with
     | "" ->
@@ -186,11 +199,32 @@ let is_served_here (services : Plc.service_map) =
     | e ->
         e
   in
+  normalize endpoint = normalize Env.host_endpoint
+
+let is_served_here (services : Plc.service_map) =
   match List.assoc_opt "atproto_pds" services with
   | Some {endpoint; _} ->
-      normalize endpoint = normalize Env.host_endpoint
+      is_this_server endpoint
   | None ->
       false
+
+(* whether the document had a key before, apart from other servers' keys. it isn't
+   always the one we have, since that can be a new one after a backup was restored *)
+let had_key ~held (past : Plc.past_operation list) =
+  let is_here (op : Plc.past_operation) =
+    Option.fold op.pds ~none:false ~some:is_this_server
+  in
+  let rec had_one_here = function
+    | [] ->
+        false
+    | (op : Plc.past_operation) :: earlier ->
+        if is_here op then op.kem_key <> None || had_one_here earlier
+        else (* it moved here after that *) op.nullified && had_one_here earlier
+  in
+  List.exists
+    (fun (op : Plc.past_operation) -> op.kem_key <> None && op.kem_key = held)
+    past
+  || had_one_here past
 
 let add_key ~kem_did_key ~cid (op : Plc.signed_operation_op) =
   Plc.sign_operation Env.rotation_key
@@ -235,7 +269,7 @@ let find_in_plc ?endpoint ~restore (actor : Data_store.Types.actor) =
       Ok (Blocked Unregistered)
   | Some {operation= Tombstone _; _} ->
       Ok (Blocked Tombstoned)
-  | Some ({operation= Operation op; cid; past_kem_keys} as latest) -> (
+  | Some ({operation= Operation op; cid; past} as latest) -> (
       if
         List.assoc_opt "atproto" op.verification_methods <> Some signing_key
         || not (is_served_here op.services)
@@ -248,10 +282,7 @@ let find_in_plc ?endpoint ~restore (actor : Data_store.Types.actor) =
             Ok (Blocked Foreign_key)
         | None when not (List.mem rotation_key op.rotation_keys) ->
             Ok (Blocked No_rotation_key)
-        | None
-          when (not restore)
-               && Option.fold held ~none:false ~some:(fun key ->
-                   List.mem key past_kem_keys ) ->
+        | None when (not restore) && had_key ~held past ->
             Ok (Blocked Removed)
         | None -> (
           match held with
@@ -373,7 +404,7 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
   | Some (Ok (Addable {operation= None; _})) ->
       Lwt.return (Postponed {reason= "the account has no key"; directory= false})
   | Some (Ok (Addable {latest; operation= Some operation})) -> (
-      let start_over ~submitted =
+      let start_over ~restore ~submitted =
         attempt ?endpoint ~tries:(tries - 1) ~restore ~submitted ~did db
       in
       (* asking the directory again is the only way to tell whether it has our
@@ -385,13 +416,13 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
         | Error (Outdated _) ->
             (* what it's outdated by can be the same operation, if something on
                the way sent it twice *)
-            start_over ~submitted:true
+            start_over ~restore:false ~submitted:true
         | Error (Refused reason) -> (
           match%lwt find () with
           | Some (Ok Listed) ->
               announce ~submitted:true
           | Some (Ok (Addable {latest= {cid; _}; _})) when cid <> latest.cid ->
-              start_over ~submitted:true
+              start_over ~restore:false ~submitted:true
           | _ ->
               Lwt.return (Rejected ("the PLC directory refused it: " ^ reason))
           )
@@ -410,7 +441,7 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
       in
       match%lwt Plc.honours_if_match ?endpoint ~latest did with
       | Error (Outdated _) ->
-          start_over ~submitted
+          start_over ~restore ~submitted
       | Error e ->
           Lwt.return (postponed_by_directory e)
       | Ok false ->
@@ -449,11 +480,13 @@ let obstacle_to_string = function
   | Foreign_key ->
       "its DID document has a KEM key that isn't ours"
   | Removed ->
-      "its key was in its DID document before, and has been removed"
+      "its DID document had a KEM key before, which has been removed"
 
-(* a minute, doubling up to an hour *)
+let max_retry_delay = Util.Time.hour
+
+(* a minute, doubling *)
 let retry_delay ~attempts =
-  min Util.Time.hour (Util.Time.minute * (1 lsl min 10 (max 0 (attempts - 1))))
+  min max_retry_delay (Util.Time.minute * (1 lsl min 10 (max 0 (attempts - 1))))
 
 let get ~did db = Util.Sqlite.use_pool db @@ Queries.get ~did
 
@@ -525,22 +558,37 @@ let request ~did db =
   match%lwt get ~did db with
   | Some {state= Queued | Submitting | Published; _} ->
       Lwt.return_unit
-  | Some {updated_at; _} when Util.Time.now_ms () - updated_at < Util.Time.hour
-    ->
+  | Some {updated_at; _}
+  (* not if the clock was set back *)
+    when abs (Util.Time.now_ms () - updated_at) < Util.Time.hour ->
       Lwt.return_unit
   | _ ->
       request_now ~did db
 
-(* true if it wasn't too late to stop *)
-let withdraw ~did db =
-  Util.Sqlite.use_pool db @@ Queries.withdraw ~did |> Lwt.map Option.is_some
+(* true if it wasn't too late to stop. [earlier] is what there was before the
+   request, such as why the account failed *)
+let withdraw ?earlier ~did db =
+  Util.Sqlite.use_pool db
+    ( match earlier with
+    | Some
+        { state= (Published | Skipped | Failed) as state
+        ; detail
+        ; attempts
+        ; updated_at
+        ; _ } ->
+        Queries.put_back ~did ~state ~detail ~attempts ~updated_at
+    | _ ->
+        Queries.withdraw ~did )
+  |> Lwt.map Option.is_some
 
 (* how long to leave the directory alone once it had trouble with this many
    accounts in a row. one could be that account's fault, and is only tried again
    later itself. not too long, since accounts without trouble wait as well *)
+let max_pause = 5 * Util.Time.minute
+
 let pause ~accounts =
   if accounts <= 1 then 0
-  else min (5 * Util.Time.minute) (retry_delay ~attempts:(accounts - 1))
+  else min max_pause (retry_delay ~attempts:(accounts - 1))
 
 (* handles requests one at a time, including ones that another process puts in the
    database *)
@@ -549,16 +597,19 @@ let run ?endpoint ?(poll_interval = 5.) ?(spacing = 1.) db =
      another one went fine since *)
   let rec loop ~in_trouble ~failures ~paused_until ~reason =
     let now = Util.Time.now_ms () in
-    match%lwt Util.Sqlite.use_pool db @@ Queries.next_due ~now with
+    let latest = now + max_retry_delay in
+    match%lwt Util.Sqlite.use_pool db @@ Queries.next_due ~now ~latest with
     | None ->
         let%lwt () =
           Lwt.pick [Lwt_unix.sleep poll_interval; Lwt_condition.wait requested]
         in
         loop ~in_trouble ~failures ~paused_until ~reason
-    | Some _ when now < paused_until ->
+    (* it can only be longer if the clock was set back *)
+    | Some _ when now < paused_until && paused_until <= now + max_pause ->
         let%lwt () =
           Util.Sqlite.use_pool db
-          @@ Queries.postpone_due ~now ~until:paused_until ~detail:reason
+          @@ Queries.postpone_due ~now ~latest ~until:paused_until
+               ~detail:reason
         in
         loop ~in_trouble ~failures ~paused_until ~reason
     | Some did -> (
@@ -651,7 +702,10 @@ let missing_from_backup ~path db =
     match Sqlite3.db_open ~mode:`READONLY ~uri:true uri with
     | database ->
         Fun.protect
-          ~finally:(fun () -> ignore (Sqlite3.db_close database))
+          ~finally:(fun () ->
+            ignore (Sqlite3.db_close database) ;
+            (* db_close can crash if the garbage collector gets to it as well *)
+            ignore (Sys.opaque_identity database) )
           (fun () -> read database)
     | exception Sqlite3.Error e ->
         Error e

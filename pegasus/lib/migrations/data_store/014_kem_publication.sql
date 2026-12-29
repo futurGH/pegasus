@@ -1,7 +1,8 @@
 -- progress of adding #atproto_kem to the did documents of accounts that were
 -- created without it. only has the accounts this was asked for.
 -- next_attempt_at is null once there's nothing left to do.
--- restore is 1 if an admin wants a key back that was removed from the document
+-- restore is 1 if an admin wants a key back that was removed from the document, until
+-- that has been submitted once
 CREATE TABLE IF NOT EXISTS kem_publication (
   did TEXT PRIMARY KEY REFERENCES actors(did) ON DELETE CASCADE,
   state TEXT NOT NULL,
