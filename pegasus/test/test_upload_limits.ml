@@ -6,6 +6,8 @@ open Pegasus
 
 let did = "did:plc:uploadtest"
 
+let moving_did = "did:plc:movingtest"
+
 let service = "did:web:service.invalid"
 
 let content size = String.init size (fun i -> Char.chr (i * 7 mod 251))
@@ -88,6 +90,18 @@ let check_refused what response = check (pair int string) what refused response
 
 let encodings = [("with a length", With_length); ("in chunks", Chunked)]
 
+let create_account db did =
+  let name = Str.last_chars did 10 in
+  let%lwt () =
+    Data_store.create_actor db ~did ~handle:(name ^ ".invalid")
+      ~email:(name ^ "@example.invalid")
+      ~password:"test-only"
+      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  User_store.connect ~create:true did |> Lwt.map ignore
+
 let test_files port =
   let upload encoding size =
     send port "POST" "com.atproto.repo.uploadBlob" (content size) ~encoding
@@ -125,18 +139,19 @@ let test_repos port =
       Lwt.return_unit )
     encodings
 
+(* these can be as large as json, even if files can't *)
 let test_passed_on port =
+  let limit = 5 * 1024 * 1024 in
+  check bool "files are smaller" true (Env.blob_upload_limit < limit) ;
   let pass_on encoding size =
     send port "POST" "app.example.upload" (content size) ~encoding
       ~headers:["atproto-proxy: " ^ service ^ "#test_service"]
   in
   Lwt_list.iter_s
     (fun (what, encoding) ->
-      let%lwt response = pass_on encoding Env.blob_upload_limit in
-      check (pair int string) what
-        (202, string_of_int Env.blob_upload_limit)
-        response ;
-      let%lwt response = pass_on encoding (Env.blob_upload_limit + 1) in
+      let%lwt response = pass_on encoding limit in
+      check (pair int string) what (202, string_of_int limit) response ;
+      let%lwt response = pass_on encoding (limit + 1) in
       check_refused what response ;
       Lwt.return_unit )
     encodings
@@ -154,65 +169,243 @@ let test_described port =
   Lwt.return_unit
 
 (* what the migration page copies from another server *)
+
+module Migrate = Api.Account_.Migrate
+module Remote = Migrate.Remote
+
+(* another server, whose responses have [size] bytes, unless they never end. it doesn't
+   close connections by itself *)
+type other =
+  { mutable size: int
+  ; mutable encoding: encoding
+  ; mutable repo_type: string
+  ; mutable is_endless: bool
+  ; mutable is_silent: bool  (** only sends the headers *)
+  ; mutable requests: int
+  ; mutable connections: int }
+
+let answer other socket =
+  let input = Lwt_io.of_fd ~mode:Input ~close:Lwt.return socket in
+  let output = Lwt_io.of_fd ~mode:Output ~close:Lwt.return socket in
+  let rec read_head lines =
+    match%lwt Lwt_io.read_line input with
+    | "" ->
+        Lwt.return (List.rev lines)
+    | line ->
+        read_head (line :: lines)
+  in
+  let%lwt head = read_head [] in
+  other.requests <- other.requests + 1 ;
+  let is_repo =
+    String.starts_with ~prefix:"GET /xrpc/com.atproto.sync.getRepo"
+      (List.hd head)
+  in
+  let%lwt () =
+    Lwt_io.write output
+      (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n%s\r\n\r\n"
+         (if is_repo then other.repo_type else "video/mp4")
+         ( match other.encoding with
+         | With_length ->
+             Printf.sprintf "Content-Length: %d" other.size
+         | Chunked ->
+             "Transfer-Encoding: chunked" ) )
+  in
+  let send data =
+    let%lwt () =
+      Lwt_io.write output
+        ( match other.encoding with
+        | With_length ->
+            data
+        | Chunked ->
+            Printf.sprintf "%x\r\n%s\r\n" (String.length data) data )
+    in
+    Lwt_io.flush output
+  in
+  let whole = if other.is_silent then "" else content other.size in
+  let rec go pos =
+    let size = min 10_000 (other.size - pos) in
+    if other.is_endless then
+      let%lwt () = send (String.make 1000 'a') in
+      let%lwt () = Lwt_unix.sleep 0.001 in
+      go 0
+    else if size > 0 then
+      let%lwt () = send (String.sub whole pos size) in
+      go (pos + size)
+    else if other.encoding = Chunked then send ""
+    else Lwt.return_unit
+  in
+  let%lwt () = if other.is_silent then Lwt_io.flush output else go 0 in
+  Lwt_io.read input |> Lwt.map ignore
+
+let start_other () =
+  let other =
+    { size= 0
+    ; encoding= With_length
+    ; repo_type= "application/vnd.ipld.car"
+    ; is_endless= false
+    ; is_silent= false
+    ; requests= 0
+    ; connections= 0 }
+  in
+  let port = free_port () in
+  let%lwt _ =
+    Lwt_io.establish_server_with_client_socket
+      (ADDR_INET (Unix.inet_addr_loopback, port))
+      (fun _ socket ->
+        other.connections <- other.connections + 1 ;
+        Lwt.finalize
+          (fun () ->
+            try%lwt answer other socket
+            with Unix.Unix_error _ | End_of_file -> Lwt.return_unit )
+          (fun () ->
+            other.connections <- other.connections - 1 ;
+            Lwt.return_unit ) )
+  in
+  Lwt.return
+    ( other
+    , Hermes.make_client ~service:(Printf.sprintf "http://127.0.0.1:%d" port) ()
+    )
+
+let check_closed what other =
+  let rec wait remaining =
+    if other.connections > 0 && remaining > 0 then
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait (remaining - 1)
+    else Lwt.return_unit
+  in
+  let%lwt () = wait 200 in
+  check int (what ^ ", connections") 0 other.connections ;
+  Lwt.return_unit
+
+let fetch_blob client =
+  match%lwt Remote.fetch_blob ~did ~cid:"abc" client with
+  | Ok (data, _) ->
+      Lwt.return (string_of_int (Bytes.length data))
+  | Error Too_large ->
+      Lwt.return "too large"
+  | Error (Unavailable e) ->
+      Lwt.return e
+  | Error (Wait_until _) ->
+      Lwt.return "wait"
+
+let fetch_repo client =
+  match%lwt Remote.fetch_repo ~did client with
+  | Error e ->
+      Lwt.return e
+  | Ok (stream, close) ->
+      Lwt.finalize
+        (fun () ->
+          try%lwt
+            Lwt_seq.fold_left
+              (fun size chunk -> size + Bytes.length chunk)
+              0 stream
+            |> Lwt.map string_of_int
+          with Failure e -> Lwt.return ("Failed to import repository: " ^ e) )
+        close
+
 let test_moves _port =
-  let module Remote = Api.Account_.Migrate.Remote in
-  let size = ref 0 and requests = ref 0 in
-  let answer content_type _ =
-    incr requests ;
-    Dream.stream
-      ~headers:[("Content-Type", content_type)]
-      (fun stream ->
-        let%lwt () = Dream.write stream (content (!size / 2)) in
-        Dream.write stream (content (!size - (!size / 2))) )
-  in
-  let%lwt port =
-    serve
-      [ Dream.get "/xrpc/com.atproto.sync.getBlob" (answer "video/mp4")
-      ; Dream.get "/xrpc/com.atproto.sync.getRepo"
-          (answer "application/vnd.ipld.car") ]
-  in
-  let client =
-    Hermes.make_client ~service:(Printf.sprintf "http://127.0.0.1:%d" port) ()
-  in
-  let fetch_blob () =
-    match%lwt Remote.fetch_blob ~did ~cid:"abc" client with
-    | Ok (data, _) ->
-        Lwt.return (string_of_int (Bytes.length data))
-    | Error Too_large ->
-        Lwt.return "too large"
-    | Error (Unavailable e) ->
-        Lwt.return e
-    | Error (Wait_until _) ->
-        Lwt.return "wait"
-  in
-  let fetch_repo () =
-    match%lwt Remote.fetch_repo ~did client with
-    | Error e ->
-        Lwt.return e
-    | Ok stream -> (
-      try%lwt
-        let%lwt size =
-          Lwt_seq.fold_left
-            (fun size chunk -> size + Bytes.length chunk)
-            0 stream
-        in
-        Lwt.return (string_of_int size)
-      with Failure e -> Lwt.return e )
-  in
+  let%lwt other, client = start_other () in
   let check_limit what fetch limit expected =
-    size := limit ;
-    let%lwt result = fetch () in
-    check string what (string_of_int limit) result ;
-    size := limit + 1 ;
-    let%lwt result = fetch () in
-    check string (what ^ ", too large") expected result ;
-    Lwt.return_unit
+    Lwt_list.iter_s
+      (fun (how, encoding) ->
+        let what = what ^ " " ^ how in
+        other.encoding <- encoding ;
+        other.is_endless <- false ;
+        other.size <- limit ;
+        let%lwt result = fetch client in
+        check string what (string_of_int limit) result ;
+        let%lwt () = check_closed what other in
+        let what = what ^ ", too large" in
+        other.size <- limit + 1 ;
+        let%lwt result = fetch client in
+        check string what expected result ;
+        let%lwt () = check_closed what other in
+        other.is_endless <- true ;
+        let%lwt result = fetch client in
+        check string (what ^ ", endless") expected result ;
+        check_closed (what ^ ", endless") other )
+      encodings
   in
   let%lwt () =
     check_limit "file" fetch_blob Env.blob_upload_limit "too large"
   in
-  check_limit "repo" fetch_repo Env.max_repo_import_size
-    "it's larger than this server allows. Its admin can raise the limit."
+  let repo_too_large =
+    "Failed to import repository: it's larger than this PDS allows. Its admin \
+     can raise the limit."
+  in
+  let%lwt () =
+    check_limit "repo" fetch_repo Env.max_repo_import_size repo_too_large
+  in
+  (* it doesn't have to arrive if its size is known *)
+  other.is_endless <- false ;
+  other.is_silent <- true ;
+  other.encoding <- With_length ;
+  other.size <- 1_000_000_000_000 ;
+  Lwt_list.iter_s
+    (fun (what, fetch, expected) ->
+      let%lwt result = fetch client in
+      check string what expected result ;
+      check_closed what other )
+    [ ("size of a file", fetch_blob, "too large")
+    ; ("size of a repo", fetch_repo, repo_too_large) ]
+
+(* also if the rest of it isn't needed for another reason *)
+let test_stopped_moves _port =
+  let%lwt other, client = start_other () in
+  other.is_endless <- true ;
+  other.encoding <- Chunked ;
+  let did = moving_did in
+  let db = Option.get !Data_store.pool in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let state =
+    `Assoc
+      [ ("did", `String did)
+      ; ("handle", `String "movingtest.invalid")
+      ; ("old_pds", `String "https://old.invalid")
+      ; ("session", `Null)
+      ; ("email", `String "movingtest@example.invalid")
+      ; ("blobs_imported", `Int 0)
+      ; ("blobs_failed", `Int 0)
+      ; ("blobs_cursor", `String "")
+      ; ("plc_requested", `Bool false) ]
+    |> Migrate.State.of_yojson |> Result.get_ok
+  in
+  let sync what repo_type =
+    other.repo_type <- repo_type ;
+    other.requests <- 0 ;
+    let%lwt result = Migrate.Ops.sync_repo ~address:"1.2.3.4" state client db in
+    check bool what true (Result.is_error result) ;
+    check int (what ^ ", requests") 1 other.requests ;
+    check_closed what other
+  in
+  let%lwt () = sync "not a repo" "application/vnd.ipld.car" in
+  sync "a page" "text/html"
+
+(* the ones that are too large are counted, and asked for once *)
+let test_missing_files _port =
+  let%lwt other, client = start_other () in
+  let cid data = Cid.create Raw (Bytes.of_string data) in
+  let file = cid (content Env.blob_upload_limit) in
+  (* it's still here if the tests have run before *)
+  let%lwt us = User_store.connect moving_did in
+  let%lwt () = User_store.delete_blob us file in
+  let import size =
+    other.size <- size ;
+    other.requests <- 0 ;
+    let%lwt {imported; too_large; problem; _} =
+      Migrate.Ops.import_blobs_batch ~address:"1.2.3.4" ~did:moving_did
+        ~cids:(List.map Cid.to_string [file; cid "not here"])
+        client
+    in
+    check bool "no other problem" true (problem = None) ;
+    Lwt.return (imported, too_large, other.requests)
+  in
+  let check = check (triple int int int) in
+  let%lwt result = import (Env.blob_upload_limit + 1) in
+  check "too large" (0, 2, 2) result ;
+  let%lwt result = import Env.blob_upload_limit in
+  check "not too large" (1, 0, 2) result ;
+  Lwt.return_unit
 
 let test_settings _port =
   let name = "PDS_TEST_SIZE" in
@@ -246,15 +439,8 @@ let start () =
     Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
   in
   let%lwt () = Migrations.run_migrations Data_store db in
-  let%lwt () =
-    Data_store.create_actor db ~did ~handle:"upload-test.invalid"
-      ~email:"test@example.invalid" ~password:"test-only"
-      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
-      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-  in
   Data_store.pool := Some db ;
-  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt _ = User_store.connect ~create:true did in
+  let%lwt () = Lwt_list.iter_s (create_account db) [did; moving_did] in
   let%lwt service_port =
     serve
       [ Dream.post "/xrpc/**" (fun req ->
@@ -297,6 +483,9 @@ let () =
       , [ test "files" test_files
         ; test "repos" test_repos
         ; test "passed on" test_passed_on ] )
-    ; ("moves", [test "from another server" test_moves])
+    ; ( "moves"
+      , [ test "limits" test_moves
+        ; test "stopped" test_stopped_moves
+        ; test "missing files" test_missing_files ] )
     ; ( "settings"
       , [test "described" test_described; test "values" test_settings] ) ]

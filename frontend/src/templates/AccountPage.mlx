@@ -779,7 +779,7 @@ let[@react.component] make
                                 else begin
                                   let error =
                                     if Fetch.Response.status response = 413 then
-                                      "This file is larger than this server \
+                                      "This file is larger than this PDS \
                                        allows."
                                     else "Import failed. Please try again."
                                   in

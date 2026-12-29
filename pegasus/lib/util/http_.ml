@@ -210,7 +210,10 @@ Hermes.Client.Make (struct
       request_whole ~public_only:true ~max_size:Limit.max_size ?body ~headers
         meth uri
     in
-    Lwt.return (response, Cohttp_lwt.Body.of_string body)
+    Lwt.return
+      { response
+      ; body= Cohttp_lwt.Body.of_string body
+      ; close= (fun () -> Lwt.return_unit) }
 
   let get ~headers uri = request ~headers `GET uri
 

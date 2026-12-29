@@ -24,8 +24,6 @@ let handler =
       match result with
       | Ok _ ->
           Dream.empty `OK
-      | Error Errors.PayloadTooLargeError ->
-          raise Errors.PayloadTooLargeError
       | Error (Failure msg | Invalid_argument msg) ->
           Errors.invalid_request msg
       | Error (Repository.Keys_unavailable msg) ->
