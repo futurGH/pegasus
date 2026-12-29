@@ -75,20 +75,35 @@ let[@react.component] make
   let importLoading, setImportLoading = useState (fun () -> false) in
   let importError, setImportError = useState (fun () -> None) in
   let importSuccess, setImportSuccess = useState (fun () -> false) in
+  (* the browser can use another account by now. this loads the page for that one *)
+  let%browser_only request init =
+    Fetch.fetchWithInit "/account" init
+    |> Js.Promise.then_ (fun response ->
+        ( if Fetch.Response.status response = 409 then
+            Webapi.Dom.(Window.setLocation window "/account?wrong_page=1") ) ;
+        Js.Promise.resolve response )
+  in
   (* the server says why with a 400 *)
   let%browser_only showRefusal response setError =
-    ( if Fetch.Response.status response = 400 then Fetch.Response.json response
-      else Js.Promise.resolve Js.Json.null )
-    |> Js.Promise.then_ (fun json ->
-        let reason =
-          Option.bind (Js.Json.decodeObject json) (fun answer ->
-              Option.bind (Js.Dict.get answer "message") Js.Json.decodeString )
-        in
-        setError (fun _ ->
-            Some
-              (Option.value reason
-                 ~default:"An error occurred. Please try again." ) ) ;
-        Js.Promise.resolve () )
+    match Fetch.Response.status response with
+    | 409 ->
+        (* the page is about to be loaded again *)
+        Js.Promise.resolve ()
+    | status ->
+        ( if status = 400 then Fetch.Response.json response
+          else Js.Promise.resolve Js.Json.null )
+        |> Js.Promise.then_ (fun json ->
+            let reason =
+              Option.bind (Js.Json.decodeObject json) (fun answer ->
+                  Option.bind
+                    (Js.Dict.get answer "message")
+                    Js.Json.decodeString )
+            in
+            setError (fun _ ->
+                Some
+                  (Option.value reason
+                     ~default:"An error occurred. Please try again." ) ) ;
+            Js.Promise.resolve () )
   in
   let showError = function
     | Some error -> (
@@ -128,6 +143,7 @@ let[@react.component] make
                 null )
             <form>
               <input type_="hidden" name="dream.csrf" value=csrf_token />
+              <input type_="hidden" name="did" value=current_user.did />
               <Button
                 type_="submit"
                 formMethod="post"
@@ -144,6 +160,7 @@ let[@react.component] make
             </p>
             <form className="flex flex-col gap-y-3">
               <input type_="hidden" name="dream.csrf" value=csrf_token />
+              <input type_="hidden" name="did" value=current_user.did />
               <ClientOnly
                 fallback=(<Input
                             name="email"
@@ -172,12 +189,13 @@ let[@react.component] make
                           ( Webapi.Url.URLSearchParams.makeWithArray
                               (Array.append
                                  [| ("dream.csrf", csrf_token)
+                                  ; ("did", current_user.did)
                                   ; ("action", action) |]
                                  fields )
                           |> Webapi.Url.URLSearchParams.toString )
                       in
                       let _ =
-                        Fetch.fetchWithInit "/account"
+                        request
                           (Fetch.RequestInit.make ~method_:Post ~body
                              ~headers:
                                (Fetch.HeadersInit.makeWithArray
@@ -381,12 +399,13 @@ let[@react.component] make
                               ( Webapi.Url.URLSearchParams.makeWithArray
                                   (Array.append
                                      [| ("dream.csrf", csrf_token)
+                                      ; ("did", current_user.did)
                                       ; ("action", action) |]
                                      fields )
                               |> Webapi.Url.URLSearchParams.toString )
                           in
                           let _ =
-                            Fetch.fetchWithInit "/account"
+                            request
                               (Fetch.RequestInit.make ~method_:Post ~body
                                  ~headers:
                                    (Fetch.HeadersInit.makeWithArray
@@ -664,6 +683,7 @@ let[@react.component] make
               <div className="flex flex-row gap-x-3 mt-2">
                 <form className="flex-1">
                   <input type_="hidden" name="dream.csrf" value=csrf_token />
+                  <input type_="hidden" name="did" value=current_user.did />
                   <Button
                     kind=`Danger_secondary
                     type_="submit"
@@ -688,12 +708,13 @@ let[@react.component] make
                             ( Webapi.Url.URLSearchParams.makeWithArray
                                 (Array.append
                                    [| ("dream.csrf", csrf_token)
+                                    ; ("did", current_user.did)
                                     ; ("action", action) |]
                                    fields )
                             |> Webapi.Url.URLSearchParams.toString )
                         in
                         let _ =
-                          Fetch.fetchWithInit "/account"
+                          request
                             (Fetch.RequestInit.make ~method_:Post ~body
                                ~headers:
                                  (Fetch.HeadersInit.makeWithArray

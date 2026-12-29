@@ -35,8 +35,8 @@ let setup_handler =
 
 let verify_handler =
   Xrpc.handler (fun ctx ->
-      let%lwt did = Session.get_current_did_exn ctx.req in
       let%lwt {code; _} = Xrpc.parse_body ctx.req verify_request_of_yojson in
+      let%lwt did = Session.get_current_did_exn ctx.req in
       match%lwt Totp.verify_and_enable ~did ~code ctx.db with
       | Error msg ->
           Errors.invalid_request msg

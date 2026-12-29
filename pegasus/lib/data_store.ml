@@ -38,6 +38,7 @@ module Queries = struct
     [%rapper
       execute
         {sql| INSERT INTO actors (
+                has_older_cookies,
                 did,
                 handle,
                 email,
@@ -48,6 +49,7 @@ module Queries = struct
                 created_at,
                 deactivated_at
               ) VALUES (
+                0,
                 %string{did},
                 %string{handle},
                 %string{email},
@@ -75,6 +77,13 @@ module Queries = struct
       get_opt
         {sql| SELECT @string{signing_key}, @string?{kem_key}
               FROM actors WHERE did = %string{did}
+        |sql}]
+
+  let get_creations =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @int{created_at}, @bool{has_older_cookies}
+              FROM actors WHERE did IN (%list{%string{dids}})
         |sql}]
 
   let activate_actor =
@@ -571,6 +580,16 @@ let mark_as_active ~did db =
   let open Lwt_result.Syntax in
   let* () = Queries.activate_actor ~did db in
   Queries.delete_reserved_keys_by_did ~did db
+
+(* when accounts were created, and whether they can have cookies from before those
+   said that *)
+let get_creations dids conn : (string * (int * bool)) list Lwt.t =
+  if dids = [] then Lwt.return []
+  else
+    Util.Sqlite.use_pool conn @@ Queries.get_creations ~dids
+    |> Lwt.map
+         (List.map (fun (did, created_at, has_older_cookies) ->
+              (did, (created_at, has_older_cookies)) ) )
 
 (* saves [events] for the firehose in the same step, and returns their numbers *)
 let activate_actor_with_events ~events did conn : int list Lwt.t =

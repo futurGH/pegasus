@@ -51,7 +51,7 @@ let get_handler =
                   ; email_change_pending
                   ; pending_email
                   ; delete_pending
-                  ; error= None
+                  ; error= Session.get_page_error ctx.req
                   ; success= None } ) )
 
 (* the page's dialogs show this as their error *)
@@ -103,7 +103,7 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              let render_page ?error ?success () =
+              let render_page ?status ?error ?success () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
                 in
@@ -120,7 +120,7 @@ let post_handler =
                 let%lwt delete_pending =
                   Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
                 in
-                Util.Html.render_page ~title:"Account"
+                Util.Html.render_page ?status ~title:"Account"
                   (module Frontend.AccountPage)
                   ~props:
                     { current_user= {current_user with handle= actor.handle}
@@ -137,7 +137,11 @@ let post_handler =
                     ; error
                     ; success }
               in
-              match form with
+              match Session.check_form ~did form with
+              | `Wrong_page ->
+                  (* the page's scripts only look at the status *)
+                  render_page ~status:`Conflict ~error:Session.wrong_page_error
+                    ()
               | `Ok fields -> (
                 match action with
                 | Some "save" -> (
@@ -202,7 +206,7 @@ let post_handler =
                         let%lwt _ =
                           Server.DeleteAccount.delete_account ~did ctx.db
                         in
-                        let%lwt () = Session.Raw.clear_session ctx.req in
+                        let%lwt () = Session.log_out_did ctx.req did in
                         Dream.redirect ctx.req "/account/login"
                     | Error _ ->
                         refuse "Invalid or expired confirmation code." )

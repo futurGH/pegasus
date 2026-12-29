@@ -76,15 +76,19 @@ let get_handler =
                   ; logged_in_users
                   ; csrf_token
                   ; authorized_apps
-                  ; devices } ) )
+                  ; devices
+                  ; error= Session.get_page_error ctx.req } ) )
 
 let post_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt form = Dream.form ctx.req in
       match%lwt Session.Raw.get_current_did ctx.req with
       | None ->
           Dream.redirect ctx.req "/account/login"
       | Some did -> (
-        match%lwt Dream.form ctx.req with
+        match Session.check_form ~did form with
+        | `Wrong_page ->
+            Session.redirect_from_wrong_page ctx.req "/account/permissions"
         | `Ok fields -> (
             let action = List.assoc_opt "action" fields in
             match action with
