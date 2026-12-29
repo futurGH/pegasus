@@ -5,54 +5,36 @@ let migrate_user ~did : (int * int) Lwt.t =
       let%lwt user_db = User_store.connect did in
       let migrated = ref 0 in
       let errors = ref 0 in
-      let rec migrate_batch cursor =
-        let%lwt blobs =
-          User_store.list_blobs_by_storage user_db ~storage:Blob_store.Local
-            ~limit:100 ~cursor
+      let migrate_blob cid =
+        let%lwt result =
+          try%lwt User_store.move_blob_to_s3 user_db cid
+          with e ->
+            Log.err (fun log ->
+                log "blob migration error for %s: %s" (Cid.to_string cid)
+                  (Printexc.to_string e) ) ;
+            Lwt.return `Try_again
         in
-        match blobs with
+        ( match result with
+        | `Moved ->
+            incr migrated
+        | `Try_again ->
+            incr errors
+        | `Not_moved ->
+            () ) ;
+        Lwt.return_unit
+      in
+      let rec migrate_batch cursor =
+        match%lwt User_store.list_local_blobs user_db ~limit:100 ~cursor with
         | [] ->
             Lwt.return_unit
-        | blobs ->
-            let%lwt () =
-              Lwt_list.iter_s
-                (fun (cid, _mimetype) ->
-                  Lwt.catch
-                    (fun () ->
-                      let local_path =
-                        Blob_store.local_path ~did ~cid:(Cid.to_string cid)
-                      in
-                      if Sys.file_exists local_path then (
-                        let data =
-                          In_channel.with_open_bin local_path
-                            In_channel.input_all
-                          |> Bytes.of_string
-                        in
-                        let%lwt () =
-                          Blob_store.put_s3 ~did ~cid:(Cid.to_string cid) ~data
-                        in
-                        let%lwt () =
-                          User_store.update_blob_storage user_db cid
-                            Blob_store.S3
-                        in
-                        Sys.remove local_path ; incr migrated ; Lwt.return_unit
-                        )
-                      else (
-                        Log.warn (fun log ->
-                            log "local blob file not found: %s" local_path ) ;
-                        Lwt.return_unit ) )
-                    (fun e ->
-                      Log.err (fun log ->
-                          log "blob migration error for %s: %s"
-                            (Cid.to_string cid) (Printexc.to_string e) ) ;
-                      incr errors ;
-                      Lwt.return_unit ) )
-                blobs
-            in
-            let last_cid, _ = List.hd (List.rev blobs) in
-            migrate_batch (Cid.to_string last_cid)
+        | cids ->
+            let%lwt () = Lwt_list.iter_s migrate_blob cids in
+            migrate_batch (Cid.to_string (List.hd (List.rev cids)))
       in
       let%lwt () = migrate_batch "" in
+      (* deletes the local files *)
+      User_store.tidy_blobs user_db ;
+      let%lwt () = User_store.wait_for_tidying user_db in
       Log.info (fun log ->
           log "blob migration complete for %s: %d migrated, %d errors" did
             !migrated !errors ) ;

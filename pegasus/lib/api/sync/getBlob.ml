@@ -28,7 +28,7 @@ let handler =
             match storage with
             | Blob_store.S3 ->
                 Blob_store.cdn_redirect_url ~did ~cid:cid_parsed
-            | Local ->
+            | Local | S3_private _ ->
                 None
           in
           match cdn_url with

@@ -189,7 +189,9 @@ module Queries = struct
   let get_blob =
     [%rapper
       get_opt
-        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage} FROM blobs WHERE cid = %CID{cid} |sql}]
+        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage}, @string?{s3_key}
+              FROM blobs WHERE cid = %CID{cid}
+        |sql}]
 
   let list_blobs =
     [%rapper
@@ -201,7 +203,8 @@ module Queries = struct
   let get_public_blob =
     [%rapper
       get_opt
-        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage} FROM blobs
+        {sql| SELECT @CID{cid}, @string{mimetype}, @string{storage}, @string?{s3_key}
+              FROM blobs
               WHERE cid = %CID{cid}
               AND (
                 EXISTS (
@@ -310,34 +313,189 @@ module Queries = struct
               )
         |sql}]
 
-  let put_blob cid mimetype storage =
+  let put_blob cid mimetype (storage, s3_key) =
     [%rapper
       get_one
-        {sql| INSERT INTO blobs (cid, mimetype, storage)
-              VALUES (%CID{cid}, %string{mimetype}, %string{storage})
-              ON CONFLICT (cid) DO UPDATE SET mimetype = excluded.mimetype, storage = excluded.storage
+        {sql| INSERT INTO blobs (cid, mimetype, storage, s3_key)
+              VALUES (%CID{cid}, %string{mimetype}, %string{storage}, %string?{s3_key})
+              ON CONFLICT (cid) DO UPDATE SET mimetype = excluded.mimetype,
+                storage = excluded.storage, s3_key = excluded.s3_key
               RETURNING @CID{cid}
         |sql}]
-      ~cid ~mimetype ~storage
+      ~cid ~mimetype ~storage ~s3_key
 
   let delete_blob cid =
-    [%rapper execute {sql| DELETE FROM blobs WHERE cid = %CID{cid} |sql}] ~cid
-
-  let update_blob_storage cid storage =
     [%rapper
-      execute
-        {sql| UPDATE blobs SET storage = %string{storage} WHERE cid = %CID{cid} |sql}]
-      ~cid ~storage
+      get_opt
+        {sql| DELETE FROM blobs WHERE cid = %CID{cid}
+              RETURNING @string{storage}, @string?{s3_key}
+        |sql}]
+      ~cid
 
-  let list_blobs_by_storage =
+  let list_local_blobs =
     [%rapper
       get_many
-        {sql| SELECT @CID{cid}, @string{mimetype} FROM blobs
-              WHERE storage = %string{storage}
-              AND cid > %string{cursor}
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE storage = 'local' AND cid > %string{cursor}
               ORDER BY cid
               LIMIT %int{limit}
         |sql}]
+
+  (* also finds what uses blobs that were never uploaded *)
+  let get_blob_usage cid =
+    [%rapper
+      get_one
+        {sql| SELECT @string?{mimetype}, @string?{storage}, @string?{s3_key},
+                EXISTS (
+                  SELECT 1 FROM blobs_records WHERE blob_cid = wanted.cid
+                ) AS @int{is_public},
+                EXISTS (
+                  SELECT 1 FROM space_record_blob WHERE blob_cid = wanted.cid
+                ) AS @int{is_in_space}
+              FROM (SELECT %CID{cid} AS cid) AS wanted
+              LEFT JOIN blobs ON blobs.cid = wanted.cid
+        |sql}]
+      ~cid
+
+  (* the ones that better_storage has another place for *)
+  let list_misplaced_blobs ~has_cdn =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE %int{has_cdn} = 1
+              AND s3_key IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+              UNION ALL
+              SELECT cid FROM blobs
+              WHERE cid IN (SELECT blob_cid FROM space_record_blob)
+              AND storage = 's3'
+              AND s3_key IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+        |sql}]
+      ~has_cdn:(if has_cdn then 1 else 0)
+
+  (* unused files. their s3_key can't be null, see 007_private_blobs.sql *)
+
+  let is_claimed ~cid ~storage ~s3_key ~now =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{claimed_until} FROM unused_file
+              WHERE cid = %CID{cid}
+              AND storage = %string{storage}
+              AND s3_key = %string{s3_key}
+              AND claimed_until > %int{now}
+        |sql}]
+      ~cid ~storage ~s3_key ~now
+
+  (* for a file that's about to be written *)
+  let expect_file =
+    [%rapper
+      execute
+        {sql| INSERT INTO unused_file (cid, storage, s3_key, delete_after)
+              VALUES (%CID{cid}, %string{storage}, %string{s3_key}, %int{delete_after})
+              ON CONFLICT (cid, storage, s3_key) DO UPDATE SET
+                delete_after = excluded.delete_after, claimed_until = 0, attempts = 0
+        |sql}]
+
+  (* for a file that a blob's row doesn't point to anymore. something else could be
+     about to use it again *)
+  let discard_file =
+    [%rapper
+      execute
+        {sql| INSERT INTO unused_file (cid, storage, s3_key, delete_after)
+              VALUES (%CID{cid}, %string{storage}, %string{s3_key}, %int{now})
+              ON CONFLICT (cid, storage, s3_key) DO UPDATE SET
+                delete_after = max(unused_file.delete_after, excluded.delete_after)
+        |sql}]
+
+  (* for a written file that turned out not to be needed *)
+  let abandon_file =
+    [%rapper
+      execute
+        {sql| UPDATE unused_file SET delete_after = %int{now}
+              WHERE cid = %CID{cid}
+              AND storage = %string{storage}
+              AND s3_key = %string{s3_key}
+              AND claimed_until = 0
+        |sql}]
+
+  (* returns none if it has been claimed, since the file could be gone then *)
+  let use_file =
+    [%rapper
+      get_opt
+        {sql| DELETE FROM unused_file
+              WHERE cid = %CID{cid}
+              AND storage = %string{storage}
+              AND s3_key = %string{s3_key}
+              AND claimed_until = 0
+              RETURNING @int{delete_after}
+        |sql}]
+
+  (* the earliest time at which there's something to delete *)
+  let next_unused_file ~has_s3 =
+    [%rapper
+      get_one
+        {sql| SELECT min(max(delete_after, claimed_until)) AS @int?{time}
+              FROM unused_file
+              WHERE storage = 'local' OR %int{has_s3} = 1
+        |sql}]
+      ~has_s3:(if has_s3 then 1 else 0)
+
+  let keep_used_files =
+    [%rapper
+      execute
+        {sql| DELETE FROM unused_file
+              WHERE delete_after <= %int{now}
+              AND EXISTS (
+                SELECT 1 FROM blobs
+                WHERE blobs.cid = unused_file.cid
+                AND blobs.storage = unused_file.storage
+                AND coalesce(blobs.s3_key, '') = unused_file.s3_key
+              )
+        |sql}]
+
+  (* also schedules another attempt, for if this one fails *)
+  let claim_unused_files ~has_s3 =
+    [%rapper
+      get_many
+        {sql| UPDATE unused_file SET
+                claimed_until = %int{claimed_until},
+                attempts = attempts + 1,
+                delete_after = %int{claimed_until} + 300000 * (1 << min(attempts, 8))
+              WHERE (cid, storage, s3_key) IN (
+                SELECT cid, storage, s3_key FROM unused_file
+                WHERE delete_after <= %int{now}
+                AND claimed_until <= %int{now}
+                AND (storage = 'local' OR %int{has_s3} = 1)
+                ORDER BY delete_after
+                LIMIT %int{limit}
+              )
+              RETURNING @CID{cid}, @string{storage}, @string{s3_key}
+        |sql}]
+      ~has_s3:(if has_s3 then 1 else 0)
+
+  let forget_unused_file =
+    [%rapper
+      get_opt
+        {sql| DELETE FROM unused_file
+              WHERE cid = %CID{cid}
+              AND storage = %string{storage}
+              AND s3_key = %string{s3_key}
+              AND claimed_until = %int{claimed_until}
+              RETURNING @int{attempts}
+        |sql}]
+
+  let has_backfilled_blob_refs =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{id} FROM schema_migrations
+              WHERE name = 'backfill_blob_refs'
+        |sql}]
+      ()
 
   let delete_blob_refs_for_path path =
     [%rapper
@@ -357,11 +515,15 @@ module Queries = struct
                   SELECT 1 FROM blobs_records
                   WHERE blob_cid = blobs.cid
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM space_record_blob
+                  WHERE blob_cid = blobs.cid
+              )
               AND EXISTS (
                   SELECT 1 FROM schema_migrations
                   WHERE name = 'backfill_blob_refs'
               )
-              RETURNING @CID{cid}, @string{storage}
+              RETURNING @CID{cid}, @string{storage}, @string?{s3_key}
         |sql}]
       ~cids
 
@@ -554,43 +716,6 @@ module Bulk = struct
                 Lwt.return_error e )
       in
       process_chunks chunks
-
-  let put_blobs (blobs : (Cid.t * string * string) list) conn =
-    if List.is_empty blobs then Lwt.return_ok ()
-    else
-      let module C = (val conn : Caqti_lwt.CONNECTION) in
-      let chunks = chunk_list 100 blobs in
-      let rec process_chunks = function
-        | [] ->
-            Lwt.return_ok ()
-        | chunk :: rest -> (
-            let values =
-              List.map
-                (fun (cid, mimetype, storage) ->
-                  Printf.sprintf "('%s', '%s', '%s')"
-                    (escape_sql_string (Cid.to_string cid))
-                    (escape_sql_string mimetype)
-                    (escape_sql_string storage) )
-                chunk
-              |> String.concat ", "
-            in
-            let sql =
-              Printf.sprintf
-                "INSERT INTO blobs (cid, mimetype, storage) VALUES %s ON \
-                 CONFLICT (cid) DO UPDATE SET mimetype = excluded.mimetype, \
-                 storage = excluded.storage"
-                values
-            in
-            let query =
-              Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
-            in
-            match%lwt C.exec query () with
-            | Ok () ->
-                process_chunks rest
-            | Error e ->
-                Lwt.return_error e )
-      in
-      process_chunks chunks
 end
 
 type t = {did: string; db: Util.Sqlite.caqti_pool}
@@ -722,6 +847,410 @@ let backfill_blob_refs db : bool Lwt.t =
     in
     Lwt.return_false
 
+(* runs [f] in a transaction, once nothing else is writing *)
+let write_transaction ?timeout ?to_disk t f =
+  with_write_lock t (fun () ->
+      Util.Sqlite.transaction ?timeout ?to_disk ~immediate:true t.db f )
+
+(* where the files of blobs are
+
+   private files, and ones that were just uploaded, aren't where a cdn could be
+   asked for them. so a blob's file has to move when a public record starts to use
+   it, or when only a space still does. the blob is never unavailable meanwhile,
+   and its row always says where the file is.
+
+   files that no row points to are in the unused_file table until they're deleted.
+   other processes can be using the same store, so none of this can rely on locks
+   alone *)
+
+type blob_usage =
+  { blob: blob option
+  ; is_public: bool  (** used by a record in the public repo *)
+  ; is_in_space: bool }
+
+let blob_of_row (cid, mimetype, storage, s3_key) : blob =
+  {cid; mimetype; storage= Blob_store.storage_of_row (storage, s3_key)}
+
+let blob_usage cid conn : blob_usage Lwt.t =
+  let$! mimetype, storage, s3_key, is_public, is_in_space =
+    Queries.get_blob_usage cid conn
+  in
+  let blob =
+    match (mimetype, storage) with
+    | Some mimetype, Some storage ->
+        Some (blob_of_row (cid, mimetype, storage, s3_key))
+    | _ ->
+        None
+  in
+  Lwt.return {blob; is_public= is_public = 1; is_in_space= is_in_space = 1}
+
+let get_blob_usage t cid : blob_usage Lwt.t =
+  Util.Sqlite.use_pool t.db (fun conn ->
+      let%lwt usage = blob_usage cid conn in
+      Lwt.return_ok usage )
+
+(* where a blob's file should be instead, if it's not in the right place. ones that
+   nothing uses stay where they are *)
+let better_storage t : blob_usage -> Blob_store.storage option = function
+  | {blob= Some {storage= S3_private _; _}; is_public= true; _}
+    when Blob_store.has_cdn () ->
+      Some S3
+  | {blob= Some {storage= S3; _}; is_public= false; is_in_space= true} ->
+      Some (Blob_store.new_private_storage ~did:t.did)
+  | _ ->
+      None
+
+(* the columns of unused_file that say which file it is *)
+let file_columns storage =
+  let storage, s3_key = Blob_store.storage_to_row storage in
+  (storage, Option.value s3_key ~default:"")
+
+let storage_of_file (storage, s3_key) =
+  Blob_store.storage_of_row (storage, if s3_key = "" then None else Some s3_key)
+
+let discard_file cid storage conn : unit Lwt.t =
+  let storage, s3_key = file_columns storage in
+  let$! () =
+    Queries.discard_file ~cid ~storage ~s3_key ~now:(Util.Time.now_ms ()) conn
+  in
+  Lwt.return_unit
+
+type write_error = [`Being_deleted | `Failed of string]
+
+let write_error_message : write_error -> string = function
+  | `Being_deleted ->
+      "an older file in the same place is still being deleted"
+  | `Failed e ->
+      e
+
+(* writes a file that no row points to yet. start_using_file has to be next, or it
+   gets deleted again. needs the blob's lock *)
+let write_file t cid storage data : (unit, write_error) Lwt_result.t =
+  let storage_column, s3_key = file_columns storage in
+  let%lwt is_claimed =
+    write_transaction t (fun conn ->
+        let now = Util.Time.now_ms () in
+        let$! claim =
+          Queries.is_claimed ~cid ~storage:storage_column ~s3_key ~now conn
+        in
+        match (storage, claim) with
+        | (S3 | S3_private _), Some _ ->
+            Lwt.return_true
+        (* local files are deleted in a transaction, which checks its claim *)
+        | _ ->
+            let$! () =
+              Queries.expect_file ~cid ~storage:storage_column ~s3_key
+                ~delete_after:(now + Util.Time.hour) conn
+            in
+            Lwt.return_false )
+  in
+  if is_claimed then Lwt.return_error `Being_deleted
+  else
+    Blob_store.put ~did:t.did ~cid ~storage data
+    |> Lwt_result.map_error (fun e -> `Failed e)
+
+(* makes a blob's row point to a file that was just written, with the mimetype that
+   [decide] returns. if that's none, the file isn't needed anymore. needs the
+   blob's lock *)
+let start_using_file t cid storage (decide : blob_usage -> string option) :
+    [`Saved | `Not_needed | `Lost] Lwt.t =
+  let storage_column, s3_key = file_columns storage in
+  write_transaction t (fun conn ->
+      let%lwt usage = blob_usage cid conn in
+      match decide usage with
+      | None ->
+          let$! () =
+            Queries.abandon_file ~cid ~storage:storage_column ~s3_key
+              ~now:(Util.Time.now_ms ()) conn
+          in
+          Lwt.return `Not_needed
+      | Some mimetype -> (
+          let$! file =
+            Queries.use_file ~cid ~storage:storage_column ~s3_key conn
+          in
+          let is_used = function
+            | Some (blob : blob) ->
+                blob.storage = storage
+            | None ->
+                false
+          in
+          match file with
+          (* unless another process has written the same file, and already uses it *)
+          | None when not (is_used usage.blob) ->
+              Lwt.return `Lost
+          | _ ->
+              let%lwt () =
+                match usage.blob with
+                | Some old when old.storage <> storage ->
+                    discard_file cid old.storage conn
+                | _ ->
+                    Lwt.return_unit
+              in
+              let$! _ =
+                Queries.put_blob cid mimetype
+                  (Blob_store.storage_to_row storage)
+                  conn
+              in
+              Lwt.return `Saved ) )
+
+(* limits how many blobs are in memory at once *)
+let moves = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
+
+(* [choose] says where a blob's file should go, if anywhere *)
+let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
+    [`Moved | `Not_moved | `Try_again] Lwt.t =
+  let failed fmt =
+    Printf.ksprintf
+      (fun e ->
+        Log.warn (fun log ->
+            log "failed to move blob %s of %s: %s" (Cid.to_string cid) t.did e ) )
+      fmt
+  in
+  Lwt_pool.use moves
+  @@ fun () ->
+  with_blob_lock t cid
+  @@ fun () ->
+  let%lwt usage = get_blob_usage t cid in
+  match (usage.blob, choose usage) with
+  | None, _ | _, None ->
+      Lwt.return `Not_moved
+  | Some blob, Some storage -> (
+    match%lwt Blob_store.fetch ~did:t.did ~cid ~storage:blob.storage with
+    | Error e ->
+        failed "%s" e ; Lwt.return `Try_again
+    | Ok None ->
+        failed "its file is missing" ;
+        Lwt.return `Not_moved
+    | Ok (Some data) when not (Cid.equal (Cid.create cid.codec data) cid) ->
+        failed "its file has the wrong contents" ;
+        Lwt.return `Not_moved
+    | Ok (Some data) -> (
+      match%lwt write_file t cid storage data with
+      | Error e ->
+          failed "%s" (write_error_message e) ;
+          Lwt.return `Try_again
+      | Ok () -> (
+        match%lwt
+          start_using_file t cid storage (fun current ->
+              if current = usage then Some blob.mimetype else None )
+        with
+        | `Saved ->
+            Lwt.return `Moved
+        (* something changed in the meantime *)
+        | `Not_needed | `Lost ->
+            Lwt.return `Try_again ) ) )
+
+let move_blob_to_s3 t cid =
+  move_blob t cid (function
+    | {blob= Some {storage= Local; _}; is_public; _}
+      when Blob_store.uploads_to_s3 () ->
+        if is_public then Some (Blob_store.public_storage ())
+        else Some (Blob_store.new_private_storage ~did:t.did)
+    | _ ->
+        None )
+
+(* how long a claimed file can take to be deleted, in ms *)
+let claim_duration = 5 * Util.Time.minute
+
+let deletions = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
+
+let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
+    unit Lwt.t =
+  let storage = storage_of_file (storage_column, s3_key) in
+  (* false if another process has started to use it again *)
+  let forget conn =
+    let$! file =
+      Queries.forget_unused_file ~cid ~storage:storage_column ~s3_key
+        ~claimed_until conn
+    in
+    Lwt.return (Option.is_some file)
+  in
+  let delete () =
+    match%lwt Blob_store.delete ~did:t.did ~cid ~storage with
+    | Ok () ->
+        Lwt.return_unit
+    | Error e ->
+        Lwt.fail_with e
+  in
+  try%lwt
+    match storage with
+    | Local ->
+        write_transaction t (fun conn ->
+            if%lwt forget conn then delete () else Lwt.return_unit )
+    | S3 | S3_private _ ->
+        Lwt_pool.use deletions (fun () ->
+            let time_left = claimed_until - Util.Time.now_ms () in
+            if time_left < claim_duration / 2 then
+              (* after waiting for others. it's tried again later *)
+              Lwt.return_unit
+            else
+              let%lwt () = delete () in
+              let%lwt _ = write_transaction t forget in
+              Lwt.return_unit )
+  with exn ->
+    Log.warn (fun log ->
+        log "failed to delete an old file of blob %s of %s: %s"
+          (Cid.to_string cid) t.did (Printexc.to_string exn) ) ;
+    Lwt.return_unit
+
+(* returns the time at which there's something else to delete *)
+let rec delete_unused_files t : int option Lwt.t =
+  let has_s3 = Blob_store.has_s3 () in
+  let now = Util.Time.now_ms () in
+  match%lwt Util.Sqlite.use_pool t.db @@ Queries.next_unused_file ~has_s3 with
+  | Some time when time <= now ->
+      let claimed_until = now + claim_duration in
+      (* on disk, because a row that comes back after a power cut would point to a
+         file that's gone *)
+      let%lwt files =
+        write_transaction ~to_disk:true t (fun conn ->
+            let$! () = Queries.keep_used_files ~now conn in
+            let$! files =
+              Queries.claim_unused_files ~has_s3 ~now ~claimed_until ~limit:50
+                conn
+            in
+            Lwt.return files )
+      in
+      let%lwt () =
+        Lwt_list.iter_p (delete_claimed_file t ~claimed_until) files
+      in
+      delete_unused_files t
+  | time ->
+      Lwt.return time
+
+type tidying =
+  { store: t
+  ; mutable blobs: Cid.Set.t  (** might have to move *)
+  ; mutable all_blobs: bool
+  ; mutable is_requested: bool
+  ; requested: unit Lwt_condition.t
+  ; mutable is_waiting: bool  (** for the time of the next deletion or retry *)
+  ; waiting: unit Lwt_condition.t }
+
+(* the accounts that have something to do or to wait for *)
+let tidying : (string, tidying) Hashtbl.t = Hashtbl.create 64
+
+(* in seconds, doubles with every failure *)
+let tidy_retry_delay = ref 5.
+
+(* moves the blobs that are in the wrong place, and returns the ones to try again *)
+let move_blobs t ~all cids : Cid.Set.t Lwt.t =
+  let%lwt misplaced =
+    if all && Blob_store.has_s3 () then
+      Util.Sqlite.use_pool t.db
+      @@ Queries.list_misplaced_blobs ~has_cdn:(Blob_store.has_cdn ())
+    else Lwt.return []
+  in
+  let should_retry cid =
+    let%lwt usage = get_blob_usage t cid in
+    if Option.is_none (better_storage t usage) then Lwt.return_false
+    else move_blob t cid (better_storage t) >|= ( = ) `Try_again
+  in
+  Cid.Set.union cids (Cid.Set.of_list misplaced)
+  |> Cid.Set.elements
+  |> Lwt_list.filter_s should_retry
+  >|= Cid.Set.of_list
+
+let rec tidy state ~retry ~failures : unit Lwt.t =
+  let t = state.store in
+  let all = state.all_blobs in
+  let cids = Cid.Set.union retry state.blobs in
+  state.is_requested <- false ;
+  state.all_blobs <- false ;
+  state.blobs <- Cid.Set.empty ;
+  let%lwt retry, has_failed, next_deletion =
+    try%lwt
+      let%lwt retry = move_blobs t ~all cids in
+      let%lwt next_deletion = delete_unused_files t in
+      Lwt.return (retry, not (Cid.Set.is_empty retry), next_deletion)
+    with exn ->
+      (* the account could be gone, or the disk could be full *)
+      Log.warn (fun log ->
+          log "failed to tidy the blobs of %s: %s" t.did
+            (Printexc.to_string exn) ) ;
+      if all then state.all_blobs <- true ;
+      Lwt.return (cids, true, None)
+  in
+  let failures = if has_failed then failures + 1 else 0 in
+  let delays =
+    ( if has_failed then
+        [Float.min 600. (!tidy_retry_delay *. (2. ** float (failures - 1)))]
+      else [] )
+    @
+    match next_deletion with
+    | Some time ->
+        [Float.max 0.1 (float (time - Util.Time.now_ms ()) /. 1000.)]
+    | None ->
+        []
+  in
+  let is_current table value =
+    match Hashtbl.find_opt table t.did with
+    | Some current ->
+        current == value
+    | None ->
+        false
+  in
+  let%lwt () =
+    if state.is_requested || List.is_empty delays then Lwt.return_unit
+    else (
+      state.is_waiting <- true ;
+      Lwt_condition.broadcast state.waiting () ;
+      let%lwt () =
+        Lwt.pick
+          [ Lwt_unix.sleep (List.fold_left Float.min Float.infinity delays)
+          ; Lwt_condition.wait state.requested ]
+      in
+      state.is_waiting <- false ;
+      Lwt.return_unit )
+  in
+  if
+    (state.is_requested || not (List.is_empty delays))
+    && is_current tidying state && is_current pool_cache t
+  then tidy state ~retry ~failures
+  else (
+    if is_current tidying state then Hashtbl.remove tidying t.did ;
+    state.is_waiting <- true ;
+    Lwt_condition.broadcast state.waiting () ;
+    Lwt.return_unit )
+
+(* moves and deletes the files of blobs where that's needed, in the background.
+   [cids] are ones that something started or stopped using *)
+let tidy_blobs ?(all = false) ?(cids = []) t : unit =
+  let state, is_new =
+    match Hashtbl.find_opt tidying t.did with
+    | Some state when state.store == t ->
+        (state, false)
+    | _ ->
+        let state =
+          { store= t
+          ; blobs= Cid.Set.empty
+          ; all_blobs= false
+          ; is_requested= false
+          ; requested= Lwt_condition.create ()
+          ; is_waiting= false
+          ; waiting= Lwt_condition.create () }
+        in
+        Hashtbl.replace tidying t.did state ;
+        (state, true)
+  in
+  state.is_requested <- true ;
+  if all then state.all_blobs <- true ;
+  if Blob_store.has_s3 () then
+    state.blobs <- Cid.Set.union state.blobs (Cid.Set.of_list cids) ;
+  if is_new then
+    Lwt.async (fun () -> tidy state ~retry:Cid.Set.empty ~failures:0)
+  else Lwt_condition.signal state.requested ()
+
+(* waits until there's nothing left for tidy_blobs to do right now *)
+let rec wait_for_tidying t : unit Lwt.t =
+  match Hashtbl.find_opt tidying t.did with
+  | Some state
+    when state.store == t && (state.is_requested || not state.is_waiting) ->
+      let%lwt () = Lwt_condition.wait state.waiting in
+      wait_for_tidying t
+  | _ ->
+      Lwt.return_unit
+
 let backfill_retry_delay = ref 5.
 
 (* a failure only leaves unused blobs public, which is better than making the
@@ -776,6 +1305,7 @@ let connect ?create did : t Lwt.t =
               let%lwt backfilled = backfill_blob_refs db in
               let t = {did; db} in
               Hashtbl.replace pool_cache did t ;
+              tidy_blobs ~all:true t ;
               if not backfilled then
                 Lwt.async (fun () ->
                     retry_backfill ~delay:!backfill_retry_delay t ) ;
@@ -950,24 +1480,30 @@ let put_record_raw t ~path ~cid ~data ~since : unit Lwt.t =
 
 (* blobs *)
 
-let get_blob t cid : blob_with_contents option Lwt.t =
-  match%lwt Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid with
-  | None ->
-      Lwt.return_none
-  | Some (cid, mimetype, storage_str) -> (
-      let storage = Blob_store.storage_of_string storage_str in
-      let%lwt data_opt = Blob_store.get ~did:t.did ~cid ~storage in
-      match data_opt with
-      | Some data ->
-          Lwt.return_some {cid; mimetype; data; storage}
-      | None ->
-          Lwt.return_none )
-
-let blob_of_row (cid, mimetype, storage_str) : blob =
-  {cid; mimetype; storage= Blob_store.storage_of_string storage_str}
-
 let get_blob_metadata t cid : blob option Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid >|= Option.map blob_of_row
+
+let rec get_blob ?(attempts = 3) t cid : blob_with_contents option Lwt.t =
+  match%lwt get_blob_metadata t cid with
+  | None ->
+      Lwt.return_none
+  | Some {mimetype; storage; _} -> (
+    match%lwt Blob_store.fetch ~did:t.did ~cid ~storage with
+    | Ok (Some data) ->
+        Lwt.return_some {cid; mimetype; data; storage}
+    | (Ok None | Error _) as result -> (
+      match%lwt get_blob_metadata t cid with
+      | Some moved when moved.storage <> storage && attempts > 1 ->
+          get_blob ~attempts:(attempts - 1) t cid
+      | _ ->
+          Log.err (fun log ->
+              log "failed to read blob %s of %s: %s" (Cid.to_string cid) t.did
+                ( match result with
+                | Error e ->
+                    e
+                | Ok _ ->
+                    "its file is missing" ) ) ;
+          Lwt.return_none ) )
 
 (* like get_blob_metadata, but only finds blobs that a record in the public repo
    refers to. use this for anything served without auth *)
@@ -1004,64 +1540,65 @@ let count_imported_blobs t : int Lwt.t =
 let count_missing_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ()
 
+(* the write lock is only held while the row is saved, so that a slow upload doesn't
+   hold up other writes *)
 let put_blob t cid mimetype data : Cid.t Lwt.t =
-  with_blob_lock t cid (fun () ->
-      let%lwt storage = Blob_store.put ~did:t.did ~cid ~data in
-      let storage_str = Blob_store.storage_to_string storage in
-      with_write_lock t (fun () ->
-          Util.Sqlite.use_pool t.db @@ Queries.put_blob cid mimetype storage_str ) )
-
-let put_blobs t blobs : unit Lwt.t =
-  with_write_lock t (fun () ->
-      Util.Sqlite.use_pool t.db (fun conn ->
-          Util.Sqlite.transact conn (fun () -> Bulk.put_blobs blobs conn) ) )
+  let rec go ?storage attempts =
+    let%lwt usage = get_blob_usage t cid in
+    let storage =
+      match (storage, usage) with
+      | Some storage, _ ->
+          storage
+      | None, {is_public= true; _} ->
+          Blob_store.public_storage ()
+      | None, {blob= Some {storage= S3_private _ as current; _}; _}
+        when Blob_store.uploads_to_s3 () ->
+          current
+      | None, _ ->
+          Blob_store.new_private_storage ~did:t.did
+    in
+    match%lwt write_file t cid storage data with
+    | Error `Being_deleted when attempts > 1 ->
+        go ~storage:(Blob_store.new_private_storage ~did:t.did) (attempts - 1)
+    | Error e ->
+        failwith ("failed to store blob: " ^ write_error_message e)
+    | Ok () -> (
+      match%lwt start_using_file t cid storage (fun _ -> Some mimetype) with
+      | `Lost when attempts > 1 ->
+          go (attempts - 1)
+      | `Lost | `Not_needed ->
+          failwith "failed to store blob: its file was deleted"
+      | `Saved ->
+          Lwt.return cid )
+  in
+  let%lwt cid = with_blob_lock t cid (fun () -> go 3) in
+  tidy_blobs ~cids:[cid] t ; Lwt.return cid
 
 (* deletes the rows of those of the given blobs that nothing uses. meant to run
-   inside of a transaction with the write lock; the returned blobs' files can be
-   deleted with delete_blob_files once it's committed *)
-let delete_unused_blobs cids conn : (Cid.t * Blob_store.storage) list Lwt.t =
+   inside of a transaction with the write lock; tidy_blobs deletes their files once
+   it's committed *)
+let delete_unused_blobs cids conn : unit Lwt.t =
   List.sort_uniq Cid.compare cids
   |> Bulk.chunk_list 500
-  |> Lwt_list.fold_left_s
-       (fun acc cids ->
-         let$! blobs = Queries.delete_unreferenced_blobs cids conn in
-         Lwt.return
-           (List.fold_left
-              (fun acc (cid, storage) ->
-                (cid, Blob_store.storage_of_string storage) :: acc )
-              acc blobs ) )
-       []
+  |> Lwt_list.iter_s (fun cids ->
+      let$! blobs = Queries.delete_unreferenced_blobs cids conn in
+      Lwt_list.iter_s
+        (fun (cid, storage, s3_key) ->
+          discard_file cid (Blob_store.storage_of_row (storage, s3_key)) conn )
+        blobs )
 
-(* deletes the files of blobs whose rows were deleted, in the background. one of
-   them could have been uploaded again since then *)
-let delete_blob_files t (blobs : (Cid.t * Blob_store.storage) list) : unit =
-  let delete (cid, storage) =
-    try%lwt
-      with_blob_lock t cid (fun () ->
-          match%lwt get_blob_metadata t cid with
-          | Some blob when blob.storage = storage ->
-              Lwt.return_unit
-          | _ ->
-              Blob_store.delete ~did:t.did ~cid ~storage )
-    with exn ->
-      Logs.warn (fun m ->
-          m "failed to delete the file of blob %s: %s" (Cid.to_string cid)
-            (Printexc.to_string exn) ) ;
-      Lwt.return_unit
-  in
-  if not (List.is_empty blobs) then
-    Lwt.async (fun () -> Lwt_list.iter_s delete blobs)
-
+(* even if something still uses it *)
 let delete_blob t cid : unit Lwt.t =
-  let%lwt blob = get_blob_metadata t cid in
   let%lwt () =
-    with_write_lock t (fun () ->
-        Util.Sqlite.use_pool t.db @@ Queries.delete_blob cid )
+    write_transaction t (fun conn ->
+        let$! row = Queries.delete_blob cid conn in
+        match row with
+        | Some row ->
+            discard_file cid (Blob_store.storage_of_row row) conn
+        | None ->
+            Lwt.return_unit )
   in
-  Option.iter
-    (fun ({storage; _} : blob) -> delete_blob_files t [(cid, storage)])
-    blob ;
-  Lwt.return_unit
+  tidy_blobs t ; Lwt.return_unit
 
 let list_blob_refs t path : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_blob_refs path
@@ -1080,16 +1617,8 @@ let clear_blob_refs t path cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit
   else Util.Sqlite.use_pool t.db @@ Queries.clear_blob_refs path cids
 
-let update_blob_storage t cid storage : unit Lwt.t =
-  let storage_str = Blob_store.storage_to_string storage in
-  with_write_lock t (fun () ->
-      Util.Sqlite.use_pool t.db @@ Queries.update_blob_storage cid storage_str )
-
-let list_blobs_by_storage t ~storage ~limit ~cursor :
-    (Cid.t * string) list Lwt.t =
-  let storage_str = Blob_store.storage_to_string storage in
-  Util.Sqlite.use_pool t.db
-  @@ Queries.list_blobs_by_storage ~storage:storage_str ~limit ~cursor
+let list_local_blobs t ~limit ~cursor : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_local_blobs ~limit ~cursor
 
 (* changes to the repo *)
 
@@ -1115,7 +1644,7 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
     ~commit:(commit_cid, commit_data) ~(blocks : (Cid.t * bytes) list)
     ~(records : (string * record_change) list) : bool Lwt.t =
   let committed = ref false in
-  let deleted_blobs = ref [] in
+  let changed_blobs = ref [] in
   let%lwt () =
     Util.Sqlite.use_pool ~timeout:600. t.db (fun conn ->
         Util.Sqlite.transact ~immediate:true conn (fun () ->
@@ -1136,6 +1665,7 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                     let%lwt () =
                       match change with
                       | Put {cid; data; since; blobs} ->
+                          changed_blobs := List.rev_append blobs !changed_blobs ;
                           let$! () =
                             Queries.put_record ~path ~cid ~data ~since conn
                           in
@@ -1163,8 +1693,8 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
               in
               (* a blob can move from one record to another, so this has to wait
                  until all of the refs are up to date *)
-              let%lwt blobs = delete_unused_blobs unused conn in
-              deleted_blobs := blobs ;
+              let%lwt () = delete_unused_blobs unused conn in
+              changed_blobs := List.rev_append unused !changed_blobs ;
               let$! () = Queries.put_commit commit_cid commit_data conn in
               let$! () =
                 match event with
@@ -1176,5 +1706,6 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
               committed := true ;
               Lwt.return_ok () ) )
   in
-  delete_blob_files t !deleted_blobs ;
+  if !committed && not (List.is_empty !changed_blobs) then
+    tidy_blobs t ~cids:!changed_blobs ;
   Lwt.return !committed

@@ -1,86 +1,131 @@
-type storage = Local | S3
+(* where a blob's file is *)
+type storage =
+  | Local
+  | S3  (** at its public path, where a cdn can serve it from *)
+  | S3_private of string
+      (** at a key that can't be guessed, because a cdn could be serving the whole
+          bucket *)
 
-let storage_of_string = function
-  | "local" ->
+(* the values of a blob's storage and s3_key columns *)
+let storage_to_row = function
+  | Local ->
+      ("local", None)
+  | S3 ->
+      ("s3", None)
+  | S3_private key ->
+      ("s3", Some key)
+
+let storage_of_row = function
+  | "local", None ->
       Local
-  | "s3" ->
+  | "s3", None ->
       S3
-  | s ->
+  | "s3", Some key ->
+      S3_private key
+  | s, _ ->
       failwith ("unknown storage type: " ^ s)
 
-let storage_to_string = function Local -> "local" | S3 -> "s3"
+let storage_to_string storage = fst (storage_to_row storage)
 
 (* blobs uploaded without a type have an empty one *)
 let content_type mimetype =
   if String.trim mimetype = "" then "application/octet-stream" else mimetype
 
-let s3_key ~did ~cid = Printf.sprintf "blobs/%s/%s" did cid
+let s3_public_key ~did ~cid =
+  Printf.sprintf "blobs/%s/%s" did (Cid.to_string cid)
+
+(* what we need from s3 *)
+type s3 =
+  { put: key:string -> string -> (unit, string) Lwt_result.t
+  ; get: key:string -> (string option, string) Lwt_result.t
+        (** none if there's no such file *)
+  ; delete: key:string -> (unit, string) Lwt_result.t
+        (** fine if there's no such file *) }
+
+(* an upload or download that takes longer has failed. User_store.write_file relies
+   on this being much shorter than an hour *)
+let s3_transfer_timeout = 600.
+
+(* User_store.claim_unused_files relies on this being much shorter than 5 minutes *)
+let s3_delete_timeout = 60.
+
+let connect_s3
+    ({credentials_obj= credentials; endpoint_obj= endpoint; bucket; _} :
+      Env.s3_config ) : s3 =
+  let run ~timeout ?not_found request =
+    match%lwt Lwt_unix.with_timeout timeout request with
+    | Ok result ->
+        Lwt.return_ok result
+    | Error Aws_s3_lwt.S3.Not_found when Option.is_some not_found ->
+        Lwt.return_ok (Option.get not_found)
+    | Error e ->
+        Lwt.return_error (Util.s3_error_to_string e)
+    | exception exn ->
+        Lwt.return_error (Printexc.to_string exn)
+  in
+  { put=
+      (fun ~key data ->
+        run ~timeout:s3_transfer_timeout
+          (Aws_s3_lwt.S3.put ~credentials ~endpoint ~bucket ~key ~data)
+        |> Lwt_result.map ignore )
+  ; get=
+      (fun ~key ->
+        run ~timeout:s3_transfer_timeout ~not_found:None (fun () ->
+            Aws_s3_lwt.S3.get ~credentials ~endpoint ~bucket ~key ()
+            |> Lwt_result.map Option.some ) )
+  ; delete=
+      (fun ~key ->
+        run ~timeout:s3_delete_timeout ~not_found:()
+          (Aws_s3_lwt.S3.delete ~credentials ~endpoint ~bucket ~key) ) }
+
+type config =
+  { s3: s3 option
+        (** files that are already in s3 can be used even if new ones don't go
+            there *)
+  ; upload_to_s3: bool
+  ; cdn_url: string option }
+
+(* replaced by the tests *)
+let config =
+  ref
+    ( match Env.s3_config with
+    | Some ({blobs_enabled; cdn_url; _} as s3_config) ->
+        { s3= Some (connect_s3 s3_config)
+        ; upload_to_s3= blobs_enabled
+        ; cdn_url= (if blobs_enabled then cdn_url else None) }
+    | None ->
+        {s3= None; upload_to_s3= false; cdn_url= None} )
+
+let has_s3 () = Option.is_some !config.s3
+
+let has_cdn () = Option.is_some !config.cdn_url
+
+let uploads_to_s3 () = !config.upload_to_s3
+
+let cdn_redirect_url ~did ~cid : string option =
+  Option.map (fun url -> url ^ "/" ^ s3_public_key ~did ~cid) !config.cdn_url
+
+(* private files are also in blobs/, so that credentials which only allow that are
+   still enough *)
+let new_private_storage ~did : storage =
+  if !config.upload_to_s3 then
+    S3_private (Printf.sprintf "blobs/private/%s/%s" did (Util.random_token ()))
+  else Local
+
+let public_storage () : storage = if !config.upload_to_s3 then S3 else Local
+
+let with_s3 f =
+  match !config.s3 with
+  | Some s3 ->
+      f s3
+  | None ->
+      Lwt.return_error "S3 isn't configured"
 
 let local_path ~did ~cid =
   Filename.concat (Util.Constants.user_blobs_location did) cid
 
-let cdn_redirect_url ~did ~cid : string option =
-  match Env.s3_config with
-  | Some {cdn_url= Some cdn_url; blobs_enabled= true; _} ->
-      Some
-        (Printf.sprintf "%s/%s" cdn_url (s3_key ~did ~cid:(Cid.to_string cid)))
-  | _ ->
-      None
-
-let put_s3 ~did ~cid ~data : unit Lwt.t =
-  match Env.s3_config with
-  | Some config when config.blobs_enabled -> (
-      let key = s3_key ~did ~cid in
-      let%lwt result =
-        Aws_s3_lwt.S3.put ~credentials:config.credentials_obj
-          ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key
-          ~data:(Bytes.to_string data) ()
-      in
-      match result with
-      | Ok _ ->
-          Lwt.return_unit
-      | Error e ->
-          failwith
-            (Printf.sprintf "S3 put failed: %s" (Util.s3_error_to_string e)) )
-  | _ ->
-      failwith "S3 not configured for blob storage"
-
-let get_s3 ~did ~cid : bytes option Lwt.t =
-  match Env.s3_config with
-  | Some config -> (
-      let key = s3_key ~did ~cid in
-      let%lwt result =
-        Aws_s3_lwt.S3.get ~credentials:config.credentials_obj
-          ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key ()
-      in
-      match result with
-      | Ok data ->
-          Lwt.return_some (Bytes.of_string data)
-      | Error _ ->
-          Lwt.return_none )
-  | None ->
-      Lwt.return_none
-
-let delete_s3 ~did ~cid : unit Lwt.t =
-  match Env.s3_config with
-  | Some config -> (
-      let key = s3_key ~did ~cid in
-      let%lwt result =
-        Aws_s3_lwt.S3.delete ~credentials:config.credentials_obj
-          ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key ()
-      in
-      match result with
-      | Ok () ->
-          Lwt.return_unit
-      | Error e ->
-          Log.err (fun log ->
-              log "S3 delete failed for %s: %s" key (Util.s3_error_to_string e) ) ;
-          Lwt.return_unit )
-  | None ->
-      Lwt.return_unit
-
-let put_local ~did ~cid ~data : unit =
-  let file = local_path ~did ~cid in
+let put_local ~did ~cid data : unit =
+  let file = local_path ~did ~cid:(Cid.to_string cid) in
   let dir = Filename.dirname file in
   Core_unix.mkdir_p dir ~perm:0o755 ;
   let temp = Filename.temp_file ~temp_dir:dir ".blob-" ".tmp" in
@@ -92,40 +137,62 @@ let put_local ~did ~cid ~data : unit =
     raise exn
 
 let get_local ~did ~cid : bytes option =
-  let file = local_path ~did ~cid in
+  let file = local_path ~did ~cid:(Cid.to_string cid) in
   if Sys.file_exists file then
     Some (In_channel.with_open_bin file In_channel.input_all |> Bytes.of_string)
   else None
 
 let delete_local ~did ~cid : unit =
-  let file = local_path ~did ~cid in
+  let file = local_path ~did ~cid:(Cid.to_string cid) in
   if Sys.file_exists file then Sys.remove file
 
-let put ~did ~cid ~data : storage Lwt.t =
-  match Env.s3_config with
-  | Some {blobs_enabled= true; _} ->
-      let%lwt () = put_s3 ~did ~cid:(Cid.to_string cid) ~data in
-      Lwt.return S3
-  | _ ->
-      let%lwt () =
-        Lwt_preemptive.detach
-          (fun () -> put_local ~did ~cid:(Cid.to_string cid) ~data)
-          ()
-      in
-      Lwt.return Local
+let run_local f : ('a, string) Lwt_result.t =
+  match%lwt Lwt_preemptive.detach f () with
+  | result ->
+      Lwt.return_ok result
+  | exception exn ->
+      Lwt.return_error (Printexc.to_string exn)
 
+let put ~did ~cid ~storage data : (unit, string) Lwt_result.t =
+  let put_s3 key = with_s3 (fun s3 -> s3.put ~key (Bytes.to_string data)) in
+  match storage with
+  | Local ->
+      run_local (fun () -> put_local ~did ~cid data)
+  | S3 ->
+      put_s3 (s3_public_key ~did ~cid)
+  | S3_private key ->
+      put_s3 key
+
+(* none if there's no file *)
+let fetch ~did ~cid ~storage : (bytes option, string) Lwt_result.t =
+  let get_s3 key =
+    with_s3 (fun s3 -> s3.get ~key)
+    |> Lwt_result.map (Option.map Bytes.of_string)
+  in
+  match storage with
+  | Local ->
+      run_local (fun () -> get_local ~did ~cid)
+  | S3 ->
+      get_s3 (s3_public_key ~did ~cid)
+  | S3_private key ->
+      get_s3 key
+
+(* fine if there's no file *)
+let delete ~did ~cid ~storage : (unit, string) Lwt_result.t =
+  match storage with
+  | Local ->
+      run_local (fun () -> delete_local ~did ~cid)
+  | S3 ->
+      with_s3 (fun s3 -> s3.delete ~key:(s3_public_key ~did ~cid))
+  | S3_private key ->
+      with_s3 (fun s3 -> s3.delete ~key)
+
+(* also none if it can't be read *)
 let get ~did ~cid ~storage : bytes option Lwt.t =
-  let cid_str = Cid.to_string cid in
-  match storage with
-  | Local ->
-      Lwt_preemptive.detach (fun () -> get_local ~did ~cid:cid_str) ()
-  | S3 ->
-      get_s3 ~did ~cid:cid_str
-
-let delete ~did ~cid ~storage : unit Lwt.t =
-  let cid_str = Cid.to_string cid in
-  match storage with
-  | Local ->
-      Lwt_preemptive.detach (fun () -> delete_local ~did ~cid:cid_str) ()
-  | S3 ->
-      delete_s3 ~did ~cid:cid_str
+  match%lwt fetch ~did ~cid ~storage with
+  | Ok data ->
+      Lwt.return data
+  | Error e ->
+      Log.err (fun log ->
+          log "failed to read blob %s of %s: %s" (Cid.to_string cid) did e ) ;
+      Lwt.return_none

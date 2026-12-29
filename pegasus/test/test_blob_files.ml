@@ -1,0 +1,1000 @@
+open Alcotest
+open Pegasus
+open Lwt.Infix
+module Store = Space.Store
+
+let did = "did:plc:blobfilestest"
+
+let space : Util.Space_uri.space =
+  {authority= "did:plc:someone"; space_type= "com.example.group"; skey= "a"}
+
+(* stands in for s3 *)
+
+exception Crashed
+
+type moment = Before | After
+
+let objects : (string, string) Hashtbl.t = Hashtbl.create 16
+
+(* what goes wrong with a request, if anything *)
+type problem = Fails of moment | Never_returns of moment
+
+let problem : (string -> string -> problem option) ref = ref (fun _ _ -> None)
+
+let delay : (string -> unit Lwt.t) ref = ref (fun _ -> Lwt.return_unit)
+
+let requests = ref []
+
+(* what requests that never return wait for, until the server is gone *)
+let hung = ref (Lwt.wait ())
+
+let request name key f =
+  requests := (name, key) :: !requests ;
+  let problem = !problem name key in
+  let%lwt () = !delay name in
+  let result =
+    match problem with
+    | None | Some (Fails After) | Some (Never_returns After) ->
+        Some (f ())
+    | Some _ ->
+        None
+  in
+  let%lwt () = !delay name in
+  match (problem, result) with
+  | Some (Never_returns _), _ ->
+      let%lwt () = fst !hung in
+      Lwt.return_error "server is gone"
+  | Some (Fails _), _ | None, None ->
+      Lwt.return_error "s3 is down"
+  | None, Some result ->
+      Lwt.return_ok result
+
+let fake_s3 : Blob_store.s3 =
+  { put=
+      (fun ~key data ->
+        request "put" key (fun () -> Hashtbl.replace objects key data) )
+  ; get= (fun ~key -> request "get" key (fun () -> Hashtbl.find_opt objects key))
+  ; delete=
+      (fun ~key -> request "delete" key (fun () -> Hashtbl.remove objects key))
+  }
+
+let use_s3 ?(upload = true) ?(cdn = true) () =
+  Blob_store.config :=
+    { s3= Some fake_s3
+    ; upload_to_s3= upload
+    ; cdn_url= (if cdn then Some "https://cdn.invalid" else None) }
+
+let execute db sql =
+  Util.Sqlite.use_pool db (fun conn ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      C.exec
+        Caqti_request.Infix.(Caqti_type.(unit ->. unit) ~oneshot:true sql)
+        () )
+
+let query db sql =
+  Util.Sqlite.use_pool db (fun conn ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      C.collect_list
+        Caqti_request.Infix.(Caqti_type.(unit ->* string) ~oneshot:true sql)
+        () )
+
+let temp_db store =
+  let path = Filename.temp_file "pegasus-blob-files-test" ".db" in
+  let%lwt db =
+    Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+  in
+  let%lwt () = Migrations.run_migrations store db in
+  Lwt.return (path, db)
+
+let remove_db (path, db) =
+  let%lwt () = Caqti_lwt_unix.Pool.drain db in
+  List.iter
+    (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+    [""; "-wal"; "-shm"] ;
+  Lwt.return_unit
+
+let blobs_dir = Util.Constants.user_blobs_location did
+
+let local_files () =
+  if Sys.file_exists blobs_dir then Array.to_list (Sys.readdir blobs_dir)
+  else []
+
+let start_using store =
+  Hashtbl.reset User_store.tidying ;
+  Hashtbl.reset User_store.blob_locks ;
+  Hashtbl.reset User_store.write_locks ;
+  Hashtbl.replace User_store.pool_cache did store
+
+(* [f] gets the main database, the store, and a function that restarts the server *)
+let with_store f () =
+  Hashtbl.reset objects ;
+  requests := [] ;
+  (problem := fun _ _ -> None) ;
+  (delay := fun _ -> Lwt.return_unit) ;
+  User_store.tidy_retry_delay := 0.01 ;
+  List.iter
+    (fun name ->
+      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+        ~points:1_000_000 )
+    ["repo-write-hour"; "repo-write-day"] ;
+  let config = !Blob_store.config in
+  Lwt_main.run
+    (let%lwt data_store = temp_db Data_store in
+     let%lwt user_store = temp_db User_store in
+     let restarted = ref [] in
+     let restart () =
+       let%lwt db =
+         Util.Sqlite.connect (Uri.of_string ("sqlite3://" ^ fst user_store))
+       in
+       restarted := db :: !restarted ;
+       let store = User_store.{did; db} in
+       start_using store ;
+       User_store.tidy_blobs ~all:true store ;
+       Lwt.return store
+     in
+     Lwt.finalize
+       (fun () ->
+         let store = User_store.{did; db= snd user_store} in
+         Data_store.pool := Some (snd data_store) ;
+         start_using store ;
+         let%lwt () =
+           Data_store.create_actor (snd data_store) ~did
+             ~handle:"blob-files-test.invalid" ~email:"test@example.invalid"
+             ~password:"test-only"
+             ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+             ~kem_key:""
+         in
+         let%lwt _ = User_store.backfill_blob_refs store.db in
+         let%lwt repo = Repository.load did in
+         let%lwt _ = Repository.put_initial_commit repo in
+         f (snd data_store) store restart )
+       (fun () ->
+         Blob_store.config := config ;
+         List.iter
+           (fun name -> Sys.remove (Filename.concat blobs_dir name))
+           (local_files ()) ;
+         Data_store.pool := None ;
+         Hashtbl.remove User_store.pool_cache did ;
+         let%lwt () = Lwt_list.iter_s Caqti_lwt_unix.Pool.drain !restarted in
+         let%lwt () = remove_db data_store in
+         remove_db user_store ) )
+
+let cid_of data = Cid.create Raw (Bytes.of_string data)
+
+let upload store data =
+  User_store.put_blob store (cid_of data) "text/plain" (Bytes.of_string data)
+
+let collection = "com.example.file"
+
+let value blobs : Mist.Lex.repo_record =
+  let blob cid =
+    `Assoc
+      [ ("$type", `String "blob")
+      ; ("ref", Cid.to_yojson cid)
+      ; ("mimeType", `String "text/plain")
+      ; ("size", `Int 1) ]
+  in
+  Mist.Lex.repo_record_of_yojson
+    (`Assoc [("files", `List (List.map blob blobs))])
+  |> Result.get_ok
+
+let public_write (op : Repository.repo_write) =
+  let%lwt repo = Repository.load did in
+  Repository.apply_writes repo [op] None >|= ignore
+
+let public_create rkey blobs =
+  public_write
+    (Create
+       { type'= Repository.Write_op.create
+       ; collection
+       ; rkey= Some rkey
+       ; value= value blobs } )
+
+let public_delete rkey =
+  public_write
+    (Delete
+       {type'= Repository.Write_op.delete; collection; rkey; swap_record= None}
+    )
+
+let space_write store write =
+  Store.transact store (fun tx -> Store.apply_writes tx space [write])
+  >|= ignore
+
+let space_create store rkey blobs =
+  space_write store (Create {collection; rkey; value= value blobs})
+
+let space_delete store rkey = space_write store (Delete {collection; rkey})
+
+let storage_of store cid =
+  User_store.get_blob_metadata store cid
+  >|= Option.map (fun (blob : User_store.Types.blob) -> blob.storage)
+
+let storage =
+  testable
+    (fun ppf -> function
+      | None ->
+          Fmt.string ppf "none"
+      | Some storage ->
+          let kind, key = Blob_store.storage_to_row storage in
+          Fmt.pf ppf "%s %a" kind Fmt.(option string) key )
+    ( = )
+
+let is_private = function Some (Blob_store.S3_private _) -> true | _ -> false
+
+let public_key cid = Blob_store.s3_public_key ~did ~cid
+
+let get_blob db cid =
+  let req =
+    Dream.request
+      ~target:
+        (Printf.sprintf "/xrpc/com.atproto.sync.getBlob?did=%s&cid=%s" did
+           (Cid.to_string cid) )
+      ""
+  in
+  let%lwt response = Api.Sync.GetBlob.handler ({req; db} : Xrpc.init) in
+  let%lwt body = Dream.body response in
+  Lwt.return
+    ( Dream.status_to_int (Dream.status response)
+    , Dream.header response "Location"
+    , body )
+
+(* as if enough time went by for everything that has to wait *)
+let pass_time (store : User_store.t) =
+  let%lwt () =
+    execute store.db
+      "UPDATE unused_file SET delete_after = 0, claimed_until = \
+       min(claimed_until, 1)"
+  in
+  User_store.tidy_blobs store ;
+  User_store.wait_for_tidying store
+
+(* waits until nothing has to be tried again either *)
+let rec settle ?(attempts = 200) (store : User_store.t) =
+  let%lwt () = pass_time store in
+  if attempts > 0 && Hashtbl.mem User_store.tidying did then
+    let%lwt () = Lwt_unix.sleep 0.005 in
+    settle ~attempts:(attempts - 1) store
+  else Lwt.return_unit
+
+(* every blob has its file, and there are no others *)
+let check_files name (store : User_store.t) =
+  let%lwt cids = User_store.list_blobs store ~limit:10_000 ~cursor:"" in
+  let%lwt blobs =
+    Lwt_list.map_s
+      (fun cid ->
+        let%lwt usage = User_store.get_blob_usage store cid in
+        let blob = Option.get usage.blob in
+        let name = name ^ ": " ^ Cid.to_string cid in
+        let%lwt data =
+          Blob_store.fetch ~did ~cid ~storage:blob.storage >|= Result.get_ok
+        in
+        check bool (name ^ " has its file") true
+          (Option.map (Cid.create Raw) data = Some cid) ;
+        if Blob_store.has_cdn () && blob.storage <> Local then
+          if usage.is_public then
+            check storage (name ^ " is public") (Some S3) (Some blob.storage)
+          else if usage.is_in_space then
+            check bool (name ^ " is private") true
+              (is_private (Some blob.storage)) ;
+        Lwt.return blob )
+      cids
+  in
+  let s3_keys =
+    List.filter_map
+      (fun ({cid; storage; _} : User_store.Types.blob) ->
+        match storage with
+        | Local ->
+            None
+        | S3 ->
+            Some (public_key cid)
+        | S3_private key ->
+            Some key )
+      blobs
+  in
+  check (list string) (name ^ ": objects in s3")
+    (List.sort String.compare s3_keys)
+    (Hashtbl.to_seq_keys objects |> List.of_seq |> List.sort String.compare) ;
+  check (list string) (name ^ ": local files")
+    (List.filter_map
+       (fun ({cid; storage; _} : User_store.Types.blob) ->
+         if storage = Local then Some (Cid.to_string cid) else None )
+       blobs )
+    (List.sort String.compare (local_files ())) ;
+  let%lwt unused = query store.db "SELECT cid || s3_key FROM unused_file" in
+  check (list string) (name ^ ": nothing left to delete") [] unused ;
+  check bool
+    (name ^ ": nothing left to do")
+    false
+    (Hashtbl.mem User_store.tidying did) ;
+  Lwt.return_unit
+
+(* where a blob is at every point of its life *)
+let test_life_with_cdn =
+  with_store (fun db store _ ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt first = storage_of store cid in
+      check bool "uploads are private" true (is_private first) ;
+      let key =
+        match first with Some (S3_private key) -> key | _ -> assert false
+      in
+      check bool "in its own folder" true
+        (String.starts_with ~prefix:("blobs/private/" ^ did ^ "/") key) ;
+      check int "with a long random name" 32
+        (String.length (Filename.basename key)) ;
+      let%lwt status, _, _ = get_blob db cid in
+      check int "can't be fetched before it's used" 400 status ;
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "used in a space" first current ;
+      let%lwt status, _, _ = get_blob db cid in
+      check int "that's not public" 400 status ;
+      (* a slow s3 can't make it unavailable *)
+      let go, start = Lwt.wait () in
+      (delay := fun name -> if name = "put" then go else Lwt.return_unit) ;
+      let%lwt () = public_create "a" [cid] in
+      let%lwt status, location, body = get_blob db cid in
+      check int "it's public right away" 200 status ;
+      check (option string) "but not on the cdn" None location ;
+      check string "contents" "hello" body ;
+      Lwt.wakeup_later start () ;
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "used in public" (Some S3) current ;
+      check bool "not at the old key" false (Hashtbl.mem objects key) ;
+      let%lwt status, location, _ = get_blob db cid in
+      check int "redirects" 302 status ;
+      check (option string) "to the cdn"
+        (Some
+           (Printf.sprintf "https://cdn.invalid/blobs/%s/%s" did
+              (Cid.to_string cid) ) )
+        location ;
+      let%lwt () = check_files "public" store in
+      let%lwt () = public_delete "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt last = storage_of store cid in
+      check bool "private again" true (is_private last) ;
+      check bool "at a new key" true (last <> first) ;
+      check bool "the public one is gone" false
+        (Hashtbl.mem objects (public_key cid)) ;
+      let%lwt blob = User_store.get_blob store cid in
+      check bool "still there" true (blob <> None) ;
+      let%lwt () = check_files "private again" store in
+      let%lwt () = space_delete store "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      check int "gone" 0 (Hashtbl.length objects) ;
+      check_files "deleted" store )
+
+(* without a cdn, everyone gets blobs from us, wherever they are *)
+let test_life_without_cdn =
+  with_store (fun db store _ ->
+      use_s3 ~cdn:false () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check bool "stays where it is" true (is_private current) ;
+      let%lwt status, location, body = get_blob db cid in
+      check int "served" 200 status ;
+      check (option string) "by us" None location ;
+      check string "contents" "hello" body ;
+      check int "one request to upload and one to read" 2
+        (List.length !requests) ;
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = public_delete "a" in
+      let%lwt () = check_files "in a space" store in
+      let%lwt () = public_create "b" [cid] in
+      (* somebody sets up a cdn *)
+      use_s3 () ;
+      User_store.tidy_blobs ~all:true store ;
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "moves after a restart" (Some S3) current ;
+      let%lwt () = check_files "with a cdn" store in
+      (* and turns s3 off for new blobs *)
+      use_s3 ~upload:false ~cdn:false () ;
+      let%lwt local = upload store "local" in
+      let%lwt current = storage_of store local in
+      check storage "new ones are local" (Some Local) current ;
+      let%lwt blob = User_store.get_blob store cid in
+      check bool "old ones are still there" true (blob <> None) ;
+      let%lwt () = public_delete "b" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "can't stay public" (Some Local) current ;
+      let%lwt () = space_delete store "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      check int "deleted from s3" 0 (Hashtbl.length objects) ;
+      check_files "at the end" store )
+
+let test_uploaded_again =
+  with_store (fun _ store _ ->
+      let%lwt cid = upload store "hello" in
+      let%lwt current = storage_of store cid in
+      check storage "local without s3" (Some Local) current ;
+      use_s3 () ;
+      let%lwt _ = upload store "hello" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt first = storage_of store cid in
+      check bool "in s3 now" true (is_private first) ;
+      let%lwt () = check_files "no longer local" store in
+      let%lwt _ = upload store "hello" in
+      let%lwt again = storage_of store cid in
+      check storage "same place" first again ;
+      (* a file that got lost comes back *)
+      Hashtbl.reset objects ;
+      let%lwt _ = upload store "hello" in
+      let%lwt () = check_files "uploaded again" store in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt _ = upload store "hello" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "public ones stay public" (Some S3) current ;
+      let%lwt () = check_files "public" store in
+      (* like when an account moves here, where records come first *)
+      let late = cid_of "late" in
+      let%lwt () = public_create "late" [late] in
+      requests := [] ;
+      let%lwt _ = upload store "late" in
+      check
+        (list (pair string string))
+        "doesn't have to move"
+        [("put", public_key late)]
+        !requests ;
+      let%lwt () = User_store.wait_for_tidying store in
+      (* from before there were private keys *)
+      let old = cid_of "old" in
+      Hashtbl.replace objects (public_key old) "old" ;
+      let%lwt () =
+        execute store.db
+          (Printf.sprintf
+             "INSERT INTO blobs (cid, mimetype, storage) VALUES ('%s', \
+              'text/plain', 's3')"
+             (Cid.to_string old) )
+      in
+      let%lwt () = check_files "an old one" store in
+      let%lwt () = space_create store "old" [old] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store old in
+      check bool "private once a space uses it" true (is_private current) ;
+      check_files "at the end" store )
+
+(* s3 fails for a while in every possible way *)
+let test_failures =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let while_failing ?(moment = Before) name f =
+        (problem :=
+           fun request _ -> if request = name then Some (Fails moment) else None
+        ) ;
+        Lwt.finalize f (fun () ->
+            (problem := fun _ _ -> None) ;
+            Lwt.return_unit )
+      in
+      let settle name =
+        let%lwt () = settle store in
+        check_files name store
+      in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun moment ->
+            while_failing ~moment "put" (fun () ->
+                match%lwt upload store "hello" with
+                | _ ->
+                    fail "upload should have failed"
+                | exception Failure _ ->
+                    Lwt.return_unit ) )
+          [Before; After]
+      in
+      let%lwt cids = User_store.list_blobs store ~limit:10 ~cursor:"" in
+      check int "not uploaded" 0 (List.length cids) ;
+      let%lwt () = pass_time store in
+      let%lwt () = settle "after failed uploads" in
+      let%lwt cid = upload store "hello" in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i (name, moment) ->
+            let rkey = string_of_int i in
+            let name' = Printf.sprintf "%s fails (%d)" name i in
+            let%lwt () = space_create store rkey [cid] in
+            let%lwt () =
+              while_failing ~moment name (fun () ->
+                  let%lwt () = public_create rkey [cid] in
+                  let%lwt () = User_store.wait_for_tidying store in
+                  let%lwt () = Lwt_unix.sleep 0.05 in
+                  (problem := fun _ _ -> None) ;
+                  let%lwt blob = User_store.get_blob store cid in
+                  check bool (name' ^ ", still there") true (blob <> None) ;
+                  Lwt.return_unit )
+            in
+            let%lwt () = settle (name' ^ " on the way to public") in
+            let%lwt () =
+              while_failing ~moment name (fun () ->
+                  let%lwt () = public_delete rkey in
+                  let%lwt () = User_store.wait_for_tidying store in
+                  Lwt_unix.sleep 0.05 )
+            in
+            let%lwt () = settle (name' ^ " on the way back") in
+            space_delete store rkey
+            >>= fun () -> upload store "hello" >|= ignore )
+          [ ("put", Before)
+          ; ("put", After)
+          ; ("get", Before)
+          ; ("delete", Before)
+          ; ("delete", After) ]
+      in
+      (* a file that can't be deleted is tried again later and later *)
+      let%lwt () = space_create store "last" [cid] in
+      let%lwt () =
+        while_failing "delete" (fun () ->
+            let%lwt () = space_delete store "last" in
+            let%lwt () = User_store.wait_for_tidying store in
+            let%lwt first =
+              query store.db
+                "SELECT CAST(delete_after AS TEXT) FROM unused_file"
+            in
+            let%lwt () = pass_time store in
+            let%lwt () = pass_time store in
+            let%lwt attempts =
+              query store.db "SELECT CAST(attempts AS TEXT) FROM unused_file"
+            in
+            check (list string) "attempts" ["3"] attempts ;
+            let%lwt third =
+              query store.db
+                "SELECT CAST(delete_after AS TEXT) FROM unused_file"
+            in
+            let time row = int_of_string (List.hd row) in
+            check bool "waits longer" true
+              (time third - time first > 10 * Util.Time.minute) ;
+            Lwt.return_unit )
+      in
+      let%lwt () = settle "at the end" in
+      (* files that can't be moved don't hold up the others *)
+      let%lwt lost = upload store "lost" in
+      let%lwt wrong = upload store "wrong" in
+      let%lwt fine = upload store "fine" in
+      let set cid data =
+        match%lwt storage_of store cid with
+        | Some (S3_private key) ->
+            Option.fold data
+              ~none:(Hashtbl.remove objects key)
+              ~some:(Hashtbl.replace objects key) ;
+            Lwt.return_unit
+        | _ ->
+            fail "not private"
+      in
+      let%lwt () = set lost None in
+      let%lwt () = set wrong (Some "something else") in
+      let%lwt () = public_create "last" [lost; wrong; fine] in
+      let%lwt () = User_store.wait_for_tidying store in
+      check bool "doesn't keep trying" false
+        (Hashtbl.mem User_store.tidying did) ;
+      let%lwt storages =
+        Lwt_list.map_s (storage_of store) [lost; wrong; fine]
+      in
+      check (list bool) "only one could move" [false; false; true]
+        (List.map (( = ) (Some Blob_store.S3)) storages) ;
+      Lwt.return_unit )
+
+(* stops the server in the middle of every request to s3 *)
+let test_crashes =
+  with_store (fun _ store restart ->
+      use_s3 () ;
+      let steps =
+        [ (fun store cid -> upload store "hello" >|= fun _ -> ignore cid)
+        ; (fun store cid -> space_create store "a" [cid])
+        ; (fun _ cid -> public_create "a" [cid])
+        ; (fun _ _ -> public_delete "a")
+        ; (fun store _ -> space_delete store "a") ]
+      in
+      let cid = cid_of "hello" in
+      let crash = ref (Lwt.task ()) in
+      let run store =
+        Lwt_list.iter_s
+          (fun step ->
+            let%lwt () =
+              Lwt.choose
+                [ (let%lwt () = step store cid in
+                   User_store.wait_for_tidying store )
+                ; fst !crash ]
+            in
+            Lwt.return_unit )
+          steps
+      in
+      (* put, get, put, delete, get, put, delete, delete *)
+      let count = 8 in
+      requests := [] ;
+      let%lwt () = run store in
+      check int "requests" count (List.length !requests) ;
+      let store = ref store in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (n, moment) ->
+            let name =
+              Printf.sprintf "crash %s request %d"
+                (if moment = Before then "before" else "after")
+                n
+            in
+            crash := Lwt.task () ;
+            requests := [] ;
+            (problem :=
+               fun _ _ ->
+                 if List.length !requests = n then (
+                   Lwt.wakeup_later_exn (snd !crash) Crashed ;
+                   Some (Never_returns moment) )
+                 else None ) ;
+            let%lwt () =
+              match%lwt run !store with
+              | () ->
+                  failf "%s: didn't happen" name
+              | exception Crashed ->
+                  Lwt.return_unit
+            in
+            (problem := fun _ _ -> None) ;
+            crash := Lwt.task () ;
+            let%lwt restarted = restart () in
+            store := restarted ;
+            Lwt.wakeup_later (snd !hung) () ;
+            hung := Lwt.wait () ;
+            let%lwt () = User_store.wait_for_tidying restarted in
+            (* nothing's lost, even before old files can be deleted *)
+            let%lwt () =
+              match%lwt storage_of restarted cid with
+              | None ->
+                  Lwt.return_unit
+              | Some _ ->
+                  let%lwt blob = User_store.get_blob restarted cid in
+                  check bool (name ^ ": still there") true (blob <> None) ;
+                  Lwt.return_unit
+            in
+            let%lwt () = settle restarted in
+            let%lwt () = check_files name restarted in
+            (* everything works again *)
+            let%lwt () =
+              Lwt_list.iter_s
+                (fun f ->
+                  try%lwt f ()
+                  with Errors.InvalidRequestError _ -> Lwt.return_unit )
+                [ (fun () -> public_delete "a")
+                ; (fun () -> space_delete restarted "a") ]
+            in
+            let%lwt () = run restarted in
+            check_files (name ^ ", afterwards") restarted )
+          (List.concat
+             (List.init count (fun i -> [(i + 1, Before); (i + 1, After)])) )
+      in
+      Lwt.return_unit )
+
+(* another process that's deleting something can't be stopped by our locks *)
+let test_claimed_files =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let now = Util.Time.now_ms () in
+      let claim ?(cid = cid) storage claimed_until =
+        execute store.db
+          (Printf.sprintf
+             "INSERT INTO unused_file (cid, storage, s3_key, delete_after, \
+              claimed_until, attempts) VALUES ('%s', '%s', '', %d, %d, 1)"
+             (Cid.to_string cid) storage (claimed_until + 1000) claimed_until )
+      in
+      let%lwt () = claim "s3" (now + 60_000) in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt first = storage_of store cid in
+      check bool "can't move there yet" true (is_private first) ;
+      check bool "nothing was written there" false
+        (Hashtbl.mem objects (public_key cid)) ;
+      let%lwt _ = upload store "hello" in
+      let%lwt current = storage_of store cid in
+      check bool "uploads don't have to wait" true (is_private current) ;
+      (* the other process stopped before it was done *)
+      let%lwt () =
+        execute store.db
+          "UPDATE unused_file SET claimed_until = 1 WHERE claimed_until > 0"
+      in
+      let%lwt () = settle store in
+      let%lwt current = storage_of store cid in
+      check storage "moved" (Some S3) current ;
+      let%lwt () = check_files "moved" store in
+      (* a file that's deleted between writing it and saving its row *)
+      let other = cid_of "other" in
+      let attempts = ref 0 in
+      (problem :=
+         fun name _ ->
+           if name = "put" then incr attempts ;
+           None ) ;
+      (delay :=
+         fun _ ->
+           if !attempts = 1 then
+             execute store.db
+               (Printf.sprintf
+                  "UPDATE unused_file SET claimed_until = 5 WHERE cid = '%s'"
+                  (Cid.to_string other) )
+           else Lwt.return_unit ) ;
+      let%lwt _ = upload store "other" in
+      check int "written again" 2 !attempts ;
+      (delay := fun _ -> Lwt.return_unit) ;
+      (problem := fun _ _ -> None) ;
+      let%lwt () = settle store in
+      let%lwt () = check_files "written again" store in
+      (* local files are deleted all at once *)
+      use_s3 ~upload:false ~cdn:false () ;
+      let local = cid_of "local" in
+      let%lwt () = claim ~cid:local "local" (now + 60_000) in
+      let%lwt _ = upload store "local" in
+      let%lwt () =
+        User_store.delete_claimed_file store ~claimed_until:(now + 60_000)
+          (local, "local", "")
+      in
+      let%lwt () = check_files "a claim that isn't valid anymore" store in
+      (* it took so long that another process is deleting the file now *)
+      let slow = cid_of "slow" in
+      let has_file () = List.mem (Cid.to_string slow) (local_files ()) in
+      Blob_store.put_local ~did ~cid:slow (Bytes.of_string "slow") ;
+      let%lwt () = claim ~cid:slow "local" (now + 60_000) in
+      let delete claimed_until =
+        User_store.delete_claimed_file store ~claimed_until (slow, "local", "")
+      in
+      let%lwt () = delete (now + 30_000) in
+      check bool "someone else's claim" true (has_file ()) ;
+      let%lwt () = delete (now + 60_000) in
+      check bool "its own claim" false (has_file ()) ;
+      check_files "deleted once" store )
+
+(* another process can finish the same thing first, and there's only one public path *)
+let test_same_upload_elsewhere =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = settle store in
+      (delay :=
+         function
+         | "put" ->
+             execute store.db "DELETE FROM unused_file WHERE s3_key = ''"
+         | _ ->
+             Lwt.return_unit ) ;
+      requests := [] ;
+      let%lwt _ =
+        User_store.put_blob store cid "text/other" (Bytes.of_string "hello")
+      in
+      check int "written once" 1 (List.length !requests) ;
+      let%lwt blob = User_store.get_blob_metadata store cid in
+      check (option string) "type" (Some "text/other")
+        (Option.map (fun (blob : User_store.Types.blob) -> blob.mimetype) blob) ;
+      (delay := fun _ -> Lwt.return_unit) ;
+      let%lwt () = settle store in
+      check_files "uploaded" store )
+
+let test_always_readable =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      (delay := fun _ -> Lwt_unix.sleep (Random.float 0.001)) ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = space_create store "a" [cid] in
+      let is_done = ref false in
+      let reads = ref 0 in
+      let rec read () =
+        if !is_done then Lwt.return_unit
+        else
+          let%lwt blob = User_store.get_blob store cid in
+          check bool "readable" true (blob <> None) ;
+          incr reads ;
+          read ()
+      in
+      let write () =
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun i ->
+              let rkey = string_of_int i in
+              let%lwt () = public_create rkey [cid] in
+              let%lwt () = User_store.wait_for_tidying store in
+              let%lwt () = public_delete rkey in
+              User_store.wait_for_tidying store )
+            (List.init 30 Fun.id)
+        in
+        is_done := true ;
+        Lwt.return_unit
+      in
+      let%lwt () = Lwt.join [read (); read (); read (); write ()] in
+      check bool "while moving" true (!reads > 30) ;
+      let%lwt () = check_files "at the end" store in
+      (* it moves between looking up where the file is and reading it *)
+      let has_moved = ref false in
+      (delay :=
+         function
+         | "get" when not !has_moved ->
+             has_moved := true ;
+             let%lwt () = public_create "last" [cid] in
+             User_store.wait_for_tidying store
+         | _ ->
+             Lwt.return_unit ) ;
+      let%lwt blob = User_store.get_blob store cid in
+      check storage "found where it is now" (Some S3)
+        (Option.map
+           (fun (blob : User_store.Types.blob_with_contents) -> blob.storage)
+           blob ) ;
+      Lwt.return_unit )
+
+let test_changes_while_moving =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let once_during_put f =
+        let is_done = ref false in
+        delay :=
+          function
+          | "put" when not !is_done ->
+              is_done := true ;
+              f ()
+          | _ ->
+              Lwt.return_unit
+      in
+      let%lwt cid = upload store "deleted" in
+      once_during_put (fun () -> public_delete "a") ;
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = settle store in
+      let%lwt current = storage_of store cid in
+      check storage "a deleted blob doesn't come back" None current ;
+      let%lwt () = check_files "deleted" store in
+      let%lwt cid = upload store "in a space" in
+      let%lwt () = space_create store "a" [cid] in
+      let public_file_was_used = ref false in
+      once_during_put (fun () -> public_delete "b") ;
+      (problem :=
+         fun name key ->
+           (* only a file that was in use has to be replaced *)
+           if name = "put" && key <> public_key cid then
+             public_file_was_used := true ;
+           None ) ;
+      let%lwt () = public_create "b" [cid] in
+      let%lwt () = settle store in
+      let%lwt current = storage_of store cid in
+      check bool "stays private" true (is_private current) ;
+      check bool "wasn't public in between" false !public_file_was_used ;
+      check_files "in a space" store )
+
+(* everything at once, with a slow and unreliable s3 and a server that stops *)
+let test_random =
+  with_store (fun _ store restart ->
+      use_s3 () ;
+      let random = Random.State.make [|7|] in
+      let int = Random.State.int random in
+      let store = ref store in
+      (delay :=
+         fun _ ->
+           if int 2 = 0 then Lwt.pause ()
+           else Lwt_unix.sleep (Random.float 0.001) ) ;
+      let texts = ["a"; "b"; "c"; "d"; "e"; "f"] in
+      let ignore_errors f =
+        try%lwt f ()
+        with Errors.InvalidRequestError _ | Failure _ -> Lwt.return_unit
+      in
+      let step _ =
+        let text = List.nth texts (int 6) in
+        let cid = cid_of text in
+        let rkey = string_of_int (int 4) in
+        let action = int 14 in
+        ignore_errors (fun () ->
+            let store = !store in
+            match action with
+            | 0 | 1 | 2 | 3 ->
+                upload store text >|= ignore
+            | 4 | 5 | 6 ->
+                let%lwt _ = upload store text in
+                public_create rkey [cid]
+            | 7 | 8 ->
+                public_delete rkey
+            | 9 | 10 ->
+                space_create store rkey [cid]
+            | 11 | 12 ->
+                space_delete store rkey
+            | _ ->
+                User_store.delete_blob store cid )
+      in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun round ->
+            let is_reliable = round mod 3 = 0 in
+            (problem :=
+               fun _ _ ->
+                 if is_reliable || int 6 > 0 then None
+                 else Some (Fails (if int 2 = 0 then Before else After)) ) ;
+            let%lwt () = Lwt_list.iter_p step (List.init 40 Fun.id) in
+            let%lwt () =
+              if round mod 5 = 4 then (
+                let%lwt restarted = restart () in
+                store := restarted ;
+                Lwt.return_unit )
+              else Lwt.return_unit
+            in
+            (problem := fun _ _ -> None) ;
+            let%lwt () = settle !store in
+            (* an admin can delete blobs that are still used, and then there's
+               nothing to check *)
+            check_files (Printf.sprintf "round %d" round) !store )
+          (List.init 25 Fun.id)
+      in
+      Lwt.return_unit )
+
+let test_move_to_s3 =
+  with_store (fun _ store _ ->
+      let%lwt cids =
+        Lwt_list.map_s
+          (fun i -> upload store (string_of_int i))
+          (List.init 120 Fun.id)
+      in
+      let nth = List.nth cids in
+      let%lwt () = public_create "a" [nth 0; nth 1] in
+      let%lwt () = space_create store "a" [nth 1; nth 2] in
+      let lost = Blob_store.local_path ~did ~cid:(Cid.to_string (nth 3)) in
+      Sys.remove lost ;
+      use_s3 () ;
+      (problem :=
+         fun name _ ->
+           if name = "put" && List.length !requests = 10 then Some (Fails Before)
+           else None ) ;
+      let migrate () =
+        let migrated = ref 0 and failed = ref 0 in
+        let rec go cursor =
+          match%lwt User_store.list_local_blobs store ~limit:50 ~cursor with
+          | [] ->
+              Lwt.return_unit
+          | cids ->
+              let%lwt () =
+                Lwt_list.iter_s
+                  (fun cid ->
+                    match%lwt User_store.move_blob_to_s3 store cid with
+                    | `Moved ->
+                        incr migrated ; Lwt.return_unit
+                    | `Try_again ->
+                        incr failed ; Lwt.return_unit
+                    | `Not_moved ->
+                        Lwt.return_unit )
+                  cids
+              in
+              go (Cid.to_string (List.nth cids (List.length cids - 1)))
+        in
+        let%lwt () = go "" in
+        User_store.tidy_blobs store ;
+        let%lwt () = User_store.wait_for_tidying store in
+        Lwt.return (!migrated, !failed)
+      in
+      let%lwt result = migrate () in
+      check (pair int int) "one failed and one is missing" (118, 1) result ;
+      let%lwt result = migrate () in
+      check (pair int int) "tried again" (1, 0) result ;
+      let%lwt storages = Lwt_list.map_s (storage_of store) cids in
+      List.iteri
+        (fun i current ->
+          let name = Printf.sprintf "blob %d" i in
+          match i with
+          | 0 | 1 ->
+              check storage name (Some S3) current
+          | 3 ->
+              check storage name (Some Local) current
+          | _ ->
+              check bool name true (is_private current) )
+        storages ;
+      let%lwt () = User_store.delete_blob store (nth 3) in
+      let%lwt () = settle store in
+      check_files "at the end" store )
+
+let () =
+  run "blob files"
+    [ ( "files"
+      , List.map
+          (fun (name, test) -> test_case name `Quick test)
+          [ ("from upload to deletion, with a cdn", test_life_with_cdn)
+          ; ("from upload to deletion, without one", test_life_without_cdn)
+          ; ("uploaded again", test_uploaded_again)
+          ; ("failures", test_failures)
+          ; ("crashes", test_crashes)
+          ; ("files that are being deleted", test_claimed_files)
+          ; ("uploaded elsewhere", test_same_upload_elsewhere)
+          ; ("always readable", test_always_readable)
+          ; ("changes while moving", test_changes_while_moving)
+          ; ("random", test_random)
+          ; ("move to s3", test_move_to_s3) ] ) ]

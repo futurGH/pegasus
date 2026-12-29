@@ -741,6 +741,7 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
           t.commit <- Some (root, commit) ;
           Lwt.return_unit )
     in
+    User_store.tidy_blobs ~all:true t.db ;
     Lwt.return_ok t
   with exn -> Lwt.return_error exn
 

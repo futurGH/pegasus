@@ -509,7 +509,6 @@ let test_unknown_refs =
 (* everything that writes to the store waits for its turn *)
 let test_turns =
   with_repo (fun _ store ->
-      let%lwt a = upload store "a" in
       let%lwt b = upload store "b" in
       let%lwt repo = Repository.load did in
       let turn, end_turn = Lwt.wait () in
@@ -517,9 +516,7 @@ let test_turns =
       let writers =
         [ ("apply_writes", write_ [create "one"])
         ; ("put_blob", upload store "c" |> Lwt.map ignore)
-        ; ("put_blobs", User_store.put_blobs store [(a, "text/html", "local")])
         ; ("delete_blob", User_store.delete_blob store b)
-        ; ("update_blob_storage", User_store.update_blob_storage store a Local)
         ; ( "rebuild_mst"
           , Repository.rebuild_mst repo
             |> Lwt.map Result.get_ok |> Lwt.map ignore ) ]

@@ -96,6 +96,13 @@ The PDS can be configured to back up server data to and/or store blobs in S3(-co
 - `PDS_S3_ENDPOINT`, `PDS_S3_REGION`, `PDS_S3_BUCKET`, `PDS_S3_ACCESS_KEY`, `PDS_S3_SECRET_KEY` — S3 configuration.
 - `PDS_S3_CDN_URL` — You may optionally set this to redirect `getBlob` requests to `{PDS_S3_CDN_URL}/blobs/{did}/{cid}`. When unset, blobs will be fetched either from local storage or from S3, depending on `PDS_S3_BLOBS_ENABLED`.
 
+Blobs in S3 are stored in two places:
+
+- `blobs/{did}/{cid}` has the ones that public records use. `PDS_S3_CDN_URL` only needs access to these.
+- `blobs/private/{did}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave this folder out if you can, and make sure that the contents of the bucket can't be listed.
+
+With a CDN, a blob moves to the first folder when a public record starts to use it.
+
 ## libraries
 
 This repo contains several libraries in addition to the `pegasus` PDS. Each library has its own README with detailed documentation.

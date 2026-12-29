@@ -319,6 +319,7 @@ let create_invite ?(uses = 1) () =
   |> Lwt.return
 
 let migrate_blobs ?did () =
+  Dream.initialize_log ~level:Env.log_level () ;
   match did with
   | Some did ->
       print_endline ("migrating blobs for user " ^ did) ;
