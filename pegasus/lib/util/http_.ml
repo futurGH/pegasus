@@ -166,17 +166,23 @@ let request_whole ~public_only ~max_size ?body ~headers meth uri =
 (* for small documents from hosts we don't control; [timeout] covers everything
    from connecting to reading the end of the response, including redirects.
    posts [body] if there is one, which isn't redirected *)
-let fetch ?(timeout = 10.0) ?(max_size = 512 * 1024) ?(public_only = false)
-    ?(headers = Http.Header.init ()) ?body uri =
+let fetch_response ?(timeout = 10.0) ?(max_size = 512 * 1024)
+    ?(public_only = false) ?(headers = Http.Header.init ()) ?body uri =
   let send uri =
     let meth = if body = None then `GET else `POST in
     let%lwt response, body =
       request_whole ~public_only ~max_size ?body ~headers meth uri
     in
-    Lwt.return (response, (Http.Response.status response, body))
+    Lwt.return (response, (response, body))
   in
   Lwt_unix.with_timeout timeout (fun () ->
       if body = None then follow_redirects send uri else Lwt.map snd (send uri) )
+
+let fetch ?timeout ?max_size ?public_only ?headers ?body uri =
+  let%lwt response, body =
+    fetch_response ?timeout ?max_size ?public_only ?headers ?body uri
+  in
+  Lwt.return (Http.Response.status response, body)
 
 (* xrpc client for services chosen by users; records can be up to 1 MB, and take
    up more space as json *)
@@ -205,3 +211,104 @@ let make_headers headers =
       | None ->
           headers )
     (Http.Header.init ()) headers
+
+exception Client_gone
+
+(* like [Dream.stream], for responses that can take a while to send. dream
+   doesn't tell the handler when the client disconnects, it would wait for its
+   next write forever and never clean up. here that write fails instead *)
+let stream ?status ?headers handler =
+  let open Dream_pure in
+  let%lwt res =
+    Dream.stream ?status ?headers (fun stream ->
+        try%lwt handler stream with Client_gone -> Lwt.return_unit )
+  in
+  let body = Message.client_stream res in
+  let read ~data ~flush ~ping ~pong ~close ~exn =
+    Stream.read body ~flush ~ping ~pong ~close ~exn
+      ~data:(fun buffer offset length binary fin ->
+        (* raises if the connection has been closed *)
+        try data buffer offset length binary fin
+        with _ -> Stream.abort body Client_gone )
+  in
+  Message.set_client_stream res
+    (Stream.stream
+       (Stream.reader ~read ~close:(Stream.close body)
+          ~abort:(Stream.abort body) )
+       Stream.no_writer ) ;
+  Lwt.return res
+
+(* what [Dream.serve] does with a connection, for http without tls *)
+let handle_connection handler =
+  let error_handler = Dream__http.Error_handler.default in
+  let handle =
+    Dream__http.Http.(
+      no_tls.create_handler ~certificate_file:"" ~key_file:"" ~error_handler
+        ~handler:(built_in_middleware error_handler handler) )
+  in
+  fun client socket ->
+    let%lwt () =
+      try%lwt
+        (* some systems refuse this if the client has already gone *)
+        ( try Lwt_unix.setsockopt socket TCP_NODELAY true
+          with Unix.Unix_error _ -> () ) ;
+        handle client socket
+      with exn ->
+        Dream__http.Error_handler.tls error_handler client exn ;
+        Lwt.return_unit
+    in
+    if Lwt_unix.state socket = Closed then Lwt.return_unit
+    else
+      try%lwt Lwt_unix.close socket with Unix.Unix_error _ -> Lwt.return_unit
+
+(* like [Dream.serve], which never accepts another connection once that has
+   failed, for example because too many files are open. this tries again *)
+let serve ~interface ~port handler =
+  (* or a client that leaves could end the process *)
+  (if Sys.unix then Sys.(set_signal sigpipe Signal_ignore)) ;
+  let handle_connection = handle_connection handler in
+  let%lwt address =
+    match%lwt Lwt_unix.getaddrinfo interface (string_of_int port) [] with
+    | {ai_addr; _} :: _ ->
+        Lwt.return ai_addr
+    | [] ->
+        failwith ("no interface with address " ^ interface)
+  in
+  let listener =
+    Lwt_unix.socket ~cloexec:true
+      (Unix.domain_of_sockaddr address)
+      SOCK_STREAM 0
+  in
+  Lwt_unix.setsockopt listener SO_REUSEADDR true ;
+  let%lwt () = Lwt_unix.bind listener address in
+  Lwt_unix.listen listener 4096 ;
+  (* [failed] is when a connection last couldn't be accepted. with every file in
+     use that can happen many times each second, so it's logged once, until
+     nothing has failed for a while *)
+  let lately = function
+    | Some time ->
+        Unix.gettimeofday () -. time < 10.
+    | None ->
+        false
+  in
+  let rec accept ~left failed =
+    (* so that many new connections can't keep others waiting *)
+    let%lwt () = if left = 0 then Lwt.pause () else Lwt.return_unit in
+    let left = if left = 0 then 64 else left - 1 in
+    match%lwt Lwt_unix.accept ~cloexec:true listener with
+    | socket, client ->
+        let recovered = failed <> None && not (lately failed) in
+        if recovered then
+          Log.warn (fun log -> log "accepting connections again") ;
+        Lwt.async (fun () -> handle_connection client socket) ;
+        accept ~left (if recovered then None else failed)
+    | exception Unix.Unix_error (ECONNABORTED, _, _) ->
+        accept ~left failed
+    | exception exn ->
+        if not (lately failed) then
+          Log.err (fun log ->
+              log "can't accept connections: %s" (Printexc.to_string exn) ) ;
+        let%lwt () = Lwt_unix.sleep 0.1 in
+        accept ~left (Some (Unix.gettimeofday ()))
+  in
+  accept ~left:64 None

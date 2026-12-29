@@ -100,6 +100,62 @@ let with_handle ~create db_uri (f : Sqlite3.db -> 'a Lwt.t) : 'a Lwt.t =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+(* what went wrong with a database, for people. exceptions about something else have
+   none. Printexc would show the whole query as well *)
+let explain_error exn : string option =
+  let explain : Caqti_error.msg -> string option = function
+    | Caqti_driver_sqlite3.Error_msg {errcode= BUSY | LOCKED; _} ->
+        Some "another program is keeping the database locked"
+    | Caqti_driver_sqlite3.Error_msg {errcode; errmsg; _} ->
+        Some
+          ( "the database can't be used: "
+          ^ Option.value errmsg ~default:(Sqlite3.Rc.to_string errcode) )
+    | _ ->
+        None
+  in
+  match exn with
+  | Caqti_error.Exn
+      ( `Request_failed {msg; _}
+      | `Response_failed {msg; _}
+      | `Post_connect (`Request_failed {msg; _} | `Response_failed {msg; _}) )
+    ->
+      explain msg
+  | Caqti_error.Exn (`Connect_failed {msg; _} | `Connect_rejected {msg; _}) ->
+      explain msg
+  | _ ->
+      None
+
+(* gives [f] an sqlite handle for a copy of a database that nothing is using, which it
+   can only read from. if there's a -wal file with changes next to it, sqlite leaves
+   a -shm file there too. it doesn't matter, and removing it would harm a database that
+   is being used after all.
+
+   caqti has no option for that, so this has to close the handle itself. to keep the
+   garbage collector away from it until that's done, it's used once more afterwards *)
+let with_copy file (f : Sqlite3.db -> 'a) : 'a =
+  (* sqlite follows links before it looks for the -wal file *)
+  let file = Unix.realpath file in
+  (* keeps sqlite from putting new files next to it, but also from reading the -wal
+     file *)
+  let immutable =
+    match Unix.stat (file ^ "-wal") with
+    | {st_size; _} ->
+        st_size = 0
+    | exception Unix.Unix_error _ ->
+        true
+  in
+  let uri =
+    Printf.sprintf "file:%s?immutable=%d"
+      (Uri.pct_encode ~component:`Path file)
+      (Bool.to_int immutable)
+  in
+  let db = Sqlite3.db_open ~mode:`READONLY ~uri:true uri in
+  Fun.protect
+    ~finally:(fun () ->
+      ignore (Sqlite3.db_close db) ;
+      ignore (Sys.opaque_identity db) )
+    (fun () -> f db)
+
 (* the first problem that sqlite finds in a database, if it's damaged *)
 let find_damage db : string option =
   let answer = ref "no answer" in
@@ -226,21 +282,25 @@ let transact ?(immediate = false) conn fn : ('a, 'e) Lwt_result.t =
   | Error e ->
       Lwt.return_error e
 
-(* the wal file keeps the space it needed for a large transaction, even one that
-   was rolled back. gives it back to the disk if that's possible right now *)
-let truncate_wal pool : unit Lwt.t =
+(* moves everything from the wal to the database file, and empties the wal. false
+   if another connection was in the way *)
+let checkpoint pool : bool Lwt.t =
   let query =
     Caqti_request.Infix.(
       Caqti_type.(unit ->! t3 int int int)
         ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
   in
-  try%lwt
-    let%lwt _ =
-      use_pool pool (fun conn ->
-          let module C = (val conn : Caqti_lwt.CONNECTION) in
-          C.find query () )
-    in
-    Lwt.return_unit
+  let%lwt busy, _, _ =
+    use_pool pool (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        C.find query () )
+  in
+  Lwt.return (busy = 0)
+
+(* the wal file keeps the space it needed for a large transaction, even one that
+   was rolled back. gives it back to the disk if that's possible right now *)
+let truncate_wal pool : unit Lwt.t =
+  try%lwt Lwt.map ignore (checkpoint pool)
   with exn ->
     Logs.warn (fun m ->
         m "failed to truncate the wal: %s" (Printexc.to_string exn) ) ;
