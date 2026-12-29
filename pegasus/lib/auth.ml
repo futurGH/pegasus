@@ -49,42 +49,48 @@ let verify_bearer_jwt t token expected_scope =
             else Lwt.return_ok jwt
     with _ -> Lwt.return_error "invalid token format" )
 
-(* the account that a token was issued for, if it's still here. an account that was
-   deleted can come back with the same did, for example by moving here again, but
-   it's a new one then. [iat] is only needed for tokens without a session in the
-   database, which would've been deleted along with the account *)
+(* the account that a token was issued for, if it's still here and still signed in. an
+   account that was deleted can come back with the same did, for example by moving here
+   again, but it's a new one then. [iat] is only needed for tokens without a session in
+   the database, which would've been deleted *)
 let find_account ?iat ~did db : Data_store.Types.actor option Lwt.t =
   match%lwt Data_store.get_actor_by_identifier did db with
-  | Some {created_at; _} as account ->
+  | Some {sessions_since; _} as account ->
       (* tokens only have whole seconds *)
-      let created_at = created_at / 1000 in
+      let sessions_since = sessions_since / 1000 in
       (* if the clock was set back since, new tokens look older than the account. it can
          be slightly newer than now, see Data_store.end_sessions *)
-      let is_clock_right = created_at <= Util.Time.now_s () + 2 in
-      let is_earlier = Option.fold iat ~none:false ~some:(( > ) created_at) in
+      let is_clock_right = sessions_since <= Util.Time.now_s () + 2 in
+      let is_earlier =
+        Option.fold iat ~none:false ~some:(( > ) sessions_since)
+      in
       if is_earlier && is_clock_right then Lwt.return_none
       else Lwt.return account
   | None ->
       Lwt.return_none
 
-(* the account that sent a request, when it was created, and the database it's in *)
-let sender : (string * int * Data_store.t) Dream.field = Dream.new_field ()
+(* false if everyone was signed out of the account since [actor] was looked up, for
+   example because of a new password. a token is only for someone whose password or
+   session was checked with [actor] if this is still true after it was made. if they're
+   signed out later than that, its [iat] is too old *)
+let is_up_to_date ({did; sessions_since; _} : Data_store.Types.actor) db =
+  Data_store.get_sessions_since ~did db |> Lwt.map (( = ) (Some sessions_since))
 
-let set_sender req db ({did; created_at; _} : Data_store.Types.actor) =
-  Dream.set_field req sender (did, created_at, db)
+(* the account that sent a request, and the database it's in *)
+let sender : (Data_store.Types.actor * Data_store.t) Dream.field =
+  Dream.new_field ()
 
-(* for after the request's body has arrived, which can take a long time. the account can
-   have been deleted by then, and even be back *)
+let set_sender req db actor = Dream.set_field req sender (actor, db)
+
+(* for after the request's body has arrived, which can take a long time. everyone can
+   have been signed out of the account by then, or it was deleted, and can even be back *)
 let assert_sender_unchanged req =
   match Dream.field req sender with
   | None ->
       Lwt.return_unit
-  | Some (did, created_at, db) -> (
-    match%lwt Data_store.get_creations [did] db with
-    | (_, (latest, _)) :: _ when latest = created_at ->
-        Lwt.return_unit
-    | _ ->
-        Errors.invalid_request ~name:"ExpiredToken" "token has been revoked" )
+  | Some (actor, db) ->
+      if%lwt is_up_to_date actor db then Lwt.return_unit
+      else Errors.invalid_request ~name:"ExpiredToken" "token has been revoked"
 
 let verify_auth ?(refresh = false) credentials did =
   match credentials with

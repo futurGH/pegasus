@@ -12,6 +12,8 @@ type props =
   ; logged_in_users: actor list
   ; csrf_token: string
   ; handle: string
+  ; new_handle: string option
+        [@default None] (* what they tried to change it to *)
   ; email: string
   ; deactivated: bool [@default false]
   ; email_confirmed: bool [@default true]
@@ -29,6 +31,7 @@ let[@react.component] make
        ; logged_in_users
        ; csrf_token
        ; handle
+       ; new_handle
        ; email
        ; deactivated
        ; email_confirmed
@@ -688,12 +691,13 @@ let[@react.component] make
                 label="Handle"
                 showIndicator=false
                 placeholder=handle
+                ?initialValue=new_handle
               />
               ( match error with
               | Some error ->
                   <span
                     className="inline-flex items-center text-phoenix-100 \
-                               text-sm">
+                               text-sm wrap-anywhere">
                     <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
                     (string error)
                   </span>
@@ -707,14 +711,13 @@ let[@react.component] make
                   </span>
               | None ->
                   null )
-              <Button
-                type_="submit"
-                formMethod="post"
+              <SubmitButton
                 name="action"
                 value="save"
+                busy_label="saving..."
                 className="mt-2">
                 (string "save changes")
-              </Button>
+              </SubmitButton>
             </form>
             <section className="mt-8">
               <h2 className="text-xl font-serif text-mana-200 mb-1">

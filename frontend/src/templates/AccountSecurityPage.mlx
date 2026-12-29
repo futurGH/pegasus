@@ -148,7 +148,9 @@ let[@react.component] make
           (string "password")
         </h2>
         <p className="text-mist-100 mb-4">
-          (string "Change your account password.")
+          (string
+             "Change your account password. This signs you out of all other \
+              browsers and apps." )
         </p>
         <form className="flex flex-col gap-y-2">
           <input type_="hidden" name="dream.csrf" value=csrf_token />
@@ -175,9 +177,9 @@ let[@react.component] make
             autoComplete="new-password"
             showIndicator=false
           />
-          <Button type_="submit" formMethod="post" className="mt-2">
+          <SubmitButton busy_label="changing..." className="mt-2">
             (string "change password")
-          </Button>
+          </SubmitButton>
         </form>
       </section>
       <section className="mt-8">

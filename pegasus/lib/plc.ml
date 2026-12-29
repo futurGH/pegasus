@@ -393,6 +393,42 @@ let get_data ?(endpoint = default_endpoint) did :
              (Http.Status.to_int s) body
   with e -> Lwt.return_error (Printexc.to_string e)
 
+type directory_error =
+  | Unavailable of string  (** it may work later *)
+  | Outdated of string  (** the operation doesn't follow the latest one *)
+  | Refused of string
+
+let directory_error_to_string (Unavailable e | Outdated e | Refused e) = e
+
+let directory_error_of_response status body =
+  let message =
+    match Yojson.Safe.(from_string body |> Util.member "message") with
+    | `String message ->
+        Printf.sprintf "%s (HTTP %d)" message status
+    | _ | (exception _) ->
+        (* could be a whole page *)
+        Printf.sprintf "it answered with HTTP %d" status
+  in
+  match status with
+  | 400 | 413 ->
+      Refused message
+  | 409 | 412 ->
+      Outdated message
+  | _ ->
+      Unavailable message
+
+let directory_error_of_exn exn =
+  Unavailable
+    ( match exn with
+    | Lwt_unix.Timeout ->
+        "it took too long to answer"
+    | Unix.Unix_error (error, _, _) ->
+        Unix.error_message error
+    | Failure message ->
+        message
+    | exn ->
+        Printexc.to_string exn )
+
 (* leaves out the entries that were undone by a later one *)
 let get_audit_log ?(endpoint = default_endpoint) did :
     (Yojson.Safe.t list, string) Lwt_result.t =
@@ -411,10 +447,12 @@ let get_audit_log ?(endpoint = default_endpoint) did :
         Lwt.return_ok log
     | exception (Yojson.Json_error _ | Yojson.Safe.Util.Type_error _) ->
         Lwt.return_error "the PLC directory's answer isn't an audit log" )
-  | s, body ->
+  | status, body ->
+      let error =
+        directory_error_of_response (Http.Status.to_int status) body
+      in
       Lwt.return_error
-      @@ Format.sprintf "error %d while fetching audit log; %s"
-           (Http.Status.to_int s) body
+        ("the PLC directory can't be read: " ^ directory_error_to_string error)
   | exception exn ->
       Log.err (fun log ->
           log "couldn't fetch the audit log of %s: %s" did
@@ -465,42 +503,6 @@ let get_signing_keys ?endpoint did : (string list, string) Lwt_result.t =
   get_audit_log ?endpoint did
   |> Lwt_result.map (fun log ->
       List.filter_map signing_key log |> List.sort_uniq String.compare )
-
-type directory_error =
-  | Unavailable of string  (** it may work later *)
-  | Outdated of string  (** the operation doesn't follow the latest one *)
-  | Refused of string
-
-let directory_error_to_string (Unavailable e | Outdated e | Refused e) = e
-
-let directory_error_of_response status body =
-  let message =
-    match Yojson.Safe.(from_string body |> Util.member "message") with
-    | `String message ->
-        Printf.sprintf "%s (HTTP %d)" message status
-    | _ | (exception _) ->
-        (* could be a whole page *)
-        Printf.sprintf "it answered with HTTP %d" status
-  in
-  match status with
-  | 400 | 413 ->
-      Refused message
-  | 409 | 412 ->
-      Outdated message
-  | _ ->
-      Unavailable message
-
-let directory_error_of_exn exn =
-  Unavailable
-    ( match exn with
-    | Lwt_unix.Timeout ->
-        "it took too long to answer"
-    | Unix.Unix_error (error, _, _) ->
-        Unix.error_message error
-    | Failure message ->
-        message
-    | exn ->
-        Printexc.to_string exn )
 
 type latest_operation =
   { cid: string
@@ -625,11 +627,11 @@ let honours_if_match ?(endpoint = default_endpoint) ~(latest : latest_operation)
           Lwt.return_error
             (directory_error_of_response (Http.Status.to_int status) body) )
 
-(* does nothing if there's an operation after [latest], as long as the directory
-   [honours_if_match] *)
-let submit_after ?endpoint ~latest did operation :
+(* does nothing if there's an operation after the one with this [cid], as long as the
+   directory [honours_if_match] *)
+let submit_after ?endpoint ~cid did operation :
     (unit, directory_error) Lwt_result.t =
-  match%lwt submit_operation ?endpoint ~if_latest:latest.cid did operation with
+  match%lwt submit_operation ?endpoint ~if_latest:cid did operation with
   | Ok () ->
       Lwt.return_ok ()
   | Error (status, body) ->

@@ -1183,9 +1183,10 @@ let test_owners_changes ~endpoint directory =
   let%lwt renamed = rename "second" in
   check outcome "always something else"
     (Error
-       "failed to submit plc operation: 412 {\"message\":\"Not the latest \
-        operation\"}" )
+       "the handle wasn't changed: the PLC directory couldn't be updated: Not \
+        the latest operation (HTTP 412)" )
     renamed ;
+  let%lwt () = check_handle "not here either" "first" in
   check int "gives up" (before + 3) (submitted ()) ;
   directory.intercept <- Directory.as_usual ;
   let%lwt renamed = rename "second" in

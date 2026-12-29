@@ -1,10 +1,11 @@
 type data =
   { current_did: string option [@default None]
   ; logged_in_dids: string list [@default []]
-  ; created_at: int list [@default []]
-        (** when each of [logged_in_dids] was created, in the same order. an account
-            that was deleted can come back with the same did, but it's a new one
-            then. cookies from before this was added don't have it *)
+  ; sessions_since: int list [@default []] [@key "created_at"]
+        (** the account's [sessions_since] when it was signed in to, for each of
+            [logged_in_dids] in the same order. it's another one by now if everyone was
+            signed out, or if the account was deleted and came back with the same did.
+            cookies from before this was added don't have it *)
   ; session_id: string option [@default None]
   ; admin_authenticated: bool [@default false] }
 [@@deriving yojson {strict= false}]
@@ -16,7 +17,7 @@ type actor = Frontend.AccountSwitcher.actor =
 let default =
   { current_did= None
   ; logged_in_dids= []
-  ; created_at= []
+  ; sessions_since= []
   ; session_id= None
   ; admin_authenticated= false }
 
@@ -64,28 +65,29 @@ module Raw = struct
         Lwt.return_none
 
   let get_accounts session =
-    List.combine session.logged_in_dids session.created_at
+    List.combine session.logged_in_dids session.sessions_since
 
   let with_accounts session accounts =
-    let logged_in_dids, created_at = List.split accounts in
-    {session with logged_in_dids; created_at}
+    let logged_in_dids, sessions_since = List.split accounts in
+    {session with logged_in_dids; sessions_since}
 
-  (* only those that are still here, and when they were created *)
-  let find_accounts {logged_in_dids; created_at; _} =
+  (* only those that are still signed in *)
+  let find_accounts {logged_in_dids; sessions_since; _} =
     let accounts =
-      if List.compare_lengths logged_in_dids created_at = 0 then
-        List.combine logged_in_dids (List.map Option.some created_at)
+      if List.compare_lengths logged_in_dids sessions_since = 0 then
+        List.combine logged_in_dids (List.map Option.some sessions_since)
       else List.map (fun did -> (did, None)) logged_in_dids
     in
     let%lwt db = Data_store.connect () in
-    let%lwt creations = Data_store.get_creations logged_in_dids db in
+    let%lwt starts = Data_store.get_session_starts logged_in_dids db in
     List.filter_map
       (fun (did, expected) ->
-        match (List.assoc_opt did creations, expected) with
-        | Some (created_at, _), Some expected when created_at = expected ->
-            Some (did, created_at)
-        | Some (created_at, true), None ->
-            Some (did, created_at)
+        match (List.assoc_opt did starts, expected) with
+        | Some (sessions_since, _), Some expected when sessions_since = expected
+          ->
+            Some (did, sessions_since)
+        | Some (sessions_since, true), None ->
+            Some (did, sessions_since)
         | _ ->
             None )
       accounts
@@ -180,13 +182,17 @@ let get_current_did_exn req =
   | _ ->
       Errors.auth_required "not authorized"
 
-let log_in_did req did =
+(* [since] is the account's [sessions_since] from before it was clear that they may sign
+   in. the password can have been changed after that *)
+let log_in_did ?since req did =
   let%lwt db = Data_store.connect () in
-  match%lwt Data_store.get_creations [did] db with
-  | [] ->
+  match%lwt Data_store.get_sessions_since ~did db with
+  | None ->
       (* it was deleted in the meantime *)
       Lwt.return_unit
-  | (_, (created_at, _)) :: _ ->
+  | Some sessions_since when since <> None && since <> Some sessions_since ->
+      Lwt.return_unit
+  | Some sessions_since ->
       let%lwt session = get_session req |> Lwt.map (Option.value ~default) in
       renew_session req
         ( if List.mem did session.logged_in_dids then
@@ -194,7 +200,7 @@ let log_in_did req did =
           else
             with_accounts
               {session with current_did= Some did}
-              ((did, created_at) :: get_accounts session) )
+              ((did, sessions_since) :: get_accounts session) )
 
 let log_out_did req did =
   match%lwt get_session req with

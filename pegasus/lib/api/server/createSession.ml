@@ -2,8 +2,13 @@ open Lexicons.Com.Atproto.Server.CreateSession.Main
 
 let consume_points = 1
 
-let complete_login (actor : Data_store.Types.actor) =
+let refuse_login () = Errors.invalid_request "invalid credentials"
+
+let complete_login (actor : Data_store.Types.actor) db =
   let access_jwt, refresh_jwt = Jwt.generate_jwt actor.did in
+  (* the password can have been changed since it was checked *)
+  let%lwt is_right = Auth.is_up_to_date actor db in
+  if not is_right then refuse_login () ;
   let active, status =
     match actor.deactivated_at with
     | None ->
@@ -52,7 +57,7 @@ let handler =
           let%lwt is_2fa_enabled =
             Two_factor.is_2fa_enabled ~did:actor.did db
           in
-          if not is_2fa_enabled then complete_login actor
+          if not is_2fa_enabled then complete_login actor db
           else
             match auth_factor_token with
             | Some token when token <> "" -> (
@@ -60,7 +65,7 @@ let handler =
                 Two_factor.verify_code ~did:actor.did ~code:token db
               with
               | Ok () ->
-                  complete_login actor
+                  complete_login actor db
               | Error msg ->
                   Errors.auth_required ~name:"InvalidToken" msg )
             | _ ->
@@ -86,6 +91,6 @@ let handler =
                 Errors.auth_required ~name:"AuthFactorTokenRequired"
                   "Two-factor authentication required" )
       | Ok _ ->
-          Errors.invalid_request "invalid credentials"
+          refuse_login ()
       | Error e ->
           Errors.(log_exn e ; exn_to_response e) )
