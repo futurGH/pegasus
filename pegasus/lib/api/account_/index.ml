@@ -53,12 +53,13 @@ let get_handler =
                   ; pending_email
                   ; email_error= None
                   ; delete_pending
-                  ; error= None
+                  ; error= Session.get_page_error ctx.req
                   ; success= None
                   ; delete_error= None } ) )
 
 let post_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt form = Dream.form ctx.req in
       match%lwt Session.Raw.get_current_did ctx.req with
       | None ->
           Dream.redirect ctx.req "/account/login"
@@ -77,7 +78,7 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              let render_page ?error ?success ?email_error
+              let render_page ?status ?error ?success ?email_error
                   ?email_confirmation_error ?delete_error () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
@@ -95,7 +96,7 @@ let post_handler =
                 let%lwt delete_pending =
                   Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
                 in
-                Util.Html.render_page ~title:"Account"
+                Util.Html.render_page ?status ~title:"Account"
                   (module Frontend.AccountPage)
                   ~props:
                     { current_user= {current_user with handle= actor.handle}
@@ -115,7 +116,11 @@ let post_handler =
                     ; success
                     ; delete_error }
               in
-              match%lwt Dream.form ctx.req with
+              match Session.check_form ~did form with
+              | `Wrong_page ->
+                  (* the page's scripts only look at the status *)
+                  render_page ~status:`Conflict ~error:Session.wrong_page_error
+                    ()
               | `Ok fields -> (
                   let action = List.assoc_opt "action" fields in
                   match action with
@@ -176,7 +181,7 @@ let post_handler =
                           let%lwt _ =
                             Server.DeleteAccount.delete_account ~did ctx.db
                           in
-                          let%lwt () = Session.Raw.clear_session ctx.req in
+                          let%lwt () = Session.log_out_did ctx.req did in
                           Dream.redirect ctx.req "/account/login"
                       | Error _ ->
                           render_page

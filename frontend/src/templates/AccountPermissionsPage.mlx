@@ -25,7 +25,8 @@ type props =
   ; logged_in_users: actor list
   ; csrf_token: string
   ; authorized_apps: authorized_app list
-  ; devices: device list }
+  ; devices: device list
+  ; error: string option [@default None] }
 [@@deriving json]
 
 let parse_user_agent ua =
@@ -65,7 +66,12 @@ let parse_user_agent ua =
 
 let[@react.component] make
     ~props:
-      ({current_user; logged_in_users; csrf_token; authorized_apps; devices} :
+      ({ current_user
+       ; logged_in_users
+       ; csrf_token
+       ; authorized_apps
+       ; devices
+       ; error } :
         props ) () =
   <div
     className="w-full h-full max-w-[816px] px-8 pt-16 mx-auto flex flex-col \
@@ -81,6 +87,15 @@ let[@react.component] make
         <p className="text-mist-100 mb-4">
           (string "These applications have access to your account or identity.")
         </p>
+        ( match error with
+        | Some error ->
+            <span
+              className="inline-flex items-center text-phoenix-100 text-sm mb-4">
+              <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" />
+              (string error)
+            </span>
+        | None ->
+            null )
         ( if List.length authorized_apps = 0 then
             <p className="text-mist-80 italic">
               (string "No applications authorized.")
@@ -114,6 +129,8 @@ let[@react.component] make
                       <span className="text-mist-80">(string "-")</span>
                       <form className="inline">
                         <input type_="hidden" name="dream.csrf" value=csrf_token
+                        />
+                        <input type_="hidden" name="did" value=current_user.did
                         />
                         <input
                           type_="hidden" name="client_id" value=app.client_id
@@ -161,6 +178,9 @@ let[@react.component] make
                         <form className="inline">
                           <input
                             type_="hidden" name="dream.csrf" value=csrf_token
+                          />
+                          <input
+                            type_="hidden" name="did" value=current_user.did
                           />
                           <input
                             type_="hidden" name="last_ip" value=device.last_ip

@@ -55,10 +55,10 @@ let register_options_handler =
 
 let register_verify_handler =
   Xrpc.handler (fun ctx ->
-      let%lwt did = Session.get_current_did_exn ctx.req in
       let%lwt {challenge; response; name; _} =
         Xrpc.parse_body ctx.req register_request_of_yojson
       in
+      let%lwt did = Session.get_current_did_exn ctx.req in
       match%lwt
         Passkey.verify_registration ~did ~challenge ~response ctx.db
       with
@@ -111,13 +111,13 @@ let delete_handler =
 
 let rename_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt body = Dream.body ctx.req in
       let%lwt did = Session.get_current_did_exn ctx.req in
       let id_str = Dream.param ctx.req "id" in
       match int_of_string_opt id_str with
       | None ->
           Errors.invalid_request "invalid passkey id"
       | Some id -> (
-          let%lwt body = Dream.body ctx.req in
           let json = Json_input.of_string body in
           match Yojson.Safe.Util.member "name" json with
           | `String name ->

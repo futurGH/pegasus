@@ -132,6 +132,7 @@ type post_response = {error: string option [@default None]}
 
 let post_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt form = Dream.form ctx.req in
       match%lwt Session.Raw.get_current_did ctx.req with
       | None ->
           Dream.json ~status:`Unauthorized
@@ -144,7 +145,15 @@ let post_handler =
                  (post_response_to_yojson
                     {error= Some "Identity management is only for did:plc"} ) )
           else
-            match%lwt Dream.form ctx.req with
+            match Session.check_form ~did form with
+            | `Wrong_page ->
+                Dream.json ~status:`Conflict
+                  (Yojson.Safe.to_string
+                     (post_response_to_yojson
+                        { error=
+                            Some
+                              "This page is out of date. Please reload it \
+                               before you try again." } ) )
             | `Ok fields -> (
                 let action = List.assoc_opt "action" fields in
                 match action with
