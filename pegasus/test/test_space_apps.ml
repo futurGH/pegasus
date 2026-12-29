@@ -413,8 +413,17 @@ let test_client_keys db origin =
         , respond (of_app ()) ~status:`Internal_Server_Error
         , bad_attestation )
       ; ("not an object", respond "1", bad_attestation)
-      ; ( "too large"
+      ; ( "large, with few keys"
         , respond (of_app () ^ String.make (64 * 1024) ' ')
+        , ok )
+      ; ( "too large"
+        , respond (of_app () ^ String.make (512 * 1024) ' ')
+        , bad_attestation )
+      ; ( "too many keys"
+        , respond
+            (Json.to_string
+               (metadata app
+                  [("jwks", jwks [good; `String (String.make (64 * 1024) 'a')])] ) )
         , bad_attestation )
       ; ( "without keys"
         , respond (Json.to_string (metadata app []))

@@ -154,6 +154,7 @@
  (libraries
   digestif
   ipld
+  logs
   pegasus
   space_requests
   zarith

@@ -180,7 +180,9 @@ let invalid_client = (400, "invalid_client")
 
 let invalid_grant = (400, "invalid_grant")
 
-let unavailable = (502, "UpstreamFailure")
+let invalid_metadata = (400, "invalid_client_metadata")
+
+let unavailable = (502, "temporarily_unavailable")
 
 let check_result what expected (status, body) =
   let error = if status < 300 then "" else text "error" body in
@@ -188,7 +190,7 @@ let check_result what expected (status, body) =
   if status >= 300 then
     check bool (what ^ ", has a message") true
       (String.length (text "message" body) > 5) ;
-  if expected = invalid_client then
+  if List.mem expected [invalid_client; invalid_metadata; unavailable] then
     check string (what ^ ", for libraries") (text "message" body)
       (text "error_description" body)
 
@@ -401,7 +403,12 @@ let test_clients db origin =
     let app = publish origin fields in
     look_again () ;
     let proof = if is_proven then proven (assertion ~key app) else [] in
-    ask db app ~proof >|= check_result what expected
+    let%lwt ((_, body) as response) = ask db app ~proof in
+    check_result what expected response ;
+    if fst expected >= 400 then
+      check bool (what ^ ", isn't long") true
+        (String.length (text "message" body) < 1000) ;
+    Lwt.return_unit
   in
   let auth_method name = [("token_endpoint_auth_method", `String name)] in
   let keys = with_keys [jwk key ~kid:"1"] in
@@ -439,6 +446,47 @@ let test_clients db origin =
   Hashtbl.replace answers "/keys.json"
     (respond_json (`Assoc [("keys", `List [jwk key ~kid:"1"])])) ;
   let%lwt () = expect "keys elsewhere" ~is_proven:true elsewhere ok in
+  (* what the app has to change, so trying again doesn't help *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, keys) ->
+        expect what ~is_proven:true
+          (auth_method "private_key_jwt" @ keys)
+          invalid_metadata )
+      [ ("no jwks", [])
+      ; ("jwks is a list", [("jwks", `List [jwk key ~kid:"1"])])
+      ; ("jwks without a list", [("jwks", `Assoc [("keys", `Assoc [])])])
+      ; ("jwks is empty", [("jwks", `Assoc [])])
+      ; ( "too many keys"
+        , [ ( "jwks"
+            , `Assoc
+                [("keys", `List (List.init 101 (fun _ -> jwk key ~kid:"1")))] )
+          ] )
+      ; ( "too large"
+        , [ ( "jwks"
+            , `Assoc
+                [ ( "keys"
+                  , `List [jwk key ~kid:"1"; `String (String.make 70_000 'a')]
+                  ) ] ) ] )
+      ; ("jwks_uri isn't https", [("jwks_uri", `String "ftp://a.invalid/")])
+      ; ("jwks_uri isn't one", [("jwks_uri", `String (String.make 9000 'a'))])
+      ; ("jwks_uri is a number", [("jwks_uri", `Int 1)]) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, answer, expected) ->
+        Hashtbl.replace answers "/keys.json" answer ;
+        expect ("keys: " ^ what) ~is_proven:true elsewhere expected )
+      [ ("a list", respond "[]", invalid_metadata)
+      ; ("not json", respond "<html>", invalid_metadata)
+      ; ("text", respond "a" ~content_type:"text/html", unavailable)
+      ; ("an error", respond "{}" ~status:`Service_Unavailable, unavailable) ]
+  in
+  let%lwt () =
+    expect "lots of other metadata" ~is_proven:true
+      (("policy_uri", `String (String.make 200_000 'a')) :: keys)
+      ok
+  in
   (* the metadata itself *)
   let app = origin ^ "/app.json" in
   let good = Hashtbl.find answers "/app.json" in
@@ -450,12 +498,71 @@ let test_clients db origin =
       Hashtbl.replace answers "/app.json" answer ;
       look_again () ;
       ask db app ~proof:(proven (assertion ~key app))
-      >|= check_result what (400, "invalid_client_metadata") )
+      >|= check_result what invalid_metadata )
     [ ("leads elsewhere", redirect_to (origin ^ "/good.json"))
     ; ("text", respond json ~content_type:"text/plain")
     ; ("no type", fun _ -> Dream.respond json)
     ; ("missing", fun _ -> Dream.empty `Not_Found)
     ; ("not json", respond "<html>") ]
+
+(* what apps publish can be anything, so it can't look like something else in the log *)
+let test_log db origin =
+  let logged = ref [] in
+  let report src _ ~over continue message =
+    message (fun ?header:_ ?tags:_ format ->
+        Format.kasprintf
+          (fun text ->
+            if Logs.Src.name src = "pegasus" then logged := text :: !logged ;
+            over () ;
+            continue () )
+          format )
+  in
+  let reporter = Logs.reporter () and level = Logs.level () in
+  Logs.set_reporter {report} ;
+  Logs.set_level (Some Logs.Debug) ;
+  let restore () =
+    Logs.set_reporter reporter ; Logs.set_level level ; Lwt.return_unit
+  in
+  let key = p256 (new_key ()) in
+  let odd = "a\n29.12.26 ERROR \027[31m" in
+  let check_answer what (status, body) =
+    let message = text "message" body in
+    check int what 400 status ;
+    check bool (what ^ ", message") true
+      ( String.length message < 1000
+      && String.for_all (fun c -> c >= ' ' && c <= '~') message )
+  in
+  let publish_odd odd =
+    let%lwt () =
+      Lwt_list.iter_s
+        (fun (what, fields) ->
+          let app = publish origin fields in
+          look_again () ;
+          ask db app ~proof:(proven (assertion ~key app)) >|= check_answer what )
+        [ ( "jwks_uri"
+          , [ ("token_endpoint_auth_method", `String "private_key_jwt")
+            ; ("jwks_uri", `String odd) ] )
+        ; ("grant type", ("grant_types", strings [odd]) :: without_keys)
+        ; ("auth method", [("token_endpoint_auth_method", `String odd)]) ]
+    in
+    let app = origin ^ "/odd.json" in
+    Hashtbl.replace answers "/odd.json"
+      (respond_json
+         (`Assoc
+            [ ("client_id", `String app)
+            ; ("redirect_uris", strings [callback; "https:" ^ odd; odd])
+            ; ("scope", `String "atproto") ] ) ) ;
+    ask db app >|= check_answer "redirect_uri"
+  in
+  Lwt.finalize
+    (fun () -> Lwt_list.iter_s publish_odd [odd; odd ^ String.make 50_000 'a'])
+    restore
+  >|= fun () ->
+  check bool "something is logged" true (!logged <> []) ;
+  check (list string) "each is one short line" []
+    (List.filter
+       (fun text -> String.contains text '\n' || String.length text > 1000)
+       !logged )
 
 let test_sessions db origin =
   let key = p256 (new_key ()) and next = p256 (new_key ()) in
@@ -600,16 +707,42 @@ let test_changes db origin =
     kept () >|= List.map String.length >|= check (list int) "stays with it" [43]
   in
   let%lwt token = expect "forgot it" invalid_client token in
+  (* its keys can't be used for a while *)
+  let _ =
+    publish origin [("token_endpoint_auth_method", `String "private_key_jwt")]
+  in
+  let%lwt token =
+    expect "keys are missing" invalid_metadata token ~proof:(prove ())
+  in
   (* and stops using it *)
   let _ = without () in
   let%lwt _ = expect "stopped using keys" invalid_grant token in
   let%lwt () = kept () >|= check (list string) "has ended" [] in
+  let%lwt () =
+    let _ = with_key () in
+    let%lwt token = sign_in db app ~prove in
+    let _ = without () in
+    let%lwt _ =
+      expect "still sends an assertion" invalid_grant token ~proof:(prove ())
+    in
+    let%lwt () = kept () >|= check (list string) "has ended too" [] in
+    (* its keys are asked for again before anything else is *)
+    look_again () ;
+    let _ = with_key () in
+    let%lwt token = sign_in db app ~prove in
+    let _ = without () in
+    wait_a_little () ;
+    Ttl_cache.String_cache.clear Client_keys.cache ;
+    refresh db app token ~proof:(prove ())
+    >|= check_result "noticed by its keys" invalid_grant
+  in
   (* from an older version *)
+  look_again () ;
   let _ = with_key () in
   let%lwt token = sign_in db app ~prove in
   let%lwt before = kept () in
   let%lwt () = forget () in
-  let%lwt token = expect "older, not proven" invalid_client token in
+  let%lwt token = expect "older, not proven" invalid_grant token in
   let%lwt token = expect "older, proven" good token ~proof:(prove ()) in
   let%lwt () = kept () >|= check (list string) "kept from now on" before in
   let%lwt _ = expect "goes on" good token ~proof:(prove ()) in
@@ -619,6 +752,12 @@ let test_changes db origin =
   let%lwt () = forget () in
   let%lwt token = expect "older, without a key" good token in
   let%lwt () = kept () >|= check (list string) "kept too" ["none"] in
+  (* the older version didn't notice that it got one *)
+  let%lwt () = forget () in
+  let _ = with_key () in
+  let%lwt token = expect "older than the key" invalid_grant token in
+  let _ = without () in
+  let%lwt token = expect "goes on without" good token in
   (* it's known to have a key, but doesn't anymore *)
   let _ = with_key () in
   let%lwt () = ask db app ~proof:(prove ()) >|= check_result "has one" ok in
@@ -672,9 +811,38 @@ let test_lookups db origin =
   in
   look_again () ;
   let%lwt _ = refresh db public public_token >|= token_of "back" in
-  let%lwt _ =
+  let%lwt token =
     refresh db app token ~proof:(prove ()) >|= token_of "back, with a key"
   in
+  (* their websites are slow. apps don't wait forever for a new token *)
+  let%lwt public_token = sign_in db public in
+  look_again () ;
+  List.iter
+    (fun path ->
+      let answer = Hashtbl.find answers path in
+      Hashtbl.replace answers path (fun req ->
+          let%lwt () = Lwt_unix.sleep 0.5 in
+          answer req ) )
+    ["/public.json"; "/app.json"] ;
+  Client_auth.patience := 0.1 ;
+  let started = Unix.gettimeofday () in
+  let%lwt () =
+    Lwt.join
+      [ refresh db public public_token >|= token_of "slow" >|= ignore
+      ; refresh db app token ~proof:(prove ())
+        >|= check_result "slow, with a key" unavailable ]
+  in
+  check bool "at once" true (Unix.gettimeofday () -. started < 0.4) ;
+  let count = count_requests () in
+  let%lwt () = Lwt_unix.sleep 0.6 in
+  let%lwt _ =
+    refresh db app token ~proof:(prove ()) >|= token_of "it has answered"
+  in
+  check int "it's only asked once" count (count_requests ()) ;
+  (* someone who signs in waits for longer *)
+  look_again () ;
+  let%lwt () = ask db app ~proof:(prove ()) >|= check_result "signs in" ok in
+  Client_auth.patience := 2.5 ;
   Lwt.return_unit
 
 let () =
@@ -684,6 +852,7 @@ let () =
     [ ( "keys"
       , [ test "assertions" test_assertions
         ; test "clients" test_clients
+        ; test "log" test_log
         ; test "sessions" test_sessions
         ; test "changes" test_changes
         ; test "lookups" test_lookups ] ) ]

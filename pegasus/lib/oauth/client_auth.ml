@@ -1,3 +1,5 @@
+open Lwt.Infix
+
 (* how an app shows that it's the one that it says it is. an app that runs on a server has
    a key for that, and publishes it in its client metadata. one that runs on people's
    devices couldn't keep a key secret, so it has none *)
@@ -8,14 +10,26 @@ let to_string = function Public -> "none" | Key id -> id
 
 let of_string = function "none" -> Public | id -> Key id
 
-(* whether [found] can go on with what [known] has started. an app can get a key later, but
-   once it has used one, it has to stay with that. none if an older version of this server
-   didn't keep how the app was recognized *)
+(* what's known about an app from what a request goes on with *)
+type known =
+  | Nothing  (** it doesn't go on with anything *)
+  | Older
+      (** with something from an older version of this, which didn't keep it *)
+  | Started_by of t
+
+let known_of_column = function
+  | None ->
+      Older
+  | Some client_auth ->
+      Started_by (of_string client_auth)
+
+(* whether [found] can go on with it. an app can get a key later, but once it has used one,
+   it has to stay with that *)
 let continues ~known found =
   match known with
-  | None | Some Public ->
+  | Nothing | Older | Started_by Public ->
       true
-  | Some (Key _ as key) ->
+  | Started_by (Key _ as key) ->
       found = key
 
 (* the only type of assertion that there is for this *)
@@ -50,12 +64,26 @@ let methods : method_ Ttl_cache.String_cache.t =
 
 let lookups = Lookups.create methods
 
-let look_up_method client_id : (method_, string) result Lwt.t =
+let look_up_method client_id : (method_, Client.error) result Lwt.t =
   match%lwt Client.fetch_client_metadata client_id with
   | metadata ->
       Lwt.return_ok (method_of metadata)
   | exception e ->
-      Lwt.return_error (Client.describe_error e)
+      Lwt.return_error (Client.error_of_exn e)
+
+(* in seconds. for how long a session waits for the app's website, which goes on being
+   asked after that. an app that gives up before the answer doesn't get its new tokens, so
+   that would sign people out *)
+let patience = ref 2.5
+
+let wait_for ~known lookup =
+  match known with
+  | Nothing ->
+      lookup
+  | Older | Started_by _ -> (
+    try%lwt Lwt_unix.with_timeout !patience (fun () -> lookup)
+    with Lwt_unix.Timeout ->
+      Lwt.return_error (Client.Unavailable "it takes too long") )
 
 (* what's in an assertion, as far as it can be checked without the key *)
 let parse_assertion ~client_id token =
@@ -144,96 +172,143 @@ let hash parts =
 let identify (key : Client_keys.key) =
   Key (hash [Option.value key.kid ~default:""; key.alg; key.point])
 
+type error =
+  | Unavailable of string  (** the app's website can't be reached *)
+  | Refused of string * string  (** the code and the description *)
+
+let raise_error client_id = function
+  | Unavailable reason ->
+      Log.warn (fun log -> log "%s: %s" (Log.short client_id) reason) ;
+      Errors.oauth ~status:`Bad_Gateway "temporarily_unavailable" reason
+  | Refused (code, description) ->
+      Errors.oauth code description
+
 (* the key that [token] is signed with *)
-let find_key ~client_id ~kid ~alg token : Client_keys.key Lwt.t =
+let find_key ~known ~client_id ~kid ~alg token :
+    (Client_keys.key, error) result Lwt.t =
   let is_signed_with key =
     Client_keys.multikey_of_key key
     |> Kleidos.parse_multikey_str
     |> fun pubkey -> Result.is_ok (Jwt.verify_jwt ~any_s:true token ~pubkey)
   in
+  let not_found reason =
+    Lwt.return_error
+      (Refused ("invalid_client", "invalid client_assertion: " ^ reason))
+  in
   let rec find ~skip_cache =
     match%lwt
-      Client_keys.find_key ~skip_cache ~kid:(Some kid) ~alg client_id
+      Client_keys.find_key ~skip_cache ~wait:(wait_for ~known) ~kid:(Some kid)
+        ~alg client_id
     with
     | Ok key when is_signed_with key ->
-        Lwt.return key
+        Lwt.return_ok key
+    | Error (Unavailable reason) ->
+        Lwt.return_error
+          (Unavailable ("failed to fetch the client's keys: " ^ reason))
     | _ when not skip_cache ->
         (* it could be a new one *)
         find ~skip_cache:true
     | Ok _ ->
-        refuse_assertion "the signature is wrong"
+        not_found "the signature is wrong"
     | Error (Not_found reason) ->
-        refuse_assertion reason
-    | Error (Unavailable reason) ->
-        Log.warn (fun log ->
-            log "failed to get the keys of %s: %s" client_id reason ) ;
-        Errors.upstream_failure ("failed to fetch the client's keys: " ^ reason)
+        not_found reason
+    | Error (Wrong reason) ->
+        Lwt.return_error
+          (Refused
+             ( "invalid_client_metadata"
+             , "the client's keys can't be used: " ^ reason ) )
   in
   find ~skip_cache:false
 
-let verify_assertion db ~client_id ~assertion_type:typ token : t Lwt.t =
+let verify_assertion db ~known ~client_id ~assertion_type:typ token :
+    (t, error) result Lwt.t =
   if typ <> Some assertion_type then
     refuse ("client_assertion_type has to be " ^ assertion_type) ;
   let received_at = Util.Time.now_s () in
   let kid, alg, jti = parse_assertion ~client_id token in
-  let%lwt key = find_key ~client_id ~kid ~alg token in
-  (* it isn't valid for as long as this, also if finding the key took a while *)
-  let until = received_at + (2 * (max_age_s + clock_skew_s)) in
-  match%lwt
-    Data_store.use_space_token db ~until
-      ~key:(hash ["client_assertion"; client_id; jti])
-  with
-  | true ->
-      Lwt.return (identify key)
-  | false ->
-      refuse_assertion "its \"jti\" has been used before"
+  match%lwt find_key ~known ~client_id ~kid ~alg token with
+  | Error _ as error ->
+      Lwt.return error
+  | Ok key -> (
+      (* it isn't valid for as long as this, also if finding the key took a while *)
+      let until = received_at + (2 * (max_age_s + clock_skew_s)) in
+      match%lwt
+        Data_store.use_space_token db ~until
+          ~key:(hash ["client_assertion"; client_id; jti])
+      with
+      | true ->
+          Lwt.return_ok (identify key)
+      | false ->
+          refuse_assertion "its \"jti\" has been used before" )
 
-(* checks that a request is from [client_id], as it says. [known] is how that app was
-   recognized before, if it was, and [metadata] is for when that was just fetched. raises
-   an error if it's not from this app *)
-let authenticate db ?known ?metadata ~client_id ~assertion_type ~assertion () :
+(* checks that a request is from [client_id], as it says. [metadata] is for when that was
+   just fetched. raises an error if it's not from this app *)
+let authenticate db known ?metadata ~client_id ~assertion_type ~assertion () :
     t Lwt.t =
   Option.iter
     (fun metadata ->
       Ttl_cache.String_cache.set methods client_id (method_of metadata) )
     metadata ;
-  let verify = verify_assertion db ~client_id ~assertion_type in
+  let find_method ~skip_cache =
+    wait_for ~known
+      (Lookups.find lookups ~skip_cache ~look_up:look_up_method client_id)
+  in
+  let verify token =
+    verify_assertion db ~known ~client_id ~assertion_type token
+  in
+  let or_raise = function
+    | Ok found ->
+        Lwt.return found
+    | Error error ->
+        raise_error client_id error
+  in
   let rec check ~skip_cache =
-    match%lwt
-      Lookups.find lookups ~skip_cache ~look_up:look_up_method client_id
-    with
+    match%lwt find_method ~skip_cache with
     | Ok No_key ->
         Lwt.return Public
     | Ok Private_key_jwt -> (
-      match assertion with
-      | Some token ->
-          verify token
-      | None when not skip_cache ->
+      match (assertion, known) with
+      | Some token, _ ->
+          verify token >>= or_raise
+      | None, _ when not skip_cache ->
           (* it could have stopped using keys *)
           check ~skip_cache:true
-      | None when known = Some Public ->
+      | None, (Older | Started_by Public) ->
           (* the ones who signed in before it had a key can't go on. they'd be stuck with
              an error that doesn't make the app sign them out *)
           Errors.oauth "invalid_grant"
-            "the client has started to use keys, so people have to sign in \
-             again"
-      | None ->
+            "client_assertion is missing. people who signed in before the \
+             client used keys have to sign in again"
+      | None, (Nothing | Started_by (Key _)) ->
           refuse
             "client_assertion is missing. the client's \
              token_endpoint_auth_method is private_key_jwt" )
     | Ok Unsupported ->
         Errors.oauth "invalid_client_metadata"
           "token_endpoint_auth_method has to be none or private_key_jwt"
-    | Error _ when known = Some Public ->
+    | Error _ when known = Started_by Public ->
         (* people can go on using an app while its website is down *)
         Lwt.return Public
-    | Error reason ->
-        Log.warn (fun log ->
-            log "failed to get the client metadata of %s: %s" client_id reason ) ;
-        Errors.upstream_failure ("failed to fetch client metadata: " ^ reason)
+    | Error (Client.Unavailable reason) ->
+        raise_error client_id
+          (Unavailable ("failed to fetch client metadata: " ^ reason))
+    | Error (Client.Wrong reason) ->
+        Errors.oauth "invalid_client_metadata"
+          ("the client metadata can't be used: " ^ reason)
   in
   match (known, assertion) with
-  | Some (Key _), Some token ->
-      verify token
+  | Started_by (Key _), Some token -> (
+    match%lwt verify token with
+    | Error (Refused _ as error) -> (
+      (* it could have stopped using keys *)
+      match%lwt
+        find_method ~skip_cache:true
+      with
+      | Ok No_key ->
+          Lwt.return Public
+      | _ ->
+          raise_error client_id error )
+    | result ->
+        or_raise result )
   | _ ->
       check ~skip_cache:false

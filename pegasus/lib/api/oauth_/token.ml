@@ -4,17 +4,10 @@ module Oauth_token = Oauth.Token
 (* the error that makes apps sign out *)
 let refuse description = Errors.oauth "invalid_grant" description
 
-(* checks that the request is from the app that it's said to be from. [known] is how that
-   app was recognized when it started what it goes on with *)
+(* checks that the request is from the app that it's said to be from *)
 let authenticate (ctx : Xrpc.context) (req : Types.token_request) ~known =
-  Client_auth.authenticate ctx.db
-    ?known:(Option.map Client_auth.of_string known)
-    ~client_id:req.client_id ~assertion_type:req.client_assertion_type
-    ~assertion:req.client_assertion ()
-
-let is_continued ~known client_auth =
-  Client_auth.continues client_auth
-    ~known:(Option.map Client_auth.of_string known)
+  Client_auth.authenticate ctx.db known ~client_id:req.client_id
+    ~assertion_type:req.client_assertion_type ~assertion:req.client_assertion ()
 
 (* only the app that the code is for may use it up, which can be done once *)
 let authenticate_for_code (ctx : Xrpc.context) (req : Types.token_request) code
@@ -27,9 +20,10 @@ let authenticate_for_code (ctx : Xrpc.context) (req : Types.token_request) code
         Lwt.return_none
   in
   match request with
-  | Some {client_id; client_auth= known; _} when client_id = req.client_id ->
+  | Some {client_id; client_auth; _} when client_id = req.client_id ->
+      let known = Client_auth.known_of_column client_auth in
       let%lwt client_auth = authenticate ctx req ~known in
-      if is_continued client_auth ~known then Lwt.return client_auth
+      if Client_auth.continues ~known client_auth then Lwt.return client_auth
       else refuse "the client has to use the same key as in its request"
   | _ ->
       refuse "invalid code"
@@ -184,10 +178,13 @@ let post_handler =
                   else if Util.Time.now_ms () >= session.session_expires_at then
                     refuse "session expired"
                   else
-                    let known = session.client_auth in
+                    let known =
+                      Client_auth.known_of_column session.client_auth
+                    in
                     let%lwt client_auth = authenticate ctx req ~known in
                     let%lwt () =
-                      if is_continued client_auth ~known then Lwt.return_unit
+                      if Client_auth.continues ~known client_auth then
+                        Lwt.return_unit
                       else
                         let%lwt () =
                           Queries.delete_oauth_token_by_refresh ctx.db

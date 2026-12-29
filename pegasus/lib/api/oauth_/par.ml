@@ -8,8 +8,9 @@ let post_handler =
       let%lwt client =
         try%lwt Client.fetch_client_metadata req.client_id
         with e ->
+          let (Unavailable reason | Wrong reason) = Client.error_of_exn e in
           Errors.oauth "invalid_client_metadata"
-            ("failed to fetch client metadata: " ^ Client.describe_error e)
+            ("failed to fetch client metadata: " ^ reason)
       in
       if req.response_type <> "code" then
         Errors.invalid_request "only response_type=code supported"
@@ -19,7 +20,7 @@ let post_handler =
         Errors.invalid_request "invalid redirect_uri"
       else
         let%lwt client_auth =
-          Client_auth.authenticate ctx.db ~metadata:client
+          Client_auth.authenticate ctx.db Nothing ~metadata:client
             ~client_id:req.client_id ~assertion_type:req.client_assertion_type
             ~assertion:req.client_assertion ()
         in

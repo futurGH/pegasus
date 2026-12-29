@@ -8,7 +8,7 @@ let accepts ?(application_type = "web") uri =
   with
   | () ->
       true
-  | exception Failure _ ->
+  | exception Pegasus.Oauth.Client.Invalid _ ->
       false
 
 let test_web_redirects () =
