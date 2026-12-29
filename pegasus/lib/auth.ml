@@ -17,6 +17,9 @@ type credentials =
   | Refresh of {did: string; jti: string}
   | OAuth of {did: string; proof: Oauth.Dpop.proof; scopes: Oauth.Scopes.t}
   | DPoP of {proof: Oauth.Dpop.proof}
+  | SpaceCredential of {space: string; audience: string}
+      (** for reading what the account [audience] has in a space, or what its
+          authority knows. it doesn't say who is reading *)
 
 let verify_bearer_jwt t token expected_scope =
   match Jwt.verify_jwt token ~pubkey:Env.jwt_pubkey with
@@ -127,6 +130,8 @@ let allows_space_scope ?(declared = []) credentials opts =
   match credentials with
   | OAuth {scopes; _} ->
       Oauth.Scopes.allows_space scopes ~declared opts
+  | SpaceCredential _ ->
+      false
   | _ ->
       true
 
@@ -587,31 +592,116 @@ module Verifiers = struct
         bearer ctx
     | Some ("DPoP" :: _) ->
         oauth ctx
-    | _ -> (
+    | _ ->
+        Lwt.return_error
+        @@ Errors.auth_required ~name:"InvalidToken"
+             "unexpected authorization type"
+
+  (* for methods that the account page calls too. it's signed in with a cookie, so
+     there's no token that it could send *)
+  let authorization_or_session : verifier =
+   fun ctx ->
+    match Dream.header ctx.req "Authorization" with
+    | None when not (Util.Http.is_from_another_site ctx.req) -> (
       match%lwt session ctx with
       | Ok creds ->
           Lwt.return_ok creds
       | Error _ ->
-          Lwt.return_error
-          @@ Errors.auth_required ~name:"InvalidToken"
-               "unexpected authorization type" )
+          authorization ctx )
+    | _ ->
+        authorization ctx
 
-  (* only what a client puts into the authorization header, from the account itself or
-     from an app *)
-  let access_token : verifier =
+  (* with the names that the reference pds gives these *)
+  let refuse_space_credential (error : Space.Token.error) =
+    let msg = Space.Token.error_message error in
+    let refuse name = Errors.auth_required ~name msg in
+    match error with
+    | Malformed _ ->
+        refuse "BadJwt"
+    | Wrong_kind _ ->
+        refuse "BadJwtType"
+    | Expired ->
+        refuse "JwtExpired"
+    | Wrong_issuer ->
+        refuse "BadJwtIss"
+    | Bad_signature ->
+        refuse "BadJwtSignature"
+    | Revoked ->
+        refuse "CredentialRevoked"
+    | Bad_request_signature reason ->
+        refuse
+          ( if reason = Http_sig.wrong_audience then "BadSpaceAudience"
+            else "BadSpaceSignature" )
+    | Wrong_subject ->
+        Errors.invalid_request ~name:"InvalidCredential" msg
+    | No_signing_key reason ->
+        (* there may be nothing wrong with the credential *)
+        Log.warn (fun log ->
+            log "failed to get a signing key for a space credential: %s" reason ) ;
+        Errors.internal_error ~msg ()
+    | Wrong_audience | Already_used ->
+        (* only for the other kinds of tokens *)
+        refuse "BadJwt"
+
+  (* for each address, also if the credential turns out to be wrong. checking one can
+     take a lookup of the space's authority *)
+  let space_credentials =
+    Rate_limiter.create ~duration_ms:(5 * Util.Time.minute) ~points:3000
+
+  (* has to be for the space in the query, and signed for the repo in it, or for the
+     space's authority if there's none. the methods that take these all have a query *)
+  let space_credential : verifier =
+   fun {req; db} ->
+    let parameter name =
+      match Dream.queries req name with
+      | [] ->
+          None
+      | [value] ->
+          Some value
+      | _ ->
+          Errors.invalid_request ("more than one " ^ name)
+    in
+    ( match
+        Rate_limiter.consume space_credentials ~key:(Util.request_network req)
+          ~points:1
+      with
+    | Exceeded status ->
+        raise (Rate_limiter.Rate_limit_exceeded status)
+    | _ ->
+        () ) ;
+    match Option.bind (parameter "space") Util.Space_uri.parse_space with
+    | None ->
+        Lwt.return_error @@ Errors.invalid_request "invalid space"
+    | Some ({authority; _} as parsed) -> (
+        let space = Util.Space_uri.space_to_string parsed in
+        let audience = Option.value (parameter "repo") ~default:authority in
+        match%lwt
+          Space.Token.verify_credential ~space ~audience
+            ~headers:(Dream.headers req)
+            ~get_signing_key:(fun ~skip_cache did ->
+              Id_resolver.Did.get_signing_key ~skip_cache did )
+            ~is_revoked:(fun jti ->
+              Data_store.is_space_credential_revoked ~space ~jti db )
+        with
+        | Ok () ->
+            Lwt.return_ok (SpaceCredential {space; audience})
+        | Error e ->
+            Lwt.return_error @@ refuse_space_credential e )
+
+  (* for reading a repo in a space. the caller has to check that the credentials are
+     for that repo *)
+  let space_read : verifier =
    fun ctx ->
     match
       Dream.header ctx.req "Authorization"
       |> Option.map @@ String.split_on_char ' '
     with
-    | Some ("Bearer" :: _) ->
-        bearer ctx
-    | Some ("DPoP" :: _) ->
-        oauth ctx
+    | Some (scheme :: _)
+      when String.lowercase_ascii scheme
+           = String.lowercase_ascii Space.Token.scheme ->
+        space_credential ctx
     | _ ->
-        Lwt.return_error
-        @@ Errors.auth_required
-             "an authorization header with an access token is needed"
+        authorization ctx
 
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)
@@ -634,8 +724,9 @@ module Verifiers = struct
     | OAuth
     | Refresh
     | Session
-    | AccessToken
+    | SpaceRead
     | Authorization
+    | AuthorizationOrSession
     | AuthorizationOrServiceAuth
     | Any
 
@@ -656,10 +747,12 @@ module Verifiers = struct
         refresh
     | Session ->
         session
-    | AccessToken ->
-        access_token
+    | SpaceRead ->
+        space_read
     | Authorization ->
         authorization
+    | AuthorizationOrSession ->
+        authorization_or_session
     | AuthorizationOrServiceAuth ->
         authorization_or_service_auth
     | Any ->

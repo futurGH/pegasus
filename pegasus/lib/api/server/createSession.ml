@@ -33,8 +33,7 @@ let handler =
       (* apply rate limits after parsing body so we can create key from identifier *)
       let key =
         String.lowercase_ascii (Util.trim identifier)
-        ^ "-"
-        ^ Util.network_of_ip (Util.request_ip req)
+        ^ "-" ^ Util.request_network req
       in
       let _ =
         Xrpc.consume_route_rate_limit ~name:"repo-write-hour"

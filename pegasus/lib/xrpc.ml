@@ -17,8 +17,7 @@ type rate_limit_rule =
       ; calc_key: (context -> string option) option
       ; calc_points: (context -> int) option }
 
-let default_calc_key (ctx : context) =
-  Some (Util.network_of_ip (Util.request_ip ctx.req))
+let default_calc_key (ctx : context) = Some (Util.request_network ctx.req)
 
 let default_calc_points (_ctx : context) = 1
 
@@ -86,12 +85,14 @@ let rate_limit_response (status : Rate_limiter.status) =
     ((Unix.gettimeofday () *. 1000.0) +. Float.of_int status.ms_before_next)
     /. 1000.0
   in
+  let retry_after = Int.max 1 ((status.ms_before_next + 999) / 1000) in
   let headers =
     [ ("RateLimit-Limit", Int.to_string status.limit)
     ; ("RateLimit-Reset", Int.to_string (Float.to_int reset_at))
     ; ("RateLimit-Remaining", Int.to_string status.remaining_points)
     ; ( "RateLimit-Policy"
-      , Printf.sprintf "%d;w=%d" status.limit (status.duration_ms / 1000) ) ]
+      , Printf.sprintf "%d;w=%d" status.limit (status.duration_ms / 1000) )
+    ; ("Retry-After", Int.to_string retry_after) ]
   in
   Dream.json ~status:`Too_Many_Requests ~headers
     {|{"error":"RateLimitExceeded","message":"Rate limit exceeded"}|}
@@ -114,7 +115,8 @@ let add_dpop_nonce_if_needed res =
       else ""
     in
     match Dream.header res "Access-Control-Expose-Headers" with
-    | Some header when Util.str_contains ~affix:"DPoP-Nonce" header ->
+    | Some header
+      when to_expose = "" || Util.str_contains ~affix:"DPoP-Nonce" header ->
         ()
     | Some header ->
         Dream.set_header res "Access-Control-Expose-Headers"
@@ -222,13 +224,13 @@ let parse_body (req : Dream.request)
                 (`Assoc
                    (List.map
                       (fun (k, v) ->
-                        (k, try Yojson.Safe.from_string v with _ -> `String v) )
+                        (k, try Json_input.of_string v with _ -> `String v) )
                       form ) )
           | _ ->
               Errors.internal_error () )
         | "application/json" :: _ ->
             let%lwt body = Dream.body req in
-            Lwt.return @@ Yojson.Safe.from_string body
+            Lwt.return @@ Json_input.of_string body
         | _ ->
             Lwt.return (`Assoc []) )
     in
@@ -244,6 +246,8 @@ let parse_body (req : Dream.request)
   with
   | Errors.PayloadTooLargeError as e ->
       Lwt.reraise e
+  | Json_input.Too_deep _ ->
+      Errors.invalid_request "request body is nested too deeply"
   | _ ->
       Errors.invalid_request "invalid request body"
 
@@ -456,6 +460,40 @@ let cors_middleware inner_handler req =
   Dream.set_header res "Access-Control-Allow-Headers" "*" ;
   Dream.set_header res "Access-Control-Max-Age" "86400" ;
   Lwt.return res
+
+let is_under_xrpc path = String.starts_with ~prefix:"/xrpc/" path
+
+(* the pages of this server are only shown in a window of their own, like the ones of
+   the reference implementation. added to what a page has set itself, not instead *)
+let page_headers_middleware inner_handler req =
+  let%lwt res = inner_handler req in
+  let path, _ = Dream.split_target (Dream.target req) in
+  if not (is_under_xrpc path) then (
+    Dream.set_header res "X-Frame-Options" "DENY" ;
+    Dream.add_header res "Content-Security-Policy" "frame-ancestors 'none'" ) ;
+  Lwt.return res
+
+(* apps send what they want to do to /xrpc, with a token. everything else belongs to
+   the pages of this server, and only works from there *)
+let own_pages_middleware inner_handler req =
+  let path, _ = Dream.split_target (Dream.target req) in
+  let is_for_apps =
+    is_under_xrpc path || path = "/oauth/par" || path = "/oauth/token"
+  in
+  match Dream.method_ req with
+  | `GET | `HEAD | `OPTIONS ->
+      inner_handler req
+  | _ when is_for_apps || not (Util.Http.is_from_another_site req) ->
+      inner_handler req
+  | _ ->
+      Dream.json ~status:`Forbidden
+      @@ Yojson.Safe.to_string
+      @@ `Assoc
+           [ ("error", `String "Forbidden")
+           ; ( "message"
+             , `String
+                 (Printf.sprintf "this can only be done on %s" Env.host_endpoint)
+             ) ]
 
 let resolve_repo_did ctx repo =
   match%lwt Data_store.get_actor_by_identifier repo ctx.db with

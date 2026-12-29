@@ -235,7 +235,7 @@ let change_handle ?plc_endpoint ~did ~handle db =
     | Error e ->
         Lwt.return_error e
     | Ok () ->
-        let () = Ttl_cache.String_cache.remove Id_resolver.Did.cache did in
+        let () = Id_resolver.Did.forget did in
         let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
         Lwt.return_ok ()
 

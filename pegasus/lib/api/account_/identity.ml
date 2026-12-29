@@ -154,7 +154,7 @@ let post_handler =
                       |> Option.value ~default:"{}"
                     in
                     match
-                      Yojson.Safe.from_string credentials_str
+                      Json_input.of_string credentials_str
                       |> Plc.credentials_of_yojson
                     with
                     | Error e ->

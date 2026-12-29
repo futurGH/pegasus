@@ -35,12 +35,19 @@ type lexicon_def =
   ; permissions: permission list option [@default None] }
 [@@deriving yojson {strict= false}]
 
+(* in bytes, as json. far more than any real one needs *)
+let max_lexicon_size = 512 * 1024
+
 let cache : permission_set Ttl_cache.String_cache.t =
-  Ttl_cache.String_cache.create (3 * Util.Time.hour) ()
+  Ttl_cache.String_cache.create
+    ~max_size:(32 * 1024 * 1024)
+    (3 * Util.Time.hour) ()
 
 let schema_cache : Hermes_cli.Lexicon_types.lexicon_doc Ttl_cache.String_cache.t
     =
-  Ttl_cache.String_cache.create (3 * Util.Time.hour) ()
+  Ttl_cache.String_cache.create
+    ~max_size:(32 * 1024 * 1024)
+    (3 * Util.Time.hour) ()
 
 (* reuse dns client from id_resolver *)
 let dns_client = Id_resolver.Handle.dns_client
@@ -84,8 +91,8 @@ let fetch_lexicon ~did ~nsid =
           Lwt.return_error "no PDS service in DID document"
       | Some pds -> (
         try%lwt
-          Remote_record.fetch ~pds ~did ~collection:"com.atproto.lexicon.schema"
-            ~rkey:nsid
+          Remote_record.fetch_up_to ~max_size:max_lexicon_size ~pds ~did
+            ~collection:"com.atproto.lexicon.schema" ~rkey:nsid
           |> Lwt.map Result.ok
         with _ -> Lwt.return_error ("failed to fetch lexicon record " ^ nsid) )
       )
@@ -190,6 +197,8 @@ let resolve_space nsid :
     | None ->
         Lwt.return_error ("not a space lexicon: " ^ nsid) )
 
+let is_schema_cached nsid = Ttl_cache.String_cache.mem schema_cache nsid
+
 let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid
 
 (* the collections that a space type declares are part of what some apps may do, so
@@ -198,10 +207,14 @@ let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid
    that failed isn't tried again right away *)
 
 let last_declarations : string list Ttl_cache.String_cache.t =
-  Ttl_cache.String_cache.create ~capacity:1000 (7 * Util.Time.day) ()
+  Ttl_cache.String_cache.create ~capacity:1000
+    ~max_size:(64 * 1024 * 1024)
+    (7 * Util.Time.day) ()
 
 let failed_declarations : string Ttl_cache.String_cache.t =
-  Ttl_cache.String_cache.create ~capacity:1000 Util.Time.minute ()
+  Ttl_cache.String_cache.create ~capacity:1000
+    ~max_size:(4 * 1024 * 1024)
+    Util.Time.minute ()
 
 let declaration_lookups : (string, (string list, string) result Lwt.t) Hashtbl.t
     =

@@ -272,6 +272,17 @@ let handlers =
   ; (get, "/xrpc/com.atproto.space.listRecords", Api.Space_.ListRecords.handler)
   ; (get, "/xrpc/com.atproto.space.getBlob", Api.Space_.GetBlob.handler)
   ; (get, "/xrpc/com.atproto.space.listBlobs", Api.Space_.ListBlobs.handler)
+  ; ( get
+    , "/xrpc/com.atproto.space.getLatestCommit"
+    , Api.Space_.GetLatestCommit.handler )
+  ; (get, "/xrpc/com.atproto.space.listRepoOps", Api.Space_.ListRepoOps.handler)
+  ; (get, "/xrpc/com.atproto.space.getRepo", Api.Space_.GetRepo.handler)
+  ; ( get
+    , "/xrpc/com.atproto.space.getDelegationToken"
+    , Api.Space_.GetDelegationToken.handler )
+  ; ( post
+    , "/xrpc/com.atproto.space.authorizeSpaceSync"
+    , Api.Space_.AuthorizeSpaceSync.handler )
   ; (* misc *)
     ( get
     , "/xrpc/app.bsky.actor.getPreferences"
@@ -332,7 +343,9 @@ let serve () =
        ; Dream.set_secret (Env.jwt_key |> Kleidos.privkey_to_multikey)
        ; Dream.cookie_sessions
        ; Xrpc.dpop_middleware
-       ; Xrpc.cors_middleware ]
+       ; Xrpc.cors_middleware
+       ; Xrpc.page_headers_middleware
+       ; Xrpc.own_pages_middleware ]
   @@ Dream.router
   @@ List.map
        (fun (fn, path, handler) ->

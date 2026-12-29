@@ -166,6 +166,9 @@ let network_of_ip ip =
   | Error _ ->
       ip
 
+(* what limits for a sender count by *)
+let request_network req = network_of_ip (request_ip req)
+
 let str_contains ~affix str =
   let re = Str.regexp_string affix in
   try

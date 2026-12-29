@@ -378,7 +378,7 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
         inspect ?endpoint ~restore actor db |> Lwt.map Option.some
   in
   let announce ~submitted =
-    Ttl_cache.String_cache.remove Id_resolver.Did.cache did ;
+    Id_resolver.Did.forget did ;
     let%lwt () =
       if submitted then Lwt.map ignore (Sequencer.sequence_identity db ~did ())
       else Lwt.return_unit

@@ -76,6 +76,23 @@ let with_connection db_uri f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+(* a read-only connection that isn't shared with anything else, and what closes it.
+   nothing can be using it by then *)
+let open_connection db_uri : (Caqti_lwt.connection * (unit -> unit Lwt.t)) Lwt.t
+    =
+  let uri = Uri.add_query_params' db_uri [("write", "false")] in
+  match%lwt Caqti_lwt_unix.connect uri with
+  | Error e ->
+      raise (Caqti_error.Exn e)
+  | Ok conn -> (
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      match%lwt _init_connection conn with
+      | Ok () ->
+          Lwt.return (conn, C.disconnect)
+      | Error e ->
+          let%lwt () = C.disconnect () in
+          raise (Caqti_error.Exn e) )
+
 (* the file that a database is in. caqti decodes the path like this too *)
 let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
 

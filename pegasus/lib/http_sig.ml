@@ -90,6 +90,8 @@ let credential_tag = "atproto-space-credential"
 let credential_components : Sf.item list =
   [(Sf.String "authorization", []); (Sf.String "atproto-space-audience", [])]
 
+let wrong_audience = "space audience does not match the request"
+
 (* checks that a request was signed by [key], the did:key that its space
    credential is bound to, and for [audience]. this doesn't check the credential
    itself, which Space.Token.verify_credential does as well as this *)
@@ -126,6 +128,5 @@ let verify_credential_use ~(headers : string -> string list) ~audience ~key :
       && Kleidos.P256.verify ~pubkey ~msg:(Bytes.of_string base)
            ~signature:(Bytes.of_string signature) )
   then Error "invalid http message signature"
-  else if String.trim signed_audience <> audience then
-    Error "space audience does not match the request"
+  else if String.trim signed_audience <> audience then Error wrong_audience
   else Ok ()

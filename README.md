@@ -52,6 +52,8 @@ docker compose up -d
 
 to start the PDS, then navigate to `https://{PDS_HOSTNAME}/admin` to log in with the admin password you specified and create an invite code or a new account on the PDS.
 
+If your reverse proxy changes headers, make sure that it leaves the port in `Host` if there is one, and that it doesn't add `Referrer-Policy: no-referrer`. The website's forms don't work in some older browsers otherwise.
+
 ### updating
 
 If you're running pegasus with Docker, update the checkout and rebuild or pull the container:

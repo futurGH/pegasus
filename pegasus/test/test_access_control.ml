@@ -1320,7 +1320,12 @@ let test_spaces_off db =
       ; (`GET, GetRecord.handler)
       ; (`GET, ListRecords.handler)
       ; (`GET, GetBlob.handler)
-      ; (`GET, ListBlobs.handler) ]
+      ; (`GET, ListBlobs.handler)
+      ; (`GET, GetLatestCommit.handler)
+      ; (`GET, ListRepoOps.handler)
+      ; (`GET, GetRepo.handler)
+      ; (`GET, GetDelegationToken.handler)
+      ; (`POST, AuthorizeSpaceSync.handler) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;

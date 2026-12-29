@@ -52,7 +52,7 @@ let fetch_client_metadata client_id : client_metadata Lwt.t =
       (Printf.sprintf "client metadata not found; http %d"
          (Cohttp.Code.code_of_status status) )
   else
-    let json = Yojson.Safe.from_string body in
+    let json = Json_input.of_existing_string body in
     let metadata =
       match client_metadata_of_yojson json with
       | Ok metadata ->

@@ -349,13 +349,52 @@ let test_parse_missing_field () =
   | Error _ ->
       ()
 
+(* the same as in other json parsers: the last value, where the first one was *)
+let test_repeated_properties () =
+  let property type_ = Printf.sprintf {|{"type": "%s"}|} type_ in
+  let object_ =
+    Printf.sprintf {|{"type": "object", "properties": {%s}}|}
+      (String.concat ","
+         (List.map
+            (fun (name, type_) ->
+              Printf.sprintf {|"%s": %s|} name (property type_) )
+            [ ("a", "string")
+            ; ("b", "integer")
+            ; ("a", "bogus")
+            ; ("c", "string")
+            ; ("a", "boolean")
+            ; ("b", "string") ] ) )
+  in
+  match
+    Parser.parse_string
+      (Printf.sprintf
+         {|{"lexicon": 1, "id": "com.example.a", "defs": {"main": %s}}|} object_ )
+  with
+  | Ok
+      { defs=
+          [ { type_def=
+                Object
+                  { properties=
+                      [ ("a", {type_def= Boolean _; _})
+                      ; ("b", {type_def= String _; _})
+                      ; ("c", {type_def= String _; _}) ]
+                  ; _ }
+            ; _ } ]
+      ; _ } ->
+      ()
+  | Ok _ ->
+      fail "expected each property once"
+  | Error e ->
+      fail ("parse failed: " ^ e)
+
 (** tests *)
 
 let object_tests =
   [ ("simple object", `Quick, test_parse_simple_object)
   ; ("string with constraints", `Quick, test_parse_string_type)
   ; ("array type", `Quick, test_parse_array_type)
-  ; ("ref type", `Quick, test_parse_ref_type) ]
+  ; ("ref type", `Quick, test_parse_ref_type)
+  ; ("repeated properties", `Quick, test_repeated_properties) ]
 
 let complex_type_tests =
   [ ("union type", `Quick, test_parse_union_type)

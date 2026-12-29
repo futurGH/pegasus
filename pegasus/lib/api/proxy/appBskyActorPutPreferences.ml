@@ -7,10 +7,10 @@ let handler =
         Xrpc.allow_large_json req ;
         let%lwt body = Dream.body req in
         let prefs =
-          match Yojson.Safe.from_string body with
+          match Json_input.of_string body with
           | `Assoc [("preferences", `List prefs)] ->
               prefs
-          | _ ->
+          | _ | (exception (Yojson.Json_error _ | Json_input.Too_deep _)) ->
               Errors.invalid_request "invalid request body"
         in
         let%lwt () = Data_store.put_preferences ~did ~prefs:(`List prefs) db in

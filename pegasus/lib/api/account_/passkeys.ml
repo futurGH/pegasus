@@ -59,7 +59,9 @@ let register_verify_handler =
       let%lwt {challenge; response; name; _} =
         Xrpc.parse_body ctx.req register_request_of_yojson
       in
-      match%lwt Passkey.verify_registration ~challenge ~response ctx.db with
+      match%lwt
+        Passkey.verify_registration ~did ~challenge ~response ctx.db
+      with
       | Error msg ->
           Errors.invalid_request msg
       | Ok (credential_id, public_key) ->
@@ -116,7 +118,7 @@ let rename_handler =
           Errors.invalid_request "invalid passkey id"
       | Some id -> (
           let%lwt body = Dream.body ctx.req in
-          let json = Yojson.Safe.from_string body in
+          let json = Json_input.of_string body in
           match Yojson.Safe.Util.member "name" json with
           | `String name ->
               let%lwt _success =

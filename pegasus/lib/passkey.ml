@@ -85,22 +85,15 @@ module Queries = struct
               VALUES (%string{challenge}, %string?{did}, %string{challenge_type}, %int{expires_at}, %int{created_at})
         |sql}]
 
-  let get_challenge challenge now =
+  let take_challenge =
     [%rapper
       get_opt
-        {sql| SELECT @string{challenge}, @string?{did}, @string{challenge_type},
-                     @int{expires_at}, @int{created_at}
-              FROM passkey_challenges
-              WHERE challenge = %string{challenge} AND expires_at > %int{now}
+        {sql| DELETE FROM passkey_challenges
+              WHERE challenge = %string{challenge}
+              RETURNING @string{challenge}, @string?{did}, @string{challenge_type},
+                        @int{expires_at}, @int{created_at}
         |sql}
         record_out]
-      ~challenge ~now
-
-  let delete_challenge =
-    [%rapper
-      execute
-        {sql| DELETE FROM passkey_challenges WHERE challenge = %string{challenge}
-        |sql}]
 end
 
 let webauthn_instance : Webauthn.t option ref = ref None
@@ -142,7 +135,8 @@ let create_challenge ?did ~challenge_type db =
   in
   Lwt.return challenge_b64
 
-let verify_challenge ~challenge ~challenge_type db =
+(* there's one answer to each challenge *)
+let take_challenge ~challenge ~challenge_type db =
   let now = Util.Time.now_ms () in
   let expected_type =
     match challenge_type with
@@ -151,14 +145,11 @@ let verify_challenge ~challenge ~challenge_type db =
     | `Authenticate ->
         "authenticate"
   in
-  match%lwt Util.Sqlite.use_pool db @@ Queries.get_challenge challenge now with
-  | Some c when c.challenge_type = expected_type ->
+  match%lwt Util.Sqlite.use_pool db @@ Queries.take_challenge ~challenge with
+  | Some c when c.challenge_type = expected_type && c.expires_at > now ->
       Lwt.return_some c
   | _ ->
       Lwt.return_none
-
-let delete_challenge ~challenge db =
-  Util.Sqlite.use_pool db @@ Queries.delete_challenge ~challenge
 
 let store_credential ~did ~credential_id ~public_key ~name db =
   let now = Util.Time.now_ms () in
@@ -187,6 +178,14 @@ let rename_credential ~id ~did ~name db =
     Util.Sqlite.use_pool db @@ Queries.rename_passkey ~id ~did ~name
   in
   Lwt.return_true
+
+(* whether the browser signed this challenge *)
+let is_answer_to ~challenge signed_challenge =
+  match Base64.decode challenge with
+  | Ok challenge ->
+      challenge = Webauthn.challenge_to_string signed_challenge
+  | Error _ ->
+      false
 
 let generate_registration_options ~did ~email ~existing_credentials db =
   let%lwt challenge = create_challenge ~did ~challenge_type:`Register db in
@@ -224,13 +223,15 @@ let generate_registration_options ~did ~email ~existing_credentials db =
              [ ("residentKey", `String "preferred")
              ; ("userVerification", `String "preferred") ] ) ]
 
-let verify_registration ~challenge ~response db =
-  match%lwt verify_challenge ~challenge ~challenge_type:`Register db with
+let verify_registration ~did ~challenge ~response db =
+  match%lwt take_challenge ~challenge ~challenge_type:`Register db with
   | None ->
       Lwt.return_error "Invalid or expired challenge"
+  | Some c when c.did <> Some did ->
+      (* they switched to another account since they started *)
+      Lwt.return_error "Invalid or expired challenge"
   | Some _ -> (
-      let%lwt () = delete_challenge ~challenge db in
-      let credential_json = Yojson.Safe.from_string response in
+      let credential_json = Json_input.of_string response in
       let credential_id =
         match credential_json with
         | `Assoc fields -> (
@@ -275,7 +276,10 @@ let verify_registration ~challenge ~response db =
           | Error e ->
               let err = Format.asprintf "%a" Webauthn.pp_error e in
               Lwt.return_error ("registration verification failed: " ^ err)
-          | Ok (_returned_challenge, registration) ->
+          | Ok (signed_challenge, _)
+            when not (is_answer_to ~challenge signed_challenge) ->
+              Lwt.return_error "registration is for another challenge"
+          | Ok (_, registration) ->
               let public_key =
                 serialize_pubkey
                   registration.attested_credential_data.public_key
@@ -294,12 +298,11 @@ let generate_authentication_options ?did:_did db =
        ; ("allowCredentials", `List []) ]
 
 let verify_authentication ~challenge ~response db =
-  match%lwt verify_challenge ~challenge ~challenge_type:`Authenticate db with
+  match%lwt take_challenge ~challenge ~challenge_type:`Authenticate db with
   | None ->
       Lwt.return_error "invalid or expired challenge"
   | Some _ -> (
-      let%lwt () = delete_challenge ~challenge db in
-      let credential_json = Yojson.Safe.from_string response in
+      let credential_json = Json_input.of_string response in
       let credential_id =
         match credential_json with
         | `Assoc fields -> (
@@ -362,7 +365,10 @@ let verify_authentication ~challenge ~response db =
               with
               | Error _ ->
                   Lwt.return_error "authentication verification failed"
-              | Ok (_returned_challenge, auth) ->
+              | Ok (signed_challenge, _)
+                when not (is_answer_to ~challenge signed_challenge) ->
+                  Lwt.return_error "authentication is for another challenge"
+              | Ok (_, auth) ->
                   let sign_count = Int32.to_int auth.sign_count in
                   let%lwt () =
                     update_sign_count ~credential_id ~sign_count db
