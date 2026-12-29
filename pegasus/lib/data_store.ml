@@ -326,17 +326,6 @@ module Queries = struct
         |sql}
         record_out]
 
-  let firehose_earliest_after =
-    [%rapper
-      get_opt
-        {sql| SELECT @int{seq}, @int{time}, @string{t}, @Blob{data}
-              FROM firehose
-              WHERE time >= %int{time}
-              ORDER BY time ASC
-              LIMIT 1
-        |sql}
-        record_out]
-
   let firehose_latest_seq =
     [%rapper get_one {sql| SELECT MAX(seq) AS @int?{seq} FROM firehose |sql}] ()
 
@@ -605,9 +594,6 @@ let list_firehose_since conn ~since ~limit : firehose_event list Lwt.t =
 
 let next_firehose_event conn ~cursor : firehose_event option Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_next ~cursor
-
-let earliest_firehose_after_time conn ~time : firehose_event option Lwt.t =
-  Util.Sqlite.use_pool conn @@ Queries.firehose_earliest_after ~time
 
 let latest_firehose_seq conn : int option Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_latest_seq

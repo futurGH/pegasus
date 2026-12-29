@@ -37,4 +37,10 @@ let handler =
           in
           Lwt.catch
             (fun () -> Lwt.pick [stream (); wait_for_close ()])
-            (fun _exn -> Lwt.return_unit) ) )
+            (function
+              | Exit ->
+                  Lwt.return_unit
+              | exn ->
+                  Log.warn (fun log ->
+                      log "firehose stream failed: %s" (Printexc.to_string exn) ) ;
+                  Lwt.return_unit ) ) )

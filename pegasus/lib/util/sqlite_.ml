@@ -70,15 +70,28 @@ let with_connection db_uri f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+let last_priority = ref 0.
+
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
+  (* first come, first served. callers with the same priority have no order *)
+  last_priority := !last_priority -. 1. ;
+  let priority = !last_priority in
+  (* the pool doesn't support cancellation, so a caller that gives up still waits
+     for its turn, but then does nothing with it *)
+  let gave_up = ref false in
+  let f conn = if !gave_up then Lwt.fail Lwt.Canceled else f conn in
   match%lwt
-    Lwt_unix.with_timeout timeout (fun () -> Caqti_lwt_unix.Pool.use f pool)
+    Lwt_unix.with_timeout timeout (fun () ->
+        Lwt.no_cancel (Caqti_lwt_unix.Pool.use ~priority f pool) )
   with
   | Ok res ->
       Lwt.return res
   | Error e ->
       raise (Caqti_error.Exn e)
+  | exception exn ->
+      gave_up := true ;
+      Lwt.reraise exn
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)
