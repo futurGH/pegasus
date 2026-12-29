@@ -56,8 +56,11 @@ let with_db f () =
              ~kem_key:
                Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
-         cache_did did ; f db )
+         cache_did did ;
+         Data_store.pool := Some db ;
+         f db )
        (fun () ->
+         Data_store.pool := None ;
          let%lwt () = Caqti_lwt_unix.Pool.drain db in
          List.iter
            (fun suffix ->

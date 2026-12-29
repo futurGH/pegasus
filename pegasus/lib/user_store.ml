@@ -377,6 +377,16 @@ module Queries = struct
       get_many
         {sql| SELECT @string{rev}, @Blob{data} FROM pending_events ORDER BY rev |sql}]
 
+  let has_pending_events_table =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_events') AS @bool{found} |sql}]
+
+  let has_pending_events =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM pending_events) AS @bool{found} |sql}]
+
   let delete_pending_event =
     [%rapper
       execute {sql| DELETE FROM pending_events WHERE rev = %string{rev} |sql}]
@@ -611,7 +621,9 @@ let blob_locks = Util.Keyed_lock.create ()
    is based on can't change before it's saved. waiting for sqlite's own lock would
    also block one of the few threads that all queries run on, which whoever has the
    lock needs to finish. can't be nested *)
-let with_write_lock t f = Util.Keyed_lock.with_lock write_locks t.did f
+let with_account_lock did f = Util.Keyed_lock.with_lock write_locks did f
+
+let with_write_lock t f = with_account_lock t.did f
 
 (* for changes to a blob's file, which have to agree with its row. the write lock
    can be taken inside of this one, but not the other way around *)
@@ -1004,17 +1016,53 @@ let count_imported_blobs t : int Lwt.t =
 let count_missing_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ()
 
+let log_undeleted_blob cid exn =
+  Logs.warn (fun m ->
+      m "failed to delete the file of blob %s: %s" (Cid.to_string cid)
+        (Printexc.to_string exn) )
+
+(* saves the rows of blobs whose files were just stored, or deletes the files
+   again if the account was deleted in the meantime *)
+let save_stored_blobs t (blobs : (Cid.t * Blob_store.storage) list)
+    (save : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t
+    =
+  let%lwt ds = Data_store.connect () in
+  match%lwt
+    with_write_lock t (fun () ->
+        match%lwt Data_store.get_actor_by_identifier t.did ds with
+        | Some _ ->
+            Util.Sqlite.use_pool t.db save |> Lwt.map Option.some
+        | None ->
+            Lwt.return_none )
+  with
+  | Some result ->
+      Lwt.return result
+  | None ->
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (cid, storage) ->
+            try%lwt Blob_store.delete ~did:t.did ~cid ~storage
+            with exn -> log_undeleted_blob cid exn ; Lwt.return_unit )
+          blobs
+      in
+      (* storing them created it again. it can only be deleted if it's empty *)
+      ( try Sys.rmdir (Util.Constants.user_blobs_location t.did)
+        with Sys_error _ -> () ) ;
+      Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
+
 let put_blob t cid mimetype data : Cid.t Lwt.t =
   with_blob_lock t cid (fun () ->
       let%lwt storage = Blob_store.put ~did:t.did ~cid ~data in
-      let storage_str = Blob_store.storage_to_string storage in
-      with_write_lock t (fun () ->
-          Util.Sqlite.use_pool t.db @@ Queries.put_blob cid mimetype storage_str ) )
+      save_stored_blobs t
+        [(cid, storage)]
+        (Queries.put_blob cid mimetype (Blob_store.storage_to_string storage)) )
 
 let put_blobs t blobs : unit Lwt.t =
-  with_write_lock t (fun () ->
-      Util.Sqlite.use_pool t.db (fun conn ->
-          Util.Sqlite.transact conn (fun () -> Bulk.put_blobs blobs conn) ) )
+  save_stored_blobs t
+    (List.map
+       (fun (cid, _, storage) -> (cid, Blob_store.storage_of_string storage))
+       blobs )
+    (fun conn -> Util.Sqlite.transact conn (fun () -> Bulk.put_blobs blobs conn))
 
 (* deletes the rows of those of the given blobs that nothing uses. meant to run
    inside of a transaction with the write lock; the returned blobs' files can be
@@ -1043,11 +1091,7 @@ let delete_blob_files t (blobs : (Cid.t * Blob_store.storage) list) : unit =
               Lwt.return_unit
           | _ ->
               Blob_store.delete ~did:t.did ~cid ~storage )
-    with exn ->
-      Logs.warn (fun m ->
-          m "failed to delete the file of blob %s: %s" (Cid.to_string cid)
-            (Printexc.to_string exn) ) ;
-      Lwt.return_unit
+    with exn -> log_undeleted_blob cid exn ; Lwt.return_unit
   in
   if not (List.is_empty blobs) then
     Lwt.async (fun () -> Lwt_list.iter_s delete blobs)
@@ -1101,6 +1145,25 @@ let list_pending_events t : (string * bytes) list Lwt.t =
 
 let delete_pending_event t rev : unit Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.delete_pending_event ~rev
+
+(* only looks into the file if the store isn't open yet, so that it's cheap enough
+   to do for every account *)
+let has_pending_events did : bool Lwt.t =
+  match Hashtbl.find_opt pool_cache did with
+  | Some t ->
+      let%lwt events = list_pending_events t in
+      Lwt.return (not (List.is_empty events))
+  | None ->
+      let location = db_location did in
+      if not (Sys.file_exists (Util.Constants.user_db_filepath did)) then
+        Lwt.return_false
+      else
+        Util.Sqlite.with_connection
+          (Uri.add_query_param' location ("create", "false"))
+          (fun conn ->
+            let$! is_migrated = Queries.has_pending_events_table () conn in
+            if is_migrated then Queries.has_pending_events () conn
+            else Lwt.return_ok false )
 
 type record_change =
   | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}
