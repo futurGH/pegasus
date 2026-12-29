@@ -318,6 +318,18 @@ let import_blobs_batch ~did ~cids client =
             else
               try%lwt
                 let%lwt user_db = User_store.connect did in
+                let%lwt mimetype =
+                  match mimetype with
+                  | Some mimetype ->
+                      Lwt.return mimetype
+                  | None ->
+                      User_store.get_declared_mimetype user_db cid
+                      |> Lwt.map (function
+                        | Some mimetype ->
+                            mimetype
+                        | None ->
+                            Util.Mime_sniff.sniff data )
+                in
                 let%lwt _ = User_store.put_blob user_db cid mimetype data in
                 Lwt.return_true
               with exn ->

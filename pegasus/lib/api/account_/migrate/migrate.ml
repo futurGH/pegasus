@@ -9,6 +9,7 @@ let describe_failure = Remote.describe_failure
 let create_account = Ops.create_account
 
 module Ops = Ops
+module Remote = Remote
 module State = State
 
 (* helper to serialize session with pds_uri guaranteed to be set *)

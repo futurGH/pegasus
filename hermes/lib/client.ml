@@ -42,7 +42,12 @@ module type S = sig
   val query_bytes : t -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
   val query_stream :
-    t -> string -> Yojson.Safe.t -> (Cohttp_lwt.Body.t * string) Lwt.t
+       ?get_redirected:
+         (headers:Cohttp.Header.t -> Uri.t -> Http_backend.response Lwt.t)
+    -> t
+    -> string
+    -> Yojson.Safe.t
+    -> (Cohttp_lwt.Body.t * string) Lwt.t
 
   val procedure_bytes :
        t
@@ -331,8 +336,21 @@ module Make (Http : Http_backend.S) : S = struct
       in
       Types.raise_xrpc_error ~status payload
 
-  let query_stream (t : t) (nsid : string) (params : Yojson.Safe.t) :
-      (Cohttp_lwt.Body.t * string) Lwt.t =
+  let redirect_target uri resp =
+    match Cohttp.Response.status resp with
+    | `Moved_permanently
+    | `Found
+    | `See_other
+    | `Temporary_redirect
+    | `Permanent_redirect ->
+        Cohttp.Header.get (Cohttp.Response.headers resp) "location"
+        |> Option.map (fun location ->
+            Uri.resolve "https" uri (Uri.of_string location) )
+    | _ ->
+        None
+
+  let query_stream ?get_redirected (t : t) (nsid : string)
+      (params : Yojson.Safe.t) : (Cohttp_lwt.Body.t * string) Lwt.t =
     let* () =
       match t.on_request with Some f -> f t | None -> Lwt.return_unit
     in
@@ -342,9 +360,21 @@ module Make (Http : Http_backend.S) : S = struct
       |> fun u -> Uri.with_query u query
     in
     let headers = make_headers ~accept:"*/*" t in
+    let get () =
+      let* resp, body = Http.get ~headers uri in
+      match (get_redirected, redirect_target uri resp) with
+      | Some get_redirected, Some target ->
+          (* the connection stays open until all of it is read *)
+          let* _ = read_body body in
+          (* the session is only for the service itself *)
+          let headers = Cohttp.Header.remove headers "Authorization" in
+          get_redirected ~headers target
+      | _ ->
+          Lwt.return (resp, body)
+    in
     let* resp, body =
       Lwt.catch
-        (fun () -> Lwt_unix.with_timeout 120.0 (fun () -> Http.get ~headers uri))
+        (fun () -> Lwt_unix.with_timeout 120.0 get)
         (fun exn ->
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )

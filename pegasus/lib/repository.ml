@@ -776,6 +776,37 @@ let published_signing_keys did : signing_keys Lwt.t =
   in
   Lwt.return {current; earlier}
 
+(* some refs are to blobs that are only linked to, see User_store.backfill_blob_refs.
+   adds the ones that [old_blobs] need to stay, and returns the blobs that none of
+   the records use *)
+let keep_linked_blobs ~records ~refs old_blobs conn : Cid.t list Lwt.t =
+  let open Util.Syntax in
+  let unused =
+    Cid.Set.diff
+      (Cid.Set.of_list old_blobs)
+      (Cid.Set.of_list (List.map snd refs))
+  in
+  if Cid.Set.is_empty unused then Lwt.return []
+  else
+    let seen = ref 0 in
+    let%lwt links =
+      Lwt_list.fold_left_s
+        (fun links (path, _, data, _) ->
+          incr seen ;
+          let%lwt () =
+            if !seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
+          in
+          User_store.find_raw_cids data
+          |> Cid.Set.inter unused |> Cid.Set.elements
+          |> List.map (fun cid -> (path, cid))
+          |> Fun.flip List.rev_append links
+          |> Lwt.return )
+        [] records
+    in
+    let$! () = User_store.Bulk.put_blob_refs ~only_uploaded:true links conn in
+    Cid.Set.diff unused (Cid.Set.of_list (List.map snd links))
+    |> Cid.Set.elements |> Lwt.return
+
 (* [before_replacing] can refuse the new repo by raising. nothing else can write to
    the account's repo while it runs, or between that and replacing it *)
 let import_car ?(signing_keys = published_signing_keys)
@@ -878,17 +909,17 @@ let import_car ?(signing_keys = published_signing_keys)
       Kleidos.(
         pubkey_to_did_key keys.current = pubkey_to_did_key (derive_pubkey t.key) )
     in
-    let is_older_than current_bytes =
-      (not has_current_signature)
-      && lives_here
-      &&
+    let compare_rev current_bytes =
       match
         current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
       with
       | Ok current ->
-          commit.rev < current.rev
+          String.compare commit.rev current.rev
       | Error _ | (exception _) ->
-          false
+          0
+    in
+    let is_older_than current_bytes =
+      (not has_current_signature) && lives_here && compare_rev current_bytes < 0
     in
     let is_outdated = ref false in
     let%lwt () =
@@ -913,6 +944,9 @@ let import_car ?(signing_keys = published_signing_keys)
                         is_outdated := true ;
                         Lwt.return_ok ()
                     | _ ->
+                        let$! old_blobs =
+                          User_store.Queries.list_referenced_blobs conn
+                        in
                         let$! _ =
                           User_store.Queries.put_commit root commit_bytes conn
                         in
@@ -927,6 +961,21 @@ let import_car ?(signing_keys = published_signing_keys)
                         in
                         let$! () =
                           User_store.Bulk.put_blob_refs blob_refs conn
+                        in
+                        let%lwt unused =
+                          keep_linked_blobs ~records:record_data ~refs:blob_refs
+                            old_blobs conn
+                        in
+                        (* an older copy doesn't say that anything was deleted, and
+                           a newer one can still replace it *)
+                        let is_newer =
+                          Option.fold current ~none:false
+                            ~some:(fun (_, data) -> compare_rev data > 0 )
+                        in
+                        let%lwt () =
+                          if is_newer then
+                            User_store.delete_unused_blobs unused conn
+                          else Lwt.return_unit
                         in
                         Lwt.return_ok () ) )
           in

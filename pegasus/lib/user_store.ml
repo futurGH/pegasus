@@ -283,6 +283,22 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
+  let list_referenced_blobs =
+    [%rapper
+      get_many {sql| SELECT DISTINCT @CID{blob_cid} FROM blobs_records |sql}]
+      ()
+
+  let get_record_with_blob =
+    [%rapper
+      get_opt
+        {sql| SELECT CAST(records.data AS TEXT) AS @Blob{data}
+              FROM blobs_records
+              JOIN records ON records.path = blobs_records.record_path
+              WHERE blobs_records.blob_cid = %CID{cid}
+              ORDER BY records.path
+              LIMIT 1
+        |sql}]
+
   let list_missing_blobs =
     [%rapper
       get_many
@@ -838,13 +854,13 @@ let with_blob_lock t cid f =
 
 (* like Util.find_blob_refs, but something that only looks like a blob is skipped,
    where Lex.of_cbor would refuse the whole record *)
-let find_blob_cids data : Cid.t list =
+let find_blobs data : Mist.Blob_ref.t list =
   let rec visit acc (value : Dag_cbor.value) =
     match value with
     | `Map map -> (
       match Mist.Blob_ref.of_ipld value with
-      | {ref; _} ->
-          ref :: acc
+      | blob ->
+          blob :: acc
       | exception _ ->
           Dag_cbor.String_map.fold (fun _ value acc -> visit acc value) map acc
       )
@@ -853,7 +869,12 @@ let find_blob_cids data : Cid.t list =
     | _ ->
         acc
   in
-  visit [] (Dag_cbor.decode data) |> List.sort_uniq Cid.compare
+  visit [] (Dag_cbor.decode data)
+
+let find_blob_cids data : Cid.t list =
+  find_blobs data
+  |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
+  |> List.sort_uniq Cid.compare
 
 (* every raw cid in [data], whether it's a link or in a string. blobs always have
    raw cids, so this finds the ones in records and blob refs that can't be read *)
@@ -1988,6 +2009,28 @@ let list_public_blobs ?since t ~limit ~cursor : Cid.t list Lwt.t =
 let list_missing_blobs ?(limit = 500) ?(cursor = "") t :
     (string * Cid.t) list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_missing_blobs ~limit ~cursor
+
+(* what the records that use a blob say it is. they can say anything *)
+let get_declared_mimetype t cid : string option Lwt.t =
+  match%lwt Util.Sqlite.use_pool t.db @@ Queries.get_record_with_blob ~cid with
+  | None ->
+      Lwt.return_none
+  | Some data ->
+      let is_valid mimetype =
+        String.contains mimetype '/'
+        && String.length mimetype <= 255
+        && String.for_all (fun c -> c >= ' ' && c <= '~') mimetype
+      in
+      ( match find_blobs data with
+        | blobs ->
+            List.find_map
+              (fun ({ref; mime_type; _} : Mist.Blob_ref.t) ->
+                if Cid.equal ref cid && is_valid mime_type then Some mime_type
+                else None )
+              blobs
+        | exception _ ->
+            None )
+      |> Lwt.return
 
 let count_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_blobs ()
