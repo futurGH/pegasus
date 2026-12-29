@@ -37,7 +37,9 @@ let parse_service_ref =
   fun s ->
     match String.split_on_char '#' s with
     | [did; id]
-      when (is_plc_did did || is_web_did did) && Re.execp fragment_re id ->
+      when (is_plc_did did || is_web_did did)
+           && String.length id <= 512
+           && Re.execp fragment_re id ->
         Some (did, id)
     | _ ->
         None
@@ -70,6 +72,23 @@ let is_record_key s = s <> "." && s <> ".." && Re.execp record_key_re s
 let is_uri =
   let re = compile_re {|^[a-zA-Z][a-zA-Z0-9+.-]*:(?://)?[!-.0-~][!-~]*$|} in
   fun s -> String.length s <= 8192 && Re.execp re s
+
+(* where an app publishes something about itself, like its client id. this is also what
+   goes into the log if that can't be reached *)
+let is_public_url s =
+  String.length s <= 2048
+  && is_uri s
+  &&
+  let uri = Uri.of_string s in
+  match (Uri.scheme uri, Uri.host uri) with
+  | _, (None | Some "") ->
+      false
+  | Some "https", Some _ ->
+      true
+  | Some "http", Some _ ->
+      Env.disable_ssrf_protection
+  | _ ->
+      false
 
 let at_uri_regexp =
   Re.Pcre.re

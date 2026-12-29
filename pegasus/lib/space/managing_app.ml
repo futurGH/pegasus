@@ -11,8 +11,7 @@ let find_endpoint ?skip_cache ~did ~id () : (string, string) result Lwt.t =
   | Error e ->
       Lwt.return_error e
   | Ok document ->
-      (* ids can be written with or without the did *)
-      List.find_map (Document.get_service document) ["#" ^ id; did ^ "#" ^ id]
+      Document.get_service document ("#" ^ id)
       |> Option.to_result ~none:"no such service in its did document"
       |> Lwt.return
 

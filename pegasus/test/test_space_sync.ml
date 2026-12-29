@@ -528,15 +528,14 @@ let test_lookups _ =
   start_over () ;
   let lookups = ref 0 in
   let result = ref (Ok first) in
-  let resolve did =
+  let look_up did =
     check string "did" issuer did ;
     incr lookups ;
     let result = !result in
     let%lwt () = Lwt_unix.sleep 0.05 in
-    Result.iter (Ttl_cache.String_cache.set Did.cache did) result ;
     Lwt.return result
   in
-  let resolve ?skip_cache () = Did.resolve_issuer ?skip_cache ~resolve issuer in
+  let resolve ?skip_cache () = Did.resolve_issuer ?skip_cache ~look_up issuer in
   let expect what ?skip_cache count expected =
     let%lwt found = resolve ?skip_cache () in
     check bool what true (found = expected) ;
@@ -554,15 +553,18 @@ let test_lookups _ =
   (* a new key counts at once, but it's not looked up again right away *)
   result := Ok second ;
   let%lwt () = expect "cached" 1 (Ok first) in
+  let lifetime did =
+    Option.get (Ttl_cache.String_cache.ttl_remaining_ms Did.lookups.settled did)
+  in
+  let%lwt () = expect "just looked up" ~skip_cache:true 1 (Ok first) in
+  check bool "for a moment" true (lifetime issuer <= 1000) ;
+  Ttl_cache.String_cache.remove Did.lookups.settled issuer ;
   let%lwt () = expect "changed" ~skip_cache:true 2 (Ok second) in
   result := Ok third ;
   let%lwt () = expect "too early" ~skip_cache:true 2 (Ok second) in
   (* what was found meanwhile in some other way is never older *)
   Ttl_cache.String_cache.set Did.cache issuer third ;
   let%lwt () = expect "found elsewhere" ~skip_cache:true 2 (Ok third) in
-  let lifetime did =
-    Option.get (Ttl_cache.String_cache.ttl_remaining_ms Did.lookups.settled did)
-  in
   check bool "for a while" true (lifetime issuer > 25_000) ;
   Ttl_cache.String_cache.remove Did.lookups.settled issuer ;
   result := Ok first ;
@@ -580,6 +582,44 @@ let test_lookups _ =
   Ttl_cache.String_cache.remove Did.lookups.settled issuer ;
   result := Ok second ;
   let%lwt () = expect "works again" ~skip_cache:true 5 (Ok second) in
+  (* a change while it's looked up. who asked before gets what was there before, but
+     that isn't kept, even if it's the last to arrive *)
+  start_over () ;
+  let answer, answered = Lwt.wait () in
+  let ask what =
+    let result =
+      Lwt.choose
+        [ Did.resolve_issuer issuer ~look_up:(fun _ -> answer)
+        ; (Lwt_unix.sleep 5. >|= fun () -> Error "no answer") ]
+    in
+    check bool (what ^ ": running") true (Lwt.is_sleeping result) ;
+    result
+  in
+  let before = ask "before" in
+  Did.forget issuer ;
+  result := Ok third ;
+  let%lwt () = expect "changed meanwhile" 6 (Ok third) in
+  Did.forget issuer ;
+  let after = resolve () in
+  Lwt.wakeup_later answered (Ok first) ;
+  let%lwt found = before in
+  check bool "what was asked for" true (found = Ok first) ;
+  check bool "isn't kept" true
+    (Ttl_cache.String_cache.get Did.cache issuer = None) ;
+  check int "the other one goes on" 1 (Hashtbl.length Did.lookups.running) ;
+  let%lwt () = expect "that one counts" 7 (Ok third) in
+  let%lwt found = after in
+  check bool "for everyone" true (found = Ok third) ;
+  let%lwt () = expect "and is kept" 7 (Ok third) in
+  check int "nothing is left behind" 0 (Hashtbl.length Did.lookups.running) ;
+  let failing, failed = Lwt.wait () in
+  start_over () ;
+  let before = Did.resolve_issuer issuer ~look_up:(fun _ -> failing) in
+  Did.forget issuer ;
+  Lwt.wakeup_later failed (Error "gone") ;
+  let%lwt found = before in
+  check bool "a failure" true (found = Error "gone") ;
+  let%lwt () = expect "isn't kept either" 8 (Ok third) in
   start_over () ; Lwt.return_unit
 
 (* also for credentials that are wrong *)

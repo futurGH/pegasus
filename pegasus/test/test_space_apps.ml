@@ -212,6 +212,39 @@ let test_attestations db origin =
       (fun (what, attestation) -> expect what bad_attestation ~attestation)
       bad
   in
+  (* some can't be a client id at all, so those aren't even looked up *)
+  let is_known client_id =
+    Option.is_some
+      (Ttl_cache.String_cache.get Client_keys.lookups.settled client_id)
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (client_id, looked_up) ->
+        let%lwt () =
+          expect "another" bad_attestation ~attestation:(attest client_id ~key)
+        in
+        check bool
+          ( "looked up: "
+          ^ String.sub client_id 0 (Int.min 50 (String.length client_id)) )
+          looked_up (is_known client_id) ;
+        Lwt.return_unit )
+      (let with_length n =
+         origin ^ "/" ^ String.make (n - String.length origin - 1) 'a'
+       in
+       [ (with_length 2048, true)
+       ; (with_length 2049, false)
+       ; (String.make 10_000 'a', false)
+       ; ("", false)
+       ; ("app.json", false)
+       ; (reader_did, false)
+       ; ("https:", false)
+       ; ("https://", false)
+       ; ("https:///app.json", false)
+       ; ("https:app.json", false)
+       ; ("ftp://127.0.0.1/app", false)
+       ; (origin ^ "/a\nb", false)
+       ; (origin ^ "/a b", false) ] )
+  in
   (* a client attestation isn't a delegation token either *)
   let%lwt () =
     refuse_authorization db
@@ -285,6 +318,30 @@ let test_client_keys db origin =
   let%lwt () =
     keys_are "which one" [good; jwk other ~kid:"2"] bad_attestation ~kid:None
   in
+  (* or one for each algorithm, since the token says which one it's for *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (kid, listed) ->
+        let keys = [jwk key ?kid:listed; jwk koblitz ?kid:listed] in
+        let%lwt () = keys_are "the first" keys ok ~kid in
+        let%lwt () = keys_are "the second" keys ok ~kid ~signing_key:koblitz in
+        let%lwt () =
+          keys_are "a third" keys bad_attestation ~kid ~signing_key:other
+        in
+        keys_are "one more" (jwk other ?kid:listed :: keys) bad_attestation ~kid )
+      [(None, None); (None, Some "1"); (Some "1", Some "1")]
+  in
+  (* there can't be any number of them *)
+  let many ?(kid = string_of_int) n =
+    List.init (n - 1) (fun i -> jwk other ~kid:(kid (i + 2))) @ [good]
+  in
+  let%lwt () = keys_are "a hundred" (many 100) ok in
+  let%lwt () = keys_are "one too many" (many 101) bad_attestation in
+  let%lwt () =
+    keys_are "even if they can't be used"
+      (good :: List.init 100 (fun _ -> `Null))
+      bad_attestation
+  in
   let with_fields fields = jwk key ~kid:"1" ~fields in
   let%lwt () =
     Lwt_list.iter_s
@@ -337,6 +394,10 @@ let test_client_keys db origin =
   elsewhere () ;
   let%lwt () = expect "not there" bad_attestation in
   let keys = Json.to_string (jwks [good]) in
+  (* the headers count too *)
+  let padded more =
+    keys ^ String.make ((64 * 1024) + more - String.length keys) ' '
+  in
   let sources =
     [ ("as it should be", respond keys, ok)
     ; ( "with a charset"
@@ -355,8 +416,8 @@ let test_client_keys db origin =
     ; ( "deep"
       , respond (String.make 200_000 '[' ^ String.make 200_000 ']')
       , bad_attestation )
-    ; ("large", respond (keys ^ String.make (600 * 1024) ' '), bad_attestation)
-    ]
+    ; ("almost too large", respond (padded (-1024)), ok)
+    ; ("too large", respond (padded 1), bad_attestation) ]
   in
   set "/good.json" (respond keys) ;
   let%lwt () =
@@ -393,14 +454,32 @@ let test_client_keys db origin =
         , respond (of_app ()) ~status:`Internal_Server_Error
         , bad_attestation )
       ; ("not an object", respond "1", bad_attestation)
+      ; ( "too large"
+        , respond (of_app () ^ String.make (64 * 1024) ' ')
+        , bad_attestation )
       ; ( "without keys"
         , respond (Json.to_string (metadata app []))
-        , bad_attestation )
-      ; ( "with an odd address for them"
-        , respond
-            (Json.to_string (metadata app [("jwks_uri", `String "/jwks.json")]))
         , bad_attestation ) ]
   in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun uri ->
+        publish_app app [("jwks_uri", `String uri)] ;
+        expect
+          ("keys at " ^ String.sub uri 0 (Int.min 50 (String.length uri)))
+          bad_attestation )
+      [ ""
+      ; "/jwks.json"
+      ; "https://"
+      ; "ftp://127.0.0.1/jwks.json"
+      ; "file:///etc/passwd"
+      ; origin ^ "/jwks.json?" ^ String.make 2048 'a' ]
+  in
+  check int "the last one wasn't asked for" 0
+    (List.length
+       (List.filter
+          (fun req -> String.length (Dream.target req) > 2000)
+          !requests ) ) ;
   check int "none was followed" 0 (count_requests "/good.json") ;
   (* slow *)
   set "/app.json" (fun req ->
@@ -430,6 +509,10 @@ let test_changed_keys db origin =
   let%lwt () = expect "first" ok 1 in
   publish_app app [("jwks", jwks [jwk key ~kid:"1"; jwk next ~kid:"2"])] ;
   let%lwt () = expect "still known" ok 1 in
+  (* these are what was there a moment ago *)
+  let%lwt () = expect "someone else's" ~key:next bad_attestation 1 in
+  let%lwt () = expect "just looked up" ~key:next ~kid:"2" bad_attestation 1 in
+  Ttl_cache.String_cache.clear Client_keys.lookups.settled ;
   let%lwt () = expect "added" ~key:next ~kid:"2" ok 2 in
   let%lwt () = expect "the old one" ok 2 in
   publish_app app [("jwks", jwks [jwk next ~kid:"1"])] ;
@@ -457,7 +540,40 @@ let test_changed_keys db origin =
   publish_app app [("jwks", jwks [jwk next ~kid:"1"])] ;
   let%lwt () = expect "not known yet" ~key:next bad_attestation 5 in
   Ttl_cache.String_cache.clear Client_keys.lookups.settled ;
-  expect "back" ~key:next ok 6
+  let%lwt () = expect "back" ~key:next ok 6 in
+  (* one request for something forged, not two *)
+  Lookups.forget Client_keys.lookups app ;
+  let%lwt () = expect "forged" bad_attestation 7 in
+  (* what's as large as it can be is kept, and an answer that's refused isn't asked for
+     again *)
+  let kid i = String.make 550 (Char.chr (Char.code 'a' + (i mod 26))) in
+  Lwt_list.iteri_s
+    (fun i (what, answer, expected) ->
+      Lookups.forget Client_keys.lookups app ;
+      Hashtbl.replace answers "/app.json" answer ;
+      let%lwt () = expect what ~key:next expected (8 + i) in
+      expect (what ^ ", again") ~key:next expected (8 + i) )
+    [ ( "many large ones"
+      , (fun req ->
+          let json =
+            Json.to_string
+              (metadata app
+                 [ ( "jwks"
+                   , jwks
+                       ( jwk next ~kid:"1"
+                       :: List.init 90 (fun i -> jwk key ~kid:(kid i)) ) ) ] )
+          in
+          check bool "almost too large" true
+            (String.length json > 60_000 && String.length json <= 65_536) ;
+          respond json req )
+      , ok )
+    ; ( "too many"
+      , respond_json
+          (metadata app
+             [("jwks", jwks (List.init 101 (fun _ -> jwk next ~kid:"1")))] )
+      , bad_attestation )
+    ; ("too large", respond (String.make 70_000 ' '), bad_attestation)
+    ; ("not json", respond "a", bad_attestation) ]
 
 (* managing apps *)
 
@@ -465,7 +581,7 @@ let manager = "did:web:manager.invalid"
 
 let check_access = "/xrpc/com.atproto.managedspace.checkAccess"
 
-let publish_manager ?(did = manager) ?(id = "#forum") endpoint =
+let publish_manager_at ?(did = manager) ?(id = "#forum") endpoint =
   `Assoc
     [ ("id", `String did)
     ; ( "service"
@@ -477,9 +593,12 @@ let publish_manager ?(did = manager) ?(id = "#forum") endpoint =
           ; `Assoc
               [ ("id", `String id)
               ; ("type", `String "Forum")
-              ; ("serviceEndpoint", `String endpoint) ] ] ) ]
+              ; ("serviceEndpoint", endpoint) ] ] ) ]
   |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
   |> Ttl_cache.String_cache.set Id_resolver.Did.cache did
+
+let publish_manager ?did ?id endpoint =
+  publish_manager_at ?did ?id (`String endpoint)
 
 let forget_failures () =
   Ttl_cache.String_cache.clear Id_resolver.Did.lookups.settled
@@ -617,6 +736,21 @@ let test_managing_app_failures db origin =
       ; ("another scheme", "ftp://127.0.0.1", unavailable)
       ; ("no scheme", "127.0.0.1", unavailable)
       ; ("nobody listens", "http://127.0.0.1:1", unavailable) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (endpoint, expected) ->
+        publish_manager_at endpoint ;
+        forget_failures () ;
+        expect (Json.to_string endpoint) expected )
+      [ (`List [], unavailable)
+      ; (`Assoc [], unavailable)
+      ; (`List [`Assoc []], unavailable)
+      ; (`List [`Int 1], unavailable)
+      ; (`Assoc [("a", `Int 1)], unavailable)
+      ; (`Assoc [("a", `String "")], unavailable)
+      ; (`List [`String origin], ok)
+      ; (`Assoc [("a", `String origin)], ok) ]
   in
   publish_manager origin ~id:"#other" ;
   let%lwt () = expect "another service" unavailable in

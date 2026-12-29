@@ -127,16 +127,12 @@ module Did = struct
 
     let get_service_endpoint s =
       match s.service_endpoint with
-      | `String e ->
-          e
-      | `List l -> (
-        match List.hd l with
-        | `String e ->
-            e
-        | `String_map m ->
-            List.hd m |> snd )
-      | `String_map m ->
-          List.hd m |> snd
+      | `String e | `List (`String e :: _) ->
+          Some e
+      | `String_map ((_, e) :: _) | `List (`String_map ((_, e) :: _) :: _) ->
+          Some e
+      | `String_map [] | `List [] | `List (`String_map [] :: _) ->
+          None
 
     let get_service t fragment =
       match t.service with
@@ -145,7 +141,9 @@ module Did = struct
       | Some services ->
           List.find_map
             (fun (s : service) ->
-              if s.id = fragment then Some (get_service_endpoint s) else None )
+              if s.id = fragment || s.id = t.id ^ fragment then
+                get_service_endpoint s
+              else None )
             services
 
     let get_verification_key t fragment =
@@ -210,37 +208,28 @@ module Did = struct
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)
 
-  let resolve ?(skip_cache = false) did =
-    match Ttl_cache.String_cache.get cache did with
-    | Some from_cache when skip_cache = false ->
-        Lwt.return_ok from_cache
-    | _ -> (
-        let%lwt result =
-          match did with
-          | did when String.starts_with ~prefix:"did:plc:" did ->
-              resolve_plc did
-          | did when String.starts_with ~prefix:"did:web:" did ->
-              resolve_web did
-          | _ ->
-              Lwt.return_error "invalid did method"
-        in
-        match result with
-        | Ok doc ->
-            Ttl_cache.String_cache.set cache did doc ;
-            Lwt.return_ok doc
-        | Error err ->
-            Lwt.return_error err )
-
   let lookups = Lookups.create cache
 
   (* for when a did has just changed *)
   let forget = Lookups.forget lookups
 
+  let look_up did : (document, string) result Lwt.t =
+    if String.starts_with ~prefix:"did:plc:" did then resolve_plc did
+    else if String.starts_with ~prefix:"did:web:" did then resolve_web did
+    else Lwt.return_error "invalid did method"
+
+  let resolve ?(skip_cache = false) did =
+    match Ttl_cache.String_cache.get cache did with
+    | Some from_cache when skip_cache = false ->
+        Lwt.return_ok from_cache
+    | _ ->
+        Lookups.look_up lookups ~look_up did
+
   (* [resolve] for the issuers of tokens. anyone can send lots of tokens that claim to
      be from some did *)
-  let resolve_issuer ?skip_cache ?(resolve = resolve ~skip_cache:true) did :
+  let resolve_issuer ?skip_cache ?(look_up = look_up) did :
       (document, string) result Lwt.t =
-    Lookups.find lookups ?skip_cache ~look_up:resolve did
+    Lookups.find lookups ?skip_cache ~look_up did
 
   (* the key that signs an account's repo and tokens, as a multikey *)
   let get_signing_key ?skip_cache did : (string, string) result Lwt.t =

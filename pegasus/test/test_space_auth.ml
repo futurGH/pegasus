@@ -327,7 +327,7 @@ let verify_attestation ?(key = p256 app_key) ?(space = space)
     ?(use_jti = unused) token =
   run_lwt
     (Token.verify_client_attestation ~space ~use_jti token
-       ~get_signing_key:(fun ~skip_cache:_ ~kid:_ _ ->
+       ~get_signing_key:(fun ~skip_cache:_ ~kid:_ ~alg:_ _ ->
          Lwt.return_ok (multikey key) ) )
 
 (* whether a token is accepted as each kind, whoever signed it *)
@@ -653,7 +653,7 @@ let test_slow_lookups () =
       let%lwt result =
         Token.verify_client_attestation ~space (sign Client_attestation)
           ~use_jti:(use_jti ~wait:store)
-          ~get_signing_key:(fun ~skip_cache ~kid:_ ->
+          ~get_signing_key:(fun ~skip_cache ~kid:_ ~alg:_ ->
             get_signing_key ~wait:lookup (p256 app_key) ~skip_cache )
       in
       check (result_t string) "attestation" (expected client_id) result ;
@@ -890,9 +890,8 @@ let test_token_forgery () =
 
 let test_key_rotation () =
   let calls = ref [] in
-  let verify cached fresh =
+  let verify ?(token = credential ()) cached fresh =
     calls := [] ;
-    let token = credential () in
     run_lwt
       (Token.verify_credential ~space ~audience:alice ~is_revoked:not_revoked
          ~headers:(headers_of (request token))
@@ -921,6 +920,37 @@ let test_key_rotation () =
   check string "the reason isn't shown"
     (Token.error_message (No_signing_key "x"))
     (Token.error_message (No_signing_key "connection refused")) ;
+  (* nobody has a key for another algorithm *)
+  let _, payload, signature = split (credential ()) in
+  let kind_of_error = function
+    | Error Token.Bad_signature ->
+        "bad signature"
+    | Error (Token.Malformed _) ->
+        "malformed"
+    | Error _ ->
+        "another"
+    | Ok _ ->
+        "none"
+  in
+  List.iter
+    (fun (alg, expected) ->
+      let header =
+        encode
+          (`Assoc
+             ( alg
+             @ [ ("typ", `String (Token.typ Credential))
+               ; ("kid", `String "#atproto") ] ) )
+      in
+      let token = String.concat "." [header; payload; signature] in
+      check string "error" expected (kind_of_error (verify right right ~token)) ;
+      check (list bool) "isn't looked up" [] !calls )
+    [ ([("alg", `String "none")], "bad signature")
+    ; ([("alg", `String "HS256")], "bad signature")
+    ; ([("alg", `String "es256k")], "bad signature")
+    ; ([("alg", `String "RS256")], "bad signature")
+    ; ([("alg", `Null)], "malformed")
+    ; ([("alg", `List [`String "ES256K"])], "malformed")
+    ; ([], "malformed") ] ;
   (* which of an app's keys is used is up to the kid *)
   let attestation kid =
     let token =
@@ -937,8 +967,8 @@ let test_key_rotation () =
     let result =
       run_lwt
         (Token.verify_client_attestation ~space ~use_jti:unused token
-           ~get_signing_key:(fun ~skip_cache:_ ~kid client ->
-             asked := Some (kid, client) ;
+           ~get_signing_key:(fun ~skip_cache:_ ~kid ~alg client ->
+             asked := Some ((kid, alg), client) ;
              Lwt.return
                ( match kid with
                | Some "key-1" | None ->
@@ -949,9 +979,9 @@ let test_key_rotation () =
                    Error ("no key " ^ kid) ) ) )
     in
     check
-      (option (pair (option string) string))
+      (option (pair (pair (option string) string) string))
       "asks for the key it was signed with"
-      (Some (kid, client_id))
+      (Some ((kid, "ES256"), client_id))
       !asked ;
     result
   in

@@ -22,8 +22,13 @@ let list_members ?(fields = []) db space =
 let member_list = list (triple string bool bool)
 
 let check_members db space expected =
-  let%lwt found = list_members db space ~fields:[("limit", `Int 1000)] in
-  check member_list "members" (List.sort compare expected) found ;
+  let%lwt pages =
+    all_pages db "listMembers" ~items:"members"
+      ~fields:[("space", `String space); ("limit", `Int 1000)]
+  in
+  check member_list "members"
+    (List.sort compare expected)
+    (entries (`Assoc [("members", `List (List.concat pages))])) ;
   Lwt.return_unit
 
 let policy_path = "com.atproto.space.policy/self"
@@ -138,7 +143,9 @@ let test_syntax () =
     ; ("did:web:localhost%3Aa#a", false)
     ; ("did:web:#a", false)
     ; ("did:key:zDnaExample#a", false)
-    ; ("https://example.com#a", false) ] ;
+    ; ("https://example.com#a", false)
+    ; (plc ^ "#" ^ String.make 512 'a', true)
+    ; (plc ^ "#" ^ String.make 513 'a', false) ] ;
   check
     (option (pair string string))
     "parts"
@@ -163,6 +170,27 @@ let test_syntax () =
     ; ("a:b\xc2\xa0", false)
     ; ("a:" ^ String.make 8190 'a', true)
     ; ("a:" ^ String.make 8191 'a', false) ] ;
+  let with_length n = "https://a.com/" ^ String.make (n - 14) 'a' in
+  check_all "public url" Util.Syntax.is_public_url
+    [ ("https://app.example.com/client-metadata.json", true)
+    ; ("https://app.example.com:8080/?a=b#c", true)
+    ; ("HTTPS://app.example.com", true)
+    ; (with_length 2048, true)
+    ; (with_length 2049, false)
+    ; ("", false)
+    ; ("http://app.example.com/client-metadata.json", false)
+    ; ("http://localhost", false)
+    ; ("ftp://app.example.com", false)
+    ; ("did:web:example.com", false)
+    ; ("https:app.example.com", false)
+    ; ("https:/app.example.com", false)
+    ; ("https://", false)
+    ; ("https:///a", false)
+    ; ("//app.example.com", false)
+    ; ("app.example.com", false)
+    ; ("https://app.example.com/a b", false)
+    ; ("https://app.example.com/a\nb", false)
+    ; (" https://app.example.com", false) ] ;
   (* members' dids and the keys of their records *)
   List.iter
     (fun (did, rkey) ->
@@ -371,6 +399,92 @@ let test_policies db =
   >|= check json "didn't change" (full_policy ~allowed_apps:["a:b"] ())
 
 (* members *)
+
+(* taking something away is free, so it must never give anyone more than before, and
+   nobody can do it again and again *)
+let test_taking_away () =
+  let bools = [false; true] in
+  let lists : string list option list =
+    [ None
+    ; Some []
+    ; Some ["a"]
+    ; Some ["b"]
+    ; Some ["a"; "b"]
+    ; Some ["b"; "a"]
+    ; Some ["a"; "a"]
+    ; Some ["a"; "b"; "c"] ]
+  in
+  let ( let+ ) list f = List.concat_map f list in
+  let policies : Policy.t list =
+    Policy.Personal
+    :: (let+ managing_app = ["a#a"; "a#b"] in
+        let+ publish_policy = bools in
+        [Policy.Managed {managing_app; publish_policy}] )
+    @
+    let+ public_read = bools in
+    let+ public_write = bools in
+    let+ allowed_apps = lists in
+    let+ publish_policy = bools in
+    let+ publish_members = bools in
+    [ Policy.Members
+        { public_read
+        ; public_write
+        ; allowed_apps
+        ; publish_policy
+        ; publish_members } ]
+  in
+  let space = parsed (uri "own") in
+  let members : Policy.access option list =
+    [None; Some {read= false; write= false}; Some {read= true; write= true}]
+  in
+  (* everything that a policy allows. an app that manages it could allow anything *)
+  let allowed policy =
+    List.map
+      (fun member ->
+        let is_allowed (decision : Policy.decision) = decision <> Refused in
+        let who = other_did in
+        ( is_allowed (Policy.may_read policy space ~did:(Some who) ~member)
+        , is_allowed (Policy.may_write policy space ~did:who ~member) ) )
+      members
+    |> List.concat_map (fun (read, write) ->
+        [ read && Policy.allows_app policy ~client_id:None
+        ; read && Policy.allows_app policy ~client_id:(Some "a")
+        ; read && Policy.allows_app policy ~client_id:(Some "b")
+        ; write ] )
+    |> List.append
+         [Policy.publishes_policy policy; Policy.publishes_members policy]
+  in
+  let takes_away before policy = Policy.only_takes_away ~before policy in
+  List.iter
+    (fun before ->
+      let had = allowed before in
+      check bool "nothing changes" true (takes_away before before) ;
+      check bool "personal" true (takes_away before Personal) ;
+      List.iter
+        (fun policy ->
+          if takes_away before policy then (
+            check bool "nothing more than before" true
+              (List.for_all2
+                 (fun had has -> had || not has)
+                 had (allowed policy) ) ;
+            if policy <> before then
+              check bool "there's no way back" false (takes_away policy before)
+            ) )
+        policies )
+    policies ;
+  let access read write : Policy.access = {read; write} in
+  List.iter
+    (fun (before, after, expected) ->
+      check bool "more" expected (Policy.gives_more ~before after) )
+    [ (access false false, access false false, false)
+    ; (access false false, access true false, true)
+    ; (access false false, access false true, true)
+    ; (access true false, access false false, false)
+    ; (access true false, access true false, false)
+    ; (access true false, access false true, true)
+    ; (access true false, access true true, true)
+    ; (access true true, access true true, false)
+    ; (access true true, access false true, false) ]
 
 let alice = "did:plc:" ^ String.make 24 'a'
 
@@ -703,6 +817,47 @@ let test_publishing db =
   let%lwt other = create_with_policy db with_policy ~skey:"other" in
   check_published other [policy_record with_policy]
 
+(* whatever is published already, it's right afterwards *)
+let test_repairing db =
+  let published = full_policy ~publish_policy:true ~publish_members:true () in
+  let%lwt space = create_with_policy db published in
+  let%lwt () =
+    put_members db space
+      [(alice, true, true); (bob, true, true); (dev, true, true)]
+  in
+  (* as if something had gone wrong *)
+  let%lwt () =
+    User_store.connect did
+    >>= fun store ->
+    Store.transact store (fun tx ->
+        let space = parsed space in
+        let%lwt () =
+          Store.update_policy tx space
+            ~policy:
+              (`Assoc [("$type", `String "com.atproto.memberspace.policy")])
+        in
+        let%lwt _ = Store.remove_members tx space [dev] in
+        Store.put_members tx space
+          [ (bob, {read= true; write= false})
+          ; (carol, {read= false; write= true}) ] )
+  in
+  let%lwt since = get_rev space in
+  let%lwt () = update db space published in
+  let%lwt () =
+    check_published space
+      ( policy_record published
+      :: List.map member_record
+           [(alice, true, true); (bob, true, false); (carol, false, true)] )
+  in
+  let%lwt ops = list_ops ?since space in
+  check (list string) "only what was wrong"
+    (List.sort compare [bob; carol; "did:web:localhost:2583"])
+    ( List.map
+        (fun (op : Store.op) -> List.nth (String.split_on_char '/' op.path) 1)
+        ops
+    |> List.sort compare ) ;
+  Lwt.return_unit
+
 (* a reader sees them like all other records *)
 let test_reading_published db =
   let published = full_policy ~publish_policy:true ~publish_members:true () in
@@ -850,76 +1005,322 @@ let test_concurrent_changes db =
   in
   update db space (full_policy ()) >>= fun () -> check_published space []
 
+let remaining limiters =
+  List.map
+    (fun limiter ->
+      match Rate_limiter.consume limiter ~key:did ~points:0 with
+      | Ok {remaining_points; _} ->
+          remaining_points
+      | _ ->
+          -1 )
+    limiters
+
+(* leaves only this many points *)
+let leave limiters points =
+  List.iter
+    (fun limiter ->
+      let left = List.hd (remaining [limiter]) in
+      if left > points then
+        ignore (Rate_limiter.consume limiter ~key:did ~points:(left - points)) )
+    limiters
+
+let expect_limited db name fields =
+  let%lwt status, body = call db name fields in
+  check (pair int string) name (429, "RateLimitExceeded")
+    (status, text "error" body) ;
+  Lwt.return_unit
+
+let some ?(from = 0) ?(read = true) ?(write = true) n =
+  List.init n (fun i ->
+      (Printf.sprintf "did:web:%d.com" (from + i), read, write) )
+
 let test_costs db =
-  let remaining () =
-    List.map
-      (fun limiter ->
-        match Rate_limiter.consume limiter ~key:did ~points:0 with
-        | Ok {remaining_points; _} ->
-            remaining_points
-        | _ ->
-            -1 )
-      limiters
-  in
-  let costs what points f =
-    let before = remaining () in
+  let costs what ?(exclusions = 0) points f =
+    let before = remaining limiters in
+    let before_exclusions = remaining exclusion_limiters in
     let%lwt _ = f () in
     check (list int) (what ^ " costs")
       (List.map (fun n -> n - points) before)
-      (remaining ()) ;
+      (remaining limiters) ;
+    check (list int)
+      (what ^ " costs as exclusions")
+      (List.map (fun n -> n - exclusions) before_exclusions)
+      (remaining exclusion_limiters) ;
     Lwt.return_unit
   in
   let%lwt space = create_with_policy db (full_policy ()) in
-  let some n =
-    List.init n (fun i -> (Printf.sprintf "did:web:%d.com" i, true, true))
-  in
-  let put n () = put_members db space (some n) in
-  let%lwt () = costs "one" 2 (put 1) in
-  let%lwt () = costs "none" 1 (put 0) in
-  let%lwt () = costs "a hundred" 200 (put 100) in
+  let put members () = put_members db space members in
+  let update policy () = update db space policy in
+  (* what they can do elsewhere doesn't matter *)
+  let%lwt other = create_with_policy db (full_policy ()) ~skey:"other" in
+  let%lwt () = put_members db other [(alice, true, true); (bob, true, true)] in
+  let%lwt () = costs "one" 2 (put (some 1)) in
+  let%lwt () = costs "none" 0 (put []) in
+  let%lwt () = costs "a hundred" (99 * 2) (put (some 100)) in
+  let%lwt () = costs "nothing new" 0 (put (some 100)) in
+  let%lwt () = costs "less" 0 (put (some 100 ~write:false)) in
+  let%lwt () = costs "more again" 200 (put (some 100)) in
+  (* the last one is what counts *)
   let%lwt () =
-    costs "removing" 3 (fun () -> remove_members db space [alice; bob; carol])
+    costs "more, then less" 0
+      (put [(alice, true, true); (alice, false, false)])
+      ~exclusions:1
   in
-  let%lwt () = costs "removing none" 1 (fun () -> remove_members db space []) in
+  let%lwt () =
+    costs "a few" 4 ~exclusions:1
+      (put [(bob, true, false); (carol, false, false); (dev, false, true)])
+  in
+  let%lwt () = costs "someone excluded" 0 (put [(carol, false, false)]) in
+  let%lwt () = costs "but not anymore" 2 (put [(carol, true, false)]) in
+  let%lwt () =
+    costs "removing" 0 (fun () -> remove_members db space [alice; bob; carol])
+  in
+  let%lwt () = costs "removing none" 0 (fun () -> remove_members db space []) in
   let%lwt () = costs "a list" 0 (fun () -> list_members db space) in
-  let%lwt () =
-    costs "an update" 2 (fun () -> update db space (full_policy ()))
-  in
+  (* what everyone can do anyway *)
+  let%lwt () = costs "public" 2 (update (full_policy ~public_read:true ())) in
+  let%lwt () = costs "a reader" 0 ~exclusions:1 (put [(alice, true, false)]) in
+  let%lwt () = costs "a writer" 2 (put [(alice, true, true)]) in
+  let%lwt () = costs "public before" 0 (update (full_policy ())) in
   (* everything that this publishes has to be written *)
-  let publish is_on () =
-    update db space (full_policy ~publish_members:is_on ())
-  in
-  let%lwt () = costs "publishing" (2 + 10) (publish true) in
-  let%lwt () = costs "taking back" (2 + 10) (publish false) in
+  let%lwt () = costs "nothing changed" 0 (update (full_policy ())) in
+  let published = full_policy ~publish_policy:true ~publish_members:true () in
+  let%lwt () = costs "publishing" (2 + 10) (update published) in
+  let%lwt () = costs "published" 0 (update published) in
+  let%lwt () = costs "taking back" 0 (update (full_policy ())) in
+  (* apps *)
+  let apps list = update (full_policy ~allowed_apps:list ()) in
+  let a, b, c = ("https://a.com", "https://b.com", "https://c.com") in
+  let%lwt () = costs "only some apps" 0 (apps [a; b; c]) in
+  let%lwt () = costs "in another order" 2 (apps [b; a; c]) in
+  let%lwt () = costs "one less" 0 (apps [c; b]) in
+  let%lwt () = costs "another one" 2 (apps [c; a]) in
+  let%lwt () = costs "one twice" 2 (apps [c; a; a]) in
+  let%lwt () = costs "none" 0 (apps []) in
+  let%lwt () = costs "every app" 2 (update (full_policy ())) in
+  let%lwt () = costs "nobody else" 0 (update personal) in
+  let%lwt () = costs "still nobody" 0 (update personal) in
+  let%lwt () = costs "members" 2 (update (full_policy ())) in
   let%lwt () =
     costs "without the scope" 0 (fun () ->
-        call ~auth:(App "atproto") db "putMembers" (put_fields space (some 5)) )
+        call ~auth:(App "atproto") db "putMembers"
+          (put_fields space (some 5 ~from:1000)) )
   in
-  (* there's nothing left behind if it's too much *)
-  let limiter = List.hd limiters in
-  ignore
-    (Rate_limiter.consume limiter ~key:did ~points:(List.hd (remaining ()) - 5)) ;
-  let limited name fields =
-    let%lwt status, body = call db name fields in
-    check (pair int string) name (429, "RateLimitExceeded")
-      (status, text "error" body) ;
+  let%lwt () =
+    costs "an invalid one" 0 (fun () ->
+        call db "putMembers" (put_fields space [("did:web:a%20b", true, true)]) )
+  in
+  costs "deleting" 0 (fun () ->
+      succeed db "deleteSpace" [("space", `String space)] )
+
+(* whatever else someone did, they can always take something away from others, but not
+   give them anything, and nothing is left behind when that's refused *)
+let test_nothing_left db =
+  let published =
+    full_policy ~public_read:true ~publish_policy:true ~publish_members:true
+      ~allowed_apps:["https://a.com"; "https://b.com"]
+      ()
+  in
+  let%lwt space = create_with_policy db published in
+  let members = [(alice, true, true); (bob, true, true); (dev, true, true)] in
+  let%lwt () = put_members db space members in
+  let%lwt second =
+    create_with_policy db (full_policy ~publish_members:true ()) ~skey:"b"
+  in
+  let%lwt () = put_members db second members in
+  let%lwt managed = create_with_policy db (managed_policy []) ~skey:"c" in
+  leave limiters 1 ;
+  let limited_update space policy =
+    expect_limited db "updateSpace"
+      [("space", `String space); ("policy", policy)]
+  in
+  let limited_put members =
+    expect_limited db "putMembers" (put_fields space members)
+  in
+  let refuse_giving policy members =
+    let%lwt before = all_records space in
+    let%lwt rev = get_rev space in
+    let%lwt () = limited_put [(carol, true, true)] in
+    let%lwt () = limited_put ((carol, false, false) :: some 99 ~from:2000) in
+    let%lwt () = limited_update space (managed_policy []) in
+    let%lwt () =
+      limited_update space
+        (full_policy ~public_read:true ~publish_policy:true
+           ~publish_members:true () )
+    in
+    let%lwt found = succeed db "getSpace" [("space", `String space)] in
+    check json "the same policy" policy (Json.Util.member "policy" found) ;
+    let%lwt () = check_members db space members in
+    let%lwt after = all_records space in
+    check (list (pair string json)) "the same records" before after ;
+    let%lwt now = get_rev space in
+    check (option string) "the same rev" rev now ;
     Lwt.return_unit
   in
+  let%lwt () = refuse_giving published members in
+  let%lwt () = put_members db space [(alice, false, true)] in
+  let%lwt () = remove_members db space [dev] in
+  let members = [(alice, false, true); (bob, true, true)] in
+  let%lwt () = refuse_giving published members in
+  (* others can read it, which the policy can't change for only one of them *)
+  let%lwt () = put_members db space [(carol, false, false)] in
+  let members = (carol, false, false) :: members in
+  let%lwt () = refuse_giving published members in
   let%lwt () =
-    limited "updateSpace"
-      [ ("space", `String space)
-      ; ("policy", full_policy ~publish_members:true ()) ]
+    Lwt_list.iter_s
+      (fun (what, policy, public) ->
+        let%lwt () = update db space policy in
+        let%lwt () = refuse_giving policy members in
+        check_published space public ~what )
+      [ ( "not for everyone"
+        , full_policy ~publish_policy:true ~publish_members:true
+            ~allowed_apps:["https://a.com"; "https://b.com"]
+            ()
+        , policy_record
+            (full_policy ~publish_policy:true ~publish_members:true
+               ~allowed_apps:["https://a.com"; "https://b.com"]
+               () )
+          :: List.map member_record members )
+      ; ( "no list"
+        , full_policy ~publish_policy:true ~allowed_apps:["https://b.com"] ()
+        , [ policy_record
+              (full_policy ~publish_policy:true ~allowed_apps:["https://b.com"]
+                 () ) ] )
+      ; ("nothing", full_policy ~allowed_apps:[] (), []) ]
   in
+  let%lwt () = update db space personal in
+  let%lwt () = limited_update space (full_policy ()) in
+  (* whatever its policy was, even one that only another version knows *)
   let%lwt () =
-    limited "putMembers"
-      (put_fields space [(alice, true, true); (bob, true, true)])
+    User_store.connect did
+    >>= fun store ->
+    Store.transact store (fun tx ->
+        Store.update_policy tx (parsed space)
+          ~policy:(`Assoc [("$type", `String "com.example.policy")]) )
   in
+  let%lwt () = limited_update space (full_policy ()) in
+  let%lwt () = update db space personal in
+  (* all of it at once, too *)
+  let%lwt () = update db second personal in
+  let%lwt () = check_published second [] in
+  let%lwt () = update db managed personal in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun space ->
+        succeed db "deleteSpace" [("space", `String space)] >|= ignore )
+      [space; second; managed]
+  in
+  check (list int) "nothing was used" [1; 1] (remaining limiters) ;
+  Lwt.return_unit
+
+(* they're only useful if others can do something without being on the list, but they
+   have to be possible at any time, too *)
+let test_exclusions db =
+  let public = full_policy ~public_read:true ~publish_members:true () in
+  let%lwt space = create_with_policy db public in
+  leave limiters 0 ;
+  leave exclusion_limiters 3 ;
+  let%lwt () = put_members db space [(alice, false, false)] in
+  let%lwt () =
+    expect_limited db "putMembers"
+      (put_fields space (some 3 ~read:false ~write:false))
+  in
+  let%lwt () = check_members db space [(alice, false, false)] in
+  let%lwt () = put_members db space (some 2 ~read:false ~write:false) in
+  let%lwt () =
+    expect_limited db "putMembers" (put_fields space [(bob, false, false)])
+  in
+  (* those who are already on the list *)
+  let%lwt () =
+    put_members db space
+      ((alice, false, false) :: some 2 ~read:false ~write:false)
+  in
+  let%lwt () = remove_members db space [alice] in
+  check_published space
+    (List.map member_record (some 2 ~read:false ~write:false))
+
+(* a published list is written all at once, however long it is *)
+let test_long_lists db =
+  let rec put space = function
+    | [] ->
+        Lwt.return_unit
+    | members ->
+        let%lwt () = put_members db space (List.take 100 members) in
+        put space (List.drop 100 members)
+  in
+  let hidden = full_policy () in
+  let published = full_policy ~publish_members:true () in
+  let%lwt other = create_with_policy db hidden ~skey:"other" in
+  let%lwt () = put_members db other [(alice, true, true)] in
+  let%lwt space = create_with_policy db hidden in
+  let members = some 1100 in
+  let%lwt () = put space members in
+  Settings.max_published_members := 1100 ;
+  let publish what members =
+    let%lwt since = get_rev space in
+    let%lwt () = update db space published in
+    let%lwt () = check_published space (List.map member_record members) ~what in
+    let%lwt rev = get_rev space in
+    let%lwt ops = list_ops ?since space in
+    check int (what ^ ": operations") (List.length members) (List.length ops) ;
+    check bool
+      (what ^ ": all in one commit")
+      true
+      (List.for_all (fun (op : Store.op) -> Some op.rev = rev) ops) ;
+    check (list int) (what ^ ": in order")
+      (List.init (List.length ops) Fun.id)
+      (List.map (fun (op : Store.op) -> op.idx) ops) ;
+    Lwt.return_unit
+  in
+  let%lwt () = publish "as long as it can be" members in
+  let refuse name fields =
+    let%lwt status, body = call db name fields in
+    check (pair int string) name invalid (status, text "error" body) ;
+    check bool "says why" true
+      (List.for_all
+         (fun affix -> Util.str_contains ~affix (text "message" body))
+         ["1101"; "1100"] ) ;
+    Lwt.return_unit
+  in
+  let refuse_one_more members =
+    let%lwt rev = get_rev space in
+    let%lwt () = refuse "putMembers" (put_fields space [(alice, true, true)]) in
+    let%lwt now = get_rev space in
+    check (option string) "nothing happened" rev now ;
+    check_members db space members
+  in
+  let%lwt () = refuse_one_more members in
+  (* everything else is still possible *)
+  let changed = some 100 ~write:false in
+  let%lwt () = put_members db space changed in
+  let members = changed @ List.drop 100 members in
+  let%lwt () = refuse_one_more members in
+  let%lwt () =
+    remove_members db space
+      (List.map (fun (did, _, _) -> did) (some 100 ~from:1000))
+  in
+  let%lwt () = put space (some 100 ~from:2000 ~read:false) in
+  let members = List.take 1000 members @ some 100 ~from:2000 ~read:false in
+  let%lwt () = check_published space (List.map member_record members) in
+  let%lwt () = refuse_one_more members in
+  let%lwt () = update db space hidden in
   let%lwt () = check_published space [] in
+  (* one that's too long can only stay hidden *)
+  let%lwt () = put_members db space [(alice, true, true)] in
+  let refuse_publishing () =
+    refuse "updateSpace" [("space", `String space); ("policy", published)]
+  in
+  let%lwt () = refuse_publishing () in
   let%lwt found = succeed db "getSpace" [("space", `String space)] in
-  check json "the same policy" (full_policy ())
-    (Json.Util.member "policy" found) ;
-  let%lwt members = list_members db space in
-  check int "the same members" 100 (List.length members) ;
+  check json "still hidden" hidden (Json.Util.member "policy" found) ;
+  let%lwt () = check_published space [] in
+  let%lwt () = remove_members db space [alice] in
+  let%lwt () = publish "short enough again" members in
+  (* a new policy doesn't have the old list *)
+  let%lwt () = update db space personal in
+  let%lwt () = check_published space [] in
+  let%lwt () = publish "none" [] in
+  Settings.max_published_members := 50_000 ;
   Lwt.return_unit
 
 (* reading *)
@@ -1032,17 +1433,22 @@ let () =
   run "space policies"
     [ ( "rules"
       , [ test_case "names" `Quick test_syntax
-        ; test_case "decisions" `Quick test_decisions ] )
+        ; test_case "decisions" `Quick test_decisions
+        ; test_case "taking away" `Quick test_taking_away ] )
     ; ( "settings"
       , [ test "policies" test_policies
         ; test "members" test_members
         ; test "pages of members" test_member_pages
         ; test "scopes" test_scopes
         ; test "publishing" test_publishing
+        ; test "repairing" test_repairing
         ; test "reading what's published" test_reading_published
         ; test "account that isn't ready" test_not_ready
         ; test "random changes" test_random_changes
         ; test "changes at once" test_concurrent_changes
         ; test "costs" test_costs
+        ; test "nothing left" test_nothing_left
+        ; test "exclusions" test_exclusions
+        ; test "long lists" test_long_lists
         ; test "logs" test_logs ] )
     ; ("reading", [test "who can" test_reading]) ]

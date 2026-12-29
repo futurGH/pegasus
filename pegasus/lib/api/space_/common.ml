@@ -13,10 +13,10 @@ let rate_limits points : Xrpc.rate_limit_rule list =
         {name; calc_key= Some calc_key_did; calc_points= Some (fun _ -> points)} )
     ["space-write-hour"; "space-write-day"]
 
-let consume_rate_limits ~did ~points =
+let consume_rate_limits kind ~did ~points =
   List.iter
     (fun name -> ignore (Xrpc.consume_shared_rate_limit ~name ~key:did ~points))
-    ["space-write-hour"; "space-write-day"]
+    [kind ^ "-hour"; kind ^ "-day"]
 
 (* a cache must never give one account's answer to another *)
 let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
@@ -244,12 +244,14 @@ let request_kem_key (ctx : Xrpc.context) ~did =
               (Printexc.to_string exn) ) ;
         Lwt.return_unit )
 
-(* changes the settings of a space with [f], which returns the writes that publish them *)
+(* changes the settings of a space with [f] *)
 let change_settings (ctx : Xrpc.context) space ~did
-    (f : Store.tx -> Store.write list Lwt.t) : unit Lwt.t =
+    (f : Store.tx -> Space.Settings.change Lwt.t) : unit Lwt.t =
   let%lwt _ =
     transact ctx ~did (fun tx ->
-        let%lwt writes = f tx in
+        let%lwt {writes; points; exclusions} = f tx in
+        consume_rate_limits "space-write" ~did ~points ;
+        consume_rate_limits "space-exclusion" ~did ~points:exclusions ;
         Store.apply_writes tx space writes )
   in
   request_kem_key ctx ~did ; Lwt.return_unit

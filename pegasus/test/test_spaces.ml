@@ -1692,7 +1692,11 @@ let test_rate_limits db =
       [("spaceType", `String space_type); ("policy", personal)]
   in
   let%lwt () =
-    costs 2 "updateSpace" [("space", `String space); ("policy", personal)]
+    costs 2 "updateSpace"
+      [("space", `String space); ("policy", members_policy [])]
+  in
+  let%lwt () =
+    costs 0 "updateSpace" [("space", `String space); ("policy", personal)]
   in
   let%lwt () = costs 0 "listSpaces" [] in
   let%lwt () = costs 0 "listRecords" (in_repo space []) in
@@ -1715,8 +1719,9 @@ let test_rate_limits db =
       ; ("putRecord", at space path value, 200)
       ; ("deleteRecord", at space path [], 429)
       ; ("clearRecords", in_repo space [], 429)
-      ; ("deleteSpace", [("space", `String space)], 429)
-      ; ("listRecords", in_repo space [], 200) ]
+      ; ("listRecords", in_repo space [], 200)
+        (* nobody can be kept from closing a space *)
+      ; ("deleteSpace", [("space", `String space)], 200) ]
   in
   (* everyone has their own *)
   succeed db "createSpace"

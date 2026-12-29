@@ -2,10 +2,21 @@
    the policy has a list of them.
 
    a policy can ask for both to be published to everyone who can read the space, as
-   records in the authority's repo. so each change returns the writes that keep those in
-   step, which have to be applied in the same transaction *)
+   records in the authority's repo. so each change comes with the writes that keep those
+   in step, which have to be applied in the same transaction *)
 
 module String_map = Mist.Lex.String_map
+
+type change =
+  { writes: Store.write list
+  ; points: int
+        (** what it costs. nothing if it only takes something away, since that always
+            has to be possible. there's nothing to gain from doing that a lot, because
+            whatever is taken away has to be given first *)
+  ; exclusions: int
+        (** how many people get on the list who can't do more than without that. they
+            take up space, so there's a limit, but not the one for everything else *)
+  }
 
 let get_policy conn space : (Policy.t, Policy.error) result Lwt.t =
   match%lwt Store.get_space conn space with
@@ -73,60 +84,103 @@ let write_for ~collection ~rkey ~stored wanted : Store.write option =
       if Cid.equal cid (fst (Store.encode ~collection value)) then None
       else Some (Update {collection; rkey; value})
 
-let publish_record (tx : Store.tx) space ~collection ~rkey wanted :
+(* the writes that make these records as they're [wanted], by their keys *)
+let publish_records (tx : Store.tx) space ~collection wanted :
     Store.write list Lwt.t =
-  let%lwt stored = Store.get_record_cid tx.conn space ~collection ~rkey in
-  Lwt.return (Option.to_list (write_for ~collection ~rkey ~stored wanted))
+  let path rkey = collection ^ "/" ^ rkey in
+  let%lwt stored =
+    Store.get_record_cids tx.conn space
+      (List.map (fun (rkey, _) -> path rkey) wanted)
+  in
+  Lwt.return
+    (List.filter_map
+       (fun (rkey, wanted) ->
+         write_for ~collection ~rkey wanted
+           ~stored:(String_map.find_opt (path rkey) stored) )
+       wanted )
 
 let publish_policy tx space policy =
-  publish_record tx space ~collection:Policy.policy_collection ~rkey:"self"
-    ( if Policy.publishes_policy policy then Some (policy_record policy)
-      else None )
+  publish_records tx space ~collection:Policy.policy_collection
+    [ ( "self"
+      , if Policy.publishes_policy policy then Some (policy_record policy)
+        else None ) ]
 
-(* [access] is none for someone who isn't a member anymore *)
-let publish_member tx space policy ~did access =
-  publish_record tx space ~collection:Policy.member_collection
-    ~rkey:(rkey_of_member did)
-    ( if Policy.publishes_members policy then Option.map member_record access
-      else None )
+(* publishing a list, or taking it back, is a single commit. an account's other requests
+   have to wait until that's done, which takes about a second for this many *)
+let max_published_members = ref 50_000
+
+let assert_can_publish_members conn space policy : unit Lwt.t =
+  if not (Policy.publishes_members policy) then Lwt.return_unit
+  else
+    let%lwt count = Store.count_members conn space in
+    if count > !max_published_members then
+      Errors.invalid_request
+        (Printf.sprintf
+           "a list of more than %d members can't be published. this one would \
+            have %d"
+           !max_published_members count ) ;
+    Lwt.return_unit
+
+(* goes through everything that [read] returns pages of, with [f] for each page. the
+   pages are sorted by a string. it's a list from the last one to the first *)
+let map_pages ~read f : 'a list Lwt.t =
+  let limit = 1000 in
+  let rec go acc cursor =
+    let%lwt page = read ?cursor ~limit () in
+    let acc = List.rev_append (List.filter_map f page) acc in
+    if List.compare_length_with page limit < 0 then Lwt.return acc
+    else go acc (Option.map fst (Mist.Util.last page))
+  in
+  go [] None
 
 (* everyone on the list at once, or no one *)
 let publish_members (tx : Store.tx) space policy : Store.write list Lwt.t =
   let collection = Policy.member_collection in
-  let%lwt records =
-    Store.list_records ~collection ~with_data:false tx.conn space ~limit:max_int
-  in
-  let%lwt members =
-    if Policy.publishes_members policy then
-      Store.list_members tx.conn space ~limit:max_int
-    else Lwt.return_nil
-  in
+  let%lwt () = assert_can_publish_members tx.conn space policy in
   let start = String.length collection + 1 in
-  let stored =
-    List.to_seq records
-    |> Seq.map (fun ({path; cid; _} : Store.record) ->
-        (String.sub path start (String.length path - start), cid) )
-    |> String_map.of_seq
+  let unwanted = Hashtbl.create 16 in
+  let%lwt stored =
+    map_pages
+      (fun (path, cid) ->
+        let rkey = String.sub path start (String.length path - start) in
+        Hashtbl.replace unwanted rkey cid ;
+        Some rkey )
+      ~read:(fun ?cursor ~limit () ->
+        Store.list_records ~collection ?cursor ~with_data:false tx.conn space
+          ~limit
+        |> Lwt.map
+             (List.map (fun ({path; cid; _} : Store.record) -> (path, cid))) )
   in
-  let wanted =
-    List.to_seq members
-    |> Seq.map (fun (did, access) -> (rkey_of_member did, member_record access))
-    |> String_map.of_seq
+  let%lwt writes =
+    if not (Policy.publishes_members policy) then Lwt.return_nil
+    else
+      map_pages
+        (fun (did, access) ->
+          let rkey = rkey_of_member did in
+          let stored = Hashtbl.find_opt unwanted rkey in
+          Hashtbl.remove unwanted rkey ;
+          write_for ~collection ~rkey ~stored (Some (member_record access)) )
+        ~read:(fun ?cursor ~limit () ->
+          Store.list_members ?cursor tx.conn space ~limit )
   in
-  String_map.merge
-    (fun rkey stored wanted -> write_for ~collection ~rkey ~stored wanted)
-    stored wanted
-  |> String_map.bindings |> List.map snd |> Lwt.return
+  List.fold_left
+    (fun writes rkey ->
+      if Hashtbl.mem unwanted rkey then
+        Store.Delete {collection; rkey} :: writes
+      else writes )
+    (List.rev writes) stored
+  |> Lwt.return
 
 (* changes *)
 
-let create tx space policy : Store.write list Lwt.t =
+let create tx space policy : change Lwt.t =
   let%lwt () = Store.create_space tx space ~policy:(Policy.to_yojson policy) in
-  publish_policy tx space policy
+  let%lwt writes = publish_policy tx space policy in
+  Lwt.return {writes; points= 0; exclusions= 0}
 
 (* the list of members belongs to the policy that has one. it's gone once there's
    another kind of policy, and doesn't come back with the first *)
-let update (tx : Store.tx) space policy : Store.write list Lwt.t =
+let update (tx : Store.tx) space policy : change Lwt.t =
   let%lwt previous = get_policy tx.conn space in
   let%lwt () = Store.update_policy tx space ~policy:(Policy.to_yojson policy) in
   let%lwt () =
@@ -146,30 +200,60 @@ let update (tx : Store.tx) space policy : Store.write list Lwt.t =
     | _ ->
         publish_members tx space policy
   in
-  Lwt.return (policy_writes @ member_writes)
+  let points =
+    match previous with
+    | Ok before when Policy.only_takes_away ~before policy ->
+        0
+    | Error _ when policy = Personal ->
+        0
+    | _ ->
+        (* there's a limit to what it costs, so that it's possible for any list *)
+        2 + Int.min 1000 (List.length member_writes / 10)
+  in
+  Lwt.return {writes= policy_writes @ member_writes; points; exclusions= 0}
 
 (* adds [members], or changes what they can do. if someone is on the list more than once,
    the last one counts *)
-let put_members (tx : Store.tx) space members : Store.write list Lwt.t =
+let put_members (tx : Store.tx) space members : change Lwt.t =
   let%lwt policy = get_policy_with_members tx.conn space in
-  let%lwt writes =
-    String_map.of_list members |> String_map.bindings
-    |> Lwt_list.map_s (fun (did, access) ->
-        let%lwt () = Store.put_member tx space ~did access in
-        publish_member tx space policy ~did (Some access) )
+  let members = String_map.bindings (String_map.of_list members) in
+  let rkeys = List.map (fun (did, _) -> rkey_of_member did) members in
+  let%lwt stored = Store.get_members tx.conn space (List.map fst members) in
+  let points, exclusions =
+    List.fold_left
+      (fun (points, exclusions) (did, access) ->
+        match String_map.find_opt did stored with
+        | Some before when Policy.gives_more ~before access ->
+            (points + 2, exclusions)
+        | Some _ ->
+            (points, exclusions)
+        | None
+          when Policy.gives_more access ~before:(Policy.default_access policy)
+          ->
+            (points + 2, exclusions)
+        | None ->
+            (points, exclusions + 1) )
+      (0, 0) members
   in
-  Lwt.return (List.concat writes)
+  let%lwt () = Store.put_members tx space members in
+  let%lwt () = assert_can_publish_members tx.conn space policy in
+  let%lwt writes =
+    if Policy.publishes_members policy then
+      publish_records tx space ~collection:Policy.member_collection
+        (List.map2
+           (fun rkey (_, access) -> (rkey, Some (member_record access)))
+           rkeys members )
+    else Lwt.return_nil
+  in
+  Lwt.return {writes; points; exclusions}
 
-let remove_members (tx : Store.tx) space dids : Store.write list Lwt.t =
+let remove_members (tx : Store.tx) space dids : change Lwt.t =
   let%lwt policy = get_policy_with_members tx.conn space in
+  let%lwt removed = Store.remove_members tx space dids in
   let%lwt writes =
-    Lwt_list.map_s
-      (fun did ->
-        match%lwt Store.delete_member tx space ~did with
-        | true ->
-            publish_member tx space policy ~did None
-        | false ->
-            Lwt.return_nil )
-      dids
+    if Policy.publishes_members policy then
+      publish_records tx space ~collection:Policy.member_collection
+        (List.map (fun did -> (rkey_of_member did, None)) removed)
+    else Lwt.return_nil
   in
-  Lwt.return (List.concat writes)
+  Lwt.return {writes; points= 0; exclusions= 0}

@@ -188,6 +188,49 @@ let publishes_members = function
   | Personal | Managed _ ->
       false
 
+(* what someone who isn't on the list of members can do *)
+let default_access = function
+  | Members {public_read; public_write; _} ->
+      {read= public_read; write= public_write}
+  | Personal | Managed _ ->
+      {read= false; write= false}
+
+let gives_more ~before {read; write} =
+  (read && not before.read) || (write && not before.write)
+
+module String_set = Set.Make (String)
+
+(* whether this can't give anyone something that they didn't have with [before]. an owner
+   can always do that, so it must not be possible to do it over and over again: any two
+   policies that differ only do in one direction *)
+let only_takes_away ~before policy =
+  let is_narrower before after = before || not after in
+  match (before, policy) with
+  | _, Personal ->
+      true
+  | Members before, Members after -> (
+      is_narrower before.public_read after.public_read
+      && is_narrower before.public_write after.public_write
+      && is_narrower before.publish_policy after.publish_policy
+      && is_narrower before.publish_members after.publish_members
+      &&
+      match (before.allowed_apps, after.allowed_apps) with
+      | None, _ ->
+          true
+      | Some _, None ->
+          false
+      | Some before, Some after ->
+          before = after
+          || List.compare_lengths after before < 0
+             &&
+             let before = String_set.of_list before in
+             List.for_all (fun app -> String_set.mem app before) after )
+  | Managed before, Managed after ->
+      before.managing_app = after.managing_app
+      && is_narrower before.publish_policy after.publish_policy
+  | (Personal | Managed _), Members _ | (Personal | Members _), Managed _ ->
+      false
+
 let policy_collection = "com.atproto.space.policy"
 
 let member_collection = "com.atproto.memberspace.member"

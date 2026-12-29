@@ -13,6 +13,12 @@ let () =
   Rate_limiter.Shared.register ~name:"space-write-hour"
     ~duration_ms:Util.Time.hour ~points:5000 ;
   Rate_limiter.Shared.register ~name:"space-write-day"
+    ~duration_ms:Util.Time.day ~points:35000 ;
+  (* for keeping people out of a space, which still has to work once the others are
+     used up *)
+  Rate_limiter.Shared.register ~name:"space-exclusion-hour"
+    ~duration_ms:Util.Time.hour ~points:5000 ;
+  Rate_limiter.Shared.register ~name:"space-exclusion-day"
     ~duration_ms:Util.Time.day ~points:35000
 
 let handlers =

@@ -1,12 +1,22 @@
 (* the keys that apps publish to be recognized by. they're in an app's client metadata, or
    where that says they are *)
 
-type key = {kid: string option; multikey: string}
+(* encoding one as a multikey takes a while, so that's only done with the one that a token
+   is signed with *)
+type key = {kid: string option; alg: string; point: string}
+
+(* anyone can make this server ask for these, so an app has to do with less than other
+   documents can have *)
+let max_size = 64 * 1024
+
+let max_keys = 100
 
 let fetch_json url : Yojson.Safe.t Lwt.t =
+  if not (Util.Syntax.is_public_url url) then
+    failwith "the keys aren't at an https address" ;
   let%lwt response, body =
     (* the app is who controls this address, not where it leads to *)
-    Util.Http.fetch_response ~public_only:true ~max_redirects:0
+    Util.Http.fetch_response ~public_only:true ~max_redirects:0 ~max_size
       ~headers:(Http.Header.of_list [("Accept", "application/json")])
       (Uri.of_string url)
   in
@@ -34,12 +44,12 @@ let key_of_jwk : Yojson.Safe.t -> key option = function
         | Some value ->
             List.mem value allowed
       in
-      let curve =
+      let alg =
         match (get "kty", get "crv") with
         | Some (`String "EC"), Some (`String "P-256") ->
-            Some ("ES256", (module Kleidos.P256 : Kleidos.CURVE))
+            Some "ES256"
         | Some (`String "EC"), Some (`String "secp256k1") ->
-            Some ("ES256K", (module Kleidos.K256 : Kleidos.CURVE))
+            Some "ES256K"
         | _ ->
             None
       in
@@ -63,8 +73,8 @@ let key_of_jwk : Yojson.Safe.t -> key option = function
         | Some _ ->
             false
       in
-      match (curve, coordinate "x", coordinate "y") with
-      | Some (alg, (module Curve)), Some x, Some y
+      match (alg, coordinate "x", coordinate "y") with
+      | Some alg, Some x, Some y
         when is_one_of [`String alg] "alg"
              && is_one_of [`String "sig"] "use"
              && is_one_of [] "revoked" && can_verify
@@ -72,14 +82,12 @@ let key_of_jwk : Yojson.Safe.t -> key option = function
                   (List.exists
                      (fun name -> List.mem_assoc name fields)
                      private_members ) -> (
-          let multikey =
-            Curve.pubkey_to_multikey (Bytes.of_string ("\x04" ^ x ^ y))
-          in
+          let point = x ^ y in
           match get "kid" with
           | None | Some `Null ->
-              Some {kid= None; multikey}
+              Some {kid= None; alg; point}
           | Some (`String kid) ->
-              Some {kid= Some kid; multikey}
+              Some {kid= Some kid; alg; point}
           | Some _ ->
               None )
       | _ ->
@@ -89,6 +97,8 @@ let key_of_jwk : Yojson.Safe.t -> key option = function
 
 let keys_of_jwks jwks : key list =
   match Yojson.Safe.Util.member "keys" jwks with
+  | `List jwks when List.compare_length_with jwks max_keys > 0 ->
+      failwith "too many keys"
   | `List jwks ->
       List.filter_map key_of_jwk jwks
   | _ ->
@@ -108,10 +118,11 @@ let fetch client_id : key list Lwt.t =
     | jwks, _ ->
         Lwt.return (keys_of_jwks jwks)
 
+(* everything that can be left of a document with [max_size] fits *)
 let cache : key list Ttl_cache.String_cache.t =
   Ttl_cache.String_cache.create
     ~max_size:(8 * 1024 * 1024)
-    ~max_entry_size:(64 * 1024) Util.Time.hour ()
+    ~max_entry_size:(2 * max_size) Util.Time.hour ()
 
 let lookups = Lookups.create cache
 
@@ -120,21 +131,30 @@ let timeout = ref 10.
 
 let look_up client_id : (key list, string) result Lwt.t =
   try%lwt
-    let%lwt keys = Lwt_unix.with_timeout !timeout (fun () -> fetch client_id) in
-    Ttl_cache.String_cache.set cache client_id keys ;
-    Lwt.return_ok keys
+    Lwt_unix.with_timeout !timeout (fun () -> fetch client_id) |> Lwt_result.ok
   with exn -> Lwt.return_error (Printexc.to_string exn)
 
-(* the app's key with this kid as a multikey. without a kid, the only one it has *)
-let find ?skip_cache ~kid client_id : (string, string) result Lwt.t =
+let multikey_of_key {alg; point; _} =
+  let (module Curve : Kleidos.CURVE) =
+    if alg = "ES256" then (module Kleidos.P256) else (module Kleidos.K256)
+  in
+  Curve.pubkey_to_multikey (Bytes.of_string ("\x04" ^ point))
+
+(* the app's key for [alg] with this kid as a multikey. without a kid, the only one for
+   [alg] *)
+let find ?skip_cache ~kid ~alg client_id : (string, string) result Lwt.t =
   match%lwt Lookups.find lookups ?skip_cache ~look_up client_id with
   | Error e ->
       Lwt.return_error e
   | Ok keys -> (
-    match List.filter (fun key -> Option.is_none kid || key.kid = kid) keys with
-    | [{multikey; _}] ->
-        Lwt.return_ok multikey
-    | [] ->
-        Lwt.return_error "the client doesn't have this key"
-    | _ ->
-        Lwt.return_error "the client has more than one key that this could be" )
+      let fits (key : key) =
+        key.alg = alg && (Option.is_none kid || key.kid = kid)
+      in
+      match List.filter fits keys with
+      | [key] ->
+          Lwt.return_ok (multikey_of_key key)
+      | [] ->
+          Lwt.return_error "the client doesn't have this key"
+      | _ ->
+          Lwt.return_error "the client has more than one key that this could be"
+      )

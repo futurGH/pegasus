@@ -23,13 +23,15 @@ let jwk =
     ; x= Jwt.b64_encode (Bytes.sub_string raw 0 32)
     ; y= Jwt.b64_encode (Bytes.sub_string raw 32 32) }
 
-let limiters =
-  List.map
-    (fun name ->
-      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
-        ~points:1_000_000 ;
-      Option.get (Rate_limiter.Shared.get name) )
-    ["space-write-hour"; "space-write-day"]
+let limiters, exclusion_limiters =
+  let register =
+    List.map (fun name ->
+        Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+          ~points:1_000_000 ;
+        Option.get (Rate_limiter.Shared.get name) )
+  in
+  ( register ["space-write-hour"; "space-write-day"]
+  , register ["space-exclusion-hour"; "space-exclusion-day"] )
 
 (* requests *)
 
@@ -234,7 +236,9 @@ let with_db f () =
              (fun (did, name) -> create_account db did name)
              accounts
          in
-         List.iter (fun limiter -> Rate_limiter.reset limiter ~key:did) limiters ;
+         List.iter
+           (fun limiter -> Rate_limiter.reset limiter ~key:did)
+           (limiters @ exclusion_limiters) ;
          let%lwt () = f db in
          let%lwt () =
            Lwt_list.iter_s

@@ -10,8 +10,6 @@ let handler =
         (List.map
            (fun ({did; _} : Lexicons.Com.Atproto.Memberspace.Defs.member) -> did)
            members ) ;
-      Common.consume_rate_limits ~did
-        ~points:(Int.max 1 (2 * List.length members)) ;
       let members =
         List.map
           (fun ({did; read; write} :

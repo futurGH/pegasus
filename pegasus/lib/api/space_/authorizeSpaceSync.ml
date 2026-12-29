@@ -71,8 +71,8 @@ let verify_delegation (ctx : Xrpc.context) ~space token : string Lwt.t =
 let verify_attestation (ctx : Xrpc.context) ~space token : string Lwt.t =
   match%lwt
     Space.Token.verify_client_attestation ~space token ~use_jti:(use_jti ctx)
-      ~get_signing_key:(fun ~skip_cache ~kid client_id ->
-        Oauth.Client_keys.find ~skip_cache ~kid client_id )
+      ~get_signing_key:(fun ~skip_cache ~kid ~alg client_id ->
+        Oauth.Client_keys.find ~skip_cache ~kid ~alg client_id )
   with
   | Ok client_id ->
       Lwt.return client_id
