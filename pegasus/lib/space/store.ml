@@ -91,6 +91,25 @@ module Queries = struct
       execute {sql| DELETE FROM space_writer WHERE space = %string{space} |sql}]
       ~space
 
+  let get_space_rev space =
+    [%rapper
+      get_one
+        {sql| SELECT max(space_rev) AS @string?{space_rev} FROM space_writer
+              WHERE space = %string{space}
+        |sql}]
+      ~space
+
+  let put_writer =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_writer (space, did, space_rev, repo_rev, data)
+              VALUES (%string{space}, %string{did}, %string{space_rev},
+                %string{repo_rev}, %Octets{data})
+              ON CONFLICT (space, did) DO UPDATE SET
+                space_rev = excluded.space_rev, repo_rev = excluded.repo_rev,
+                data = excluded.data, removed_at = NULL
+        |sql}]
+
   let delete_registrations space =
     [%rapper
       execute
@@ -182,6 +201,17 @@ module Queries = struct
                 CASE WHEN %int{with_data} = 1 THEN data END AS @Octets?{data},
                 @string{rev}, @int{indexed_at}
               FROM space_record
+              WHERE space = %string{space}
+              AND path > %string{after}
+              AND path < %string{before}
+              ORDER BY path DESC
+              LIMIT %int{limit}
+        |sql}]
+
+  let list_record_sizes_reverse =
+    [%rapper
+      get_many
+        {sql| SELECT length(data) AS @int{size} FROM space_record
               WHERE space = %string{space}
               AND path > %string{after}
               AND path < %string{before}
@@ -398,23 +428,25 @@ let get_record conn space ~collection ~rkey : record option Lwt.t =
   in
   Lwt.return (Option.map record_of_row row)
 
+(* what the paths of the records on a page are between *)
+let page_range ?collection ?cursor ~reverse () =
+  let after, before =
+    Option.fold collection ~none:all_paths ~some:collection_range
+  in
+  match cursor with
+  | None ->
+      (after, before)
+  | Some cursor when reverse ->
+      (after, min before cursor)
+  | Some cursor ->
+      (max after cursor, before)
+
 (* in the order of their paths. that's not the order of their collections, since
    there are characters before the slash, but it's the one that archives need.
    [cursor] is the path of the last record on the previous page *)
 let list_records ?collection ?cursor ?(reverse = false) ?(with_data = true) conn
     space ~limit : record list Lwt.t =
-  let after, before =
-    Option.fold collection ~none:all_paths ~some:collection_range
-  in
-  let after, before =
-    match cursor with
-    | None ->
-        (after, before)
-    | Some cursor when reverse ->
-        (after, min before cursor)
-    | Some cursor ->
-        (max after cursor, before)
-  in
+  let after, before = page_range ?collection ?cursor ~reverse () in
   let list =
     if reverse then Queries.list_records_reverse else Queries.list_records
   in
@@ -424,6 +456,26 @@ let list_records ?collection ?cursor ?(reverse = false) ?(with_data = true) conn
       ~after ~before ~with_data:(Bool.to_int with_data) ~limit conn
   in
   Lwt.return (List.map record_of_row rows)
+
+(* how many records a page that [list_records ~reverse:true] returns can have before
+   they're more than [max_size] bytes together. at least one, or [limit] if there are
+   fewer records than that *)
+let count_records_that_fit ?collection ?cursor conn space ~limit ~max_size :
+    int Lwt.t =
+  let after, before = page_range ?collection ?cursor ~reverse:true () in
+  let$! sizes =
+    Queries.list_record_sizes_reverse
+      ~space:(Space_uri.space_to_string space)
+      ~after ~before ~limit conn
+  in
+  let rec go count total = function
+    | [] ->
+        limit
+    | size :: rest ->
+        if count > 0 && total + size > max_size then count
+        else go (count + 1) (total + size) rest
+  in
+  Lwt.return (go 0 0 sizes)
 
 let list_collections conn space : string list Lwt.t =
   let space = Space_uri.space_to_string space in
@@ -607,6 +659,21 @@ let check_write write =
   if not (Util.Syntax.is_record_key rkey) then
     Errors.invalid_request "invalid rkey"
 
+(* notes the new state of the account's own repo in a space that it's the authority
+   for. the space gets a new rev with it. for other spaces, their authority does this *)
+let record_own_write tx (space : Space_uri.space) ({rev; hash} : repo) :
+    unit Lwt.t =
+  if space.authority <> tx.store.did then Lwt.return_unit
+  else
+    let uri = Space_uri.space_to_string space in
+    let$! latest = Queries.get_space_rev uri tx.conn in
+    let$! () =
+      Queries.put_writer ~space:uri ~did:tx.store.did
+        ~space_rev:(Tid.next latest) ~repo_rev:rev ~data:(Lthash.digest hash)
+        tx.conn
+    in
+    Lwt.return_unit
+
 (* does all of [writes] with a single new rev. the repo is created if it doesn't
    exist yet, but the space has to if it's one of the account's own. returns none if
    there's nothing to do *)
@@ -706,7 +773,9 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
     in
     let%lwt cids = Lwt_list.mapi_s save writes in
     let$! () = put_repo () in
-    Lwt.return_some {repo= {rev; hash}; cids}
+    let repo = {rev; hash} in
+    let%lwt () = record_own_write tx space repo in
+    Lwt.return_some {repo; cids}
 
 (* deletes every record that's not in one of the collections [keep], and the log with
    them. anyone who's reading the repo has to start over. returns none if there was
@@ -752,4 +821,6 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
       let$! () =
         Queries.put_repo ~space:uri ~rev ~hash:(Lthash.to_state hash) conn
       in
-      Lwt.return_some {rev; hash}
+      let repo = {rev; hash} in
+      let%lwt () = record_own_write tx space repo in
+      Lwt.return_some repo

@@ -9,7 +9,11 @@ let () =
   Rate_limiter.Shared.register ~name:"repo-write-hour"
     ~duration_ms:Util.Time.hour ~points:5000 ;
   Rate_limiter.Shared.register ~name:"repo-write-day" ~duration_ms:Util.Time.day
-    ~points:35000
+    ~points:35000 ;
+  Rate_limiter.Shared.register ~name:"space-write-hour"
+    ~duration_ms:Util.Time.hour ~points:5000 ;
+  Rate_limiter.Shared.register ~name:"space-write-day"
+    ~duration_ms:Util.Time.day ~points:35000
 
 let handlers =
   [ (* meta *)
@@ -247,6 +251,27 @@ let handlers =
   ; ( get
     , "/xrpc/com.atproto.sync.subscribeRepos"
     , Api.Sync.SubscribeRepos.handler )
+  ; (* spaces *)
+    (post, "/xrpc/com.atproto.space.createSpace", Api.Space_.CreateSpace.handler)
+  ; (post, "/xrpc/com.atproto.space.updateSpace", Api.Space_.UpdateSpace.handler)
+  ; (post, "/xrpc/com.atproto.space.deleteSpace", Api.Space_.DeleteSpace.handler)
+  ; (get, "/xrpc/com.atproto.space.getSpace", Api.Space_.GetSpace.handler)
+  ; (get, "/xrpc/com.atproto.space.listSpaces", Api.Space_.ListSpaces.handler)
+  ; ( post
+    , "/xrpc/com.atproto.space.createRecord"
+    , Api.Space_.CreateRecord.handler )
+  ; (post, "/xrpc/com.atproto.space.putRecord", Api.Space_.PutRecord.handler)
+  ; ( post
+    , "/xrpc/com.atproto.space.deleteRecord"
+    , Api.Space_.DeleteRecord.handler )
+  ; (post, "/xrpc/com.atproto.space.applyWrites", Api.Space_.ApplyWrites.handler)
+  ; ( post
+    , "/xrpc/com.atproto.space.clearRecords"
+    , Api.Space_.ClearRecords.handler )
+  ; (get, "/xrpc/com.atproto.space.getRecord", Api.Space_.GetRecord.handler)
+  ; (get, "/xrpc/com.atproto.space.listRecords", Api.Space_.ListRecords.handler)
+  ; (get, "/xrpc/com.atproto.space.getBlob", Api.Space_.GetBlob.handler)
+  ; (get, "/xrpc/com.atproto.space.listBlobs", Api.Space_.ListBlobs.handler)
   ; (* misc *)
     ( get
     , "/xrpc/app.bsky.actor.getPreferences"

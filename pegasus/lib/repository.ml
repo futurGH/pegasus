@@ -456,15 +456,17 @@ let announce_or_retry t ds : unit Lwt.t =
 
 (* the account could have been deleted or deactivated since the repo was loaded.
    needs the write lock *)
-let check_active t ds : unit Lwt.t =
-  match%lwt Data_store.get_actor_by_identifier t.did ds with
+let assert_active ~did ds : unit Lwt.t =
+  match%lwt Data_store.get_actor_by_identifier did ds with
   | Some {deactivated_at= None; _} ->
       Lwt.return_unit
   | Some _ ->
       Errors.invalid_request ~name:"RepoDeactivated"
-        ("repository " ^ t.did ^ " is deactivated")
+        ("repository " ^ did ^ " is deactivated")
   | None ->
       Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
+
+let check_active t ds : unit Lwt.t = assert_active ~did:t.did ds
 
 (* signs the repo again, as it is, and then runs [f] before anything can be written
    to it. none if there's no repo *)
