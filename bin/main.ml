@@ -297,7 +297,7 @@ let serve () =
   S3.Backup.start () ;
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
-  Dream.serve ~interface:"0.0.0.0" ~port:Env.port
+  Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger
        ; Dream.set_secret (Env.jwt_key |> Kleidos.privkey_to_multikey)

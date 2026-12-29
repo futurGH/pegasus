@@ -30,7 +30,7 @@ let render_page ?status ?title (type props)
   let page =
     Frontend.Layout.make ?title ~favicon:Env.favicon_url ~children:app ()
   in
-  Dream.stream ?status
+  Http_.stream ?status
     ~headers:[("Content-Type", "text/html")]
     (fun stream ->
       [%lwt

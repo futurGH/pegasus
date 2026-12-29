@@ -13,6 +13,8 @@
   core_unix
   dns-client-lwt
   dream
+  dream-pure
+  dream.http
   emile
   frontend
   hermes
