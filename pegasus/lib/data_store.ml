@@ -38,6 +38,7 @@ module Queries = struct
     [%rapper
       execute
         {sql| INSERT INTO actors (
+                has_older_cookies,
                 did,
                 handle,
                 email,
@@ -47,6 +48,7 @@ module Queries = struct
                 preferences,
                 created_at
               ) VALUES (
+                0,
                 %string{did},
                 %string{handle},
                 %string{email},
@@ -75,11 +77,11 @@ module Queries = struct
               FROM actors WHERE did = %string{did}
         |sql}]
 
-  let get_creation =
+  let get_creations =
     [%rapper
-      get_opt
-        {sql| SELECT @int{created_at}, @bool{has_older_cookies}
-              FROM actors WHERE did = %string{did}
+      get_many
+        {sql| SELECT @string{did}, @int{created_at}, @bool{has_older_cookies}
+              FROM actors WHERE did IN (%list{%string{dids}})
         |sql}]
 
   let activate_actor =
@@ -489,10 +491,15 @@ let create_migrating_actor ~did ~handle ~email ~password conn =
 let get_actor_by_identifier id conn =
   Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
 
-(* when an account was created, and whether it can have cookies from before they
+(* when accounts were created, and whether they can have cookies from before those
    said that *)
-let get_creation ~did conn : (int * bool) option Lwt.t =
-  Util.Sqlite.use_pool conn @@ Queries.get_creation ~did
+let get_creations dids conn : (string * (int * bool)) list Lwt.t =
+  if dids = [] then Lwt.return []
+  else
+    Util.Sqlite.use_pool conn @@ Queries.get_creations ~dids
+    |> Lwt.map
+         (List.map (fun (did, created_at, has_older_cookies) ->
+              (did, (created_at, has_older_cookies)) ) )
 
 (* saves [events] for the firehose in the same step, and returns their numbers *)
 let activate_actor_with_events ~events did conn : int list Lwt.t =

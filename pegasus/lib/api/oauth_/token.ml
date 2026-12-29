@@ -123,25 +123,27 @@ let post_handler =
         | Some refresh_token -> (
             let now_ms = Util.Time.now_ms () in
             let now_sec = now_ms / 1000 in
+            (* the error that makes apps sign out *)
+            let refuse msg = Errors.invalid_request ~name:"invalid_grant" msg in
             match
               Oauth_token.verify_refresh_token ~now:now_sec refresh_token
             with
             | Error Oauth_token.Expired ->
-                Errors.invalid_request "expired refresh token"
+                refuse "expired refresh token"
             | Error (Oauth_token.Invalid _) ->
-                Errors.invalid_request "invalid refresh token"
-            | Ok ({sub= did; iat; _} as verified_refresh) -> (
-                let%lwt account = Auth.find_account ~did ~iat ctx.db in
-                (* the error that makes apps sign out *)
+                refuse "invalid refresh token"
+            | Ok verified_refresh -> (
+                let%lwt account =
+                  Auth.find_account ~did:verified_refresh.sub ctx.db
+                in
                 if Option.is_none account then
-                  Errors.invalid_request ~name:"invalid_grant"
-                    "refresh token has been revoked" ;
+                  refuse "refresh token has been revoked" ;
                 let%lwt token_record =
                   Queries.get_oauth_token_by_refresh ctx.db refresh_token
                 in
                 match token_record with
                 | None ->
-                    Errors.invalid_request "invalid refresh token"
+                    refuse "refresh token has been revoked"
                 | Some session ->
                     if session.client_id <> req.client_id then
                       Errors.invalid_request "client_id mismatch"
@@ -150,7 +152,7 @@ let post_handler =
                     else if verified_refresh.sub <> session.did then
                       Errors.invalid_request "refresh token subject mismatch"
                     else if now_ms >= session.session_expires_at then
-                      Errors.invalid_request "session expired"
+                      refuse "session expired"
                     else
                       let access_token, new_refresh =
                         Oauth_token.generate_tokens ~did:session.did

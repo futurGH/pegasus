@@ -43,8 +43,8 @@ let list_handler =
 
 let setup_handler =
   Xrpc.handler (fun ctx ->
-      let%lwt did = Session.get_current_did_exn ctx.req in
       let%lwt {name; _} = Xrpc.parse_body ctx.req setup_request_of_yojson in
+      let%lwt did = Session.get_current_did_exn ctx.req in
       let%lwt count = Security_key.count_security_keys ~did ctx.db in
       if count >= Security_key.max_security_keys_per_user then
         Errors.invalid_request
@@ -61,39 +61,37 @@ let setup_handler =
 
 let verify_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt {code; _} = Xrpc.parse_body ctx.req verify_request_of_yojson in
       let%lwt did = Session.get_current_did_exn ctx.req in
       match Dream.param ctx.req "id" |> int_of_string_opt with
       | None ->
           Errors.invalid_request "Invalid security key ID"
       | Some id -> (
-          let%lwt {code; _} =
-            Xrpc.parse_body ctx.req verify_request_of_yojson
-          in
-          match%lwt Security_key.verify_setup ~id ~did ~code ctx.db with
-          | Ok () ->
-              Dream.json @@ Yojson.Safe.to_string
-              @@ success_response_to_yojson
-                   {success= true; message= Some "Security key verified"}
-          | Error msg ->
-              Errors.invalid_request msg ) )
+        match%lwt Security_key.verify_setup ~id ~did ~code ctx.db with
+        | Ok () ->
+            Dream.json @@ Yojson.Safe.to_string
+            @@ success_response_to_yojson
+                 {success= true; message= Some "Security key verified"}
+        | Error msg ->
+            Errors.invalid_request msg ) )
 
 let resync_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt {code1; code2; _} =
+        Xrpc.parse_body ctx.req resync_request_of_yojson
+      in
       let%lwt did = Session.get_current_did_exn ctx.req in
       match Dream.param ctx.req "id" |> int_of_string_opt with
       | None ->
           Errors.invalid_request "Invalid security key ID"
       | Some id -> (
-          let%lwt {code1; code2; _} =
-            Xrpc.parse_body ctx.req resync_request_of_yojson
-          in
-          match%lwt Security_key.resync_key ~id ~did ~code1 ~code2 ctx.db with
-          | Ok () ->
-              Dream.json @@ Yojson.Safe.to_string
-              @@ success_response_to_yojson
-                   {success= true; message= Some "Security key resynchronized"}
-          | Error msg ->
-              Errors.invalid_request msg ) )
+        match%lwt Security_key.resync_key ~id ~did ~code1 ~code2 ctx.db with
+        | Ok () ->
+            Dream.json @@ Yojson.Safe.to_string
+            @@ success_response_to_yojson
+                 {success= true; message= Some "Security key resynchronized"}
+        | Error msg ->
+            Errors.invalid_request msg ) )
 
 let delete_handler =
   Xrpc.handler (fun ctx ->

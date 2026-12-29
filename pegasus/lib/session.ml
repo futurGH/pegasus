@@ -77,26 +77,22 @@ module Raw = struct
         List.combine logged_in_dids (List.map Option.some created_at)
       else List.map (fun did -> (did, None)) logged_in_dids
     in
-    if accounts = [] then Lwt.return []
-    else
-      let%lwt db = Data_store.connect () in
-      Lwt_list.filter_map_s
-        (fun (did, expected) ->
-          let%lwt account = Data_store.get_creation ~did db in
-          Lwt.return
-            ( match (account, expected) with
-            | Some (created_at, _), Some expected when created_at = expected ->
-                Some (did, created_at)
-            | Some (created_at, true), None ->
-                Some (did, created_at)
-            | _ ->
-                None ) )
-        accounts
+    let%lwt db = Data_store.connect () in
+    let%lwt creations = Data_store.get_creations logged_in_dids db in
+    List.filter_map
+      (fun (did, expected) ->
+        match (List.assoc_opt did creations, expected) with
+        | Some (created_at, _), Some expected when created_at = expected ->
+            Some (did, created_at)
+        | Some (created_at, true), None ->
+            Some (did, created_at)
+        | _ ->
+            None )
+      accounts
+    |> Lwt.return
 
-  (* if the current account is gone, a page that's opened next is for another one.
-     everything else comes from a page of the one that's gone, so there's no current
-     account for it *)
-  let get_session ?(is_page = true) req =
+  (* goes on with another account if the current one is gone *)
+  let get_session req =
     match%lwt read_session req with
     | None ->
         Lwt.return_none
@@ -106,10 +102,8 @@ module Raw = struct
           match session.current_did with
           | Some did when List.mem_assoc did accounts ->
               Some did
-          | _ when is_page && Dream.method_ req = `GET ->
-              List.nth_opt accounts 0 |> Option.map fst
           | _ ->
-              None
+              List.nth_opt accounts 0 |> Option.map fst
         in
         let updated = with_accounts {session with current_did} accounts in
         let%lwt () =
@@ -134,8 +128,8 @@ module Raw = struct
     | None ->
         Lwt.return_unit
 
-  let get_current_did ?is_page req =
-    match%lwt get_session ?is_page req with
+  let get_current_did req =
+    match%lwt get_session req with
     | Some {current_did; _} ->
         Lwt.return current_did
     | None ->
@@ -148,7 +142,7 @@ module Raw = struct
     | None ->
         Lwt.return []
 
-  (* for when someone has signed in, which is only for the cookie they get now *)
+  (* for when someone has signed in *)
   let renew_session req data =
     Option.iter (Hashtbl.remove cache) data.session_id ;
     set_session req {data with session_id= None}
@@ -156,20 +150,43 @@ end
 
 open Raw
 
+(* pages say which account they're for, because the browser can use another one by
+   the time that someone submits them *)
+let check_form ~did = function
+  | `Ok fields when List.assoc_opt "did" fields = Some did ->
+      `Ok fields
+  | `Ok _ ->
+      `Wrong_page
+  | _ ->
+      `Invalid
+
+let wrong_page_error =
+  "That page was out of date, so nothing was changed. Please check the account \
+   and try again."
+
+(* loads the page for the account that the browser uses now. the pages' scripts also
+   do this *)
+let redirect_from_wrong_page req path =
+  Dream.redirect req (path ^ "?wrong_page=1")
+
+let get_page_error req =
+  Dream.query req "wrong_page" |> Option.map (fun _ -> wrong_page_error)
+
+(* for the requests that a page's scripts send, with its account in the query *)
 let get_current_did_exn req =
-  match%lwt get_current_did ~is_page:false req with
-  | None ->
-      Errors.auth_required "not authorized"
-  | Some did ->
+  match%lwt get_current_did req with
+  | Some did when Dream.query req "did" = Some did ->
       Lwt.return did
+  | _ ->
+      Errors.auth_required "not authorized"
 
 let log_in_did req did =
   let%lwt db = Data_store.connect () in
-  match%lwt Data_store.get_creation ~did db with
-  | None ->
+  match%lwt Data_store.get_creations [did] db with
+  | [] ->
       (* it was deleted in the meantime *)
       Lwt.return_unit
-  | Some (created_at, _) ->
+  | (_, (created_at, _)) :: _ ->
       let%lwt session = get_session req |> Lwt.map (Option.value ~default) in
       renew_session req
         ( if List.mem did session.logged_in_dids then

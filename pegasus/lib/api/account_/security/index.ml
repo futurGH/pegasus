@@ -59,7 +59,13 @@ let get_handler =
               security_keys
           in
           let%lwt two_fa_status = Two_factor.get_status ~did ctx.db in
-          let error = Dream.query ctx.req "error" in
+          let error =
+            match Session.get_page_error ctx.req with
+            | None ->
+                Dream.query ctx.req "error"
+            | error ->
+                error
+          in
           let success = Dream.query ctx.req "success" in
           Util.Html.render_page ~title:"Security"
             (module Frontend.AccountSecurityPage)
@@ -77,9 +83,12 @@ let get_handler =
 
 let post_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt form = Dream.form ctx.req in
       with_current_did ctx
       @@ fun did ->
-      match%lwt Dream.form ctx.req with
+      match Session.check_form ~did form with
+      | `Wrong_page ->
+          Session.redirect_from_wrong_page ctx.req "/account/security"
       | `Ok fields -> (
           let action = List.assoc_opt "action" fields in
           match action with

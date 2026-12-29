@@ -51,15 +51,17 @@ let verify_bearer_jwt t token expected_scope =
 
 (* the account that a token was issued for, if it's still here. an account that was
    deleted can come back with the same did, for example by moving here again, but
-   it's a new one then *)
-let find_account ~did ~iat db : Data_store.Types.actor option Lwt.t =
+   it's a new one then. [iat] is only needed for tokens without a session in the
+   database, which would've been deleted along with the account *)
+let find_account ?iat ~did db : Data_store.Types.actor option Lwt.t =
   match%lwt Data_store.get_actor_by_identifier did db with
   | Some {created_at; _} as account ->
       (* tokens only have whole seconds *)
       let created_at = created_at / 1000 in
       (* if the clock was set back since, new tokens look older than the account *)
       let is_clock_right = created_at <= Util.Time.now_s () in
-      if iat < created_at && is_clock_right then Lwt.return_none
+      let is_earlier = Option.fold iat ~none:false ~some:(( > ) created_at) in
+      if is_earlier && is_clock_right then Lwt.return_none
       else Lwt.return account
   | None ->
       Lwt.return_none
@@ -473,7 +475,10 @@ module Verifiers = struct
                       @@ Errors.invalid_request ~name:"InvalidToken"
                            "oauth token missing 'atproto' scope"
                     else
-                      match%lwt find_account ~did ~iat db with
+                      let iat =
+                        if member "sid" claims = `Null then Some iat else None
+                      in
+                      match%lwt find_account ~did ?iat db with
                       | Some {deactivated_at= None; _} ->
                           Lwt.return_ok (OAuth {did; proof; scopes})
                       | Some {deactivated_at= Some _; _} ->

@@ -99,6 +99,7 @@ let[@react.component] make
                       Fetch.BodyInit.make
                         ( Webapi.Url.URLSearchParams.makeWithArray
                             [| ("dream.csrf", csrf_token)
+                             ; ("did", current_user.did)
                              ; ("action", "submit")
                              ; ("credentials", credentialsInput) |]
                         |> Webapi.Url.URLSearchParams.toString )

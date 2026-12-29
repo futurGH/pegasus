@@ -216,6 +216,75 @@ let test_large_grants db =
   check int "revocation takes effect" 401 status ;
   Lwt.return_unit
 
+(* apps sign out only if the error is invalid_grant *)
+let test_ended_sessions db =
+  let check_refused name token =
+    let%lwt status, body = refresh db token in
+    check (pair int string) name (400, "invalid_grant")
+      (status, body |> member "error" |> to_string) ;
+    Lwt.return_unit
+  in
+  let%lwt response = issue db "atproto" in
+  let token = response |> member "refresh_token" |> to_string in
+  let rewrite = rewrite token ~typ:"refresh+jwt" in
+  let%lwt () =
+    check_refused "expired" (rewrite [("exp", `Int (Util.Time.now_s () - 1))])
+  in
+  let%lwt () = check_refused "not a token" "not a token" in
+  let%lwt () = check_refused "unknown" (rewrite [("jti", `String "other")]) in
+  let set_expires_at at =
+    Util.Sqlite.use_pool db (fun conn ->
+        Migrations.execute_raw conn
+          (Printf.sprintf "UPDATE oauth_tokens SET session_expires_at = %d" at) )
+  in
+  let%lwt () = set_expires_at 0 in
+  let%lwt () = check_refused "expired session" token in
+  let%lwt () = set_expires_at (Util.Time.now_ms () + Util.Time.hour) in
+  let%lwt () = Oauth.Queries.delete_oauth_tokens_by_client db ~did ~client_id in
+  let%lwt () = check_refused "revoked" token in
+  (* but not for a mistake in the request *)
+  let%lwt status, body =
+    post_token db [("grant_type", `String "refresh_token")]
+  in
+  check (pair int string) "no token" (400, "InvalidRequest")
+    (status, body |> member "error" |> to_string) ;
+  Lwt.return_unit
+
+(* if the clock was wrong when the account was created, tokens can look older than it.
+   that's fine for the ones with a session in the database *)
+let test_clock_change db =
+  let execute sql =
+    Util.Sqlite.use_pool db (fun conn -> Migrations.execute_raw conn sql)
+  in
+  let scope = "atproto repo:app.example.allowed?action=create" in
+  let%lwt response = issue db scope in
+  let get name = response |> member name |> to_string in
+  let earlier = [("iat", `Int (Util.Time.now_s () - 10))] in
+  let refresh_token =
+    rewrite (get "refresh_token") earlier ~typ:"refresh+jwt"
+  in
+  let%lwt () =
+    execute
+      (Printf.sprintf "UPDATE oauth_tokens SET refresh_token = '%s'"
+         refresh_token )
+  in
+  let check_access name token =
+    let%lwt status = access db token in
+    check int name 200 status ; Lwt.return_unit
+  in
+  let%lwt () =
+    check_access "access token" (rewrite (get "access_token") earlier)
+  in
+  let%lwt () =
+    execute
+      (Printf.sprintf "UPDATE actors SET created_at = %d"
+         (Util.Time.now_ms () + Util.Time.hour) )
+  in
+  let%lwt () = check_access "wrong clock" (get "access_token") in
+  let%lwt status, response = refresh db refresh_token in
+  check int "refresh token" 200 status ;
+  check_access "refreshed" (response |> member "access_token" |> to_string)
+
 let test_compatibility_and_binding db =
   let%lwt response =
     issue db "atproto repo:app.example.allowed?action=create"
@@ -300,8 +369,12 @@ let test_deleted_account db =
       (status, body |> member "error" |> to_string) ;
     Lwt.return_unit
   in
+  let%lwt session = Oauth.Queries.get_oauth_token_by_refresh db refresh_token in
   let%lwt () = Data_store.delete_actor did db in
   let%lwt () = check_refused "deleted" in
+  (* a request that was still going on *)
+  let%lwt () = Oauth.Queries.insert_oauth_token db (Option.get session) in
+  let%lwt () = check_refused "deleted, but not its session" in
   let%lwt () = create_again () in
   let%lwt status = access db token in
   check int "created again: access token" 401 status ;
@@ -331,4 +404,6 @@ let () =
         ; ( "compatibility and session binding"
           , `Quick
           , with_db test_compatibility_and_binding )
-        ; ("deleted account", `Quick, with_db test_deleted_account) ] ) ]
+        ; ("deleted account", `Quick, with_db test_deleted_account)
+        ; ("ended sessions", `Quick, with_db test_ended_sessions)
+        ; ("clock", `Quick, with_db test_clock_change) ] ) ]

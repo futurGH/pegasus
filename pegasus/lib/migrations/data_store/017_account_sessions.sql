@@ -8,7 +8,7 @@ BEGIN
   DELETE FROM pending_2fa WHERE did = OLD.did;
 END;
 
--- what was added by a request that had started before the account was deleted
+-- requests can still add some while an account is being deleted
 CREATE TRIGGER delete_earlier_sessions
 AFTER INSERT ON actors
 BEGIN
@@ -19,15 +19,19 @@ BEGIN
 END;
 
 -- the same for accounts that were deleted before there were triggers. sessions expire
--- 365 days after they were created
+-- 365 days after they were created. if an account seems to have been created in the
+-- future, the clock was wrong, so this can't tell
 DELETE FROM oauth_tokens
 WHERE NOT EXISTS (
   SELECT 1 FROM actors
   WHERE actors.did = oauth_tokens.did
-    AND actors.created_at <= oauth_tokens.session_expires_at - 31536000000
+    AND (
+      actors.created_at <= oauth_tokens.session_expires_at - 31536000000
+      OR actors.created_at > unixepoch() * 1000
+    )
 );
 
--- the website's cookies didn't always say which account they're for. 1 for accounts
--- that can have such cookies, because they were already here
-ALTER TABLE actors ADD COLUMN has_older_cookies INTEGER NOT NULL DEFAULT 0;
-UPDATE actors SET has_older_cookies = 1;
+-- the website's cookies didn't always say when an account was created. 1 for accounts
+-- that can have such cookies: the ones that are already here, and the ones that an
+-- older version adds
+ALTER TABLE actors ADD COLUMN has_older_cookies INTEGER NOT NULL DEFAULT 1;

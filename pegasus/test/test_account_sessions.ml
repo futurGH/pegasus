@@ -28,6 +28,11 @@ let with_db f () =
          Data_store.pool := Some db ;
          let%lwt () = create_account db in
          let%lwt () = create_account ~did:other_did db in
+         let%lwt () =
+           Lwt_list.iter_s
+             (fun did -> User_store.connect ~create:true did |> Lwt.map ignore)
+             [did; other_did]
+         in
          f db )
        (fun () ->
          Data_store.pool := None ;
@@ -171,11 +176,35 @@ let copy {cookie} = {cookie}
 
 let cookie_name = "dream.session"
 
+let form = "application/x-www-form-urlencoded"
+
+(* a body that arrives only after something else has happened *)
+let set_late_body req body what_happens =
+  let open Dream_pure in
+  let is_sent = ref false in
+  let read ~data ~flush:_ ~ping:_ ~pong:_ ~close ~exn =
+    if !is_sent then close 1000
+    else
+      Lwt.on_any (what_happens ())
+        (fun () ->
+          is_sent := true ;
+          data
+            (Bigarray.Array1.of_array Char C_layout
+               (Array.of_seq (String.to_seq body)) )
+            0 (String.length body) true true )
+        exn
+  in
+  Message.set_server_stream req
+    (Stream.stream
+       (Stream.reader ~read ~close:ignore ~abort:ignore)
+       Stream.no_writer )
+
 (* what the server does with a request before a page gets it *)
 let visit db browser ?(method_ = `GET) ?(target = "/account") ?(fields = [])
+    ?(content_type = form) ?(body = Dream.to_form_urlencoded fields) ?meanwhile
     handler =
   let headers =
-    ("Content-Type", "application/x-www-form-urlencoded")
+    ("Content-Type", content_type)
     ::
     ( match browser.cookie with
     | Some cookie ->
@@ -183,8 +212,10 @@ let visit db browser ?(method_ = `GET) ?(target = "/account") ?(fields = [])
     | None ->
         [] )
   in
+  let req = Dream.request ~method_ ~target ~headers body in
+  Option.iter (set_late_body req body) meanwhile ;
   let%lwt response =
-    Dream.request ~method_ ~target ~headers (Dream.to_form_urlencoded fields)
+    req
     |> Dream.set_secret "test-only"
        @@ Dream.cookie_sessions
        @@ fun req -> handler ({req; db} : Xrpc.init)
@@ -299,18 +330,6 @@ let test_other_accounts ~forget db =
   let%lwt () = sign_in db browser did in
   let%lwt () = Data_store.delete_actor did db in
   forget () ;
-  (* a form was for the account that's gone, so it doesn't change the other one *)
-  let%lwt () =
-    check_accounts db browser ~method_:`POST "form" (None, [other_did])
-  in
-  let%lwt () =
-    check_accounts db browser ~method_:`POST "form again" (None, [other_did])
-  in
-  (* and neither does the rest of what that page asks for *)
-  let%lwt response =
-    visit db browser Api.Account_.Passkeys.register_options_handler
-  in
-  check int "script" 401 (Dream.status_to_int (Dream.status response)) ;
   let%lwt () =
     check_accounts db browser "goes on with the other one"
       (Some other_did, [other_did])
@@ -322,7 +341,7 @@ let test_other_accounts ~forget db =
   let%lwt () = Data_store.delete_actor did db in
   forget () ;
   let%lwt () =
-    check_accounts db browser ~method_:`POST "current one is still here"
+    check_accounts db browser "current one is still here"
       (Some other_did, [other_did])
   in
   create_again db
@@ -384,9 +403,58 @@ let test_unknown_fields () =
   check (list int) "known" [1] session.created_at ;
   check (list string) "and unknown fields" ["a"] session.logged_in_dids
 
+let get_status response = Dream.status_to_int (Dream.status response)
+
 let status_and_location response =
-  ( Dream.status_to_int (Dream.status response)
+  ( get_status response
   , Option.value ~default:"" (Dream.header response "Location") )
+
+let forms =
+  let open Api.Account_ in
+  [ ("account form", Index.post_handler)
+  ; ("security form", Security.Index.post_handler)
+  ; ("permissions form", Permissions.post_handler)
+  ; ("identity form", Identity.post_handler) ]
+
+(* what the scripts of the security page ask for, with what they send *)
+let scripts =
+  let open Api.Account_ in
+  let open Security in
+  [ ("passkeys", `GET, Passkeys.list_handler, "")
+  ; ("new passkey", `GET, Passkeys.register_options_handler, "")
+  ; ( "add passkey"
+    , `POST
+    , Passkeys.register_verify_handler
+    , {|{"challenge":"","response":"","name":""}|} )
+  ; ("rename passkey", `POST, Passkeys.rename_handler, {|{"name":"a"}|})
+  ; ("delete passkey", `DELETE, Passkeys.delete_handler, "")
+  ; ("backup codes", `GET, Security_backup_codes.count_handler, "")
+  ; ("new backup codes", `POST, Security_backup_codes.regenerate_handler, "")
+  ; ("new code", `GET, Security_totp.setup_handler, "")
+  ; ("add code", `POST, Security_totp.verify_handler, {|{"code":"000000"}|})
+  ; ("delete code", `POST, Security_totp.disable_handler, "")
+  ; ("keys", `GET, Security_keys.list_handler, "")
+  ; ("new key", `POST, Security_keys.setup_handler, {|{"name":"a"}|})
+  ; ("add key", `POST, Security_keys.verify_handler, {|{"code":"000000"}|})
+  ; ( "resync key"
+    , `POST
+    , Security_keys.resync_handler
+    , {|{"code1":"000000","code2":"000000"}|} )
+  ; ("delete key", `DELETE, Security_keys.delete_handler, "") ]
+
+(* the page that a script is on is for this account *)
+let run_script ?page_did ?meanwhile db (_, method_, handler, body) browser =
+  let target =
+    "/7"
+    ^ Option.fold ~none:""
+        ~some:(fun did -> "?did=" ^ Uri.pct_encode did)
+        page_did
+  in
+  visit db browser ~method_ ~target ~content_type:"application/json" ~body
+    ?meanwhile (fun {req; db} ->
+      Dream.router
+        [Dream.any "/:id" (fun req -> handler ({req; db} : Xrpc.init))]
+        req )
 
 let test_pages db =
   let browser = new_browser () in
@@ -397,38 +465,224 @@ let test_pages db =
     Lwt_list.iter_s
       (fun (name, method_, handler) ->
         let%lwt response = visit db (copy browser) ~method_ handler in
-        check (pair int string) name (303, "/account/login")
+        check (pair int string) name
+          (if name = "identity form" then (401, "") else (303, "/account/login"))
           (status_and_location response) ;
         Lwt.return_unit )
-      [ ("account", `GET, Index.get_handler)
-      ; ("account form", `POST, Index.post_handler)
-      ; ("security", `GET, Security.Index.get_handler)
-      ; ("security form", `POST, Security.Index.post_handler)
-      ; ("permissions", `GET, Permissions.get_handler)
-      ; ("permissions form", `POST, Permissions.post_handler)
-      ; ("identity", `GET, Identity.get_handler) ]
+      ( [ ("account", `GET, Index.get_handler)
+        ; ("security", `GET, Security.Index.get_handler)
+        ; ("permissions", `GET, Permissions.get_handler)
+        ; ("identity", `GET, Identity.get_handler) ]
+      @ List.map (fun (name, handler) -> (name, `POST, handler)) forms )
   in
   let%lwt () =
     Lwt_list.iter_s
-      (fun (name, method_, handler) ->
-        let%lwt response = visit db (copy browser) ~method_ handler in
-        check int name 401 (Dream.status_to_int (Dream.status response)) ;
+      (fun ((name, _, _, _) as script) ->
+        let%lwt response = run_script db script (copy browser) ~page_did:did in
+        check int name 401 (get_status response) ;
         Lwt.return_unit )
-      [ ("identity form", `POST, Identity.post_handler)
-      ; ("passkeys", `GET, Passkeys.list_handler)
-      ; ("new passkey", `GET, Passkeys.register_options_handler)
-      ; ("new code", `POST, Security.Security_totp.setup_handler)
-      ; ("new key", `POST, Security.Security_keys.setup_handler)
-      ; ("import", `POST, Api.Repo.ImportRepo.handler) ]
+      scripts
   in
+  let%lwt response =
+    visit db (copy browser) ~method_:`POST Api.Repo.ImportRepo.handler
+  in
+  check int "import" 401 (get_status response) ;
   (* the button to switch accounts on a page that was open *)
   let%lwt response =
     visit db (copy browser) ~method_:`POST
       ~fields:[("did", did)]
       Login.switch_account_handler
   in
-  check int "switch account" 400 (Dream.status_to_int (Dream.status response)) ;
+  check int "switch account" 400 (get_status response) ;
   Lwt.return_unit
+
+(* the token in a page's forms *)
+let get_form_token db browser =
+  let token = ref "" in
+  let%lwt _ =
+    visit db browser (fun {req; _} ->
+        token := Dream.csrf_token req ;
+        Dream.empty `OK )
+  in
+  Lwt.return !token
+
+let is_deactivated db did =
+  Data_store.get_actor_by_identifier did db
+  |> Lwt.map (fun actor -> (Option.get actor).Data_store.Types.deactivated_at)
+  |> Lwt.map Option.is_some
+
+let check_shows_error name response =
+  let%lwt body = Dream.body response in
+  check bool (name ^ " says why") true
+    (Util.str_contains ~affix:Session.wrong_page_error body) ;
+  Lwt.return_unit
+
+(* pages that are still open while the browser goes on with another account, because
+   theirs is gone or someone switched in another tab *)
+let test_pages_of_other_accounts db =
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser other_did in
+  let%lwt () = sign_in db browser did in
+  let%lwt token = get_form_token db browser in
+  let switched = copy browser in
+  let%lwt () = sign_in db switched other_did in
+  let send browser ?page_did ?(fields = []) handler =
+    let page_did =
+      Option.fold ~none:[] ~some:(fun did -> [("did", did)]) page_did
+    in
+    visit db browser ~method_:`POST handler
+      ~fields:((("dream.csrf", token) :: page_did) @ fields)
+  in
+  let check_refused name browser =
+    Lwt_list.iter_s
+      (fun (page, page_did) ->
+        let name = name ^ ", " ^ page ^ ": " in
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun (form, handler) ->
+              let%lwt response =
+                send (copy browser) handler ?page_did
+                  ~fields:
+                    [("action", "deactivate"); ("action", "enable_email_2fa")]
+              in
+              check (pair int string) (name ^ form)
+                ( match form with
+                | "security form" ->
+                    (303, "/account/security?wrong_page=1")
+                | "permissions form" ->
+                    (303, "/account/permissions?wrong_page=1")
+                | _ ->
+                    (409, "") )
+                (status_and_location response) ;
+              if form = "account form" then
+                check_shows_error (name ^ form) response
+              else Lwt.return_unit )
+            forms
+        in
+        Lwt_list.iter_s
+          (fun ((script, _, _, _) as request) ->
+            let%lwt response = run_script db request (copy browser) ?page_did in
+            check int (name ^ script) 401 (get_status response) ;
+            Lwt.return_unit )
+          scripts )
+      [("page of the first", Some did); ("older page", None)]
+  in
+  let%lwt () = check_refused "switched" switched in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, handler) ->
+        let%lwt response =
+          visit db switched ~target:"/account?wrong_page=1" handler
+        in
+        check_shows_error name response )
+      Api.Account_.
+        [ ("account", Index.get_handler)
+        ; ("security", Security.Index.get_handler)
+        ; ("permissions", Permissions.get_handler) ]
+  in
+  let%lwt () = Data_store.delete_actor did db in
+  let%lwt () = check_refused "deleted" browser in
+  let%lwt () = check_accounts db browser "page" (Some other_did, [other_did]) in
+  let%lwt () = check_refused "deleted, after another page" browser in
+  let%lwt result = is_deactivated db other_did in
+  check bool "nothing has changed" false result ;
+  let%lwt result = Two_factor.is_2fa_enabled ~did:other_did db in
+  check bool "here either" false result ;
+  (* and with a page of its own *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((name, _, _, _) as script) ->
+        let%lwt response = run_script db script browser ~page_did:other_did in
+        let status = get_status response in
+        check bool name true (status <> 401 && status < 500) ;
+        Lwt.return_unit )
+      scripts
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, action, expected) ->
+        let%lwt response =
+          send browser (List.assoc name forms) ~page_did:other_did
+            ~fields:[("action", action)]
+        in
+        check (pair int string) name expected (status_and_location response) ;
+        Lwt.return_unit )
+      [ ("permissions form", "", (303, "/account/permissions"))
+      ; ("identity form", "", (400, ""))
+      ; ( "security form"
+        , "enable_email_2fa"
+        , (303, "/account/security?success=Email+2FA+enabled%21") )
+      ; ("account form", "deactivate", (303, "/account/login")) ]
+  in
+  let%lwt result = is_deactivated db other_did in
+  check bool "deactivated" true result ;
+  Lwt.return_unit
+
+(* signs out only of the account that's deleted *)
+let test_deleting_on_the_page db =
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser other_did in
+  let%lwt () = sign_in db browser did in
+  let%lwt form_token = get_form_token db browser in
+  let%lwt code =
+    Auth_code.create ~purpose:Delete_account ~did ~ttl_ms:Util.Time.hour db
+  in
+  let delete browser token =
+    visit db browser ~method_:`POST Api.Account_.Index.post_handler
+      ~fields:
+        [ ("dream.csrf", form_token)
+        ; ("did", did)
+        ; ("action", "confirm_delete")
+        ; ("token", token) ]
+  in
+  let%lwt _ = delete browser "wrong" in
+  let%lwt () =
+    check_accounts db browser "wrong code" (Some did, [did; other_did])
+  in
+  let%lwt response = delete browser code in
+  check (pair int string) "deleted" (303, "/account/login")
+    (status_and_location response) ;
+  check_accounts db browser "the other one" (Some other_did, [other_did])
+
+(* requests that started before an account was deleted, and end after it came back *)
+let test_late_requests db =
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser did in
+  let%lwt token = get_form_token db browser in
+  let send name request expected =
+    let is_late = ref false in
+    let meanwhile () =
+      let%lwt () = Data_store.delete_actor did db in
+      let%lwt () = create_again db in
+      is_late := true ;
+      Lwt.return_unit
+    in
+    let browser = copy browser in
+    let%lwt () = sign_in db browser did in
+    let%lwt response = request browser ~meanwhile in
+    check bool (name ^ " was late") true !is_late ;
+    check (pair int string) name expected (status_and_location response) ;
+    Lwt.return_unit
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, handler) ->
+        send name
+          (fun browser ~meanwhile ->
+            visit db browser ~method_:`POST handler ~meanwhile
+              ~fields:[("dream.csrf", token); ("did", did)] )
+          (if name = "identity form" then (401, "") else (303, "/account/login")) )
+      forms
+  in
+  Lwt_list.iter_s
+    (fun ((name, _, _, body) as script) ->
+      if body = "" then Lwt.return_unit
+      else
+        send name
+          (fun browser ~meanwhile ->
+            run_script db script browser ~page_did:did ~meanwhile )
+          (401, "") )
+    scripts
 
 (* an account that's deleted while someone is signing in *)
 let test_deleted_during_sign_in db =
@@ -534,6 +788,7 @@ let test_migration () =
        Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
      in
      let%lwt () = Migrations.run_migrations Data_store db in
+     (* like it was before *)
      let%lwt () =
        execute db
          {|DROP TRIGGER delete_sessions;
@@ -542,7 +797,7 @@ let test_migration () =
            DELETE FROM schema_migrations WHERE name = 'account_sessions';|}
      in
      let created_at = Util.Time.now_ms () - Util.Time.day in
-     let add_account did =
+     let add_account ?(created_at = created_at) did =
        execute db
          (Printf.sprintf
             {|INSERT INTO actors
@@ -552,12 +807,17 @@ let test_migration () =
      in
      let%lwt () = add_account "old" in
      let%lwt () = add_account "returned" in
+     (* the clock was wrong when it was created *)
+     let%lwt () =
+       add_account "future" ~created_at:(created_at + (2 * Util.Time.day))
+     in
      let%lwt () = add_sessions db "old" ~created_at in
      let%lwt () =
        add_sessions db "old" ~created_at:(created_at + 1) ~name:"2"
      in
      let%lwt () = add_sessions db "returned" ~created_at:(created_at - 1) in
      let%lwt () = add_sessions db "deleted" ~created_at in
+     let%lwt () = add_sessions db "future" ~created_at in
      let%lwt () = Migrations.run_migrations Data_store db in
      let count did = get_counts db did |> Lwt.map List.hd in
      let%lwt result = count "old" in
@@ -566,14 +826,22 @@ let test_migration () =
      check int "from before the account was created" 0 result ;
      let%lwt result = count "deleted" in
      check int "of a deleted account" 0 result ;
-     let has_older_cookies did =
-       Data_store.get_creation ~did db |> Lwt.map (Option.map snd)
-     in
-     let%lwt result = has_older_cookies "old" in
-     check (option bool) "account that was here" (Some true) result ;
+     let%lwt result = count "future" in
+     check int "from before a wrong clock was set" 1 result ;
      let%lwt () = create_account db in
-     let%lwt result = has_older_cookies did in
-     check (option bool) "new account" (Some false) result ;
+     (* the server went back to an older version for a while *)
+     let%lwt () = add_account "new" in
+     let%lwt result =
+       Data_store.get_creations ["old"; did; "nobody"; "new"] db
+     in
+     check
+       (list (pair string bool))
+       "accounts that can have older cookies"
+       [(did, false); ("new", true); ("old", true)]
+       ( List.map (fun (did, (_, has_older)) -> (did, has_older)) result
+       |> List.sort compare ) ;
+     let%lwt result = Data_store.get_creations [] db in
+     check int "no accounts" 0 (List.length result) ;
      let%lwt () = Caqti_lwt_unix.Pool.drain db in
      List.iter
        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
@@ -595,6 +863,9 @@ let () =
         ; case "older cookie" (with_and_without_memory test_older_cookie)
         ; test_case "other versions" `Quick test_unknown_fields
         ; case "pages" test_pages
+        ; case "pages of other accounts" test_pages_of_other_accounts
+        ; case "deleting on the page" test_deleting_on_the_page
+        ; case "late requests" test_late_requests
         ; case "deleted while signing in" test_deleted_during_sign_in ] )
     ; ( "database"
       , [ case "deleted account" test_database
