@@ -391,6 +391,49 @@ let test_turns =
       check_no_readers () ;
       Lwt.return_unit )
 
+(* only two read from the database at the same time, unless they take long *)
+let test_two_turns =
+  with_repo (fun () ->
+      let promise, resolver = Lwt.wait () in
+      let slow =
+        List.init 2 (fun i ->
+            Repository.with_export_turn (fun () ->
+                Lwt.map (fun () -> i) promise ) )
+      in
+      let download =
+        let%lwt repo = Repository.load did in
+        let%lwt stream = Repository.export_car repo in
+        Lwt_seq.iter ignore stream
+      in
+      let%lwt () = Lwt_unix.sleep 0.5 in
+      Alcotest.(check bool) "has to wait" true (Lwt.is_sleeping download) ;
+      let%lwt () = Lwt_unix.with_timeout 5. (fun () -> download) in
+      Alcotest.(check bool)
+        "slow ones go on" true
+        (List.for_all Lwt.is_sleeping slow) ;
+      Lwt.wakeup_later resolver () ;
+      let%lwt results = Lwt.all slow in
+      Alcotest.(check (list int)) "results" [0; 1] results ;
+      Lwt.return_unit )
+
+(* the repo has 1000 records, but only two different ones *)
+let test_repeated_records =
+  with_repo (fun () ->
+      let%lwt store = User_store.connect did in
+      let%lwt all = User_store.get_all_record_cids store in
+      Alcotest.(check int) "records" 1000 (List.length all) ;
+      let%lwt records =
+        User_store.get_records_by_cids store (List.map snd all)
+      in
+      Alcotest.(check int) "read" 2 (List.length records) ;
+      List.iter
+        (fun (cid, data) ->
+          Alcotest.(check string)
+            "content" (Cid.to_string cid)
+            (Cid.to_string (Cid.create Dcbor data)) )
+        records ;
+      Lwt.return_unit )
+
 (* a download that goes on after the account was deleted shouldn't be shared with
    one that starts after it came back *)
 let test_deleted_repo =
@@ -401,6 +444,21 @@ let test_deleted_repo =
       in
       let%lwt earlier, close_earlier = User_store.open_reader did in
       let%lwt earlier_commit = commit earlier in
+      let received = ref 0 in
+      let%lwt repo = Repository.load ~user_db:earlier did in
+      let%lwt rest =
+        let rec skip n stream =
+          if n = 0 then Lwt.return stream
+          else
+            match%lwt stream () with
+            | Lwt_seq.Cons (chunk, rest) ->
+                received := !received + Bytes.length chunk ;
+                skip (n - 1) rest
+            | Nil ->
+                Alcotest.fail "the repo is too small"
+        in
+        Lwt.bind (Repository.export_car repo) (skip 10)
+      in
       let%lwt current = User_store.connect did in
       Hashtbl.remove User_store.pool_cache did ;
       let%lwt () = Caqti_lwt_unix.Pool.drain current.db in
@@ -417,6 +475,19 @@ let test_deleted_repo =
       Alcotest.(check bool) "other repo" true (new_commit <> earlier_commit) ;
       Alcotest.(check bool) "shared" true (store == shared) ;
       let%lwt () = close () in
+      (* a download that's going on isn't affected, however many queries it needs *)
+      let%lwt commits =
+        Lwt_list.map_s commit (List.init 100 (Fun.const earlier))
+      in
+      Alcotest.(check bool)
+        "still the same" true
+        (List.for_all (String.equal earlier_commit) commits) ;
+      let%lwt () =
+        Lwt_seq.iter
+          (fun chunk -> received := !received + Bytes.length chunk)
+          rest
+      in
+      Alcotest.(check bool) "whole repo" true (!received > 5_000_000) ;
       let%lwt () = close_earlier () in
       let%lwt commit = commit shared in
       Alcotest.(check string) "still open" new_commit commit ;
@@ -478,5 +549,8 @@ let () =
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "simultaneous downloads"
-      , [test "take turns" test_turns; test "deleted repo" test_deleted_repo] )
+      , [ test "take turns" test_turns
+        ; test "two turns" test_two_turns
+        ; test "repeated records" test_repeated_records
+        ; test "deleted repo" test_deleted_repo ] )
     ; ("handlers", [test "other errors" test_other_errors]) ]
