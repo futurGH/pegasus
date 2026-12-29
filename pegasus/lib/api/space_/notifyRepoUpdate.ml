@@ -1,10 +1,10 @@
 open Lexicons.Com.Atproto.Space.NotifyRepoUpdate.Main
 
-(* everyone can have as many accounts as they want. for each address and space *)
+(* everyone can have as many accounts as they want. for each network and space *)
 let limit_new_writers (ctx : Xrpc.context) ~space () =
   Xrpc.consume_route_rate_limit ~name:(nsid ^ "-writers")
     ~duration_ms:Util.Time.day
-    ~key:(Util.request_ip ctx.req ^ " " ^ space)
+    ~key:(Util.request_network ctx.req ^ " " ^ space)
     ~max_points:10_000 ~consume_points:1
   |> ignore
 

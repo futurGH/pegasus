@@ -73,7 +73,7 @@ let atproto_did =
         if not (String.ends_with ~suffix:("." ^ Env.hostname) handle) then
           failwith "not found"
         else
-          match%lwt Data_store.get_actor_by_identifier handle db with
+          match%lwt Data_store.get_actor_by_handle handle db with
           | Some {did; _} ->
               Dream.respond
                 ~headers:[("Content-Type", "text/plain; charset=utf-8")]

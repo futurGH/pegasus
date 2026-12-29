@@ -55,13 +55,14 @@ let get_handler =
               let%lwt device_rows =
                 Oauth.Queries.get_distinct_devices_by_did ctx.db did
               in
-              let current_ip = Util.request_ip ctx.req in
+              let current_network = Util.request_network ctx.req in
               let current_ua = Dream.header ctx.req "User-Agent" in
               let devices =
                 List.map
                   (fun (last_ip, last_user_agent, last_refreshed_ms) ->
                     let is_current =
-                      last_ip = current_ip && last_user_agent = current_ua
+                      Util.network_of_ip last_ip = current_network
+                      && last_user_agent = current_ua
                     in
                     let last_refreshed_at = format_date last_refreshed_ms in
                     ( {last_ip; last_user_agent; last_refreshed_at; is_current}

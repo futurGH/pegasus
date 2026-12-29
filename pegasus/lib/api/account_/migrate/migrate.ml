@@ -61,6 +61,10 @@ let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
         |> Option.value ~default:0
     ; blobs_untried=
         get (fun {blobs_untried; _} -> blobs_untried) |> Option.value ~default:0
+    ; blobs_too_large=
+        get (fun {blobs_too_large; blobs_failed; _} ->
+            min blobs_too_large blobs_failed )
+        |> Option.value ~default:0
     ; blob_problem=
         Option.bind state (fun {blob_problem; _} ->
             Option.map
@@ -356,13 +360,19 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.)
       if cids = [] then
         Lwt.return
           { Ops.imported= 0
+          ; too_large= 0
           ; bytes= 0
           ; last_tried= state.blobs_cursor
           ; problem= None
           ; wait_until= None }
       else import_blobs_batch ctx ~old_client ~did cids
     in
-    let {Ops.imported; last_tried= blobs_cursor; problem; wait_until; _} =
+    let { Ops.imported
+        ; too_large
+        ; last_tried= blobs_cursor
+        ; problem
+        ; wait_until
+        ; _ } =
       batch
     in
     let copied = add_batch copied batch in
@@ -376,6 +386,10 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.)
       ; blobs_cursor
       ; blobs_tried
       ; blobs_untried= (if blobs_tried then 0 else left)
+      ; blobs_too_large=
+          (* all of them are tried again from the start *)
+          ( if state.blobs_cursor = "" then too_large
+            else state.blobs_too_large + too_large )
       ; blobs_refused= state.blobs_refused || problem = Some Too_many_requests
       }
     in
@@ -433,11 +447,13 @@ let import_blobs_once ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
     | _ when Unix.gettimeofday () > until ->
         Lwt.return (state, `Gave_up None)
     | cids :: rest -> (
-        let%lwt {imported; problem; wait_until; _} =
+        let%lwt {imported; too_large; problem; wait_until; _} =
           import_blobs_batch ctx ~old_client ~did:state.did cids
         in
         let state =
-          {state with blobs_imported= state.blobs_imported + imported}
+          { state with
+            blobs_imported= state.blobs_imported + imported
+          ; blobs_too_large= state.blobs_too_large + too_large }
         in
         match problem with
         | None ->
@@ -458,8 +474,18 @@ let retry_accepted_blobs ctx ~old_client (state : State.t) =
     let tried, untried =
       List.partition (fun cid -> cid <= state.blobs_cursor) cids
     in
-    let%lwt state, _ =
-      import_blobs_once ctx ~old_client state (untried @ tried)
+    let%lwt after, result =
+      import_blobs_once ctx ~old_client
+        {state with blobs_too_large= 0}
+        (untried @ tried)
+    in
+    let state =
+      match result with
+      | `Tried_all ->
+          after
+      | `Gave_up _ ->
+          { after with
+            blobs_too_large= max state.blobs_too_large after.blobs_too_large }
     in
     let%lwt missing = Ops.count_missing_blobs ~did:state.did () in
     (* if there are more now, they only agreed to the number from before *)
@@ -487,6 +513,11 @@ let import_new_blobs ~until ctx ~old_client ~known ~accepted (state : State.t)
   | Ok (blobs_failed, []) ->
       next {state with blobs_failed}
   | Ok (_, cids) -> (
+      let state =
+        (* the ones from before are tried again too *)
+        if String_set.is_empty known then {state with blobs_too_large= 0}
+        else state
+      in
       let%lwt state, result =
         import_blobs_once ~until ctx ~old_client state cids
       in
@@ -665,7 +696,7 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
                  in_use )
         | None, Some email
           when email = Ops.no_email ~did
-               && not (Ops.is_email_address state.email) ->
+               && Option.is_none (Identity_util.validate_email state.email) ->
             Some
               "This account has no email address here yet, because your old \
                PDS didn't tell us yours. You can add it on your account page."
@@ -934,11 +965,8 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
           render_error ctx e
       | Ok service_auth_token -> (
           let email =
-            match session.email with
-            | Some e when Ops.is_email_address e ->
-                e
-            | _ ->
-                Printf.sprintf "%s@%s" did Env.hostname
+            Option.bind session.email Identity_util.validate_email
+            |> Option.value ~default:(Printf.sprintf "%s@%s" did Env.hostname)
           in
           let import ~handle ~new_password_hash =
             match%lwt Data_store.get_actor_by_identifier did ctx.db with
@@ -960,6 +988,7 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
                   ; blobs_refused= false
                   ; blobs_tried= false
                   ; blobs_untried= 0
+                  ; blobs_too_large= 0
                   ; plc_requested= false
                   ; blob_failures_blocked= false
                   ; deactivated_at

@@ -1578,8 +1578,11 @@ let check_kem_request what db expected =
   check bool what expected (request <> None) ;
   Lwt.return_unit
 
-let activate ?is_confirmed db =
-  Api.Server.ActivateAccount.activate_account ?is_confirmed ~did db
+(* the accounts of these tests don't have a public repo, which they'd need otherwise *)
+let activate ?(is_confirmed = false) db =
+  Api.Server.ActivateAccount.activate_if ~is_confirmed ~did db
+    ~prepare:Lwt.return_ok
+  >|= Result.get_ok
 
 let test_inactive db =
   let%lwt () = Data_store.deactivate_actor did db in
