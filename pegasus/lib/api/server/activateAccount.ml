@@ -32,6 +32,7 @@ let is_moved (repo : Repository.t) =
 (* for an active account, in case the server stopped right after activating it *)
 let renew_if_moved ~did db =
   let%lwt repo = Repository.load did in
+  let%lwt () = User_store.delete_dropped_blobs repo.db in
   if is_moved repo then renew_repo repo db else Lwt.return_unit
 
 (* [prepare] can refuse. nothing else can change the account's repo between that and
@@ -54,7 +55,8 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   let%lwt () =
     match to_renew with
     | Some repo ->
-        renew_repo repo db
+        let%lwt () = renew_repo repo db in
+        User_store.delete_dropped_blobs repo.db
     | None ->
         Lwt.return_unit
   in

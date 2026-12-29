@@ -146,6 +146,7 @@ type old_pds =
   ; mutable blobs_left: int  (** before it has had too many requests *)
   ; mutable blob_delay: float
   ; mutable failing: string list
+  ; mutable redirect_to: string option  (** where its blobs are *)
   ; mutable during_download: unit -> unit Lwt.t
   ; mutable downloads: int }
 
@@ -171,6 +172,12 @@ let with_old_pds old_pds f =
           Uri.get_query_param (Cohttp.Request.uri req) "cid" |> Option.get
         in
         match List.assoc_opt cid old_pds.blobs with
+        | Some _ when Option.is_some old_pds.redirect_to ->
+            Cohttp_lwt_unix.Server.respond_string ~status:`Found
+              ~headers:
+                (Cohttp.Header.init_with "location"
+                   (Option.get old_pds.redirect_to) )
+              ~body:"" ()
         | None ->
             Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
         | Some _ when old_pds.blobs_left = 0 ->
@@ -181,6 +188,10 @@ let with_old_pds old_pds f =
             old_pds.blobs_left <- old_pds.blobs_left - 1 ;
             let%lwt () = Lwt_unix.sleep old_pds.blob_delay in
             Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body () )
+    | "file" ->
+        Cohttp_lwt_unix.Server.respond_string ~status:`OK
+          ~body:(snd (List.hd old_pds.blobs))
+          ()
     | "com.atproto.sync.getRepo" ->
         old_pds.downloads <- old_pds.downloads + 1 ;
         let car = Bytes.to_string old_pds.car in
@@ -251,6 +262,7 @@ let with_former_account ?(before = [create "one"; create "two"])
     ; blobs_left= 0
     ; blob_delay= 0.
     ; failing= []
+    ; redirect_to= None
     ; during_download= (fun () -> Lwt.return_unit)
     ; downloads= 0 }
   in
@@ -903,10 +915,10 @@ let test_blob_limit _db old_pds client =
 let test_slow_blobs _db old_pds client =
   add_blobs old_pds 20 ;
   old_pds.blobs_left <- 100 ;
-  old_pds.blob_delay <- 0.2 ;
+  old_pds.blob_delay <- 1. ;
   let all = List.map fst old_pds.blobs |> List.sort String.compare in
   let max_batch_duration = !Ops.max_batch_duration in
-  Ops.max_batch_duration := 0.3 ;
+  Ops.max_batch_duration := 1.5 ;
   Lwt.finalize
     (fun () ->
       let%lwt {imported; last_tried; problem; _} =
@@ -943,6 +955,228 @@ let test_same_blobs _db old_pds client =
     |> List.sort Int.compare ) ;
   check int "each file is only asked for once" 10 old_pds.downloads ;
   Lwt.return_unit
+
+(* the old PDS can't make this one ask for something in its own network *)
+let test_private_redirect _db old_pds client =
+  add_blobs old_pds 1 ;
+  let cids = List.map fst old_pds.blobs in
+  let port = Uri.port (Hermes.get_service client) |> Option.get in
+  let import url =
+    old_pds.redirect_to <- Some url ;
+    old_pds.downloads <- 0 ;
+    let%lwt {imported; problem; _} =
+      Ops.import_blobs_batch ~address:"1.2.3.4" ~did ~cids client
+    in
+    check int url 0 imported ;
+    check int (url ^ ": requests") 3 old_pds.downloads ;
+    check bool (url ^ ": no reason to wait") true (problem = None) ;
+    Lwt.return_unit
+  in
+  Lwt_list.iter_s import
+    [ Printf.sprintf "http://127.0.0.1:%d/file" port
+    ; Printf.sprintf "https://127.0.0.1:%d/file" port
+    ; Printf.sprintf "https://[::1]:%d/file" port
+    ; "/file"
+    ; "https:///"
+    ; "file:///etc/hostname"
+    ; "" ]
+
+let blob_ref ?(mimetype = "text/plain") cid =
+  `Assoc
+    [ ("$type", `String "blob")
+    ; ("ref", Cid.to_yojson cid)
+    ; ("mimeType", `String mimetype)
+    ; ("size", `Int 1) ]
+
+let text_cid text = Cid.create Raw (Bytes.of_string text)
+
+let with_blob ?mimetype rkey text =
+  create rkey ~fields:[("blob", blob_ref ?mimetype (text_cid text))]
+
+let with_link rkey text =
+  create rkey ~fields:[("link", Cid.to_yojson (text_cid text))]
+
+(* files that aren't from the PDS itself can come without the right type *)
+let test_declared_type db =
+  let%lwt () = create_account db in
+  let with_parameter = "text/plain; charset=utf-8" in
+  let types =
+    [ ("image", "image/png", Some "image/png")
+    ; ("with a parameter", with_parameter, Some with_parameter)
+    ; ("empty", "", None)
+    ; ("something else", "png", None)
+    ; ("two headers", "image/png\r\nx-other: a", None)
+    ; ("any type", "image/*", Some "video/mp4")
+    ; ("only any type", "image/*", None)
+    ; ("long", "image/" ^ String.make 300 'a', None) ]
+  in
+  let%lwt () =
+    write
+      (List.mapi
+         (fun i (name, mimetype, _) ->
+           with_blob ~mimetype (string_of_int i) name )
+         types )
+  in
+  let%lwt () =
+    write
+      [ with_link "link" "linked"
+      ; with_blob "again" "any type" ~mimetype:"video/mp4" ]
+  in
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt () =
+    User_store.put_blob_ref us (text_cid "linked") (collection ^ "/link")
+  in
+  Lwt_list.iter_s
+    (fun (name, _, expected) ->
+      let%lwt actual = User_store.get_declared_mimetype us (text_cid name) in
+      check (option string) name expected actual ;
+      Lwt.return_unit )
+    (types @ [("linked", "", None); ("not used", "", None)])
+
+let texts = ["a"; "b"; "c"; "d"; "e"; "f"]
+
+let check_blobs name us ~kept ~served =
+  let find f =
+    Lwt_list.filter_s
+      (fun text -> f us (text_cid text) |> Lwt.map Option.is_some)
+      texts
+  in
+  let%lwt actual = find User_store.get_blob in
+  check (list string) (name ^ ": kept") kept actual ;
+  let%lwt actual = find User_store.get_public_blob_metadata in
+  check (list string) (name ^ ": served") served actual ;
+  let files =
+    List.filter
+      (fun text ->
+        Sys.file_exists
+          (Blob_store.local_path ~did ~cid:(Cid.to_string (text_cid text))) )
+      texts
+  in
+  check (list string) (name ^ ": files") kept files ;
+  Lwt.return_unit
+
+let put_blobs us =
+  Lwt_list.iter_s (fun text ->
+      let%lwt _ =
+        User_store.put_blob us (text_cid text) "text/plain"
+          (Bytes.of_string text)
+      in
+      Lwt.return_unit )
+
+(* media of posts that were deleted while the account was away is deleted here
+   too, but nothing that's still used, and not before the move is complete *)
+let test_deleted_media db old_pds client =
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt () = put_blobs us texts in
+  (* like it's for records that were here before refs were *)
+  let%lwt () =
+    User_store.put_blob_ref us (text_cid "d") (collection ^ "/link")
+  in
+  let%lwt () =
+    check_blobs "before" us ~kept:texts ~served:["a"; "b"; "c"; "d"]
+  in
+  let%lwt state = new_state db in
+  let%lwt _ =
+    check_sync "copies the repo" ~downloads:1 old_pds client db state imported
+  in
+  let%lwt () = User_store.wait_for_tidying us in
+  (* e is linked to too. only f was never used by a record *)
+  let served = ["b"; "c"; "d"; "e"] in
+  let%lwt () = check_blobs "copied" us ~kept:texts ~served in
+  let%lwt result = activate_account db in
+  check bool "activated" true (result = Ok ()) ;
+  let%lwt () = User_store.wait_for_tidying us in
+  check_blobs "active" us ~kept:["b"; "c"; "d"; "e"; "f"] ~served
+
+let deleted_media_before =
+  [ with_blob "deleted" "a"
+  ; with_blob "deleted-shared" "b"
+  ; with_blob "shared" "b"
+  ; with_blob "moved" "c"
+  ; with_link "link" "d"
+  ; with_link "link-without-ref" "e" ]
+
+let deleted_media_since =
+  [ delete "deleted"
+  ; delete "deleted-shared"
+  ; delete "moved"
+  ; with_blob "moved-here" "c" ]
+
+(* somebody who puts back an older copy by mistake, or one from a host that the
+   account has left, can still undo it *)
+let test_media_of_other_copies db =
+  let%lwt () = create_account db in
+  let export () =
+    let%lwt car, _, _ = export () in
+    Lwt.return car
+  in
+  let import ?key car =
+    let%lwt repo = Repository.load did in
+    let signing_keys _ =
+      Lwt.return
+        { Repository.current= Kleidos.derive_pubkey repo.key
+        ; earlier= (fun () -> Lwt.return (Option.to_list key)) }
+    in
+    match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.return car) with
+    | Ok {db= us; _} ->
+        User_store.wait_for_tidying us
+    | Error e ->
+        Lwt.reraise e
+  in
+  let%lwt {signing_key; _} = actor db in
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt () = put_blobs us ["a"; "b"] in
+  let%lwt () = write [with_blob "one" "a"; with_link "link" "b"] in
+  let%lwt older = export () in
+  let%lwt () = write [with_blob "two" "b"] in
+  let%lwt newer = export () in
+  let%lwt saved = save_database () in
+  let%lwt () = write [delete "two"; delete "link"] in
+  let%lwt newest = export () in
+  let%lwt () = restore_database saved in
+  let other_key, _ = Kleidos.K256.generate_keypair () in
+  let other_key = Kleidos.K256.privkey_to_multikey other_key in
+  let%lwt () = use_signing_key db other_key in
+  let%lwt () = write [delete "two"; delete "link"] in
+  let%lwt from_other_host = export () in
+  let%lwt () = restore_database saved in
+  let%lwt () = use_signing_key db signing_key in
+  let%lwt {db= us; _} = Repository.load did in
+  let both = ["a"; "b"] in
+  let%lwt () = put_blobs us both in
+  let%lwt () = import older in
+  let%lwt () = check_records "older" ["link"; "one"] in
+  let%lwt () = check_blobs "older" us ~kept:both ~served:both in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "newer" us ~kept:both ~served:both in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "again" us ~kept:both ~served:both in
+  let import_from_other_host () =
+    import from_other_host
+      ~key:(Kleidos.derive_pubkey (Kleidos.parse_multikey_str other_key))
+  in
+  let%lwt () = import_from_other_host () in
+  let%lwt () = check_records "from another host" ["one"] in
+  let%lwt () = check_blobs "from another host" us ~kept:both ~served:["a"] in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "undone" us ~kept:both ~served:both in
+  let%lwt () = import newest in
+  let%lwt () = check_records "newest" ["one"] in
+  let%lwt () = check_blobs "newest" us ~kept:["a"] ~served:["a"] in
+  (* the identity can be here before the account is active. until then, the other
+     host's copy counts *)
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = put_blobs us ["b"] in
+  let%lwt () = import newer in
+  let%lwt () = import_from_other_host () in
+  let%lwt () = check_blobs "not active" us ~kept:both ~served:["a"] in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "not active, undone" us ~kept:both ~served:both in
+  let%lwt () = import_from_other_host () in
+  let%lwt result = activate_account db in
+  check bool "activated" true (result = Ok ()) ;
+  let%lwt () = User_store.wait_for_tidying us in
+  check_blobs "active again" us ~kept:["a"] ~served:["a"]
 
 (* somebody with many moves from a slow PDS can't keep everyone else waiting *)
 let test_turns () =
@@ -1089,6 +1323,14 @@ let () =
         ; ( "doesn't ask if half of them are left"
           , `Quick
           , with_db (with_former_account test_half_the_records) )
+        ; ( "deletes media of deleted records"
+          , `Quick
+          , with_db
+              (with_former_account test_deleted_media
+                 ~before:deleted_media_before ~since:deleted_media_since ) )
+        ; ( "keeps media when another copy is put back"
+          , `Quick
+          , with_db test_media_of_other_copies )
         ; ( "signs the repo again"
           , `Quick
           , with_db (with_former_account test_activate) )
@@ -1111,6 +1353,10 @@ let () =
         ; ( "copies each file once"
           , `Quick
           , with_db (with_former_account test_same_blobs) )
+        ; ( "only follows redirects to public addresses"
+          , `Quick
+          , with_db (with_former_account test_private_redirect) )
+        ; ("knows the type of files", `Quick, with_db test_declared_type)
         ; ("only counts requests without progress", `Quick, test_request_limit)
         ; ("knows which requests get on", `Quick, test_gets_on)
         ; ("moves take turns", `Quick, test_turns)
