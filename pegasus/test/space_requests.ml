@@ -1,0 +1,365 @@
+(* what the tests for the endpoints of spaces share: two accounts, and requests to the
+   handlers *)
+
+open Alcotest
+open Pegasus
+open Lwt.Infix
+module Json = Yojson.Safe
+module Store = Space.Store
+
+let did = "did:plc:spaceownertest"
+
+let other_did = "did:plc:spaceothertest"
+
+let space_type = "com.example.forum"
+
+let personal = `Assoc [("$type", `String "com.atproto.personalspace.policy")]
+
+let jwk =
+  let raw = Kleidos.K256.normalize_pubkey_to_raw (fst Env.jwt_pubkey) in
+  Oauth.Dpop.
+    { crv= "secp256k1"
+    ; kty= "EC"
+    ; x= Jwt.b64_encode (Bytes.sub_string raw 0 32)
+    ; y= Jwt.b64_encode (Bytes.sub_string raw 32 32) }
+
+let limiters =
+  List.map
+    (fun name ->
+      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+        ~points:1_000_000 ;
+      Option.get (Rate_limiter.Shared.get name) )
+    ["space-write-hour"; "space-write-day"]
+
+(* requests *)
+
+type auth =
+  | Anonymous
+  | Session of string
+  | App of string  (** its scopes, besides atproto *)
+  | Headers of (string * string) list
+  | Website of string  (** signed in there, without an authorization header *)
+
+let me = Session did
+
+let auth_headers auth ~method_ ~target =
+  match auth with
+  | Anonymous | Website _ ->
+      []
+  | Headers headers ->
+      headers
+  | Session did ->
+      [("Authorization", "Bearer " ^ fst (Jwt.generate_jwt did))]
+  | App scope ->
+      let now = Util.Time.now_s () in
+      let token =
+        Jwt.sign_jwt ~typ:"at+jwt" ~signing_key:Env.jwt_key
+          (`Assoc
+             [ ("sub", `String did)
+             ; ("iat", `Int now)
+             ; ("exp", `Int (now + 60))
+             ; ("scope", `String ("atproto " ^ scope))
+             ; ( "cnf"
+               , `Assoc
+                   [("jkt", `String (Oauth.Dpop.compute_jwk_thumbprint jwk))] )
+             ] )
+      in
+      let encode json = Jwt.b64_encode (Json.to_string json) in
+      let input =
+        encode
+          (`Assoc
+             [ ("typ", `String "dpop+jwt")
+             ; ("alg", `String "ES256K")
+             ; ("jwk", Oauth.Dpop.ec_jwk_to_yojson jwk) ] )
+        ^ "."
+        ^ encode
+            (`Assoc
+               [ ("jti", `String (Oauth.Token.next_token_id "proof-"))
+               ; ("htm", `String (Dream.method_to_string method_))
+               ; ( "htu"
+                 , `String
+                     ( Env.host_endpoint
+                     ^ List.hd (String.split_on_char '?' target) ) )
+               ; ("iat", `Int now)
+               ; ("nonce", `String (Oauth.Dpop.next_nonce ()))
+               ; ( "ath"
+                 , `String
+                     Digestif.SHA256.(
+                       digest_string token |> to_raw_string |> Jwt.b64_encode )
+                 ) ] )
+      in
+      let signature =
+        Kleidos.sign ~privkey:Env.jwt_key ~msg:(Bytes.of_string input)
+      in
+      [ ("Authorization", "DPoP " ^ token)
+      ; ("DPoP", input ^ "." ^ Jwt.b64_encode (Bytes.to_string signature)) ]
+
+let handlers =
+  Api.Space_.
+    [ ("createSpace", (`POST, CreateSpace.handler))
+    ; ("updateSpace", (`POST, UpdateSpace.handler))
+    ; ("deleteSpace", (`POST, DeleteSpace.handler))
+    ; ("getSpace", (`GET, GetSpace.handler))
+    ; ("listSpaces", (`GET, ListSpaces.handler))
+    ; ("createRecord", (`POST, CreateRecord.handler))
+    ; ("putRecord", (`POST, PutRecord.handler))
+    ; ("deleteRecord", (`POST, DeleteRecord.handler))
+    ; ("applyWrites", (`POST, ApplyWrites.handler))
+    ; ("clearRecords", (`POST, ClearRecords.handler))
+    ; ("getRecord", (`GET, GetRecord.handler))
+    ; ("listRecords", (`GET, ListRecords.handler))
+    ; ("getBlob", (`GET, GetBlob.handler))
+    ; ("listBlobs", (`GET, ListBlobs.handler))
+    ; ("getLatestCommit", (`GET, GetLatestCommit.handler))
+    ; ("listRepoOps", (`GET, ListRepoOps.handler))
+    ; ("getRepo", (`GET, GetRepo.handler))
+    ; ("getDelegationToken", (`GET, GetDelegationToken.handler))
+    ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler)) ]
+
+let request ?body ?(query = []) ~auth db name =
+  let method_, handler = List.assoc name handlers in
+  let target =
+    Uri.make
+      ~path:("/xrpc/com.atproto.space." ^ name)
+      ~query:(List.map (fun (k, v) -> (k, [v])) query)
+      ()
+    |> Uri.to_string
+  in
+  let headers =
+    (if body = None then [] else [("Content-Type", "application/json")])
+    @ auth_headers auth ~method_ ~target
+  in
+  Dream.request ~method_ ~target ~headers (Option.value body ~default:"")
+  |> Dream.set_secret "test-only"
+     @@ Dream.cookie_sessions
+     @@ fun req ->
+     let%lwt () =
+       match auth with
+       | Website did ->
+           Pegasus.Session.log_in_did req did
+       | _ ->
+           Lwt.return_unit
+     in
+     (* like the server does *)
+     Util.Http.limit_body (fun req -> handler ({req; db} : Xrpc.init)) req
+
+let parse body = if body = "" then `Null else Json.from_string body
+
+(* sends json, or a query for the methods that take one. returns the status and body *)
+let call ?(auth = me) db name fields =
+  let%lwt response =
+    match fst (List.assoc name handlers) with
+    | `POST ->
+        request ~auth db name ~body:(Json.to_string (`Assoc fields))
+    | _ ->
+        request ~auth db name
+          ~query:
+            (List.map
+               (fun (key, value) ->
+                 ( key
+                 , match value with
+                   | `String s ->
+                       s
+                   | value ->
+                       Json.to_string value ) )
+               fields )
+  in
+  let%lwt body = Dream.body response in
+  Lwt.return (Dream.status_to_int (Dream.status response), parse body)
+
+let member = Json.Util.member
+
+let text name json = Json.Util.(to_string (member name json))
+
+let succeed ?auth db name fields =
+  let%lwt status, body = call ?auth db name fields in
+  if status <> 200 then
+    failf "%s failed with %d: %s" name status (Json.to_string body) ;
+  Lwt.return body
+
+(* the message has to say something, since it's all that developers get to see *)
+let refuse ?auth ?(why = "") db name fields (expected_status, expected_error) =
+  let%lwt status, body = call ?auth db name fields in
+  check (pair int string)
+    (Printf.sprintf "%s %s %s" name (Json.to_string (`Assoc fields)) why)
+    (expected_status, expected_error)
+    (status, if body = `Null then "" else text "error" body) ;
+  check bool "has a message" true (String.length (text "message" body) > 5) ;
+  Lwt.return_unit
+
+let invalid = (400, "InvalidRequest")
+
+let insufficient_scope = (401, "InsufficientScope")
+
+(* accounts *)
+
+let remove_store did =
+  Hashtbl.remove User_store.pool_cache did ;
+  let file = Util.Constants.user_db_filepath did in
+  List.iter
+    (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+    [""; "-wal"; "-shm"]
+
+let create_account db did name =
+  remove_store did ;
+  let%lwt () =
+    Data_store.create_actor db ~did ~handle:(name ^ ".invalid")
+      ~email:(name ^ "@example.invalid")
+      ~password:"test-only"
+      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  User_store.connect ~create:true did >|= ignore
+
+let with_db f () =
+  let path = Filename.temp_file "pegasus-spaces-test" ".db" in
+  let accounts = [(did, "space-owner"); (other_did, "space-other")] in
+  Lwt_main.run
+    (let%lwt db =
+       Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+     in
+     Lwt.finalize
+       (fun () ->
+         let%lwt () = Migrations.run_migrations Data_store db in
+         Data_store.pool := Some db ;
+         let%lwt () =
+           Lwt_list.iter_s
+             (fun (did, name) -> create_account db did name)
+             accounts
+         in
+         List.iter (fun limiter -> Rate_limiter.reset limiter ~key:did) limiters ;
+         let%lwt () = f db in
+         let%lwt () =
+           Lwt_list.iter_s
+             (fun (did, _) ->
+               match Hashtbl.find_opt User_store.pool_cache did with
+               | Some store ->
+                   User_store.wait_for_tidying store
+               | None ->
+                   Lwt.return_unit )
+             accounts
+         in
+         check int "no locks are left" 0 (Hashtbl.length User_store.write_locks) ;
+         Lwt.return_unit )
+       (fun () ->
+         let%lwt () =
+           Lwt_list.iter_s
+             (fun (did, _) ->
+               let%lwt () =
+                 match Hashtbl.find_opt User_store.pool_cache did with
+                 | Some {db; _} ->
+                     Caqti_lwt_unix.Pool.drain db
+                 | None ->
+                     Lwt.return_unit
+               in
+               Lwt.return (remove_store did) )
+             accounts
+         in
+         Data_store.pool := None ;
+         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         List.iter
+           (fun suffix ->
+             try Sys.remove (path ^ suffix) with Sys_error _ -> () )
+           [""; "-wal"; "-shm"] ;
+         Lwt.return_unit ) )
+
+(* whether the account's kem key has to be published *)
+let get_kem_request db =
+  Kem_backfill.get ~did db
+  >|= Option.map (fun ({state; _} : Kem_backfill.Types.publication) -> state)
+
+(* spaces *)
+
+let uri ?(authority = did) ?(space_type = space_type) skey =
+  Printf.sprintf "at:space/%s/%s/%s" authority space_type skey
+
+let create_space ?auth ?(space_type = space_type) db skey =
+  succeed ?auth db "createSpace"
+    [ ("spaceType", `String space_type)
+    ; ("skey", `String skey)
+    ; ("policy", personal) ]
+  >|= text "space"
+
+(* in someone else's space, which doesn't have to be known here *)
+let foreign = uri ~authority:"did:web:forum.example.com" "lobby"
+
+let in_repo ?(repo = did) space fields =
+  ("space", `String space) :: ("repo", `String repo) :: fields
+
+let at ?repo space path fields =
+  match String.split_on_char '/' path with
+  | [collection; rkey] ->
+      in_repo ?repo space
+        (("collection", `String collection) :: ("rkey", `String rkey) :: fields)
+  | _ ->
+      invalid_arg path
+
+let apply writes = [("writes", `List writes)]
+
+let record text = `Assoc [("text", `String text)]
+
+(* the cid of a blob that nobody has *)
+let no_blob = Cid.to_string (Cid.create Raw (Bytes.of_string "a"))
+
+let put ?auth ?(value = record "hi") db space path =
+  succeed ?auth db "putRecord" (at space path [("record", value)])
+
+let list_records ?auth ?(fields = []) db space =
+  succeed ?auth db "listRecords" (in_repo space fields)
+
+let paths page =
+  Json.Util.(member "records" page |> to_list)
+  |> List.map (fun record ->
+      text "collection" record ^ "/" ^ text "rkey" record )
+
+let check_paths ?auth ?fields db space expected =
+  let%lwt page = list_records ?auth ?fields db space in
+  check (list string) "records" expected (paths page) ;
+  Lwt.return_unit
+
+let get_text ?auth db space path =
+  succeed ?auth db "getRecord" (at space path [])
+  >|= fun json -> text "text" (member "value" json)
+
+let write kind path fields =
+  match String.split_on_char '/' path with
+  | [collection; rkey] ->
+      `Assoc
+        ( ("$type", `String ("com.atproto.space.applyWrites#" ^ kind))
+        :: ("collection", `String collection)
+        :: ((if rkey = "" then [] else [("rkey", `String rkey)]) @ fields) )
+  | _ ->
+      invalid_arg path
+
+let create_ ?(text = "hi") path = write "create" path [("value", record text)]
+
+let update_ ?(text = "hi") path = write "update" path [("value", record text)]
+
+let delete_ path = write "delete" path []
+
+let all_pages ?(fields = []) db name ~items =
+  let rec go pages cursor =
+    let fields =
+      match cursor with
+      | Some cursor ->
+          ("cursor", `String cursor) :: fields
+      | None ->
+          fields
+    in
+    let%lwt page = succeed db name fields in
+    let pages = Json.Util.(to_list (member items page)) :: pages in
+    match member "cursor" page with
+    | `String cursor ->
+        go pages (Some cursor)
+    | `Null ->
+        check bool "the cursor is left out" false
+          (List.mem "cursor" (Json.Util.keys page)) ;
+        Lwt.return (List.rev pages)
+    | _ ->
+        fail "invalid cursor"
+  in
+  let%lwt pages = go [] None in
+  let%lwt from_empty_cursor = go [] (Some "") in
+  check int "an empty cursor starts at the first page" (List.length pages)
+    (List.length from_empty_cursor) ;
+  Lwt.return pages

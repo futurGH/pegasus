@@ -31,7 +31,14 @@
   test_ttl_cache
   test_page_requests
   test_access_control)
- (modules :standard \ test_proxy test_remote_records test_spaces)
+ (modules
+  :standard
+  \
+  test_proxy
+  test_remote_records
+  test_spaces
+  test_space_sync
+  space_requests)
  (package pegasus)
  (libraries
   aws-s3
@@ -79,11 +86,11 @@
          (setenv PDS_CRAWLERS relay.invalid
           (run %{test})))))))))))
 
-; has spaces turned on
+; have spaces turned on
 
-(test
- (name test_spaces)
- (modules test_spaces)
+(tests
+ (names test_spaces test_space_sync)
+ (modules test_spaces test_space_sync space_requests)
  (package pegasus)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest)
  (preprocess
