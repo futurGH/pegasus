@@ -94,9 +94,37 @@ let activate_if ~is_confirmed ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t)
   in
   Lwt.return_ok prepared
 
+(* an account that's still being moved here doesn't always have a repo yet *)
+let has_repo did =
+  if Sys.file_exists (Util.Constants.user_db_filepath did) then
+    let%lwt {commit; _} = Repository.load did in
+    Lwt.return (commit <> None)
+  else Lwt.return_false
+
+type activate_error = NoRepo
+
+(* unless [is_confirmed], it isn't known where the account's identity points to. its
+   owner can also activate one here that was moved to another pds *)
 let activate_account ?(is_confirmed = false) ~did db =
-  activate_if ~is_confirmed ~did db ~prepare:Lwt.return_ok
-  |> Lwt.map Result.get_ok
+  let%lwt () =
+    match%lwt Data_store.get_actor_by_identifier did db with
+    (* it was interrupted while it was being created *)
+    | Some {deactivated_at= Some since; _} when since = Data_store.being_created
+      -> (
+      try%lwt CreateAccount.create_repo did |> Lwt.map ignore
+      with exn ->
+        (* another request can have done it *)
+        if%lwt has_repo did then Lwt.return_unit else Lwt.reraise exn )
+    | _ ->
+        Lwt.return_unit
+  in
+  activate_if ~is_confirmed ~did db ~prepare:(fun () ->
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | None ->
+          Lwt.return_error NoRepo
+      | Some _ ->
+          let%lwt has_repo = has_repo did in
+          Lwt.return (if has_repo then Ok () else Error NoRepo) )
 
 type identity_error =
   | Elsewhere  (** nobody would look for the account here *)
@@ -131,9 +159,13 @@ let handler =
       let did = Auth.get_authed_did_exn ctx.auth in
       (* another server decides how long this takes, so the account isn't locked yet *)
       match%lwt check_identity ~did ctx.db with
-      | Ok () ->
-          let%lwt () = activate_account ~is_confirmed:true ~did ctx.db in
-          Dream.empty `OK
+      | Ok () -> (
+        match%lwt activate_account ~is_confirmed:true ~did ctx.db with
+        | Ok () ->
+            Dream.empty `OK
+        | Error NoRepo ->
+            Errors.invalid_request ~name:"RepoNotFound"
+              "import a repository before activating this account" )
       | Error Elsewhere ->
           Errors.invalid_request "the account's did doesn't point to this pds"
       | Error Other_key ->

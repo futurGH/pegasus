@@ -116,7 +116,8 @@ let[@react.component] make ~name ?(label = "handle") ?(sr_only = false)
     | Invalid msg ->
         <span
           className="inline-flex items-center text-phoenix-100 text-sm mt-1">
-          <CircleAlertIcon className="w-4 h-4 mr-1" /> (string msg)
+          <CircleAlertIcon className="w-4 h-4 mr-1 flex-shrink-0" />
+          (string msg)
         </span>
     | Idle ->
         null )

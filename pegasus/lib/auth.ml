@@ -693,7 +693,7 @@ module Verifiers = struct
           Errors.invalid_request ("more than one " ^ name)
     in
     ( match
-        Rate_limiter.consume space_credentials ~key:(Util.request_ip req)
+        Rate_limiter.consume space_credentials ~key:(Util.request_network req)
           ~points:1
       with
     | Exceeded status ->

@@ -2,23 +2,20 @@
 
 let get_account_status = Server.CheckAccountStatus.get_account_status
 
-(* what the old PDS says is only used if it's an address *)
-let is_email_address email =
-  (not (String.exists (function '"' | '<' | ' ' -> true | _ -> false) email))
-  &&
-  match Emile.of_string email with
-  | Ok {name= None; _} ->
-      true
-  | Ok _ | Error _ ->
-      false
-
 (* what's used if there's no other address *)
 let no_email ~did = String.lowercase_ascii (did ^ "@" ^ Env.hostname)
 
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
-  let email = String.lowercase_ascii email in
+  (* takes the place of an address the old PDS doesn't have *)
+  let email =
+    match Identity_util.validate_email email with
+    | Some email ->
+        email
+    | None ->
+        no_email ~did
+  in
   let%lwt verified =
     try%lwt
       Auth.verify_did_ownership ~nsid:"com.atproto.server.createAccount" ~did
@@ -35,6 +32,8 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
   match verified with
   | Error e ->
       Lwt.return_error e
+  | Ok () when not (User_store.is_supported_did did) ->
+      Lwt.return_error "This PDS can't host an account with this DID."
   | Ok () -> (
     match%lwt Data_store.get_actor_by_identifier did db with
     | Some existing when existing.deactivated_at <> None ->
@@ -45,14 +44,14 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
           "This account is still active on this PDS from before. Sign in here, \
            deactivate it on your account page, and then start again."
     | None -> (
-      match%lwt Data_store.get_actor_by_identifier handle db with
+      match%lwt Data_store.get_actor_by_handle handle db with
       | Some _ ->
           Lwt.return_error
             ( "The handle @" ^ handle
             ^ " is already taken on this PDS. You may need to use a different \
                handle." )
       | None -> (
-        match%lwt Data_store.get_actor_by_identifier email db with
+        match%lwt Data_store.get_actor_by_email email db with
         | Some _ ->
             Lwt.return_error "An account with this email already exists"
         | None -> (
@@ -66,30 +65,35 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Lwt.return_error "An invite code is required"
               | true, Some code, _ -> (
                 match%lwt Data_store.get_invite ~code db with
-                | Some i when i.remaining > 0 -> (
-                  match%lwt Data_store.use_invite ~code db with
-                  | Some _ ->
-                      Lwt.return_ok ()
-                  | None ->
-                      Lwt.return_error "Failed to use invite code" )
+                | Some i when i.remaining > 0 ->
+                    Lwt.return_ok (Some code)
                 | _ ->
                     Lwt.return_error "Invalid invite code" )
               | false, _, _ ->
-                  Lwt.return_ok () )
+                  Lwt.return_ok None )
             >>= function
             | Error e ->
                 Lwt.return_error e
-            | Ok () ->
-                let%lwt signing_key =
-                  Data_store.create_migrating_actor ~did ~handle ~email
-                    ~password db
-                in
-                let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-                let%lwt _ =
-                  Sequencer.sequence_account db ~did ~active:false
-                    ~status:`Deactivated ()
-                in
-                Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) )
+            | Ok invite_code -> (
+              match%lwt
+                Server.CreateAccount.adding_actor ~did ~handle ~email db
+                  (fun () ->
+                    Data_store.create_migrating_actor ?invite_code ~did ~handle
+                      ~email ~password db )
+              with
+              | Error InviteUseFailure ->
+                  Lwt.return_error "Failed to use invite code"
+              | Error _ ->
+                  Lwt.return_error
+                    "Another account with this handle or email address was \
+                     just created. Please try again."
+              | Ok signing_key ->
+                  let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
+                  let%lwt _ =
+                    Sequencer.sequence_account db ~did ~active:false
+                      ~status:`Deactivated ()
+                  in
+                  Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) ) )
 
 let friendly_exception = function
   | Failure message
@@ -482,7 +486,7 @@ let update_handle ~did ~handle db =
   match%lwt
     Lwt.both
       (Data_store.get_actor_by_identifier did db)
-      (Data_store.get_actor_by_identifier handle db)
+      (Data_store.get_actor_by_handle handle db)
   with
   | None, _ ->
       Lwt.return_error State.not_here
@@ -503,14 +507,15 @@ let update_handle ~did ~handle db =
 (* the address from the old PDS, unless another account here has it, which is the second
    one then *)
 let find_email ~did ~email db =
-  let email = String.lowercase_ascii email in
-  if not (is_email_address email) then Lwt.return (no_email ~did, None)
-  else
-    match%lwt Data_store.get_actor_by_identifier email db with
+  match Identity_util.validate_email email with
+  | None ->
+      Lwt.return (no_email ~did, None)
+  | Some email -> (
+    match%lwt Data_store.get_actor_by_email email db with
     | Some owner when owner.did <> did ->
         Lwt.return (no_email ~did, Some email)
     | _ ->
-        Lwt.return (email, None)
+        Lwt.return (email, None) )
 
 (* whether an account that's here was used here before, and is back now *)
 let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :

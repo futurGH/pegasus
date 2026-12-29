@@ -181,7 +181,7 @@ let points_for_new = 10
    could have requests sent there *)
 let confirm (ctx : Xrpc.context) ~space ({endpoint; token} : Store.registration)
     : unit Lwt.t =
-  let address = Util.request_ip ctx.req in
+  let address = Util.request_network ctx.req in
   let key = String.concat " " [space; endpoint; token] in
   let was_confirmed = Ttl_cache.String_cache.get confirmed key <> None in
   let challenge =
