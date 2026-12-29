@@ -1057,8 +1057,10 @@ let test_end_sessions db =
     else
       let%lwt {created_at; _} = actor db in
       let access, _ = Jwt.generate_jwt did in
+      (* once that second has begun, new ones work *)
+      let is_early = Util.Time.now_s () < created_at / 1000 in
       let%lwt works = gets_in db access in
-      if created_at <> before then (
+      if created_at <> before && is_early then (
         check bool "doesn't work from the start" false works ;
         tokens := access :: !tokens ) ;
       let%lwt () = Lwt_unix.sleep 0.05 in
