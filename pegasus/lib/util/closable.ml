@@ -9,6 +9,9 @@ type state =
   | Changing of unit Lwt.t  (** waits for a place, or is being closed *)
   | Open
 
+(* in seconds. it goes on steadily, also when someone changes the time *)
+let now () = Int64.to_float (Mtime_clock.now_ns ()) /. 1e9
+
 type t =
   { group: group
   ; close: unit -> unit Lwt.t
@@ -52,6 +55,8 @@ let create group ~close : t =
   ; last_used= 0.
   ; ended= None
   ; unused= Lwt_condition.create () }
+
+let is_open t = match t.state with Open -> true | Closed | Changing _ -> false
 
 (* closing can have to wait for the disk, and there's only a limited number of threads
    for that *)
@@ -111,7 +116,7 @@ and use_places group : unit =
 
 let rec close_unused group : unit Lwt.t =
   match find_unused group with
-  | Some t when t.last_used +. group.max_idle <= Unix.gettimeofday () ->
+  | Some t when t.last_used +. group.max_idle <= now () ->
       let%lwt () = close_now t in
       close_unused group
   | _ when List.is_empty group.places ->
@@ -166,7 +171,7 @@ let use t (f : unit -> 'a Lwt.t) : 'a Lwt.t =
       f () )
     (fun () ->
       t.users <- t.users - 1 ;
-      t.last_used <- Unix.gettimeofday () ;
+      t.last_used <- now () ;
       if t.users = 0 then (
         Lwt_condition.broadcast t.unused () ;
         use_places t.group ) ;

@@ -101,6 +101,12 @@ let friendly_exception = function
   | Repository.Keys_unavailable message
   | Errors.InternalServerError (_, message) ->
       message
+  (* these have a query in them *)
+  | Caqti_error.Exn _ as exn ->
+      Log.err (fun log -> log "migration: %s" (Printexc.to_string exn)) ;
+      Option.value
+        (Util.Sqlite.explain_error exn)
+        ~default:"this PDS can't use its database"
   | exn ->
       Printexc.to_string exn
 
@@ -443,7 +449,7 @@ let list_missing_blobs ~did ~limit ~cursor =
     let%lwt blobs = User_store.list_missing_blobs ~limit ~cursor us in
     Lwt.return_ok (List.map (fun (_, cid) -> Cid.to_string cid) blobs)
   with exn ->
-    Lwt.return_error ("Failed to list missing blobs: " ^ Printexc.to_string exn)
+    Lwt.return_error ("Failed to list missing blobs: " ^ friendly_exception exn)
 
 let list_all_missing_blobs ~did =
   let open Lwt_result.Syntax in
@@ -464,7 +470,7 @@ let check_account_status ~did =
         Lwt.return_error "Failed to load account data"
   with exn ->
     Lwt.return_error
-      ("Failed to check account status: " ^ Printexc.to_string exn)
+      ("Failed to check account status: " ^ friendly_exception exn)
 
 let count_missing_blobs ?cursor ~did () =
   try%lwt
@@ -472,7 +478,7 @@ let count_missing_blobs ?cursor ~did () =
     let%lwt count = User_store.count_missing_blobs ?cursor us in
     Lwt.return_ok count
   with exn ->
-    Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)
+    Lwt.return_error ("Failed to count missing blobs: " ^ friendly_exception exn)
 
 (* an account that was here before can have a new handle by now, and it can change
    until the identity moves. returns the one to use, which is the one from before

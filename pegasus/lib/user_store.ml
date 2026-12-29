@@ -1734,8 +1734,20 @@ let db_location did =
   if is_supported_did did then Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
-(* an open database takes about three files, and a process can often have only 1,024 *)
-let open_databases = Util.Closable.create_group ~max_open:100 ~max_idle:60. ()
+(* an open database takes about three files. so these take a third of what the process
+   can have open, which is often 1,024, but only 256 on macos *)
+let max_open_databases =
+  let max_files =
+    match Core_unix.RLimit.(get num_file_descriptors).cur with
+    | Limit files ->
+        Int64.to_int (Int64.min files 1000L)
+    | Infinity ->
+        1000
+  in
+  Int.max 10 (max_files / 10)
+
+let open_databases =
+  Util.Closable.create_group ~max_open:max_open_databases ~max_idle:60. ()
 
 (* waits for everyone who's using the database. if that takes longer, it's closed later *)
 let close_soon ?because db : unit Lwt.t =
@@ -1745,8 +1757,23 @@ let repo_not_found =
   Errors.InvalidRequestError
     ("RepoNotFound", "your princess is in another castle")
 
-(* raises RepoNotFound if there's no database, and an internal error if there's
-   something wrong with it. that has been logged by then *)
+(* logs what's wrong with an account's database, and returns what whoever needs it gets
+   instead *)
+let unusable did exn : exn =
+  match exn with
+  (* that's from here *)
+  | Errors.InternalServerError _ | Lwt.Canceled ->
+      exn
+  | _ ->
+      let reason =
+        match exn with Failure reason -> reason | _ -> Printexc.to_string exn
+      in
+      Log.err (fun log -> log "the database of %s can't be used: %s" did reason) ;
+      Errors.InternalServerError
+        ("InternalServerError", "the account's database can't be used")
+
+(* raises RepoNotFound if there's no database, unless the account is active, which
+   means that something happened to it. see [unusable] *)
 let connect_exn ~is_migration did : t Lwt.t =
   let location = db_location did in
   let file = Util.Constants.user_db_filepath did in
@@ -1754,12 +1781,16 @@ let connect_exn ~is_migration did : t Lwt.t =
     if Sys.file_exists file then Lwt.return_unit
     else
       let%lwt ds = Data_store.connect () in
-      let%lwt actor = Data_store.get_actor_by_identifier did ds in
-      if Option.is_some actor then
-        Log.err (fun log -> log "the database of %s is missing: %s" did file) ;
-      raise repo_not_found
+      match%lwt Data_store.get_actor_by_identifier did ds with
+      | Some {deactivated_at= None; _} ->
+          raise (unusable did (Failure (file ^ " is missing")))
+      | _ ->
+          raise repo_not_found
   in
-  let%lwt db = Util.Sqlite.connect ~group:open_databases ~write:true location in
+  let%lwt db =
+    Util.Sqlite.connect ~group:open_databases ~on_unusable:(unusable did)
+      ~write:true location
+  in
   let t = {did; db} in
   match%lwt
     Util.Sqlite.keep_open db (fun () ->
@@ -1782,17 +1813,7 @@ let connect_exn ~is_migration did : t Lwt.t =
       Lwt.return t
   | exception exn ->
       let%lwt () = close_soon db in
-      let reason =
-        match exn with
-        | Lwt.Canceled ->
-            Lwt.reraise exn
-        | Failure message ->
-            message
-        | _ ->
-            Printexc.to_string exn
-      in
-      Log.err (fun log -> log "the database of %s can't be used: %s" did reason) ;
-      Errors.internal_error ~msg:"the account's database can't be used" ()
+      raise (unusable did exn)
 
 (* [is_migration] is for migrate-blobs, which doesn't have to say that it has to be
    used *)
@@ -1836,7 +1857,10 @@ let delete_files did =
 let connect_readonly ?create did =
   (* runs the migrations, which can't be done without writing *)
   let%lwt t = connect ?create did in
-  let%lwt db = Util.Sqlite.connect ~write:false (db_location did) in
+  let%lwt db =
+    Util.Sqlite.connect ~on_unusable:(unusable did) ~write:false
+      (db_location did)
+  in
   try%lwt
     let%lwt () =
       (* macos can only open it like this while it's open for writing too *)
@@ -1891,7 +1915,8 @@ let open_snapshot t : (Caqti_lwt.connection * (unit -> unit Lwt.t)) Lwt.t =
   let%lwt conn, close =
     (* like in connect_readonly *)
     Util.Sqlite.keep_open t.db (fun () ->
-        Util.Sqlite.open_connection (db_location t.did) )
+        try%lwt Util.Sqlite.open_connection (db_location t.did)
+        with exn -> raise (unusable t.did exn) )
   in
   let module C = (val conn : Caqti_lwt.CONNECTION) in
   match%lwt C.start () with
@@ -1998,8 +2023,8 @@ let find_file_problem did : string option =
   in
   List.find_map check [file; file ^ "-wal"; file ^ "-shm"]
 
-(* the latest commit, for looking at many accounts. [connect] keeps a database open,
-   and there can be more accounts than files that can be open at once.
+(* the latest commit, for looking at many accounts. with [connect], databases that are
+   being used would be closed to make room for the others.
 
    none if there's no repo, or if it can't be read until someone repairs it. it fails
    if there's another problem, which might be gone the next time *)
@@ -2008,16 +2033,18 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     is_supported_did did
     && Sys.file_exists (Util.Constants.user_db_filepath did)
   in
+  let get_commit conn =
+    let open Lwt_result.Syntax in
+    (* the server might have stopped before it was set up *)
+    let* tables = Queries.count_tables ~name:"repo_commit" conn in
+    if tables = 0 then Lwt.return_ok None else Queries.get_commit conn
+  in
   let read_file () =
     let uri =
       Uri.add_query_params' (db_location did)
         [("create", "false"); ("write", "true")]
     in
-    Util.Sqlite.with_connection uri (fun conn ->
-        let open Lwt_result.Syntax in
-        (* the server might have stopped before it was set up *)
-        let* tables = Queries.count_tables ~name:"repo_commit" conn in
-        if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
+    Util.Sqlite.with_connection uri get_commit
   in
   let read () =
     try%lwt
@@ -2026,17 +2053,22 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
            closing deletes the -wal file, which would be the one of the new
            database *)
         with_connect_lock did (fun () ->
-            match (Hashtbl.find_opt pool_cache did, find_file_problem did) with
-            | Some t, _ ->
-                Lwt.return_ok (`Open t)
-            | None, Some problem ->
+            match (find_file_problem did, Hashtbl.find_opt pool_cache did) with
+            | Some problem, _ ->
                 Lwt.return_error problem
-            | None, None ->
+            | None, Some t when Util.Sqlite.is_open t.db ->
+                (* others can use it for a while first, and nobody has to wait for the
+                   lock until then *)
+                Lwt.return_ok
+                  (`Reading
+                     (Util.Sqlite.use_pool ~on_unusable:Fun.id t.db get_commit)
+                  )
+            | None, _ ->
                 let%lwt commit = read_file () in
                 Lwt.return_ok (`Read commit) )
       with
-      | Ok (`Open t) ->
-          Util.Sqlite.use_pool t.db Queries.get_commit |> Lwt.map Result.ok
+      | Ok (`Reading commit) ->
+          Lwt.map Result.ok commit
       | Ok (`Read commit) ->
           Lwt.return_ok commit
       | Error problem ->

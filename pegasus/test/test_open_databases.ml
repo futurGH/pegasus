@@ -334,10 +334,20 @@ let test_missing =
             Sys.rename file (file ^ ".moved") ;
             Lwt.return_unit )
       in
+      let%lwt () = Data_store.deactivate_actor did db in
       let%lwt res = latest_commit db in
-      check answer "a database that should be there" not_found res ;
-      check bool "is logged" true
-        (List.exists (contains (did ^ " is missing")) (errors ())) ;
+      check answer "one that doesn't have to be there yet" not_found res ;
+      check (list string) "that's normal during a move" [] (errors ()) ;
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt res = latest_commit db in
+      check answer "one that should be there" (500, "InternalServerError") res ;
+      check
+        (list (pair string bool))
+        "is logged"
+        [(did, true); (file_of did ^ " is missing", true)]
+        (List.map
+           (fun text -> (text, List.exists (contains text) (errors ())))
+           [did; file_of did ^ " is missing"] ) ;
       Sys.rename (file_of did ^ ".moved") (file_of did) ;
       let%lwt res = latest_commit db in
       check answer "it's back" (200, "") res ;
@@ -438,26 +448,84 @@ let test_failing_migration =
                 (%d, '%s', %d);"
                last name applied_at ) ) )
 
-(* it was fine when it was opened first *)
-let test_broken_later =
+let list_repos db =
+  let req = Dream.request ~target:"/xrpc/test" "" in
+  let%lwt res = Api.Sync.ListRepos.handler {req; db} in
+  let%lwt body = Dream.body res in
+  Yojson.Safe.(
+    from_string body |> Util.member "repos" |> Util.to_list
+    |> List.map (fun repo -> Util.member "did" repo |> Util.to_string) )
+  |> Lwt.return
+
+let close_unused () =
+  let%lwt () = settle () in
+  group.max_idle <- 0. ;
+  let%lwt () = Util.Closable.close_unused group in
+  group.max_idle <- 60. ;
+  check int "all are closed" 0 (List.length group.places) ;
+  Lwt.return_unit
+
+(* it was fine when the server opened it for the first time, and is closed when [break]
+   changes its file. it's one of two accounts *)
+let test_broken_later ~expected break =
   with_db (fun db ->
-      let%lwt () = settle () in
-      group.max_idle <- 0. ;
-      let%lwt () = Util.Closable.close_unused group in
-      group.max_idle <- 60. ;
+      let other = nth_did 1 in
+      let%lwt () = create_account db other in
+      let%lwt repos = list_repos db in
+      check (list string) "both are listed" [did; other] repos ;
+      let%lwt () = close_unused () in
+      let%lwt repos = list_repos db in
+      check (list string) "also if they're closed" [did; other] repos ;
+      check int "which doesn't open them" 0 (List.length group.places) ;
+      let file = file_of did in
+      let kept = file ^ ".kept" in
+      Sys.rename file kept ;
+      let content = In_channel.with_open_bin kept In_channel.input_all in
+      break file content ;
       logged := [] ;
-      Sys.rename (file_of did) (file_of did ^ ".moved") ;
       let%lwt res = latest_commit db in
       check answer "an internal error" (500, "InternalServerError") res ;
-      check bool "says which one" true
-        (List.exists
-           (fun (_, message) ->
-             contains (Filename.basename (file_of did)) message
-             && contains "unable to open" message )
-           !logged ) ;
-      Sys.rename (file_of did ^ ".moved") (file_of did) ;
+      ( match errors () with
+      | [message] when contains did message && contains expected message ->
+          ()
+      | errors ->
+          failf "%d errors are logged:\n%s" (List.length errors)
+            (String.concat "\n" errors) ) ;
+      let%lwt () =
+        match%lwt
+          Api.Account_.Migrate.Ops.list_missing_blobs ~did ~limit:1 ~cursor:""
+        with
+        | Error
+            "Failed to list missing blobs: the account's database can't be used"
+          ->
+            Lwt.return_unit
+        | Error message ->
+            fail message
+        | Ok _ ->
+            fail "that shouldn't work"
+      in
+      let%lwt repos = list_repos db in
+      check (list string) "the other one is still listed" [other] repos ;
+      let files = open_files () in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun _ -> Lwt.map ignore (latest_commit db))
+          (List.init 100 Fun.id)
+      in
+      if open_files () > files + 3 then
+        failf "%d files are open instead of %d" (open_files ()) files ;
+      (* it works as soon as someone has fixed it *)
+      let%lwt () = close_unused () in
+      List.iter
+        (fun file ->
+          try Sys.remove file
+          with Sys_error _ -> ( try Sys.rmdir file with Sys_error _ -> () ) )
+        (files_of did) ;
+      Sys.rename kept file ;
       let%lwt res = latest_commit db in
       check answer "it's back" (200, "") res ;
+      let%lwt repos = list_repos db in
+      check (list string) "and listed" [did; other] repos ;
       Lwt.return_unit )
 
 let () =
@@ -472,4 +540,22 @@ let () =
       , [ ("missing", `Quick, test_missing)
         ; ("damaged", `Quick, test_damaged)
         ; ("failing migration", `Quick, test_failing_migration)
-        ; ("broken later", `Quick, test_broken_later) ] ) ]
+        ; ( "missing later"
+          , `Quick
+          , test_broken_later ~expected:"unable to open" (fun _ _ -> ()) )
+        ; ( "damaged later"
+          , `Quick
+          , test_broken_later ~expected:"not a database" (fun file _ ->
+                write_file file (String.make 8192 'x') ) )
+        ; ( "replaced by a folder later"
+          , `Quick
+          , test_broken_later ~expected:"unable to open" (fun file _ ->
+                Sys.mkdir file 0o755 ) )
+        ; ( "emptied later"
+          , `Quick
+          , test_broken_later ~expected:"no such table" (fun file _ ->
+                write_file file "" ) )
+        ; ( "cut off later"
+          , `Quick
+          , test_broken_later ~expected:"malformed" (fun file content ->
+                write_file file (String.sub content 0 (2 * 4096)) ) ) ] ) ]
