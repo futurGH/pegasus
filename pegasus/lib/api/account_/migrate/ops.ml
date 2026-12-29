@@ -143,9 +143,8 @@ let import_blobs_batch ~did ~cids client =
               Lwt.return_error cid_str )
             else
               try%lwt
-                let%lwt storage = Blob_store.put ~did ~cid ~data in
-                Lwt.return_ok
-                  (cid, mimetype, Blob_store.storage_to_string storage)
+                let%lwt _ = User_store.put_blob user_db cid mimetype data in
+                Lwt.return_ok ()
               with exn ->
                 Log.warn (fun log ->
                     log "migration %s: failed to store blob %s: %s" did cid_str
@@ -155,26 +154,12 @@ let import_blobs_batch ~did ~cids client =
     Lwt_pool.use pool (fun () -> attempt 3)
   in
   let%lwt results = Lwt_list.map_p fetch_one cids in
-  let stored = List.filter_map Result.to_option results in
-  let imported = List.length stored in
+  let imported = List.length (List.filter Result.is_ok results) in
   let failed = List.length cids - imported in
-  match%lwt
-    Lwt.catch
-      (fun () ->
-        let%lwt () = User_store.put_blobs user_db stored in
-        Lwt.return_ok () )
-      (fun exn -> Lwt.return_error exn)
-  with
-  | Ok () ->
-      Log.info (fun log ->
-          log "migration %s: blob batch complete imported=%d failed=%d" did
-            imported failed ) ;
-      Lwt.return (imported, failed)
-  | Error exn ->
-      Log.err (fun log ->
-          log "migration %s: failed to index blob batch: %s" did
-            (Printexc.to_string exn) ) ;
-      Lwt.return (0, List.length cids)
+  Log.info (fun log ->
+      log "migration %s: blob batch complete imported=%d failed=%d" did imported
+        failed ) ;
+  Lwt.return (imported, failed)
 
 let list_missing_blobs ~did ~limit ?cursor () =
   try%lwt

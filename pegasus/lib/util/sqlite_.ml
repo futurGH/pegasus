@@ -288,6 +288,37 @@ let transact ?(immediate = false) conn fn : ('a, 'e) Lwt_result.t =
   | Error e ->
       Lwt.return_error e
 
+(* runs [f] in a transaction of its own and returns the result. unlike with
+   transact, an exception from [f] is raised again as it was. [f] can't use the pool
+   as well, which might only have this one connection. [to_disk] makes sure that this
+   and every earlier commit survives a power cut *)
+let transaction ?timeout ?immediate ?(to_disk = false) pool
+    (f : Caqti_lwt.connection -> 'a Lwt.t) : 'a Lwt.t =
+  let result = ref None in
+  let run conn =
+    result := None ;
+    transact ?immediate conn (fun () ->
+        match%lwt f conn with
+        | value ->
+            result := Some (Ok value) ;
+            Lwt.return_ok ()
+        | exception exn ->
+            result := Some (Error exn) ;
+            Lwt.reraise exn )
+  in
+  match%lwt
+    use_pool ?timeout pool (fun conn ->
+        if to_disk then commit_to_disk conn run else run conn )
+  with
+  | () ->
+      Lwt.return (Result.get_ok (Option.get !result))
+  | exception exn -> (
+    match !result with
+    | Some (Error original) ->
+        Lwt.reraise original
+    | _ ->
+        Lwt.reraise exn )
+
 (* moves everything from the wal to the database file, and empties the wal. false
    if another connection was in the way *)
 let checkpoint pool : bool Lwt.t =

@@ -901,6 +901,7 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
           t.commit <- Some (root, commit) ;
           Lwt.return_unit )
     in
+    User_store.tidy_blobs ~all:true t.db ;
     Lwt.return_ok t
   with exn -> Lwt.return_error exn
 

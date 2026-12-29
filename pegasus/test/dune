@@ -12,6 +12,10 @@
   test_oauth_redirect
   test_oauth_client
   test_space_uri
+  test_space_store
+  test_blob_files
+  test_s3_client
+  test_migrations
   test_migration_util
   test_oauth_sessions
   test_sync_blocks
@@ -40,12 +44,13 @@
   (pps lwt_ppx))
  (action
   (setenv PDS_HOSTNAME oauth-test.invalid
-   (setenv PDS_DATA_DIR data-%{test}
-    (setenv PDS_ADMIN_PASSWORD test-only
-     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-        (run %{test})))))))))
+   (setenv PDS_CRAWLERS crawler.invalid
+    (setenv PDS_DATA_DIR data-%{test}
+     (setenv PDS_ADMIN_PASSWORD test-only
+      (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+        (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+         (run %{test}))))))))))
 
 ; allows requests to private addresses
 

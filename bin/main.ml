@@ -324,14 +324,17 @@ let create_invite ?(uses = 1) () =
   |> Lwt.return
 
 let migrate_blobs ?did () =
-  match did with
-  | Some did ->
-      print_endline ("migrating blobs for user " ^ did) ;
-      let%lwt _ = S3.Blob_migration.migrate_user ~did in
-      Lwt.return_unit
-  | None ->
-      print_endline "migrating all blobs to S3" ;
-      S3.Blob_migration.migrate_all ()
+  Dream.initialize_log ~level:Env.log_level () ;
+  let%lwt {errors; _} =
+    match did with
+    | Some did ->
+        print_endline ("migrating blobs for user " ^ did) ;
+        S3.Blob_migration.migrate_user ~did
+    | None ->
+        print_endline "migrating all blobs to S3" ;
+        S3.Blob_migration.migrate_all ()
+  in
+  if errors > 0 then exit 1 else Lwt.return_unit
 
 let rebuild_mst ~did () =
   print_endline ("rebuilding MST for " ^ did) ;
@@ -355,7 +358,8 @@ usage: pegasus [command]
 commands:
   serve                    start the PDS
   create-invite [uses]     create an invite code with an optional number of uses (default: 1)
-  migrate-blobs            migrate all local blobs to S3
+  migrate-blobs            migrate all local blobs to S3, and find the ones in S3 that have
+                           moved since the restored backup was made
   migrate-blobs <did>      migrate blobs for a specific user to S3
   rebuild-mst <did>        rebuild MST from records table (recovery tool)
   kem-keys                 add the key that spaces need to existing accounts;

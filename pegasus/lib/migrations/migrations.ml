@@ -61,14 +61,28 @@ let parse_migration_filename filename =
     else None
   with _ -> None
 
+let is_applied ~id conn =
+  Queries.get_applied_migrations conn
+  |> Lwt_result.map (List.exists (fun (m : migration) -> m.id = id))
+
+(* [f] runs in the same transaction that marks the migration as applied *)
+let run_once db ~id ~name f =
+  let open Lwt_result.Infix in
+  Util.Sqlite.use_pool ~timeout:600. db (fun conn ->
+      Util.Sqlite.transact ~immediate:true conn (fun () ->
+          is_applied ~id conn
+          >>= function
+          | true ->
+              (* by another process, while we waited for our turn to write *)
+              Lwt.return_ok ()
+          | false ->
+              f conn
+              >>= fun () ->
+              Queries.record_migration ~id ~name
+                ~applied_at:(Util.Time.now_ms ()) conn ) )
+
 let run_migration db (id, name, sql) =
-  Util.Sqlite.use_pool db (fun conn ->
-      Util.Sqlite.transact conn (fun () ->
-          let open Lwt_result.Infix in
-          execute_raw conn sql
-          >>= fun () ->
-          let applied_at = Util.Time.now_ms () in
-          Queries.record_migration ~id ~name ~applied_at conn ) )
+  run_once db ~id ~name (fun conn -> execute_raw conn sql)
 
 type migration_type = Data_store | User_store
 
@@ -120,22 +134,5 @@ let run_migrations typ conn =
    migration as applied *)
 let run_code_migration db ~id ~name f =
   if id < first_code_migration then invalid_arg "run_code_migration" ;
-  let open Lwt_result.Infix in
-  let is_applied conn =
-    Queries.get_applied_migrations conn
-    >|= List.exists (fun (m : migration) -> m.id = id)
-  in
-  if%lwt Util.Sqlite.use_pool db is_applied then Lwt.return_unit
-  else
-    Util.Sqlite.use_pool ~timeout:600. db (fun conn ->
-        Util.Sqlite.transact ~immediate:true conn (fun () ->
-            is_applied conn
-            >>= function
-            | true ->
-                (* by another process, while we waited for our turn to write *)
-                Lwt.return_ok ()
-            | false ->
-                f conn
-                >>= fun () ->
-                Queries.record_migration ~id ~name
-                  ~applied_at:(Util.Time.now_ms ()) conn ) )
+  if%lwt Util.Sqlite.use_pool db (is_applied ~id) then Lwt.return_unit
+  else run_once db ~id ~name f
