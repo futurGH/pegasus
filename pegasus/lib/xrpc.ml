@@ -135,10 +135,13 @@ let handler ?(auth : Auth.Verifiers.t = Any)
           try
             let nsid = extract_nsid init.req in
             apply_rate_limits ~nsid rate_limits ctx ;
-            try%lwt hdlr ctx
-            with e ->
-              if not (is_xrpc_error e) then log_exn e ;
-              exn_to_response e
+            try%lwt hdlr ctx with
+            | Rate_limiter.Rate_limit_exceeded status ->
+                (* from a limit that depends on what's in the request *)
+                rate_limit_response status
+            | e ->
+                if not (is_xrpc_error e) then log_exn e ;
+                exn_to_response e
           with Rate_limiter.Rate_limit_exceeded status ->
             rate_limit_response status )
       | Error e ->
@@ -228,7 +231,9 @@ let parse_body (req : Dream.request)
         | _ ->
             Lwt.return (`Assoc []) )
     in
-    Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
+    (* what's in a space is only for those who can read it *)
+    if not (String.starts_with ~prefix:"com.atproto.space." (extract_nsid req))
+    then Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
     match of_yojson body_assoc with
     | Error e ->
         Log.debug (fun log -> log "error parsing body: %s" e) ;
