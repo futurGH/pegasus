@@ -384,7 +384,7 @@ let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
             Error "this identity has been deleted from the PLC directory"
         | _, Ok entry ->
             Ok entry
-        | _, Error _ | (exception Type_error _) ->
+        | _, Error _ | (exception (Type_error _ | Yojson.Json_error _)) ->
             Error "the latest operation isn't in a format this PDS knows" ) )
 
 (* all the atproto keys this DID has had, as multikeys *)

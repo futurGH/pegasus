@@ -50,13 +50,7 @@ let test_can_sign_next () =
   check bool "no keys" false (can_sign [])
 
 (* stands in for the plc directory; never talks to the real one *)
-let with_audit_log ?(status = `OK) body f () =
-  let callback _conn req _body =
-    let path = Cohttp.Request.uri req |> Uri.path in
-    if path = "/" ^ did ^ "/log/audit" then
-      Cohttp_lwt_unix.Server.respond_string ~status ~body ()
-    else Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
-  in
+let with_directory callback f () =
   Lwt_main.run
     (let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
      let%lwt () =
@@ -80,6 +74,13 @@ let with_audit_log ?(status = `OK) body f () =
        (fun () -> f ~endpoint:(Printf.sprintf "http://127.0.0.1:%d" port))
        (fun () -> Lwt.wakeup stopper () ; server) )
 
+let with_audit_log ?(status = `OK) body =
+  with_directory (fun _conn req _body ->
+      let path = Cohttp.Request.uri req |> Uri.path in
+      if path = "/" ^ did ^ "/log/audit" then
+        Cohttp_lwt_unix.Server.respond_string ~status ~body ()
+      else Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" () )
+
 let entry ?(nullified = false) cid operation =
   `Assoc
     [ ("did", `String did)
@@ -99,13 +100,13 @@ let create_operation key =
     ; ("prev", `Null)
     ; ("sig", `String "") ]
 
-let operation key =
+let operation ?(also_known_as = ["at://" ^ handle]) key =
   Plc.signed_operation_to_yojson
     (Operation
        { type'= "plc_operation"
        ; rotation_keys= [pds_key]
        ; verification_methods= [("atproto", key)]
-       ; also_known_as= ["at://" ^ handle]
+       ; also_known_as
        ; services= []
        ; prev= Some "prev"
        ; signature= "" } )
@@ -164,6 +165,22 @@ let test_unusual_answers () =
     (fun body -> refuses ~message:not_a_log body ())
     [""; "<html>"; "null"; "{}"; "[1, 2]"] ;
   refuses {|[{"nullified": false, "cid": "x"}]|} () ;
+  let unknown_format =
+    "the latest operation isn't in a format this PDS knows"
+  in
+  let with_services services =
+    match operation (new_key ()) with
+    | `Assoc fields ->
+        `Assoc (("services", services) :: List.remove_assoc "services" fields)
+    | _ ->
+        fail "expected an object"
+  in
+  List.iter
+    (fun services ->
+      refuses ~message:unknown_format
+        (Yojson.Safe.to_string (`List [entry "one" (with_services services)]))
+        () )
+    [`Null; `Assoc [("atproto_pds", `Null)]; `Assoc [("a", `Assoc [])]] ;
   let entries = [entry "one" (operation (new_key ())); entry "two" `Null] in
   with_audit_log
     (Yojson.Safe.to_string (`List entries))
@@ -274,8 +291,14 @@ let test_import () =
              |> List.sort String.compare ) ;
            Lwt.return_unit
          in
+         let older =
+           "this repository is older than the one that's already here"
+         in
          let%lwt _ = Repository.put_initial_commit there in
          let%lwt () = write there "one" in
+         let%lwt saved = export () in
+         let%lwt () = write there "three" in
+         let%lwt () = delete there "three" in
          let%lwt before_move = export () in
          let%lwt () = delete here "one" in
          let%lwt result =
@@ -286,12 +309,13 @@ let test_import () =
          let%lwt result = import before_move ~current:(multikey own_public) in
          check string "nothing here yet" "imported" result ;
          let%lwt result = import before_move ~current:(multikey own_public) in
-         check string "nothing written since the move" "imported" result ;
+         check string "the same copy again" "imported" result ;
+         let%lwt result = import saved ~current:(multikey own_public) in
+         check string "older, and nothing written since the move" older result ;
          let%lwt () = write here "two" in
          let%lwt after_move = export () in
          let%lwt result = import before_move ~current:(multikey own_public) in
-         check string "written since the move"
-           "this repository is older than the one that's already here" result ;
+         check string "written since the move" older result ;
          let%lwt () = check_records ["one"; "two"] in
          (* the account moved on, so what's here was signed with an earlier key *)
          let%lwt result =
@@ -302,10 +326,160 @@ let test_import () =
          let%lwt () = check_records ["one"] in
          let%lwt result = import after_move ~current:(multikey own_public) in
          check string "current key" "imported" result ;
-         check_records ["one"; "two"] )
+         let%lwt () = check_records ["one"; "two"] in
+         (* the account was somewhere else for a while, and is back without what
+            was written there *)
+         let%lwt () = write there "four" in
+         let%lwt newer = export () in
+         let%lwt _ = import after_move ~current:(multikey own_public) in
+         let%lwt () = check_records ["one"; "two"] in
+         let%lwt result = import newer ~current:(multikey own_public) in
+         check string "newer copy from another host" "imported" result ;
+         check_records ["four"; "one"; "two"] )
        (fun () ->
          let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
          Lwt.return_unit ) )
+
+(* a directory that keeps what it's sent. [delay] is how long it takes to answer *)
+let with_handles f =
+  let logs = Hashtbl.create 2 in
+  let accepts = ref true in
+  let delay = ref 0. in
+  let respond status body =
+    Cohttp_lwt_unix.Server.respond_string ~status ~body ()
+  in
+  let callback _conn req body =
+    let path = Cohttp.Request.uri req |> Uri.path in
+    match (Cohttp.Request.meth req, String.split_on_char '/' path) with
+    | `GET, [""; did; "log"; "audit"] ->
+        let log = Hashtbl.find logs did in
+        let%lwt () = Lwt_unix.sleep !delay in
+        respond `OK (Yojson.Safe.to_string (`List log))
+    | `POST, [""; did] ->
+        let%lwt body = Cohttp_lwt.Body.to_string body in
+        let operation = Yojson.Safe.from_string body in
+        let log = Hashtbl.find logs did in
+        let last = Mist.Util.last log |> Option.get in
+        let open Yojson.Safe.Util in
+        if !accepts && member "prev" operation = member "cid" last then (
+          let cid = Printf.sprintf "op%d" (List.length log) in
+          Hashtbl.replace logs did (log @ [entry cid operation]) ;
+          respond `OK "" )
+        else respond `Bad_request "refused"
+    | _ ->
+        respond `Not_found ""
+  in
+  with_directory callback (fun ~endpoint ->
+      let%lwt db = Data_store.connect ~create:true () in
+      let dids = [did; did ^ "2"] in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i did ->
+            let signing_key, public = Kleidos.K256.generate_keypair () in
+            let handle = Printf.sprintf "start%d.%s" i Env.hostname in
+            Hashtbl.replace logs did
+              [ entry "op0"
+                  (operation
+                     ~also_known_as:["at://" ^ handle; "at://alias.invalid"]
+                     (Kleidos.K256.pubkey_to_did_key public) ) ] ;
+            Data_store.create_actor db ~did ~handle
+              ~email:(Printf.sprintf "%d@example.invalid" i)
+              ~password:"test-only"
+              ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key)
+              ~kem_key:
+                ( Kleidos.P256.generate_keypair ()
+                |> fst |> Kleidos.P256.privkey_to_multikey ) )
+          dids
+      in
+      let update ?(did = did) name =
+        Identity_util.update_handle ~plc_endpoint:endpoint ~did
+          ~handle:(name ^ "." ^ Env.hostname)
+          db
+        |> Lwt.map (function
+          | Ok () ->
+              "ok"
+          | Error e ->
+              Identity_util.update_handle_error_to_string e )
+      in
+      let check_names ?(did = did) message name =
+        let handle = name ^ "." ^ Env.hostname in
+        let%lwt actor = Data_store.get_actor_by_identifier did db in
+        check string (message ^ ": here") handle (Option.get actor).handle ;
+        let%lwt latest = Plc.get_latest_operation ~endpoint did in
+        check (list string)
+          (message ^ ": in the directory")
+          ["at://" ^ handle; "at://alias.invalid"]
+          (Result.get_ok latest).operation.also_known_as ;
+        Lwt.return_unit
+      in
+      let operations did = List.length (Hashtbl.find logs did) in
+      Lwt.finalize
+        (fun () -> f ~update ~check_names ~operations ~accepts ~delay)
+        (fun () ->
+          Lwt_list.iter_s
+            (fun did ->
+              let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+              Lwt.return_unit )
+            dids ) )
+
+let test_handles =
+  with_handles (fun ~update ~check_names ~operations ~accepts ~delay ->
+      let other = did ^ "2" in
+      let%lwt result = update "first" in
+      check string "changed" "ok" result ;
+      let%lwt () = check_names "changed" "first" in
+      let%lwt result = update ~did:other "first" in
+      check string "someone else's" "handle already taken" result ;
+      delay := 0.1 ;
+      let%lwt results =
+        Lwt.both (update "second")
+          (let%lwt () = Lwt_unix.sleep 0.05 in
+           update ~did:other "second" )
+      in
+      check (pair string string) "two people at once"
+        ("ok", "handle already taken")
+        results ;
+      let%lwt () = check_names "the first one" "second" in
+      let%lwt () = check_names ~did:other "the other one" "start1" in
+      let third = update "third" in
+      let%lwt results = Lwt.both third (update "fourth") in
+      check (pair string string) "two changes at once" ("ok", "ok") results ;
+      let%lwt () = check_names "the last one" "fourth" in
+      let before = operations did in
+      let%lwt results = Lwt.both (update "fifth") (update "fifth") in
+      check (pair string string) "the same twice" ("ok", "ok") results ;
+      check int "is sent once" (before + 1) (operations did) ;
+      delay := 0. ;
+      accepts := false ;
+      let%lwt result = update "sixth" in
+      check string "refused" "failed to submit plc operation: 400 refused"
+        result ;
+      accepts := true ;
+      let%lwt result = update "sixth" in
+      check string "tried again" "ok" result ;
+      let%lwt () = check_names "tried again" "sixth" in
+      check int "no locks are left" 0
+        (Hashtbl.length Identity_util.updating_handles) ;
+      Lwt.return_unit )
+
+let test_failures () =
+  let describe ?message status error =
+    Api.Account_.Migrate.describe_failure "Failed"
+      (Hermes.Xrpc_error {status; error; message})
+  in
+  List.iter
+    (fun (expected, actual) -> check string expected expected actual)
+    [ ( {|Failed. Your current PDS says: "Token is invalid".|}
+      , describe 400 "InvalidToken" ~message:"Token is invalid" )
+    ; ( {|Failed. Your current PDS says: "Token is invalid".|}
+      , describe 400 "InvalidToken" ~message:"Token is invalid." )
+    ; ("Failed: 400 InvalidToken.", describe 400 "InvalidToken")
+    ; ("Failed: 400 InvalidToken.", describe 400 "InvalidToken" ~message:" ")
+    ; ( "Failed: 404 UnknownError."
+      , describe 404 "UnknownError" ~message:"<html>not found</html>" )
+    ; ("Failed: 503 Down.", describe 503 "Down" ~message:"internal details")
+    ; ("Failed: 400 a b.", describe 400 "a\n\u{202e}b")
+    ; ("Failed: 400.", describe 400 "\n") ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;
@@ -321,4 +495,6 @@ let () =
         ; ("unusual answers", `Quick, test_unusual_answers)
         ; ("unreachable directory", `Quick, test_unreachable)
         ; ("deleted identity", `Quick, test_tombstone) ] )
-    ; ("repo", [("importing an older copy", `Quick, test_import)]) ]
+    ; ("repo", [("importing an older copy", `Quick, test_import)])
+    ; ("handles", [("changing", `Quick, test_handles)])
+    ; ("errors", [("of the old PDS", `Quick, test_failures)]) ]

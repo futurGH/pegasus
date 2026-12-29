@@ -686,16 +686,21 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
         ([], []) leaves
     in
     let record_data = List.rev record_data in
-    (* signed with the current key means that it was written after the last move, so
-       it's newer than anything signed with an earlier one *)
+    (* a copy from before the account moved here can only be missing what was written
+       since. if the account lives somewhere else, what's here is the older one *)
+    let lives_here =
+      Kleidos.(
+        pubkey_to_did_key keys.current = pubkey_to_did_key (derive_pubkey t.key) )
+    in
     let is_older_than current_bytes =
       (not has_current_signature)
+      && lives_here
       &&
       match
         current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
       with
       | Ok current ->
-          is_signed_with keys.current current
+          commit.rev < current.rev
       | Error _ | (exception _) ->
           false
     in
