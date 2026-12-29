@@ -24,6 +24,9 @@ module Types = struct
 
   type firehose_event = {seq: int; time: int; t: string; data: bytes}
 
+  (* an account has one key of each kind *)
+  type key_purpose = Signing | Kem
+
   type reserved_key =
     {key_did: string; did: string option; private_key: string; created_at: int}
 end
@@ -64,6 +67,13 @@ module Queries = struct
         |sql}
         record_out]
       id
+
+  let get_actor_keys =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{signing_key}, @string?{kem_key}
+              FROM actors WHERE did = %string{did}
+        |sql}]
 
   let activate_actor =
     [%rapper
@@ -179,18 +189,18 @@ module Queries = struct
   let create_reserved_key =
     [%rapper
       execute
-        {sql| INSERT INTO reserved_keys (key_did, did, private_key, created_at)
-              VALUES (%string{key_did}, %string?{did}, %string{private_key}, %int{created_at})
+        {sql| INSERT INTO reserved_keys (key_did, did, purpose, private_key, created_at)
+              VALUES (%string{key_did}, %string?{did}, %string{purpose}, %string{private_key}, %int{created_at})
         |sql}]
 
-  let get_reserved_key_by_did did =
+  let get_reserved_key_by_did =
     [%rapper
       get_opt
         {sql| SELECT @string{key_did}, @string?{did}, @string{private_key}, @int{created_at}
-              FROM reserved_keys WHERE did = %string{did}
+              FROM reserved_keys
+              WHERE did = %string{did} AND purpose = %string{purpose}
         |sql}
         record_out]
-      did
 
   let get_reserved_key key_did =
     [%rapper
@@ -377,6 +387,22 @@ let connect_readonly ?create () =
   let%lwt () = Migrations.run_migrations Data_store db in
   Lwt.return db
 
+(* the private half, and the public half as a did:key *)
+let generate_key = function
+  | Signing ->
+      let privkey, pubkey = Kleidos.K256.generate_keypair () in
+      Kleidos.K256.(privkey_to_multikey privkey, pubkey_to_did_key pubkey)
+  | Kem ->
+      let privkey, pubkey = Kleidos.P256.generate_keypair () in
+      Kleidos.P256.(privkey_to_multikey privkey, pubkey_to_did_key pubkey)
+
+let key_purpose_to_string = function Signing -> "signing" | Kem -> "kem"
+
+let get_reserved_key_by_did ~purpose ~did db =
+  Queries.get_reserved_key_by_did ~did
+    ~purpose:(key_purpose_to_string purpose)
+    db
+
 let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let now = Util.Time.now_ms () in
@@ -387,6 +413,36 @@ let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
     (Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
        ~kem_key ~created_at:now
        ~preferences:(Yojson.Safe.from_string "[]") )
+
+(* for a did that already exists, and is moving here. uses the keys reserved for
+   it, which its owner may be about to publish. returns the signing key *)
+let create_migrating_actor ~did ~handle ~email ~password conn =
+  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
+  let created_at = Util.Time.now_ms () in
+  let find_or_generate_key purpose db =
+    get_reserved_key_by_did ~purpose ~did db
+    |> Lwt_result.map (function
+      | Some {private_key; _} ->
+          private_key
+      | None ->
+          fst (generate_key purpose) )
+  in
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.commit_to_disk db
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Lwt_result.Syntax in
+      let* signing_key = find_or_generate_key Signing db in
+      let* kem_key = find_or_generate_key Kem db in
+      let* () =
+        Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
+          ~kem_key ~created_at
+          ~preferences:(Yojson.Safe.from_string "[]")
+          db
+      in
+      let* () = Queries.delete_reserved_keys_by_did ~did db in
+      Lwt.return_ok signing_key )
 
 let get_actor_by_identifier id conn =
   Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
@@ -458,13 +514,34 @@ let list_actors_filtered ?(cursor = "") ?(limit = 100) ~filter conn =
     @@ Queries.list_actors_filtered ~filter ~cursor ~limit
 
 (* reserved keys *)
-let create_reserved_key ~key_did ~did ~private_key conn =
-  let created_at = Util.Time.now_ms () in
-  Util.Sqlite.use_pool conn
-  @@ Queries.create_reserved_key ~key_did ~did ~private_key ~created_at
 
-let get_reserved_key_by_did ~did conn =
-  Util.Sqlite.use_pool conn @@ Queries.get_reserved_key_by_did ~did
+(* returns the private half of the key that an account with this did will be
+   created with, or of the one it has if it's already here; none if it's here but
+   has no such key. like an account's own keys, it's safely on disk by then, and
+   can be published *)
+let reserve_key ~purpose ~did conn =
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.commit_to_disk db
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Lwt_result.Syntax in
+      let* actor_keys = Queries.get_actor_keys ~did db in
+      let* reserved = get_reserved_key_by_did ~purpose ~did db in
+      match (actor_keys, reserved) with
+      | Some (signing_key, kem_key), _ ->
+          Lwt.return_ok
+            (match purpose with Signing -> Some signing_key | Kem -> kem_key)
+      | None, Some {private_key; _} ->
+          Lwt.return_ok (Some private_key)
+      | None, None ->
+          let private_key, key_did = generate_key purpose in
+          let* () =
+            Queries.create_reserved_key ~key_did ~did:(Some did)
+              ~purpose:(key_purpose_to_string purpose)
+              ~private_key ~created_at:(Util.Time.now_ms ()) db
+          in
+          Lwt.return_ok (Some private_key) )
 
 let get_reserved_key ~key_did conn =
   Util.Sqlite.use_pool conn @@ Queries.get_reserved_key ~key_did
