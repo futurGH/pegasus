@@ -324,7 +324,9 @@ let test_missing =
       check answer "unknown account" not_found res ;
       let%lwt res = latest_commit ~did:"nonsense" db in
       check answer "not a did" not_found res ;
-      let%lwt res = request ~query:("did=" ^ unknown) Api.Sync.GetRepo.handler db in
+      let%lwt res =
+        request ~query:("did=" ^ unknown) Api.Sync.GetRepo.handler db
+      in
       check answer "download" not_found res ;
       check (list string) "nobody has to know" [] (errors ()) ;
       let%lwt () =
@@ -423,7 +425,10 @@ let test_failing_migration =
              (fun last (m : Migrations.migration) -> Int.max last m.id)
              0
       in
-      check_broken db ~expected:"failed to run migration space_registration_credential: duplicate" ~repair:(fun () ->
+      check_broken db
+        ~expected:
+          "failed to run migration space_registration_credential: duplicate"
+        ~repair:(fun () ->
           let {name; applied_at; _} : Migrations.migration =
             List.find (fun (m : Migrations.migration) -> m.id = last) !applied
           in

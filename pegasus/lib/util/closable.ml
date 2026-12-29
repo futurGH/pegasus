@@ -100,8 +100,7 @@ and use_places group : unit =
       give_place group ; use_places group )
     else
       let closing = List.filter (fun t -> t.state <> Open) group.places in
-      if
-        List.length closing < Int.min max_closing (Queue.length group.waiting)
+      if List.length closing < Int.min max_closing (Queue.length group.waiting)
       then
         match find_unused group with
         | Some t ->
@@ -129,8 +128,7 @@ let rec watch_queue group : unit Lwt.t =
   else
     let {places_given; _} = group in
     let%lwt () = Lwt_unix.sleep group.max_wait in
-    if
-      places_given = group.places_given && not (Queue.is_empty group.waiting)
+    if places_given = group.places_given && not (Queue.is_empty group.waiting)
     then give_place group ;
     watch_queue group
 
@@ -140,25 +138,24 @@ let rec wait_until_open t : unit Lwt.t =
   | Some exn, _ ->
       Lwt.fail exn
   | None, Open ->
-        Lwt.return_unit
+      Lwt.return_unit
   | None, Changing changed ->
-        let%lwt () = changed in
-        wait_until_open t
+      let%lwt () = changed in
+      wait_until_open t
   | None, Closed ->
-        let opened, set_opened = Lwt.wait () in
-        t.state <- Changing opened ;
-        Queue.push (t, set_opened) group.waiting ;
-        use_places group ;
-        if
-          (not (Queue.is_empty group.waiting)) && not group.is_watching_queue
-        then (
-          group.is_watching_queue <- true ;
-          Lwt.async (fun () -> watch_queue group) ) ;
-        if group.max_idle < Float.infinity && not group.is_closing_unused then (
-          group.is_closing_unused <- true ;
-          Lwt.async (fun () -> close_unused group) ) ;
-        let%lwt () = opened in
-        wait_until_open t
+      let opened, set_opened = Lwt.wait () in
+      t.state <- Changing opened ;
+      Queue.push (t, set_opened) group.waiting ;
+      use_places group ;
+      if (not (Queue.is_empty group.waiting)) && not group.is_watching_queue
+      then (
+        group.is_watching_queue <- true ;
+        Lwt.async (fun () -> watch_queue group) ) ;
+      if group.max_idle < Float.infinity && not group.is_closing_unused then (
+        group.is_closing_unused <- true ;
+        Lwt.async (fun () -> close_unused group) ) ;
+      let%lwt () = opened in
+      wait_until_open t
 
 (* it stays open until [f] is done *)
 let use t (f : unit -> 'a Lwt.t) : 'a Lwt.t =

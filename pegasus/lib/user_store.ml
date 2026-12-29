@@ -1746,9 +1746,7 @@ let connect_exn ~is_migration did : t Lwt.t =
         Log.err (fun log -> log "the database of %s is missing: %s" did file) ;
       raise repo_not_found
   in
-  let%lwt db =
-    Util.Sqlite.connect ~group:open_databases ~write:true location
-  in
+  let%lwt db = Util.Sqlite.connect ~group:open_databases ~write:true location in
   let t = {did; db} in
   match%lwt
     Util.Sqlite.keep_open db (fun () ->

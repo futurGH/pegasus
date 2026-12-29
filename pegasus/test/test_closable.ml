@@ -69,7 +69,10 @@ let hold thing =
         is_open := true ;
         released )
   in
-  let finish () = Lwt.wakeup_later release () ; used in
+  let finish () =
+    Lwt.wakeup_later release () ;
+    used
+  in
   ((fun () -> !is_open), finish)
 
 let create_group ?max_open ?max_idle ?max_wait () =
@@ -114,7 +117,8 @@ let test_unused () =
   let%lwt () = use_briefly quiet in
   let%lwt () = Lwt_unix.sleep 0.6 in
   check int "also after a pause" 3 quiet.times_closed ;
-  check_at_rest group ; Lwt.return_unit
+  check_at_rest group ;
+  Lwt.return_unit
 
 let test_always_open () =
   let group = create_group () in
@@ -201,7 +205,8 @@ let test_stuck () =
   let%lwt () = finish () in
   let%lwt () = Lwt_unix.sleep 0.5 in
   check int "all are closed" 0 !open_things ;
-  check_at_rest group ; Lwt.return_unit
+  check_at_rest group ;
+  Lwt.return_unit
 
 (* somebody who has one and needs another *)
 let test_nested () =
@@ -280,7 +285,8 @@ let test_canceled () =
   let%lwt () = waiting in
   let%lwt () = Lwt_unix.sleep 0.3 in
   check int "all are closed" 0 !open_things ;
-  check_at_rest group ; Lwt.return_unit
+  check_at_rest group ;
+  Lwt.return_unit
 
 let is_ended used =
   match%lwt used with
@@ -353,7 +359,8 @@ let test_random () =
   check int "never more" 5 !most_open ;
   let%lwt () = Lwt_unix.sleep 0.7 in
   check int "all are closed" 0 !open_things ;
-  check_at_rest group ; Lwt.return_unit
+  check_at_rest group ;
+  Lwt.return_unit
 
 let () =
   let test name f = (name, `Quick, run_lwt f) in

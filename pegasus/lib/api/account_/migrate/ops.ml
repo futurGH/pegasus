@@ -276,18 +276,19 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
           Lwt.return_error
             (Failed ("Failed to import repository: " ^ friendly_exception e)) )
   in
+  let read_local_commit did =
+    try%lwt get_local_commit did |> Lwt.map Result.ok
+    with exn ->
+      Lwt.return_error
+        (Failed ("Failed to read your repository: " ^ friendly_exception exn))
+  in
   match%lwt check_unfinished state db with
   | Error e ->
       Lwt.return_error (Failed e)
   | Ok _ -> (
-      match%lwt
-        Lwt.map
-          (fun local -> (state.local_repo, local))
-          (get_local_commit did)
-      with
-      | exception exn ->
-          Lwt.return_error
-            (Failed ("Failed to read your repository: " ^ friendly_exception exn))
+      let open Lwt_result.Syntax in
+      let* local = read_local_commit did in
+      match (state.local_repo, local) with
       | Keep {head}, Some (cid, _) when cid = head ->
           Lwt.return_ok (Unchanged {state with head= Some head})
       | Keep _, _ ->
