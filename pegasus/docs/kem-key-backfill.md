@@ -97,5 +97,4 @@ If an operation damages an identity, a higher-priority rotation key can replace 
 
 ## Open questions
 
-- Pegasus can't yet reserve a KEM key before an account exists (`com.atproto.server.reserveKemKey`). It isn't needed for the backfill, but outside migration tools may call it.
 - How to publish the key when an account first uses a space, for accounts that a sweep missed. The same steps apply, including the checkpoint, but the user is waiting for the result.

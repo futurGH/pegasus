@@ -48,13 +48,14 @@ let write writes =
   let%lwt _ = Repository.apply_writes repo writes None in
   Lwt.return_unit
 
-let create rkey : Repository.repo_write =
+let create ?(fields = []) rkey : Repository.repo_write =
   Create
     { type'= "com.atproto.repo.applyWrites#create"
     ; collection
     ; rkey= Some rkey
     ; value=
-        `Assoc [("$type", `String collection); ("text", `String rkey)]
+        `Assoc
+          (("$type", `String collection) :: ("text", `String rkey) :: fields)
         |> Repository.Lex.repo_record_of_yojson |> Result.get_ok }
 
 let delete rkey : Repository.repo_write =
@@ -71,14 +72,26 @@ let records () =
 
 let paths = List.map (fun rkey -> collection ^ "/" ^ rkey)
 
+let check_records name rkeys =
+  let%lwt actual = records () in
+  check (list string) name (paths rkeys) actual ;
+  Lwt.return_unit
+
+let commit () =
+  let%lwt {commit; _} = Repository.load did in
+  Lwt.return (Option.get commit)
+
 let export () =
   let%lwt repo = Repository.load did in
   let%lwt stream = Repository.export_car repo in
   let%lwt car = Car.collect_stream stream in
-  let%lwt {commit; _} = Repository.load did in
-  Lwt.return (car, Option.get commit |> fst |> Cid.to_string)
+  let%lwt head, {rev; _} = commit () in
+  Lwt.return (car, Cid.to_string head, rev)
 
 let database = Util.Constants.user_db_filepath did
+
+let database_files () =
+  List.filter Sys.file_exists [database; database ^ "-wal"; database ^ "-shm"]
 
 let save_database () =
   User_store.with_closed did (fun () ->
@@ -90,11 +103,23 @@ let restore_database saved =
       Lwt_io.with_file ~mode:Output database (fun file ->
           Lwt_io.write file saved ) )
 
+let use_signing_key db signing_key =
+  Util.Sqlite.use_pool db (fun conn ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      C.exec
+        Caqti_request.Infix.(
+          Caqti_type.(t2 string string ->. unit)
+            "UPDATE actors SET signing_key = ? WHERE did = ?" )
+        (signing_key, did) )
+
 type old_pds =
   { car: bytes
-  ; mutable head: string
+  ; key: Kleidos.key  (** what it signs the repo with *)
+  ; head: string
+  ; rev: string
   ; mutable record_count: int
   ; mutable failing: string list
+  ; mutable during_download: unit -> unit Lwt.t
   ; mutable downloads: int }
 
 (* stands in for the PDS that an account is moving from *)
@@ -112,14 +137,14 @@ let with_old_pds old_pds f =
           ~body:"" ()
     | "com.atproto.sync.getLatestCommit" ->
         respond
-          (`Assoc [("cid", `String old_pds.head); ("rev", `String "unused")])
+          (`Assoc [("cid", `String old_pds.head); ("rev", `String old_pds.rev)])
     | "com.atproto.server.checkAccountStatus" ->
         respond
           (`Assoc
              [ ("activated", `Bool true)
              ; ("validDid", `Bool true)
              ; ("repoCommit", `String old_pds.head)
-             ; ("repoRev", `String "unused")
+             ; ("repoRev", `String old_pds.rev)
              ; ("repoBlocks", `Int 1)
              ; ("indexedRecords", `Int old_pds.record_count)
              ; ("privateStateValues", `Int 0)
@@ -127,10 +152,21 @@ let with_old_pds old_pds f =
              ; ("importedBlobs", `Int 0) ] )
     | "com.atproto.sync.getRepo" ->
         old_pds.downloads <- old_pds.downloads + 1 ;
-        Cohttp_lwt_unix.Server.respond_string ~status:`OK
+        let car = Bytes.to_string old_pds.car in
+        let half = String.length car / 2 in
+        let parts =
+          [ (fun () -> Lwt.return (String.sub car 0 half))
+          ; (fun () ->
+              let%lwt () = old_pds.during_download () in
+              Lwt.return (String.sub car half (String.length car - half)) ) ]
+        in
+        let body =
+          Lwt_stream.of_list parts |> Lwt_stream.map_s (fun f -> f ())
+        in
+        Cohttp_lwt_unix.Server.respond ~status:`OK
           ~headers:
             (Cohttp.Header.init_with "content-type" "application/vnd.ipld.car")
-          ~body:(Bytes.to_string old_pds.car)
+          ~body:(Cohttp_lwt.Body.of_stream body)
           ()
     | _ ->
         Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
@@ -159,95 +195,284 @@ let with_old_pds old_pds f =
            () ) )
     (fun () -> Lwt.wakeup stopper () ; server)
 
-(* the account left when it had one and two. at its other PDS, one was deleted and
-   three was added *)
-let with_former_account f db =
+(* the account left after [before], and [since] is what was written at its other
+   PDS, which has its own signing key *)
+let with_former_account ?(before = [create "one"; create "two"])
+    ?(since = [delete "one"; create "three"]) f db =
   let%lwt () = create_account db in
-  let%lwt () = write [create "one"; create "two"] in
+  let%lwt () = write before in
+  let%lwt {signing_key; _} = actor db in
   let%lwt older = save_database () in
-  let%lwt () = write [delete "one"; create "three"] in
-  let%lwt car, head = export () in
+  let key, _ = Kleidos.K256.generate_keypair () in
+  let%lwt () = use_signing_key db (Kleidos.K256.privkey_to_multikey key) in
+  let%lwt () = write since in
+  let%lwt car, head, rev = export () in
+  let%lwt rkeys = records () in
+  let%lwt {key; _} = Repository.load did in
   let%lwt () = restore_database older in
+  let%lwt () = use_signing_key db signing_key in
   let%lwt () = Data_store.deactivate_actor did db in
-  let old_pds = {car; head; record_count= 2; failing= []; downloads= 0} in
+  let old_pds =
+    { car
+    ; key= Kleidos.derive_pubkey key
+    ; head
+    ; rev
+    ; record_count= List.length rkeys
+    ; failing= []
+    ; during_download= (fun () -> Lwt.return_unit)
+    ; downloads= 0 }
+  in
   with_old_pds old_pds (f db old_pds)
 
-let sync client db =
-  match%lwt Ops.sync_repo ~did client db with
-  | Ok `Current ->
-      Lwt.return "current"
-  | Ok `Imported ->
-      Lwt.return "imported"
-  | Error e ->
-      Lwt.return e
+let new_state db : State.t Lwt.t =
+  let%lwt {deactivated_at; _} = actor db in
+  Lwt.return
+    { State.did
+    ; handle
+    ; old_pds= "https://old.invalid"
+    ; session= `Null
+    ; email
+    ; blobs_imported= 0
+    ; blobs_failed= 0
+    ; blobs_cursor= ""
+    ; plc_requested= false
+    ; blob_failures_blocked= false
+    ; deactivated_at
+    ; old_signing_key= None
+    ; local_repo= Undecided
+    ; imported_rev= None
+    ; missing_accepted= false
+    ; preferences_copied= false
+    ; new_password_hash= None }
 
-let check_records name rkeys =
-  let%lwt actual = records () in
-  check (list string) name (paths rkeys) actual ;
-  Lwt.return_unit
+let show_local_repo local_repo =
+  State.local_repo_to_yojson local_repo |> Yojson.Safe.to_string
 
-(* the import itself needs the account's DID document, which it doesn't get here *)
-let import_failed =
-  "Failed to import repository: could not resolve commit signer"
+let describe = function
+  | Ok (Ops.Unchanged {local_repo; _}) ->
+      "unchanged " ^ show_local_repo local_repo
+  | Ok (Imported {local_repo; _}) ->
+      "imported " ^ show_local_repo local_repo
+  | Ok (Undecided {local_repo; _}) ->
+      "undecided " ^ show_local_repo local_repo
+  | Error (Ops.Failed e) ->
+      e
+  | Error Kept_copy_gone ->
+      "kept copy gone"
+
+let sync ?signing_keys old_pds client db state =
+  let signing_keys =
+    Option.value signing_keys ~default:(fun _ ->
+        Lwt.return
+          {Repository.current= old_pds.key; earlier= (fun () -> Lwt.return [])} )
+  in
+  old_pds.downloads <- 0 ;
+  Ops.sync_repo ~signing_keys state client db
+
+(* returns the new state, which is what a move goes on with *)
+let check_sync ?signing_keys ?(downloads = 0) name old_pds client db state
+    expected =
+  let%lwt result = sync ?signing_keys old_pds client db state in
+  check string name expected (describe result) ;
+  check int (name ^ ": downloads") downloads old_pds.downloads ;
+  match result with
+  | Ok (Unchanged state | Imported state | Undecided state) ->
+      Lwt.return state
+  | Error _ ->
+      Lwt.return state
+
+let imported = "imported " ^ show_local_repo Replace
+
+let unchanged = "unchanged " ^ show_local_repo Replace
 
 let test_sync db old_pds client =
-  let check_sync name ~downloads expected =
-    old_pds.downloads <- 0 ;
-    let%lwt result = sync client db in
-    check bool
-      (Printf.sprintf "%s: %s" name result)
-      true
-      (String.starts_with ~prefix:expected result) ;
-    check int (name ^ ": downloads") downloads old_pds.downloads ;
-    check_records name ["one"; "two"]
+  let check_sync ?signing_keys ?downloads name =
+    check_sync ?signing_keys ?downloads name old_pds client db
   in
-  let%lwt () = check_sync "older copy" ~downloads:1 import_failed in
+  let%lwt state = new_state db in
   old_pds.failing <- ["com.atproto.sync.getRepo"] ;
-  let%lwt () =
-    check_sync "unavailable" ~downloads:0 "Failed to fetch repo: 503"
+  let%lwt _ =
+    check_sync "unavailable" state "Failed to fetch repo: 503 UnknownError."
   in
-  let%lwt {commit; _} = Repository.load did in
-  old_pds.head <- Option.get commit |> fst |> Cid.to_string ;
-  let%lwt () = check_sync "same copy" ~downloads:0 "current" in
+  old_pds.failing <- [] ;
+  let other_key, _ = Kleidos.K256.generate_keypair () in
+  let other_key =
+    Kleidos.(
+      derive_pubkey (K256.privkey_to_multikey other_key |> parse_multikey_str) )
+  in
+  let keys ?(earlier = []) current _ =
+    Lwt.return {Repository.current; earlier= (fun () -> Lwt.return earlier)}
+  in
+  let%lwt _ =
+    check_sync "signed by someone else" ~downloads:1
+      ~signing_keys:(keys other_key) state
+      "Failed to import repository: repository commit signature is invalid"
+  in
+  let%lwt () = check_records "nothing has changed" ["one"; "two"] in
+  let%lwt state = check_sync "newer copy" ~downloads:1 state imported in
+  let%lwt () = check_records "newer copy" ["three"; "two"] in
+  check (option string) "rev" (Some old_pds.rev) state.imported_rev ;
+  let%lwt state = check_sync "same copy" state unchanged in
   old_pds.failing <- ["com.atproto.sync.getLatestCommit"] ;
-  check_sync "can't tell" ~downloads:1 import_failed
-
-(* a repo that was already here says nothing about whether the import is done *)
-let test_resume db _old_pds _client =
-  let%lwt resume_state = State.check_resume_state ~did db in
-  check bool "imports the repo" true (resume_state = Ok NeedsImport) ;
-  let%lwt () = Data_store.activate_actor did db in
-  let%lwt resume_state = State.check_resume_state ~did db in
-  check bool "active" true (resume_state = Ok AlreadyActive) ;
+  let%lwt state = check_sync "can't tell" ~downloads:1 state imported in
+  let%lwt _ =
+    check_sync "older than before" ~downloads:1
+      {state with imported_rev= Some (Mist.Tid.now ())}
+      "Failed to import repository: your old PDS sent an older copy than it \
+       did before. Please try again in a moment."
+  in
+  let%lwt state = new_state db in
+  let%lwt _ =
+    check_sync "signed with an earlier key" ~downloads:1
+      ~signing_keys:(keys ~earlier:[old_pds.key] other_key)
+      state imported
+  in
   Lwt.return_unit
 
 (* from a page left open in another browser when the move was finished *)
-let test_active_account db _old_pds client =
+let test_active_account db old_pds client =
+  let%lwt state = new_state db in
   let%lwt () = Data_store.activate_actor did db in
-  let%lwt result = sync client db in
-  check string "refused" State.already_active result ;
+  let check_sync name = check_sync name old_pds client db in
+  let%lwt _ = check_sync "active" state State.already_active in
+  let%lwt () = Lwt_unix.sleep 0.002 in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt _ =
+    check_sync "used since" state
+      "This account was used on this PDS after you started moving it. Please \
+       start over."
+  in
   check_records "nothing is replaced" ["one"; "two"]
 
-let test_choose _db old_pds client =
-  let choose () = Ops.choose_repo ~did client in
-  let check_choice name expected =
-    let%lwt actual = choose () in
-    check string name
-      (State.local_repo_to_yojson expected |> Yojson.Safe.to_string)
-      (State.local_repo_to_yojson actual |> Yojson.Safe.to_string) ;
-    Lwt.return_unit
+(* downloading the repo can take long enough for the move to be finished from
+   another browser *)
+let test_slow_download db old_pds client =
+  let failed e = "Failed to import repository: " ^ e in
+  let check_sync name = check_sync name ~downloads:1 old_pds client db in
+  let%lwt state = new_state db in
+  old_pds.during_download <- (fun () -> Data_store.activate_actor did db) ;
+  let%lwt _ = check_sync "active" state (failed State.already_active) in
+  let%lwt () = check_records "nothing is replaced" ["one"; "two"] in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt state = new_state db in
+  old_pds.during_download <-
+    (fun () ->
+      let%lwt () = Lwt_unix.sleep 0.1 in
+      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+      Lwt.return_unit ) ;
+  let%lwt _ =
+    check_sync "deleted" state
+      (failed "This account isn't on this PDS anymore. Please start over.")
   in
-  let%lwt () = check_choice "as many records" State.Replace in
-  old_pds.record_count <- 1 ;
-  let%lwt () = check_choice "half of them" State.Replace in
+  check (list string) "nothing is left" [] (database_files ()) ;
+  Lwt.return_unit
+
+let test_choose db old_pds client =
+  let check_sync ?downloads name =
+    check_sync ?downloads name old_pds client db
+  in
+  let%lwt state = new_state db in
+  let%lwt head, _ = commit () in
+  let head = Cid.to_string head in
+  let ask there = "undecided " ^ show_local_repo (Ask {here= 5; there; head}) in
+  let%lwt _ = check_sync "far fewer records" state (ask 1) in
   old_pds.record_count <- 0 ;
-  let%lwt () = check_choice "none" (State.Ask {here= 2; there= 0}) in
+  let%lwt _ = check_sync "no records" state (ask 0) in
+  (* it counts wrong, or not at all *)
+  old_pds.record_count <- 5 ;
+  let%lwt _ = check_sync "wrong count" ~downloads:1 state (ask 1) in
   old_pds.failing <- ["com.atproto.server.checkAccountStatus"] ;
-  let%lwt () = check_choice "unknown" State.Replace in
-  old_pds.failing <- [] ;
-  let%lwt {commit; _} = Repository.load did in
-  old_pds.head <- Option.get commit |> fst |> Cid.to_string ;
-  check_choice "the same copy" State.Replace
+  let%lwt state = check_sync "no count" ~downloads:1 state (ask 1) in
+  let all = ["five"; "four"; "one"; "three"; "two"] in
+  let%lwt () = check_records "nothing is replaced yet" all in
+  let keep = {state with local_repo= Keep {head}} in
+  let%lwt _ =
+    check_sync "keeps the one here" keep
+      ("unchanged " ^ show_local_repo keep.local_repo)
+  in
+  let%lwt () = check_records "still there" all in
+  let%lwt state =
+    check_sync "takes the other one" ~downloads:1
+      {state with local_repo= Replace}
+      imported
+  in
+  let%lwt () = check_records "replaced" ["five"] in
+  let%lwt _ = check_sync "chose the one that's gone" keep "kept copy gone" in
+  (* it has been replaced already, so there's nothing left to ask *)
+  let%lwt _ = check_sync "goes on" state unchanged in
+  Lwt.return_unit
+
+let test_half_the_records db old_pds client =
+  old_pds.record_count <- 1 ;
+  let%lwt state = new_state db in
+  let%lwt _ =
+    check_sync "doesn't ask" ~downloads:1 old_pds client db state imported
+  in
+  Lwt.return_unit
+
+let events_since db seq =
+  let%lwt events = Data_store.list_firehose_since db ~since:seq ~limit:100 in
+  Lwt.return events
+
+let latest_seq = Sequencer.DB.latest_seq
+
+(* a repo is signed with the key of the PDS it was last changed on *)
+let test_activate db old_pds client =
+  let activate () =
+    let%lwt seq = latest_seq db in
+    let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+    events_since db seq
+  in
+  let types = List.map (fun ({t; _} : Data_store.Types.firehose_event) -> t) in
+  let is_signed_here () =
+    let%lwt {key; _} = Repository.load did in
+    let%lwt _, commit = commit () in
+    Lwt.return
+      (Repository.verify_commit_signature commit
+         ~public_key:(Kleidos.derive_pubkey key) )
+  in
+  let%lwt state = new_state db in
+  let%lwt _ = sync old_pds client db state in
+  let%lwt signed_here = is_signed_here () in
+  check bool "signed with the other key" false signed_here ;
+  let%lwt _, imported = commit () in
+  let%lwt events = activate () in
+  check (list string) "tells relays about the new commit"
+    ["#account"; "#identity"; "#sync"]
+    (types events) ;
+  let%lwt signed_here = is_signed_here () in
+  check bool "signed again" true signed_here ;
+  let%lwt head, renewed = commit () in
+  check bool "has a newer rev" true (renewed.rev > imported.rev) ;
+  check string "has the same records"
+    (Cid.to_string imported.data)
+    (Cid.to_string renewed.data) ;
+  let sync_event =
+    (List.nth events 2).data |> Sequencer.Parse.parse_sync |> Result.get_ok
+  in
+  let%lwt roots, _ = Car.read_car_stream (Lwt_seq.return sync_event.blocks) in
+  check (list string) "is what relays get"
+    [Cid.to_string head]
+    (List.map Cid.to_string roots) ;
+  let%lwt () = check_records "after that" ["three"; "two"] in
+  let%lwt events = activate () in
+  check (list string) "active already" ["#account"] (types events) ;
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt events = activate () in
+  check (list string) "active again"
+    ["#account"; "#identity"; "#sync"]
+    (types events) ;
+  let%lwt () = write [create "four"] in
+  check_records "can be written to" ["four"; "three"; "two"]
+
+(* nothing has been copied yet, so there's no commit to sign *)
+let test_activate_empty db =
+  let%lwt () = create_actor db in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt {deactivated_at; _} = actor db in
+  check bool "active" true (deactivated_at = None) ;
+  Lwt.return_unit
 
 let update_handle db handle =
   match%lwt Ops.update_handle ~did ~handle db with
@@ -292,13 +517,18 @@ let test_login db =
     create_actor db ~did:other ~handle:"taken.invalid"
       ~email:"other@example.invalid"
   in
-  let update ?password email =
+  let update ?password ?in_use name email =
     let new_password_hash =
       Option.map
         (fun password -> Bcrypt.hash password |> Bcrypt.string_of_hash)
         password
     in
-    Ops.update_login ~did ~email ~new_password_hash db
+    let%lwt {password_updated; email_in_use} =
+      Ops.update_login ~did ~email ~new_password_hash db
+    in
+    check bool (name ^ ": new password") (password <> None) password_updated ;
+    check (option string) (name ^ ": address in use") in_use email_in_use ;
+    Lwt.return_unit
   in
   let check_login name ~email ~password =
     let%lwt {email= stored; _} = actor db in
@@ -308,17 +538,30 @@ let test_login db =
     Lwt.return_unit
   in
   let%lwt () = Data_store.confirm_email ~did db in
-  let%lwt () = update (String.uppercase_ascii email) in
+  let%lwt () = update "unchanged" (String.uppercase_ascii email) in
   let%lwt () = check_login "unchanged" ~email ~password:"test-only" in
   let%lwt {email_confirmed_at; _} = actor db in
   check bool "still confirmed" true (Option.is_some email_confirmed_at) ;
-  let%lwt () = update (did ^ "@" ^ Env.hostname) in
-  let%lwt () = check_login "unknown address" ~email ~password:"test-only" in
-  let%lwt () = update ~password:"changed" "other@example.invalid" in
-  let%lwt () = check_login "address in use" ~email ~password:"changed" in
-  let%lwt () = update ~password:"again" "New@example.invalid" in
   let%lwt () =
-    check_login "both changed" ~email:"new@example.invalid" ~password:"again"
+    Lwt_list.iter_s
+      (fun unusable ->
+        let%lwt () = update unusable unusable in
+        check_login unusable ~email ~password:"test-only" )
+      [ did ^ "@" ^ Env.hostname
+      ; ""
+      ; "taken.invalid"
+      ; other
+      ; "Someone <someone@example.invalid>"
+      ; "a@example.invalid, b@example.invalid" ]
+  in
+  let%lwt () =
+    update "in use" ~password:"changed" ~in_use:"other@example.invalid"
+      "Other@example.invalid"
+  in
+  let%lwt () = check_login "in use" ~email ~password:"changed" in
+  let%lwt () = update "both" ~password:"again" "New@example.invalid" in
+  let%lwt () =
+    check_login "both" ~email:"new@example.invalid" ~password:"again"
   in
   let%lwt _ = Api.Server.DeleteAccount.delete_account ~did:other db in
   Lwt.return_unit
@@ -327,17 +570,97 @@ let test_login db =
 let test_deleted_account db =
   let%lwt () = create_account db in
   let%lwt () = write [create "one"] in
-  let files () =
-    List.filter Sys.file_exists [database; database ^ "-wal"; database ^ "-shm"]
-  in
   let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
-  check (list string) "nothing is left" [] (files ()) ;
+  check (list string) "nothing is left" [] (database_files ()) ;
   let%lwt () = create_account db in
   let%lwt () = check_records "starts empty" [] in
   let%lwt () = write [create "two"] in
   (* as after a restart *)
   let%lwt () = User_store.with_closed did Lwt.return in
   check_records "is saved" ["two"]
+
+(* writes that are waiting or being saved when an account is deleted *)
+let test_deleted_during_writes db =
+  let%lwt () = create_account db in
+  let writes =
+    List.init 10 (fun i ->
+        let rkeys = List.init 20 (Printf.sprintf "%d-%d" i) in
+        try%lwt write (List.map create rkeys) with _ -> Lwt.return_unit )
+  in
+  let%lwt () = Lwt.pause () in
+  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+  let%lwt () = Lwt.join writes in
+  check (list string) "nothing is left" [] (database_files ()) ;
+  let%lwt () = create_account db in
+  let%lwt () = check_records "starts empty" [] in
+  let%lwt () = write [create "one"] in
+  check_records "can be written to" ["one"]
+
+(* requests that wait for the database when it's closed get an answer right away,
+   also if they only ask for more after that *)
+let test_deleted_during_reads db =
+  let%lwt () = create_account db in
+  let%lwt () = write [create "one"] in
+  let%lwt {db= us; _} = Repository.load did in
+  let busy, finish = Lwt.wait () in
+  let answered = ref 0 in
+  let slow = Util.Sqlite.use_pool us.db (fun _ -> Lwt.map Result.ok busy) in
+  let read () =
+    let%lwt () =
+      Lwt_list.iter_s
+        (fun _ ->
+          try%lwt User_store.count_records us |> Lwt.map ignore
+          with _ -> Lwt.return_unit )
+        [1; 2; 3; 4; 5]
+    in
+    incr answered ; Lwt.return_unit
+  in
+  let reads = List.init 20 (fun _ -> read ()) in
+  let deleted = Api.Server.DeleteAccount.delete_account ~did db in
+  let%lwt () = Lwt_unix.sleep 0.1 in
+  let late = List.init 20 (fun _ -> read ()) in
+  Lwt.wakeup_later finish () ;
+  let%lwt () = slow in
+  let%lwt _ = deleted in
+  let%lwt () = Lwt.pick [Lwt.join (reads @ late); Lwt_unix.sleep 5.] in
+  check int "answered" 40 !answered ;
+  check (list string) "nothing is left" [] (database_files ()) ;
+  Lwt.return_unit
+
+let test_missing_blobs db =
+  let cids =
+    List.init 5 (fun i -> Cid.create Raw (Bytes.of_string (string_of_int i)))
+  in
+  let%lwt () = create_account db in
+  let blob cid =
+    `Assoc
+      [ ("$type", `String "blob")
+      ; ("ref", Cid.to_yojson cid)
+      ; ("mimeType", `String "text/plain")
+      ; ("size", `Int 1) ]
+  in
+  let%lwt () =
+    write
+      (List.mapi
+         (fun i cid -> create ~fields:[("blob", blob cid)] (string_of_int i))
+         cids )
+  in
+  let sorted = List.map Cid.to_string cids |> List.sort String.compare in
+  let rec pages_after cursor =
+    match%lwt Ops.list_missing_blobs ~did ~limit:2 ~cursor with
+    | Error e ->
+        fail e
+    | Ok [] ->
+        Lwt.return []
+    | Ok page ->
+        let%lwt rest = pages_after (List.nth page (List.length page - 1)) in
+        Lwt.return (page @ rest)
+  in
+  let%lwt pages = pages_after "" in
+  check (list string) "a page at a time" sorted pages ;
+  let%lwt all = Ops.list_all_missing_blobs ~did in
+  check (list string) "all of them" sorted (List.sort String.compare all) ;
+  Lwt.return_unit
 
 let test_state () =
   let old =
@@ -357,14 +680,23 @@ let test_state () =
       fail e
   | Ok state ->
       check bool "a move started before an update goes on" true
-        (state.plc_requested && state.local_repo = Replace) ;
-      let state =
-        { state with
-          local_repo= Ask {here= 9; there= 3}
-        ; new_password_hash= Some "hash" }
-      in
-      check bool "is saved and read back" true
-        (State.of_yojson (State.to_yojson state) = Ok state)
+        (state.plc_requested && state.local_repo = Undecided) ;
+      List.iter
+        (fun local_repo ->
+          let state =
+            { state with
+              local_repo
+            ; imported_rev= Some "rev"
+            ; new_password_hash= Some "hash" }
+          in
+          check bool
+            ("is saved and read back: " ^ show_local_repo local_repo)
+            true
+            (State.of_yojson (State.to_yojson state) = Ok state) )
+        [ Undecided
+        ; Replace
+        ; Keep {head= "head"}
+        ; Ask {here= 9; there= 3; head= "head"} ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;
@@ -373,17 +705,33 @@ let () =
       , [ ( "copies the newer repo"
           , `Quick
           , with_db (with_former_account test_sync) )
-        ; ( "goes on with the import"
-          , `Quick
-          , with_db (with_former_account test_resume) )
         ; ( "never replaces an active account"
           , `Quick
           , with_db (with_former_account test_active_account) )
+        ; ( "notices what happens during a slow download"
+          , `Quick
+          , with_db (with_former_account test_slow_download) )
         ; ( "asks if most records are gone"
           , `Quick
-          , with_db (with_former_account test_choose) )
+          , with_db
+              (with_former_account test_choose
+                 ~before:
+                   (List.map create ["one"; "two"; "three"; "four"; "five"])
+                 ~since:(List.map delete ["one"; "two"; "three"; "four"]) ) )
+        ; ( "doesn't ask if half of them are left"
+          , `Quick
+          , with_db (with_former_account test_half_the_records) )
+        ; ( "signs the repo again"
+          , `Quick
+          , with_db (with_former_account test_activate) )
         ; ("follows the handle", `Quick, with_db test_handle)
         ; ("follows the login", `Quick, with_db test_login)
         ; ("after being deleted here", `Quick, with_db test_deleted_account) ]
       )
+    ; ( "arriving"
+      , [ ("without a repo", `Quick, with_db test_activate_empty)
+        ; ("lists missing blobs", `Quick, with_db test_missing_blobs) ] )
+    ; ( "deleting"
+      , [ ("during writes", `Quick, with_db test_deleted_during_writes)
+        ; ("during reads", `Quick, with_db test_deleted_during_reads) ] )
     ; ("state", [("from an older version", `Quick, test_state)]) ]

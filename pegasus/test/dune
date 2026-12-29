@@ -1,5 +1,6 @@
 (tests
  (names
+  test_backup
   test_account_move
   test_public_blobs
   test_sequencer
@@ -16,16 +17,20 @@
   test_oauth_sessions
   test_sync_blocks
   test_put_record
+  test_apply_writes
   test_kem_key
+  test_identity_update
+  test_reserved_keys
   test_access_control)
  (package pegasus)
- (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)
+ (libraries aws-s3 ipld pegasus lwt lwt.unix lwt_ppx alcotest sqlite3 str)
  (preprocess
   (pps lwt_ppx))
  (action
   (setenv PDS_HOSTNAME oauth-test.invalid
-   (setenv PDS_ADMIN_PASSWORD test-only
-    (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-     (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-      (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-       (run %{test}))))))))
+   (setenv PDS_DATA_DIR data-%{test}
+    (setenv PDS_ADMIN_PASSWORD test-only
+     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        (run %{test})))))))))

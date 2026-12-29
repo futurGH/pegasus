@@ -140,8 +140,6 @@ type audit_log_entry =
   ; created_at: string [@key "createdAt"] }
 [@@deriving yojson {strict= false}]
 
-type audit_log = audit_log_entry list [@@deriving yojson {strict= false}]
-
 let sign_operation (key : Kleidos.key) operation : signed_operation =
   let cbor = unsigned_operation_to_yojson operation |> Dag_cbor.encode_yojson in
   let sig_bytes = Kleidos.sign ~privkey:key ~msg:cbor in
@@ -153,9 +151,6 @@ let sign_operation (key : Kleidos.key) operation : signed_operation =
   | Operation
       {type'; rotation_keys; verification_methods; also_known_as; services; prev}
     ->
-      assert (
-        Util.sig_matches_some_did_key ~did_keys:rotation_keys
-          ~signature:sig_bytes ~msg:cbor ) ;
       Operation
         { type'
         ; rotation_keys
@@ -214,13 +209,22 @@ let validate_kem_key ~kem_key ~published_methods (op : signed_operation) =
       | _ ->
           Ok () )
 
-let validate_operation ~handle ?signing_key (op : signed_operation) =
+(* whether this PDS can sign the operation that follows one with these keys. the
+   directory only accepts signatures from the keys in the previous operation *)
+let can_sign_next ~rotation_keys =
   let pds_pubkey =
     Env.rotation_key |> Kleidos.derive_pubkey |> Kleidos.pubkey_to_did_key
   in
+  List.mem pds_pubkey rotation_keys
+
+let cannot_sign_next =
+  "this PDS can't update the identity because its key isn't one of the \
+   identity's rotation keys"
+
+let validate_operation ~handle ?signing_key (op : signed_operation) =
   match op with
   | Operation op -> (
-      if not (List.mem pds_pubkey op.rotation_keys) then
+      if not (can_sign_next ~rotation_keys:op.rotation_keys) then
         Error "rotation keys must include the PDS public key"
       else
         match List.assoc_opt "atproto_pds" op.services with
@@ -336,21 +340,75 @@ let get_data ?(endpoint = default_endpoint) did :
              (Http.Status.to_int s) body_str
   with e -> Lwt.return_error (Printexc.to_string e)
 
-let get_audit_log ?endpoint did : (audit_log, string) Lwt_result.t =
-  let uri =
-    Uri.of_string
-    @@ Format.sprintf "%s/%s/log/audit"
-         (Option.value endpoint ~default:"https://plc.directory")
-         did
-  in
+(* leaves out the entries that were undone by a later one *)
+let get_audit_log ?(endpoint = default_endpoint) did :
+    (Yojson.Safe.t list, string) Lwt_result.t =
+  let uri = Uri.of_string @@ Format.sprintf "%s/%s/log/audit" endpoint did in
   let headers = Http.Header.init_with "Accept" "application/json" in
-  let%lwt status, body =
+  match%lwt
     Util.Http.fetch ~timeout:30. ~max_size:(10 * 1024 * 1024) ~headers uri
-  in
-  match status with
-  | `OK ->
-      Lwt.return @@ audit_log_of_yojson @@ Yojson.Safe.from_string body
-  | s ->
+  with
+  | `OK, body -> (
+    match
+      Yojson.Safe.(from_string body |> Util.to_list)
+      |> List.filter (fun entry ->
+          Yojson.Safe.Util.member "nullified" entry <> `Bool true )
+    with
+    | log ->
+        Lwt.return_ok log
+    | exception (Yojson.Json_error _ | Yojson.Safe.Util.Type_error _) ->
+        Lwt.return_error "the PLC directory's answer isn't an audit log" )
+  | s, body ->
       Lwt.return_error
       @@ Format.sprintf "error %d while fetching audit log; %s"
            (Http.Status.to_int s) body
+  | exception exn ->
+      Log.err (fun log ->
+          log "couldn't fetch the audit log of %s: %s" did
+            (Printexc.to_string exn) ) ;
+      Lwt.return_error "couldn't reach the PLC directory"
+
+(* the operation that an update to this DID has to follow. it's the only one
+   that's parsed, because accounts from before 2023 start with one in a format
+   that's no longer used *)
+let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
+    =
+  Lwt_result.bind_result (get_audit_log ?endpoint did) (fun log ->
+      let open Yojson.Safe.Util in
+      match Mist.Util.last log with
+      | None ->
+          Error "the audit log is empty"
+      | Some entry -> (
+        match
+          ( entry |> member "operation" |> member "type"
+          , audit_log_entry_of_yojson entry )
+        with
+        | `String "plc_tombstone", _ ->
+            Error "this identity has been deleted from the PLC directory"
+        | _, Ok entry ->
+            Ok entry
+        | _, Error _ | (exception (Type_error _ | Yojson.Json_error _)) ->
+            Error "the latest operation isn't in a format this PDS knows" ) )
+
+(* all the atproto keys this DID has had, as multikeys *)
+let get_signing_keys ?endpoint did : (string list, string) Lwt_result.t =
+  let signing_key entry =
+    let open Yojson.Safe.Util in
+    match
+      let operation = member "operation" entry in
+      match member "type" operation with
+      | `String "plc_operation" ->
+          operation |> member "verificationMethods" |> member "atproto"
+      | `String "create" ->
+          member "signingKey" operation
+      | _ ->
+          `Null
+    with
+    | `String key when String.starts_with ~prefix:"did:key:" key ->
+        Some (String.sub key 8 (String.length key - 8))
+    | _ | (exception Type_error _) ->
+        None
+  in
+  get_audit_log ?endpoint did
+  |> Lwt_result.map (fun log ->
+      List.filter_map signing_key log |> List.sort_uniq String.compare )

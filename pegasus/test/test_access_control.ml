@@ -56,8 +56,11 @@ let with_db f () =
              ~kem_key:
                Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
-         cache_did did ; f db )
+         cache_did did ;
+         Data_store.pool := Some db ;
+         f db )
        (fun () ->
+         Data_store.pool := None ;
          let%lwt () = Caqti_lwt_unix.Pool.drain db in
          List.iter
            (fun suffix ->
@@ -138,8 +141,8 @@ let deactivate db auth =
     ~headers:[("Content-Type", "application/json")]
     Api.Server.DeactivateAccount.handler
 
-let import db auth =
-  call db auth `POST "com.atproto.repo.importRepo" ~body:"not a car"
+let import ?(body = "not a car") db auth =
+  call db auth `POST "com.atproto.repo.importRepo" ~body
     Api.Repo.ImportRepo.handler
 
 let upload db auth =
@@ -271,11 +274,42 @@ let test_import_scope db =
   let access, _ = Jwt.generate_jwt did in
   Lwt_list.iter_s
     (fun auth ->
-      (* there's no repo to import into, so getting past the check is a 500 *)
-      let%lwt status, _ = import db auth in
-      check int "allowed" 500 status ;
+      (* it isn't a car, so getting past the check is a 400 *)
+      let%lwt status, body = import db auth in
+      check int "allowed" 400 status ;
+      check bool "has the scope" false
+        (Util.str_contains ~affix:"InsufficientScope" body) ;
       Lwt.return_unit )
     [App "atproto account:repo?action=manage"; Bearer access]
+
+(* the car is fine, so the client should try again later *)
+let test_import_without_directory db =
+  (* a method that no directory is asked about *)
+  let did = "did:example:accesscontroltest" in
+  let%lwt () =
+    Data_store.create_actor db ~did ~handle:"import-test.invalid"
+      ~email:"import@example.invalid" ~password:"test-only"
+      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  Lwt.finalize
+    (fun () ->
+      let%lwt repo = Repository.load ~create:true did in
+      let%lwt _ = Repository.put_initial_commit repo in
+      let%lwt car = Repository.export_car repo in
+      let%lwt car = Car.collect_stream car in
+      let access, _ = Jwt.generate_jwt did in
+      let%lwt status, body =
+        import ~body:(Bytes.to_string car) db (Bearer access)
+      in
+      check int "status" 500 status ;
+      check bool "says why" true
+        (Util.str_contains ~affix:"could not resolve commit signer" body) ;
+      Lwt.return_unit )
+    (fun () ->
+      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+      Lwt.return_unit )
 
 let preferences_scope method_ aud =
   Printf.sprintf "atproto rpc:app.bsky.actor.%s?aud=%s" method_
@@ -1261,6 +1295,10 @@ let () =
       , [ ("have one purpose", `Quick, with_db test_codes_have_one_purpose)
         ; ("change a confirmed address", `Quick, with_db test_email_update_code)
         ] )
+    ; ( "importRepo"
+      , [ ( "can be tried again when the directory is down"
+          , `Quick
+          , with_db test_import_without_directory ) ] )
     ; ( "createAccount"
       , [ ( "needs proof of did ownership"
           , `Quick

@@ -220,6 +220,8 @@ let post_handler =
                       render_page ~error:("Handle " ^ e) ()
                   | Error HandleTaken ->
                       render_page ~error:"Handle already taken" ()
+                  | Error CannotSign ->
+                      render_page ~error:Identity_util.cannot_change_handle ()
                   | Error (InternalServerError _) ->
                       render_page ~error:"Internal server error" () )
               | Some "change_email" -> (
@@ -257,10 +259,8 @@ let post_handler =
                   in
                   render_page ~success:"Account deactivated." ()
               | Some "reactivate" ->
-                  let%lwt () = Data_store.activate_actor did ctx.db in
-                  let%lwt _ =
-                    Sequencer.sequence_account ctx.db ~did ~active:true
-                      ~status:`Active ()
+                  let%lwt () =
+                    Server.ActivateAccount.activate_account ~did ctx.db
                   in
                   render_page ~success:"Account reactivated." ()
               | Some "delete" ->

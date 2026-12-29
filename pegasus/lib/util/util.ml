@@ -8,6 +8,7 @@ module Time = Time
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
+module Keyed_lock = Keyed_lock
 
 (* returns all blob refs in a record. also includes blobs that are malformed, but
    say what they refer to, since imported records can have those *)
@@ -35,6 +36,9 @@ let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
   in
   Mist.Lex.String_map.fold (fun _ value acc -> visit acc value) record []
   |> List.sort_uniq (fun (r1 : Mist.Blob_ref.t) r2 -> Cid.compare r1.ref r2.ref)
+
+(* how many bytes can still be written to the disk that [path] is on *)
+external free_space : string -> int = "pegasus_free_space"
 
 let mkfile_p path ~perm =
   Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
@@ -65,6 +69,13 @@ let str_contains ~affix str =
     ignore (Str.search_forward re str 0) ;
     true
   with Not_found -> false
+
+(* 128 random bits, in hex *)
+let random_token () =
+  Mirage_crypto_rng_unix.getrandom 16
+  |> String.to_seq
+  |> Seq.map (fun c -> Printf.sprintf "%02x" (Char.code c))
+  |> List.of_seq |> String.concat ""
 
 let make_code () =
   let () = Mirage_crypto_rng_unix.use_default () in

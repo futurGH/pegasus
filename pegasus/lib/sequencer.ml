@@ -454,17 +454,9 @@ end
 module Bus = struct
   type item = {seq: int; bytes: bytes}
 
-  let ring_size = 2048
-
   let queue_max = 1000
 
   let notify_interval = 20 * Util.Time.minute
-
-  let ring : item array = Array.make ring_size {seq= 0; bytes= Bytes.empty}
-
-  let head_seq = ref 0
-
-  let count = ref 0
 
   type subscriber =
     { id: int
@@ -483,9 +475,6 @@ module Bus = struct
 
   let publish (it : item) =
     Lwt_mutex.with_lock lock (fun () ->
-        head_seq := it.seq ;
-        ring.(it.seq mod ring_size) <- it ;
-        if !count < ring_size then incr count ;
         let now = Util.Time.now_ms () in
         if now - !last_notified > notify_interval then begin
           last_notified := now ;
@@ -518,8 +507,6 @@ module Bus = struct
         List.iter (Hashtbl.remove subs) !to_remove ;
         Lwt.return_unit )
 
-  let latest_seq () = !head_seq
-
   let subscribe () =
     Lwt_mutex.with_lock lock (fun () ->
         let id = next_id in
@@ -539,23 +526,6 @@ module Bus = struct
         Hashtbl.remove subs s.id ;
         Lwt.return_unit )
 
-  let ring_after (after : int) : item list Lwt.t =
-    Lwt_mutex.with_lock lock (fun () ->
-        let head = !head_seq in
-        let cnt = !count in
-        if head <= after then Lwt.return []
-        else
-          let first = max (head - cnt + 1) (after + 1) in
-          if first > head then Lwt.return []
-          else
-            let rec collect acc seq =
-              if seq > head then List.rev acc
-              else
-                let it = ring.(seq mod ring_size) in
-                collect (it :: acc) (seq + 1)
-            in
-            Lwt.return (collect [] first) )
-
   let rec wait_next (s : subscriber) : item Lwt.t =
     if s.closed then failwith "subscriber closed"
     else if not (Queue.is_empty s.q) then Lwt.return (Queue.pop s.q)
@@ -566,40 +536,6 @@ module DB = struct
   let append_event (conn : Data_store.t) ~(time : int) ~(t : header_t)
       ~(data : bytes) : int Lwt.t =
     Data_store.append_firehose_event conn ~time ~t:(header_t_to_string t) ~data
-
-  let request_seq_range ?earliest_seq ?latest_seq ?earliest_time ?(limit = 100)
-      (conn : Data_store.t) : event list Lwt.t =
-    let%lwt rows =
-      match (earliest_time, earliest_seq) with
-      | Some _t, _ -> (
-          Data_store.earliest_firehose_after_time conn
-            ~time:(Option.get earliest_time)
-          >>= function
-          | None ->
-              Lwt.return []
-          | Some first ->
-              Data_store.list_firehose_since conn ~since:(first.seq - 1) ~limit
-          )
-      | None, Some since ->
-          Data_store.list_firehose_since conn ~since ~limit
-      | None, None ->
-          Data_store.list_firehose_since conn ~since:0 ~limit
-    in
-    let evs =
-      List.filter_map
-        (fun (r : Data_store.Types.firehose_event) ->
-          match latest_seq with
-          | Some max when r.seq > max ->
-              None
-          | _ -> (
-            match Parse.event_of_db_event r with
-            | Ok e ->
-                Some e
-            | Error _ ->
-                None ) )
-        rows
-    in
-    Lwt.return evs
 
   let latest_seq (conn : Data_store.t) : int Lwt.t =
     Data_store.latest_firehose_seq conn >|= function Some s -> s | None -> 0
@@ -616,49 +552,63 @@ module Live = struct
     in
     send (Frame.encode_error err)
 
+  let send_saved_event ~(send : bytes -> unit Lwt.t)
+      (event : Data_store.Types.firehose_event) : unit Lwt.t =
+    match Parse.event_of_db_event event with
+    | Ok {seq; time; kind= Message (message, _)} ->
+        send (Frame.encode_message ~seq ~time message)
+    | Ok {kind= Error _; _} ->
+        Lwt.return_unit
+    | Error e ->
+        Log.err (fun log -> log "skipping firehose event %d: %s" event.seq e) ;
+        Lwt.return_unit
+
+  (* sends the saved events after [last], up to and including [until]. reads them
+     one at a time, because each can be megabytes large *)
+  let rec send_saved ~(conn : Data_store.t) ~(send : bytes -> unit Lwt.t)
+      ~(until : int) (last : int) : unit Lwt.t =
+    if last >= until then Lwt.return_unit
+    else
+      match%lwt Data_store.next_firehose_event conn ~cursor:last with
+      | Some event when event.seq <= until ->
+          let%lwt () = send_saved_event ~send event in
+          (* let others use the database in between *)
+          let%lwt () = Lwt.pause () in
+          send_saved ~conn ~send ~until event.seq
+      | _ ->
+          Lwt.return_unit
+
+  (* sends saved events until few enough are left to subscribe, and returns the
+     last seq that's done. while a consumer is far behind, a subscription would
+     only fill its queue *)
+  let rec catch_up ~(conn : Data_store.t) ~(send : bytes -> unit Lwt.t)
+      (last : int) : int Lwt.t =
+    let%lwt latest = DB.latest_seq conn in
+    if latest - last <= Bus.queue_max / 2 then Lwt.return last
+    else
+      let%lwt () = send_saved ~conn ~send ~until:latest last in
+      catch_up ~conn ~send latest
+
   let live_loop ~(conn : Data_store.t) ~(sub : Bus.subscriber)
       ~(send : bytes -> unit Lwt.t) ~(start_seq : int) : unit Lwt.t =
     let rec loop last =
-      if sub.Bus.closed then
-        match sub.Bus.close_reason with
-        | Some "ConsumerTooSlow" ->
-            send_consumer_too_slow ~send
-        | _ ->
-            Lwt.return_unit
+      let%lwt it = Bus.wait_next sub in
+      if it.seq <= last then loop last
       else
-        Lwt.catch
-          (fun () ->
-            let%lwt it = Bus.wait_next sub in
-            if it.seq <= last then loop last
-            else if it.seq > last + 1 then
-              let%lwt gap =
-                DB.request_seq_range ~earliest_seq:last ~latest_seq:(it.seq - 1)
-                  ~limit:1000 conn
-              in
-              let%lwt () =
-                Lwt_list.iter_s
-                  (fun ev ->
-                    if ev.seq <= last then Lwt.return_unit
-                    else
-                      send
-                        ( match ev.kind with
-                        | Message (m, _) ->
-                            Frame.encode_message ~seq:ev.seq ~time:ev.time m
-                        | Error e ->
-                            Frame.encode_error e ) )
-                  gap
-              in
-              send it.bytes >>= fun () -> loop it.seq
-            else send it.bytes >>= fun () -> loop it.seq )
-          (fun _exn ->
-            (* check if any failure was due to slow consumer *)
-            match sub.Bus.close_reason with
-            | Some "ConsumerTooSlow" ->
-                send_consumer_too_slow ~send
-            | _ ->
-                Lwt.return_unit )
+        (* events can be published after later ones, or not at all if another
+           process saved them *)
+        let%lwt () = send_saved ~conn ~send ~until:(it.seq - 1) last in
+        let%lwt () = send it.bytes in
+        loop it.seq
     in
-    loop start_seq
+    try%lwt loop start_seq
+    with exn -> (
+      (* check if any failure was due to slow consumer *)
+      match sub.close_reason with
+      | Some "ConsumerTooSlow" ->
+          send_consumer_too_slow ~send
+      | _ ->
+          Lwt.reraise exn )
 
   let stream_live ~(conn : Data_store.t) ~(send : bytes -> unit Lwt.t) :
       unit Lwt.t =
@@ -675,59 +625,24 @@ module Live = struct
     | None ->
         stream_live ~conn ~send
     | Some cursor ->
+        let%lwt last = catch_up ~conn ~send cursor in
         let%lwt sub = Bus.subscribe () in
         Lwt.finalize
           (fun () ->
-            let%lwt head_db = DB.latest_seq conn in
-            let cutoff = head_db in
-            (* try backfill from buffer first *)
-            let%lwt ring = Bus.ring_after cursor in
-            let ring_covers =
-              match ring with
-              | [] ->
-                  false
-              | first :: _ -> (
-                match List.rev ring with
-                | [] ->
-                    false
-                | last :: _ ->
-                    (* ring covers if it goes from <= cursor all the way to >= cutoff *)
-                    first.seq <= cursor && last.seq >= cutoff )
-            in
-            ( if ring_covers then
-                Lwt_list.iter_s (fun (it : Bus.item) -> send it.bytes) ring
-              else
-                let%lwt events =
-                  DB.request_seq_range ~earliest_seq:cursor ~latest_seq:cutoff
-                    ~limit:1000 conn
-                in
-                Lwt_list.iter_s
-                  (fun ev ->
-                    match ev.kind with
-                    | Error _ ->
-                        Lwt.return_unit
-                    | Message (payload, _) ->
-                        send
-                          (Frame.encode_message ~seq:ev.seq ~time:ev.time
-                             payload ) )
-                  events )
-            >>= fun () ->
-            (* bail if consumer too slow *)
-            if sub.Bus.closed then
-              match sub.Bus.close_reason with
-              | Some "ConsumerTooSlow" ->
-                  send_consumer_too_slow ~send
-              | _ ->
-                  Lwt.return_unit
-            else live_loop ~conn ~sub ~send ~start_seq:cutoff )
+            (* what was published before the subscription isn't in its queue *)
+            let%lwt latest = DB.latest_seq conn in
+            let%lwt () = send_saved ~conn ~send ~until:latest last in
+            (* the newest event is also where a cursor from the future goes on,
+               for example after a backup was restored. the spec says to refuse
+               it, but bluesky's relay doesn't come back after that *)
+            live_loop ~conn ~sub ~send ~start_seq:latest )
           (fun () -> Bus.unsubscribe sub)
 end
 
-let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
-    ~(rev : string) ?since ~(blocks : bytes) ~(ops : commit_evt_op list)
-    ?(prev_data : Cid.t option) () : int Lwt.t =
-  let time_ms = Util.Time.now_ms () in
-  let time_iso = Util.Time.ms_to_iso8601 time_ms in
+(* the event for a commit, in the form that it's saved in *)
+let encode_commit ~(did : string) ~(commit : Cid.t) ~(rev : string) ?since
+    ~(blocks : bytes) ~(ops : commit_evt_op list) ?(prev_data : Cid.t option) ()
+    : bytes =
   let evt : commit_evt =
     { rebase= false
     ; too_big= false
@@ -740,8 +655,14 @@ let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
     ; ops
     ; prev_data }
   in
-  let raw = Dag_cbor.encode_yojson @@ Encode.format_commit evt in
-  let%lwt seq = DB.append_event conn ~t:`Commit ~time:time_ms ~data:raw in
+  Dag_cbor.encode_yojson @@ Encode.format_commit evt
+
+(* [data] is what encode_commit returned for the event *)
+let sequence_commit (conn : Data_store.t) (evt : commit_evt) ~(data : bytes) :
+    int Lwt.t =
+  let time_ms = Util.Time.now_ms () in
+  let time_iso = Util.Time.ms_to_iso8601 time_ms in
+  let%lwt seq = DB.append_event conn ~t:`Commit ~time:time_ms ~data in
   let frame = Frame.encode_message ~seq ~time:time_iso (Commit evt) in
   let%lwt () = Bus.publish {seq; bytes= frame} in
   Lwt.return seq

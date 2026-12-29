@@ -10,6 +10,9 @@ let rec rm_rf path =
 let delete_account ~did db =
   let%lwt () =
     try%lwt
+      (* a write that's being saved finishes first *)
+      User_store.with_account_lock did
+      @@ fun () ->
       User_store.with_closed did
       @@ fun () ->
       Util.Sqlite.use_pool db (fun conn ->

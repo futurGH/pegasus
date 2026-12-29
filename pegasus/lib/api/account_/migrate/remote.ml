@@ -9,8 +9,27 @@ type auth_result =
 (* the text is shown to the user *)
 let describe_failure what exn =
   match exn with
-  | Hermes.Xrpc_error {status; error; _} when status > 0 ->
-      Printf.sprintf "%s: %d %s." what status error
+  | Hermes.Xrpc_error {status; error; message} when status > 0 -> (
+      let reason =
+        (* the message is the whole response if that isn't an xrpc error *)
+        if status >= 400 && status < 500 && error <> "UnknownError" then
+          Option.bind message (Util.Syntax.display_text ~max_length:200)
+        else None
+      in
+      match reason with
+      | Some reason ->
+          let reason =
+            if String.ends_with ~suffix:"." reason then
+              String.sub reason 0 (String.length reason - 1)
+            else reason
+          in
+          Printf.sprintf "%s. Your current PDS says: \"%s\"." what reason
+      | None -> (
+        match Util.Syntax.display_text ~max_length:64 error with
+        | Some error ->
+            Printf.sprintf "%s: %d %s." what status error
+        | None ->
+            Printf.sprintf "%s: %d." what status ) )
   | exn ->
       Log.warn (fun log ->
           log "migration: %s: %s" what (Printexc.to_string exn) ) ;
