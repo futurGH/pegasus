@@ -173,7 +173,7 @@ module Make (Http : Http_backend.S) : S = struct
         | Error e ->
             Types.raise_xrpc_error_raw ~status ~error:"ParseError" ~message:e ()
       else
-        let json = Yojson.Safe.from_string body_str in
+        let json = Json_input.of_existing_string body_str in
         match of_yojson json with
         | Ok v ->
             Lwt.return v
@@ -182,7 +182,7 @@ module Make (Http : Http_backend.S) : S = struct
     else
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p
@@ -231,7 +231,7 @@ module Make (Http : Http_backend.S) : S = struct
         | Error e ->
             Types.raise_xrpc_error_raw ~status ~error:"ParseError" ~message:e ()
       else
-        let json = Yojson.Safe.from_string body_str in
+        let json = Json_input.of_existing_string body_str in
         match of_yojson json with
         | Ok v ->
             Lwt.return v
@@ -240,7 +240,7 @@ module Make (Http : Http_backend.S) : S = struct
     else
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p
@@ -283,7 +283,7 @@ module Make (Http : Http_backend.S) : S = struct
     else
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p
@@ -324,7 +324,7 @@ module Make (Http : Http_backend.S) : S = struct
       let* body_str = read_body body in
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p
@@ -381,7 +381,7 @@ module Make (Http : Http_backend.S) : S = struct
     else
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p
@@ -416,7 +416,7 @@ module Make (Http : Http_backend.S) : S = struct
     let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
     let* body_str = read_body resp_body in
     if status >= 200 && status < 300 then
-      let json = Yojson.Safe.from_string body_str in
+      let json = Json_input.of_existing_string body_str in
       match of_yojson json with
       | Ok v ->
           Lwt.return v
@@ -425,7 +425,7 @@ module Make (Http : Http_backend.S) : S = struct
     else
       let payload =
         try
-          let json = Yojson.Safe.from_string body_str in
+          let json = Json_input.of_existing_string body_str in
           match Types.xrpc_error_payload_of_yojson json with
           | Ok p ->
               p

@@ -72,8 +72,8 @@ let decode_jwt jwt =
   match String.split_on_char '.' jwt with
   | [header_b64; payload_b64; _] -> (
     try
-      let header = Yojson.Safe.from_string (b64_decode header_b64) in
-      let payload = Yojson.Safe.from_string (b64_decode payload_b64) in
+      let header = Json_input.of_string (b64_decode header_b64) in
+      let payload = Json_input.of_string (b64_decode payload_b64) in
       match (header, payload) with
       | `Assoc _, `Assoc _ ->
           Ok (header, payload)

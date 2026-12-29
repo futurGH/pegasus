@@ -487,6 +487,178 @@ let test_validate_bytes () =
   check_err "invalid base64" (validate (String.make 45 'A')) ;
   check_err "invalid base64" (validate (String.make 43 'A' ^ "!"))
 
+(* large lexicons and large records *)
+
+let object_lexicon ?(required = []) ?(properties = []) ?(defs = []) nsid =
+  Yojson.Safe.to_string
+    (`Assoc
+       [ ("lexicon", `Int 1)
+       ; ("id", `String nsid)
+       ; ( "defs"
+         , `Assoc
+             ( ( "main"
+               , `Assoc
+                   [ ("type", `String "record")
+                   ; ("key", `String "any")
+                   ; ( "record"
+                     , `Assoc
+                         [ ("type", `String "object")
+                         ; ( "required"
+                           , `List (List.map (fun k -> `String k) required) )
+                         ; ("properties", `Assoc properties) ] ) ] )
+             :: defs ) ) ] )
+
+let ref_to ref_ = `Assoc [("type", `String "ref"); ("ref", `String ref_)]
+
+let array_of items = `Assoc [("type", `String "array"); ("items", items)]
+
+let numbered n f = List.init n (fun i -> f (Printf.sprintf "field%d" i))
+
+(* validates a record while something else also wants to run, and returns the longest
+   time that it had to wait *)
+let validate_with_others ~nsid record =
+  Lwt_main.run
+    (let longest = ref 0. and is_done = ref false in
+     let rec others () =
+       let start = Unix.gettimeofday () in
+       let%lwt () = Lwt.pause () in
+       longest := Float.max !longest (Unix.gettimeofday () -. start) ;
+       if !is_done then Lwt.return_unit else others ()
+     in
+     let others = others () in
+     let%lwt result = Record_validator.validate_record ~nsid ~record in
+     is_done := true ;
+     let%lwt () = others in
+     Lwt.return (result, !longest) )
+
+let test_large_ones () =
+  let nsid = "com.test.large" in
+  let is_refused name lexicon record =
+    setup_schema_cache nsid lexicon ;
+    let start = Unix.gettimeofday () in
+    let result, longest = validate_with_others ~nsid record in
+    check_err "takes too long" result ;
+    let elapsed = Unix.gettimeofday () -. start in
+    if elapsed > 10. then failf "%s: took %.1f s" name elapsed ;
+    if longest > 1. then failf "%s: held up others for %.1f s" name longest
+  in
+  is_refused "required fields"
+    (object_lexicon nsid ~required:(numbered 30_000 Fun.id))
+    (`Assoc (numbered 30_000 (fun name -> (name, `Null)))) ;
+  is_refused "properties"
+    (object_lexicon nsid
+       ~properties:
+         (numbered 10_000 (fun name ->
+              (name, `Assoc [("type", `String "integer")]) ) ) )
+    (`Assoc (numbered 100_000 (fun name -> ("other" ^ name, `Null)))) ;
+  is_refused "enum"
+    (object_lexicon nsid
+       ~properties:
+         [ ( "list"
+           , array_of
+               (`Assoc
+                  [ ("type", `String "string")
+                  ; ("enum", `List (numbered 30_000 (fun name -> `String name)))
+                  ] ) ) ] )
+    (`Assoc [("list", `List (List.init 30_000 (fun _ -> `String "field29999")))]) ;
+  is_refused "union"
+    (object_lexicon nsid
+       ~properties:
+         [ ( "list"
+           , array_of
+               (`Assoc
+                  [ ("type", `String "union")
+                  ; ( "refs"
+                    , `List
+                        (numbered 20_000 (fun name ->
+                             `String (nsid ^ "#" ^ name) ) ) ) ] ) ) ] )
+    (`Assoc
+       [ ( "list"
+         , `List
+             (List.init 20_000 (fun _ ->
+                  `Assoc [("$type", `String "com.test.other")] ) ) ) ] ) ;
+  is_refused "definitions"
+    (object_lexicon nsid
+       ~properties:[("list", array_of (ref_to "#last"))]
+       ~defs:
+         ( numbered 10_000 (fun name ->
+               (name, `Assoc [("type", `String "integer")]) )
+         @ [("last", `Assoc [("type", `String "integer")])] ) )
+    (`Assoc [("list", `List (List.init 100_000 (fun _ -> `Int 1)))])
+
+let test_large_ones_that_are_fine () =
+  let nsid = "com.test.large" in
+  setup_schema_cache nsid
+    (object_lexicon nsid ~required:["list"]
+       ~properties:
+         [ ("list", array_of (ref_to "#item"))
+         ; ("text", `Assoc [("type", `String "string")]) ]
+       ~defs:
+         [ ( "item"
+           , `Assoc
+               [ ("type", `String "object")
+               ; ("required", `List [`String "a"; `String "b"])
+               ; ( "properties"
+                 , `Assoc
+                     [ ("a", `Assoc [("type", `String "integer")])
+                     ; ( "b"
+                       , `Assoc
+                           [("type", `String "string"); ("maxLength", `Int 10)]
+                       ) ] ) ] ) ] ) ;
+  let result, longest =
+    validate_with_others ~nsid
+      (`Assoc
+         [ ( "list"
+           , `List
+               (List.init 100_000 (fun i ->
+                    `Assoc [("a", `Int i); ("b", `String "short")] ) ) )
+         ; ("text", `String (String.make 1_000_000 'x')) ] )
+  in
+  check_ok "a record of the largest size" result ;
+  if longest > 0.5 then failf "held up others for %.1f s" longest
+
+(* refs to lexicons that aren't known, which are looked up one after another *)
+let test_many_lookups () =
+  let nsid = "com.test.lookups" in
+  let refs =
+    numbered 300 (fun name -> (name, ref_to ("com.test." ^ name ^ "#main")))
+  in
+  setup_schema_cache nsid (object_lexicon nsid ~properties:refs) ;
+  let record = `Assoc (numbered 300 (fun name -> (name, `Int 1))) in
+  let integer name =
+    object_lexicon name |> Yojson.Safe.from_string
+    |> Hermes_cli.Parser.parse_lexicon_doc
+    |> fun doc ->
+    { doc with
+      defs=
+        [ { Types.name= "main"
+          ; type_def=
+              Types.Integer
+                { minimum= None
+                ; maximum= None
+                ; enum= None
+                ; const= None
+                ; default= None
+                ; description= None } } ] }
+  in
+  let known names =
+    List.iter
+      (fun name ->
+        let nsid = "com.test." ^ name in
+        Ttl_cache.String_cache.set Lexicon_resolver.schema_cache nsid
+          (integer nsid) )
+      names
+  in
+  known (numbered 300 Fun.id) ;
+  check_ok "all known"
+    (Lwt_main.run (Record_validator.validate_record ~nsid ~record)) ;
+  Lexicon_resolver.clear_schema_cache "com.test.field299" ;
+  let max_time = !Record_validator.max_lookup_time in
+  Record_validator.max_lookup_time := -1. ;
+  let result = Lwt_main.run (Record_validator.validate_record ~nsid ~record) in
+  Record_validator.max_lookup_time := max_time ;
+  check_err "took too long to fetch" result
+
 let () =
   run "record_validator"
     [ ( "formats"
@@ -525,4 +697,8 @@ let () =
         ; ("open unknown ok", `Quick, test_union_open_unknown_ok)
         ; ( "open known still validated"
           , `Quick
-          , test_union_open_known_still_validated ) ] ) ]
+          , test_union_open_known_still_validated ) ] )
+    ; ( "size"
+      , [ ("large ones", `Quick, test_large_ones)
+        ; ("large ones that are fine", `Quick, test_large_ones_that_are_fine)
+        ; ("many lookups", `Quick, test_many_lookups) ] ) ]

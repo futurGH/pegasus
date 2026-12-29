@@ -298,7 +298,7 @@ let get_plc_rotation_keys ~did =
         let status = Cohttp.Code.code_of_status status in
         if status = 200 then
           try
-            let json = Yojson.Safe.from_string body_str in
+            let json = Json_input.of_existing_string body_str in
             let open Yojson.Safe.Util in
             let rotation_keys =
               json |> member "rotationKeys" |> to_list |> List.map to_string

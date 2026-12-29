@@ -15,7 +15,7 @@ let decode_payload (jwt : string) : (payload, string) result =
         Base64.decode ~pad:false ~alphabet:Base64.uri_safe_alphabet payload_str
       with
       | Ok decoded -> (
-          let json = Yojson.Safe.from_string decoded in
+          let json = Json_input.of_existing_string decoded in
           match payload_of_yojson json with Ok p -> Ok p | Error e -> Error e )
       | Error (`Msg e) ->
           Error ("invalid base64 in JWT: " ^ e) )

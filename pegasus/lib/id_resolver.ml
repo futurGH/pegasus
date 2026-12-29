@@ -37,7 +37,11 @@ module Handle = struct
           Lwt.return_error e
     with exn -> Lwt.return_error (Printexc.to_string exn)
 
-  let cache = Ttl_cache.String_cache.create (3 * 60 * 60 * 1000) ()
+  let cache =
+    Ttl_cache.String_cache.create
+      ~max_size:(16 * 1024 * 1024)
+      (3 * 60 * 60 * 1000)
+      ()
 
   let resolve ?(skip_cache = false) handle =
     match Ttl_cache.String_cache.get cache handle with
@@ -158,7 +162,11 @@ module Did = struct
 
   type document = Document.t
 
-  let cache = Ttl_cache.String_cache.create (12 * 60 * 60 * 1000) ()
+  let cache =
+    Ttl_cache.String_cache.create
+      ~max_size:(32 * 1024 * 1024)
+      (12 * 60 * 60 * 1000)
+      ()
 
   let resolve_plc did =
     if not (String.starts_with ~prefix:"did:plc:" did) then
@@ -174,7 +182,8 @@ module Did = struct
             ~headers:(Cohttp.Header.of_list [("Accept", "application/json")])
         with
         | `OK, body ->
-            body |> Yojson.Safe.from_string |> Document.of_yojson |> Lwt.return
+            body |> Json_input.of_existing_string |> Document.of_yojson
+            |> Lwt.return
         | _ ->
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)
@@ -193,7 +202,8 @@ module Did = struct
             ~headers:(Cohttp.Header.of_list [("Accept", "application/json")])
         with
         | `OK, body ->
-            body |> Yojson.Safe.from_string |> Document.of_yojson |> Lwt.return
+            body |> Json_input.of_existing_string |> Document.of_yojson
+            |> Lwt.return
         | _ ->
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)

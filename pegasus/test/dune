@@ -27,8 +27,10 @@
   test_reserved_keys
   test_disconnects
   test_limits
+  test_ttl_cache
+  test_page_requests
   test_access_control)
- (modules :standard \ test_proxy test_spaces)
+ (modules :standard \ test_proxy test_remote_records test_spaces)
  (package pegasus)
  (libraries
   aws-s3
@@ -39,6 +41,9 @@
   lwt.unix
   lwt_ppx
   alcotest
+  base64
+  digestif
+  mirage-crypto-ec
   sqlite3
   str)
  (preprocess
@@ -55,9 +60,9 @@
 
 ; allows requests to private addresses
 
-(test
- (name test_proxy)
- (modules test_proxy)
+(tests
+ (names test_proxy test_remote_records)
+ (modules test_proxy test_remote_records)
  (package pegasus)
  (libraries pegasus lwt lwt.unix lwt_ppx alcotest)
  (preprocess

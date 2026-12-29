@@ -366,7 +366,9 @@ module Decoder = struct
 
   let decode_first buf =
     let t = {buf; pos= 0} in
-    let rec decode_first' () =
+    let rec decode_first' depth =
+      if depth > Json_input.max_existing_depth then
+        invalid_arg "decode_first: nested too deeply" ;
       if t.pos >= Bytes.length t.buf then
         invalid_arg "decode_first: no more bytes to decode" ;
       let prelude = read_uint_8 t in
@@ -404,7 +406,7 @@ module Decoder = struct
           let rec decode_array acc n =
             if n <= 0 then Array.of_list (List.rev acc)
             else
-              let item = decode_first' () in
+              let item = decode_first' (depth + 1) in
               decode_array (item :: acc) (n - 1)
           in
           `Array (decode_array [] (Int64.to_int len))
@@ -416,7 +418,7 @@ module Decoder = struct
             if n <= 0 then String_map.of_seq (List.to_seq acc)
             else
               let key = decode_string_key t in
-              let value = decode_first' () in
+              let value = decode_first' (depth + 1) in
               decode_map ((key, value) :: acc) (n - 1)
           in
           `Map (decode_map [] (Int64.to_int len))
@@ -456,7 +458,7 @@ module Decoder = struct
           invalid_arg
             ("decode_first: unsupported major type " ^ string_of_int major_type)
     in
-    let result : value = decode_first' () in
+    let result : value = decode_first' 0 in
     let remainder = Bytes.sub t.buf t.pos (Bytes.length t.buf - t.pos) in
     (result, remainder)
 
