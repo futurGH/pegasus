@@ -601,6 +601,8 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
    be ready, which shouldn't hold up other accounts *)
 let connecting = Util.Keyed_lock.create ()
 
+let with_connect_lock did f = Util.Keyed_lock.with_lock connecting did f
+
 let write_locks = Util.Keyed_lock.create ()
 
 let blob_locks = Util.Keyed_lock.create ()
@@ -761,7 +763,7 @@ let connect ?create did : t Lwt.t =
   | Some cached ->
       Lwt.return cached
   | None ->
-      Util.Keyed_lock.with_lock connecting did (fun () ->
+      with_connect_lock did (fun () ->
           (* pool might've been initialized while we were waiting for the mutex *)
           match Hashtbl.find_opt pool_cache did with
           | Some cached ->

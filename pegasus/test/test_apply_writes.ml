@@ -20,6 +20,13 @@ let temp_db store =
   in
   Lwt.return (db, cleanup)
 
+let rec wait_until ?(tries = 200) name condition =
+  if condition () then Lwt.return_unit
+  else if tries = 0 then failf "timed out: %s" name
+  else
+    let%lwt () = Lwt_unix.sleep 0.01 in
+    wait_until ~tries:(tries - 1) name condition
+
 let with_repo f () =
   List.iter
     (fun name ->
@@ -44,10 +51,10 @@ let with_repo f () =
          let%lwt repo = Repository.load did in
          let%lwt _ = Repository.put_initial_commit repo in
          let%lwt () = f db store in
-         check int "no locks are left" 0
-           ( Hashtbl.length User_store.write_locks
-           + Hashtbl.length User_store.blob_locks ) ;
-         Lwt.return_unit )
+         (* a file that's being deleted in the background still has one *)
+         wait_until "no locks are left" (fun () ->
+             Hashtbl.length User_store.write_locks = 0
+             && Hashtbl.length User_store.blob_locks = 0 ) )
        (fun () ->
          let%lwt cids = User_store.list_blobs store ~limit:1000 ~cursor:"" in
          List.iter
@@ -82,14 +89,6 @@ let upload store data =
 
 let has_file cid =
   Sys.file_exists (Blob_store.local_path ~did ~cid:(Cid.to_string cid))
-
-(* files are deleted in the background *)
-let rec wait_until ?(tries = 200) name condition =
-  if condition () then Lwt.return_unit
-  else if tries = 0 then failf "timed out: %s" name
-  else
-    let%lwt () = Lwt_unix.sleep 0.01 in
-    wait_until ~tries:(tries - 1) name condition
 
 let value ?(blobs = []) n =
   let blob cid =
