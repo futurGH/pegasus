@@ -128,8 +128,8 @@ let write conn space : Star.stream Lwt.t =
               (Lwt_seq.append (members conn space) (writers conn space)) ) )
 
 (* reading. everything here raises Star.Parse_error if there's something wrong with the
-   archive, or something in it that this server doesn't know. it could be about who can
-   read the space, so nothing is skipped *)
+   archive, or an entry in it that this server doesn't know. it could be about who can
+   read the space. fields that it doesn't know are left out, like on other servers *)
 
 (* the space that an archive is about, and the rest of it *)
 let read (archive : Star.stream) :

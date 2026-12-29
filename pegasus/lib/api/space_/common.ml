@@ -289,16 +289,10 @@ let max_archive_size = ref (1024 * 1024 * 1024)
 (* in bytes. an archive costs one point, and another one for each time it has this many *)
 let size_per_point = 1024 * 1024
 
-let import_rate_limits : Xrpc.rate_limit_rule list =
-  List.map
-    (fun name ->
-      Xrpc.Shared {name; calc_key= Some calc_key_did; calc_points= None} )
-    ["space-import-hour"; "space-import-day"]
-
 (* what's in the body of a request. whoever sends it can take a while, but has to go on
    sending *)
 let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
-  let body = Dream.body_stream ctx.req in
+  let read = Util.Http.body_reader ctx.req in
   let started_at = Unix.gettimeofday () in
   let too_slow () =
     Errors.invalid_request "it took too long to get the archive"
@@ -306,9 +300,7 @@ let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
   let rec from size () =
     if Unix.gettimeofday () -. started_at > !Space.Archive.max_duration then
       too_slow () ;
-    match%lwt
-      Lwt_unix.with_timeout !Space.Archive.max_stall (fun () -> Dream.read body)
-    with
+    match%lwt Lwt_unix.with_timeout !Space.Archive.max_stall read with
     | None ->
         Lwt.return Lwt_seq.Nil
     | Some chunk ->
@@ -318,27 +310,54 @@ let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
         Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, from next_size))
     | exception Lwt_unix.Timeout ->
         too_slow ()
+    | exception Util.Http.Client_gone ->
+        Errors.invalid_request "the end of the archive is missing"
   in
   from 0
+
+(* every request counts, whatever is in it. so apps can only make them if there's a space
+   that they could be allowed to do this in, or any app could use up what their owner needs
+   for moving *)
+let count_import (ctx : Xrpc.context) ?authority ~did ops =
+  ( match ctx.auth with
+  | OAuth {scopes; _} ->
+      List.iter
+        (fun op ->
+          if not (Scopes.allows_some_space ?authority scopes op) then
+            Errors.auth_required ~name:"InsufficientScope"
+              ( "scope doesn't allow "
+              ^ Scopes.show_space_operation op
+              ^ " in any space" ) )
+        ops
+  | _ ->
+      () ) ;
+  consume_rate_limits "space-import" ~did ~points:1
 
 (* imports the archive that the account sends. [check] gets it as it arrives, has to read
    all of it, and returns what has to be done in a transaction. that gets the same
    archive again, because it isn't kept in the memory, and nobody can wait for whoever is
-   sending it. [error] is for archives that something is wrong with *)
-let import_archive (ctx : Xrpc.context) ~error
+   sending it. it needs to be allowed to do [ops], in spaces of [authority] if there is one.
+   [error] is for archives that something is wrong with *)
+let import_archive (ctx : Xrpc.context) ?authority ~ops ~error
     (check : Star.stream -> (Star.stream -> Store.tx -> unit Lwt.t) Lwt.t) :
     Dream.response Lwt.t =
   let did = Auth.get_authed_did_exn ctx.auth in
+  count_import ctx ?authority ~did ops ;
   match%lwt Data_store.get_actor_by_identifier did ctx.db with
   | None ->
       repo_not_found did
   | Some actor ->
       let%lwt () =
         try%lwt
-          Space.Spool.with_file ~owner:did (fun file ->
+          Space.Spool.with_file did ~for_app:(Auth.is_oauth ctx.auth)
+            (fun file ->
               Util.Http.allow_body ctx.req ~max_size:!max_archive_size ;
+              Util.Turns.(with_turn imports) ~owner:did
+              @@ fun turn ->
               let%lwt save =
-                receive_archive ctx ~did |> Space.Spool.save file |> check
+                receive_archive ctx ~did
+                |> Util.Turns.while_reading turn
+                |> Space.Spool.save file |> check
               in
               Space.Changes.import actor ctx.db (save (Space.Spool.read file)) )
         with Star.Parse_error reason ->

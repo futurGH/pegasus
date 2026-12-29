@@ -3,16 +3,17 @@ module Meta_archive = Space.Meta_archive
 (* the first step of moving a space here. it's the account's own, and could be here
    already, for example from an earlier try *)
 let handler =
-  Common.handler ~allow_deactivated:true ~rate_limits:Common.import_rate_limits
-    (fun ctx ->
-      Common.import_archive ctx ~error:"InvalidSpaceMeta" (fun archive ->
+  let ops : Oauth.Scopes.space_operation list =
+    [ManageSpace Create; ManageSpace Update]
+  in
+  Common.handler ~allow_deactivated:true (fun ctx ->
+      let did = Auth.get_authed_did_exn ctx.auth in
+      Common.import_archive ctx ~authority:did ~ops ~error:"InvalidSpaceMeta"
+        (fun archive ->
           let%lwt space, pairs = Meta_archive.read archive in
-          let (_ : string) =
-            Common.assert_authority ctx space (ManageSpace Create)
-          in
-          let (_ : string) =
-            Common.assert_authority ctx space (ManageSpace Update)
-          in
+          List.iter
+            (fun op -> ignore (Common.assert_authority ctx space op : string))
+            ops ;
           let%lwt policy, entries = Meta_archive.read_contents pairs in
           let member_count = ref 0 and latest_rev = ref None in
           let%lwt () =

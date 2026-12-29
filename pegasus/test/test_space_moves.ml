@@ -107,6 +107,14 @@ let import ?auth db name archive =
   Lwt.return_unit
 
 (* [hint] is what the message has to say *)
+(* what an account has used of how much it can import *)
+let used_points () =
+  match Rate_limiter.consume (List.hd import_limiters) ~key:did ~points:0 with
+  | Ok {consumed_points; _} | Exceeded {consumed_points; _} ->
+      consumed_points
+  | Skipped ->
+      fail "not limited"
+
 let refuse_import ?auth ?(why = "") ?(hint = "") db name archive expected =
   let%lwt status, body = post ?auth db name archive in
   let json = parse body in
@@ -673,23 +681,34 @@ let test_refused_repos db =
          (String.concat "&" (List.map (( ^ ) "action=") actions)) )
   in
   let all = ["read"; "create"; "update"; "delete"] in
+  let refuse_apps =
+    Lwt_list.iter_s (fun (why, auth) ->
+        refuse_import ~auth ~why archive insufficient_scope )
+  in
+  let before_apps = used_points () in
   let%lwt () =
-    Lwt_list.iter_s
-      (fun (why, auth) -> refuse_import ~auth ~why archive insufficient_scope)
+    refuse_apps
       ( [ ( "other scopes"
           , App "transition:generic repo:* account:repo?action=manage" )
-        ; ("a collection", scope ~collection:"com.example.post" all)
-        ; ( "another space"
-          , App
-              (Printf.sprintf
-                 "space:%s?authority=did:web:other.invalid&collection=*&action=read&action=create&action=update&action=delete"
-                 space_type ) ) ]
+        ; ("a collection", scope ~collection:"com.example.post" all) ]
       @ List.map
           (fun missing ->
             ( "without " ^ missing
             , scope (List.filter (fun action -> action <> missing) all) ) )
           all )
   in
+  check int "nothing is left to import because of them" before_apps
+    (used_points ()) ;
+  let%lwt () =
+    refuse_apps
+      [ ( "another space"
+        , App
+            (Printf.sprintf
+               "space:%s?authority=did:web:other.invalid&collection=*&action=read&action=create&action=update&action=delete"
+               space_type ) ) ]
+  in
+  check int "counts, because it isn't known before" (before_apps + 1)
+    (used_points ()) ;
   let%lwt () = refuse_import ~why:"no such space" "" invalid in
   let%lwt own_archive = repo_archive ~space:own records in
   let%lwt () = refuse_import own_archive (400, "SpaceNotFound") in
@@ -817,9 +836,10 @@ let test_import_meta db =
   let find did =
     List.find (fun (writer : Store.writer) -> writer.did = did) writers
   in
-  check string "a newer one"
-    (view_writer (written ("did:plc:member1", later, earlier)))
-    (view_writer (find "did:plc:member1")) ;
+  (* an app that knows everything the other server had doesn't know about this one *)
+  let {state; space_rev; _} : Store.writer = find "did:plc:member1" in
+  check bool "a newer one" true
+    (state = Written {rev= later; data= some_data} && space_rev > recently) ;
   check string "a new one, with its rev"
     (view_writer
        (written ("did:plc:member3", earlier, recently) ~data:other_data) )
@@ -1088,6 +1108,126 @@ let test_updates _ =
   let%lwt before = get_rev () in
   check_updates "the newer ones stay, one is gone" [a] [("did:plc:b", before)]
 
+(* apps go on from the last rev that they know, from here or from the other server. in the
+   end, all of them have to know the same *)
+let test_apps_go_on _ =
+  let%lwt store = User_store.connect did in
+  let writers = List.init 4 (Printf.sprintf "did:plc:writer%d") in
+  let tid ms = Mist.Tid.of_timestamp_ms ~clockid:0 (Int64.of_int ms) in
+  let round i =
+    let space = parsed (uri (Printf.sprintf "space%d" i)) in
+    (* the other server's clock doesn't have to be right *)
+    let started = Util.Time.(now_ms () + ((Random.int 3 - 1) * minute)) in
+    let writes = ref 0 in
+    (* the writers on the other server, and what each app knows *)
+    let there : Store.imported_writer list ref = ref [] in
+    let apps = ref [] in
+    let list_here ?cursor () =
+      read_store (fun conn -> Store.list_writers ?cursor conn space ~limit:100)
+    in
+    let update known (writer : Store.writer) =
+      let others = List.remove_assoc writer.did known in
+      match writer.state with
+      | Written {rev; data} ->
+          (writer.did, (rev, data)) :: others
+      | Removed ->
+          others
+    in
+    let note_here () =
+      let%lwt found = list_here () in
+      let rev =
+        List.fold_left
+          (fun rev ({space_rev; _} : Store.writer) -> max rev space_rev)
+          "" found
+      in
+      apps := (rev, List.fold_left update [] found) :: !apps ;
+      Lwt.return_unit
+    in
+    let write ~is_there ~is_here =
+      incr writes ;
+      let did = List.nth writers (Random.int (List.length writers)) in
+      let repo_rev = tid (1_000_000 + !writes) in
+      let data = Bytes.make 32 (Char.chr !writes) in
+      if is_there then (
+        let writer : Store.imported_writer =
+          {did; repo_rev; data; space_rev= tid (started + !writes)}
+        in
+        there :=
+          writer
+          :: List.filter
+               (fun (other : Store.imported_writer) -> other.did <> did)
+               !there ;
+        apps :=
+          ( writer.space_rev
+          , List.map
+              (fun ({did; repo_rev; data; _} : Store.imported_writer) ->
+                (did, (repo_rev, data)) )
+              !there )
+          :: !apps ) ;
+      if is_here then
+        let%lwt () =
+          Store.transact store (fun tx ->
+              Store.put_writer tx space ~did ~rev:repo_rev ~data )
+        in
+        note_here ()
+      else Lwt.return_unit
+    in
+    let import () =
+      let sorted =
+        List.sort
+          (fun (a : Store.imported_writer) (b : Store.imported_writer) ->
+            compare a.did b.did )
+          !there
+      in
+      let%lwt () =
+        Store.transact store (fun tx ->
+            let%lwt _ =
+              Space.Settings.import tx space Personal ~members:Lwt_seq.empty
+                ~writers:(Lwt_seq.of_list sorted)
+                ~latest_rev:
+                  (List.fold_left
+                     (fun rev ({space_rev; _} : Store.imported_writer) ->
+                       max rev (Some space_rev) )
+                     None sorted )
+            in
+            Lwt.return_unit )
+      in
+      let%lwt () = note_here () in
+      let expected = List.sort compare (snd (List.hd !apps)) in
+      List.iter
+        (fun ({did; repo_rev; _} : Store.imported_writer) ->
+          check bool "has the newest state" true
+            (fst (List.assoc did expected) >= repo_rev) )
+        sorted ;
+      Lwt_list.iter_s
+        (fun (cursor, known) ->
+          let%lwt news = list_here ~cursor () in
+          check bool "an app knows everything" true
+            (List.sort compare (List.fold_left update known news) = expected) ;
+          Lwt.return_unit )
+        !apps
+    in
+    let%lwt () = import () in
+    let rec go steps =
+      if steps = 0 then import ()
+      else
+        let%lwt () =
+          match Random.int 6 with
+          | 0 | 1 ->
+              write ~is_there:true ~is_here:false
+          | 2 ->
+              write ~is_there:false ~is_here:true
+          | 3 | 4 ->
+              write ~is_there:true ~is_here:true
+          | _ ->
+              import ()
+        in
+        go (steps - 1)
+    in
+    go (Random.int 15)
+  in
+  Lwt_list.iter_s round (List.init 150 Fun.id)
+
 let test_refused_meta db =
   let policy = policy_pair list_policy in
   let refuse_meta ?auth ?why ?hint ?(space = own) pairs expected =
@@ -1123,19 +1263,24 @@ let test_refused_meta db =
   in
   let%lwt () = refuse_meta ~auth:Anonymous [policy] (401, "InvalidToken") in
   let%lwt () = refuse_meta ~auth:(Website did) [policy] (401, "InvalidToken") in
-  let scope actions =
+  let scope ?(authority = did) actions =
     App
-      (Printf.sprintf "space:%s?authority=%s&collection=*%s" space_type did
+      (Printf.sprintf "space:%s?authority=%s&collection=*%s" space_type
+         authority
          (String.concat "" (List.map (( ^ ) "&manage=") actions)) )
   in
+  let before_apps = used_points () in
   let%lwt () =
     Lwt_list.iter_s
       (fun auth -> refuse_meta ~auth [policy] insufficient_scope)
       [ scope []
       ; scope ["create"]
       ; scope ["update"; "delete"]
+      ; scope ~authority:forum ["create"; "update"]
       ; App "transition:generic repo:* space:*?authority=*&collection=*" ]
   in
+  check int "nothing is left to import because of them" before_apps
+    (used_points ()) ;
   (* nobody could tell which of them is newer *)
   let%lwt () =
     refuse_meta
@@ -1433,7 +1578,8 @@ let check_kem_request what db expected =
   check bool what expected (request <> None) ;
   Lwt.return_unit
 
-let activate db = Api.Server.ActivateAccount.activate_account ~did db
+let activate ?is_confirmed db =
+  Api.Server.ActivateAccount.activate_account ?is_confirmed ~did db
 
 let test_inactive db =
   let%lwt () = Data_store.deactivate_actor did db in
@@ -1494,6 +1640,11 @@ let test_inactive db =
   let%lwt () = execute db "DELETE FROM space_notice" in
   let%lwt () = activate db in
   let%lwt () = check_notices "is active already" db [] in
+  (* the button on the account page doesn't check where the account is, so others may not
+     have believed it. a tool that has moved the account does this later *)
+  let%lwt () = activate ~is_confirmed:true db in
+  let%lwt () = check_notices "its identity has moved here now" db others in
+  let%lwt () = execute db "DELETE FROM space_notice" in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt () = activate db in
   check_notices "is active again" db others
@@ -1562,10 +1713,10 @@ let rec write_all socket text start =
     write_all socket text (start + written)
 
 (* an upload that's sent in pieces *)
-let start_upload ?length name =
+let start_upload ?(auth = me) ?length name =
   let%lwt socket = connect () in
   let headers =
-    auth_headers me ~method_:`POST ~target:""
+    auth_headers auth ~method_:`POST ~target:("/xrpc/com.atproto.space." ^ name)
     @ [ ("Host", "localhost")
       ; ("Content-Type", Archive.content_type)
       ; ( match length with
@@ -1698,15 +1849,35 @@ let test_slow_senders db =
         check_response "takes too long" socket (400, "InvalidRequest") )
   in
   let%lwt () = nothing_there () in
-  (* nobody is told if a sender leaves, so it's the same as sending nothing more *)
+  (* nobody waits for senders that have left *)
+  let leave name start =
+    let%lwt socket = start () in
+    let%lwt () =
+      eventually
+        (fun () -> name ^ ": isn't there")
+        (fun () -> Spool.count did = 1)
+    in
+    let%lwt () = Lwt_unix.sleep 0.05 in
+    let%lwt () = Lwt_unix.close socket in
+    nothing_there ()
+  in
+  let%lwt () = leave "in chunks" start in
   let%lwt () =
-    with_ref Archive.max_stall 0.2 (fun () ->
-        let%lwt socket = start () in
-        let%lwt () =
-          eventually (fun () -> "isn't there") (fun () -> Spool.count did = 1)
+    leave "with a length" (fun () ->
+        let%lwt socket =
+          start_upload ~length:(String.length archive) "importRepo"
         in
-        let%lwt () = Lwt_unix.close socket in
-        nothing_there () )
+        let%lwt () = write_all socket (half archive) 0 in
+        Lwt.return socket )
+  in
+  let%lwt () =
+    leave "before sending anything" (fun () -> start_upload "importRepo")
+  in
+  let%lwt () =
+    leave "in the middle of a chunk" (fun () ->
+        let%lwt socket = start_upload "importRepo" in
+        let%lwt () = write_all socket ("ffff\r\n" ^ half archive) 0 in
+        Lwt.return socket )
   in
   (* nothing else has to wait for one *)
   let%lwt socket = start () in
@@ -1718,7 +1889,7 @@ let test_slow_senders db =
   let%lwt _ = check_repo lobby ~records in
   nothing_left ~files ()
 
-let test_limits _ =
+let test_limits db =
   let files = open_files () in
   let records = large_records 20 in
   let%lwt archive = repo_archive records in
@@ -1749,14 +1920,7 @@ let test_limits _ =
   in
   let%lwt () = nothing_left ~files () in
   let limiter = List.hd import_limiters in
-  let used () =
-    match Rate_limiter.consume limiter ~key:did ~points:0 with
-    | Ok {consumed_points; _} | Exceeded {consumed_points; _} ->
-        consumed_points
-    | Skipped ->
-        fail "not limited"
-  in
-  let before = used () in
+  let before = used_points () in
   let%lwt () =
     with_ref Common.max_archive_size length (fun () ->
         let%lwt socket = upload ~length archive in
@@ -1765,11 +1929,12 @@ let test_limits _ =
   let%lwt _ = check_repo lobby ~records in
   check int "costs more if it's larger"
     (1 + (length / Common.size_per_point))
-    (used () - before) ;
+    (used_points () - before) ;
   let%lwt () = nothing_left ~files () in
   (* some of it is still allowed *)
   let _ =
-    Rate_limiter.consume limiter ~key:did ~points:(1_000_000 - used () - 5)
+    Rate_limiter.consume limiter ~key:did
+      ~points:(1_000_000 - used_points () - 5)
   in
   let%lwt socket = upload archive in
   let%lwt () = check_response "too many" socket (429, "RateLimitExceeded") in
@@ -1803,7 +1968,46 @@ let test_limits _ =
         in
         nothing_left ~files () )
   in
-  Lwt.return_unit
+  (* apps can't take all of them *)
+  with_ref Spool.max_files 3 (fun () ->
+      with_ref Spool.kept_from_apps 1 (fun () ->
+          let app =
+            App
+              "space:*?authority=*&collection=*&action=read&action=create&action=update&action=delete&manage=create&manage=update"
+          in
+          let%lwt archive = repo_archive [] in
+          let%lwt () = import_meta db [policy_pair personal] in
+          let start () =
+            let%lwt socket = start_upload ~auth:app "importRepo" in
+            let%lwt () = send_chunk socket (half archive) in
+            Lwt.return socket
+          in
+          let%lwt first = start () in
+          let%lwt second = start () in
+          let%lwt () =
+            eventually (fun () -> "aren't there") (fun () -> Spool.count did = 2)
+          in
+          let too_many = (429, "RateLimitExceeded") in
+          let%lwt () =
+            refuse_import ~auth:app db "importRepo" archive too_many
+          in
+          let%lwt () =
+            refuse ~auth:app db "exportSpaceMeta"
+              [("space", `String own)]
+              too_many
+          in
+          let%lwt () = import db "importRepo" archive in
+          let%lwt _ = export_meta db own in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun socket ->
+                let%lwt () = send_chunk socket (other_half archive) in
+                let%lwt () = finish socket in
+                check_response "the app's" socket (200, "") )
+              [first; second]
+          in
+          let%lwt () = import ~auth:app db "importRepo" archive in
+          nothing_left ~files () ) )
 
 (* while the archive is on its way *)
 let test_changes_meanwhile db =
@@ -1972,6 +2176,7 @@ let () =
         ; test "strange writers" test_strange_writers
         ; test "published" test_published
         ; test "updates" test_updates
+        ; test "apps go on" test_apps_go_on
         ; test "refused" test_refused_meta
         ; test "round trips" test_round_trips
         ; test "blobs" test_blobs ] )

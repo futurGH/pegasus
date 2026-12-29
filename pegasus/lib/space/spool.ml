@@ -12,6 +12,9 @@ let chunk_size = 64 * 1024
 (* at once, for each account *)
 let max_files = ref 10
 
+(* the ones that apps can't take, so that they can't get in their owner's way *)
+let kept_from_apps = ref 4
+
 let counts : (string, int) Hashtbl.t = Hashtbl.create 16
 
 let count owner = Option.value (Hashtbl.find_opt counts owner) ~default:0
@@ -31,12 +34,13 @@ let open_file () : Unix.file_descr =
     (fun () -> Unix.openfile name [O_RDWR; O_CLOEXEC] 0)
 
 (* raises Rate_limit_exceeded if the account has too many *)
-let create ~owner : t Lwt.t =
+let create ?(for_app = false) owner : t Lwt.t =
   let used = count owner in
-  if used >= !max_files then
+  let limit = if for_app then !max_files - !kept_from_apps else !max_files in
+  if used >= limit then
     raise
       (Rate_limiter.Rate_limit_exceeded
-         { limit= !max_files
+         { limit
          ; duration_ms= Util.Time.minute
          ; remaining_points= 0
          ; ms_before_next= 10_000
@@ -56,8 +60,8 @@ let close {owner; fd; _} : unit Lwt.t =
   set_count owner (count owner - 1) ;
   Lwt_unix.close fd
 
-let with_file ~owner (f : t -> 'a Lwt.t) : 'a Lwt.t =
-  let%lwt file = create ~owner in
+let with_file ?for_app owner (f : t -> 'a Lwt.t) : 'a Lwt.t =
+  let%lwt file = create ?for_app owner in
   Lwt.finalize (fun () -> f file) (fun () -> close file)
 
 let write file bytes : unit Lwt.t =

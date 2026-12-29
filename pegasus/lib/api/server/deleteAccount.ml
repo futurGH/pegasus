@@ -7,26 +7,30 @@ let rec rm_rf path =
     Sys.rmdir path )
   else Sys.remove path
 
+(* everything that's here of an account, inside of its lock. [also] is done in the same
+   step, and can add it again *)
+let delete_data ?(also = fun _ -> Lwt.return_ok ()) ~did db =
+  User_store.with_closed did
+  @@ fun () ->
+  Util.Sqlite.use_pool db
+  @@ fun conn ->
+  Util.Sqlite.commit_to_disk conn
+  @@ fun conn ->
+  Util.Sqlite.transact conn (fun () ->
+      let open Util.Syntax in
+      let$! () = Data_store.Queries.delete_reserved_keys_by_did ~did conn in
+      let$! () = Data_store.Queries.delete_actor ~did conn in
+      let user_blobs_dir = Util.Constants.user_blobs_location did in
+      User_store.delete_files did ;
+      ( if Sys.file_exists user_blobs_dir then
+          try rm_rf user_blobs_dir with _ -> () ) ;
+      also conn )
+
 let delete_account ~did db =
   let%lwt () =
     try%lwt
       (* a write that's being saved finishes first *)
-      User_store.with_account_lock did
-      @@ fun () ->
-      User_store.with_closed did
-      @@ fun () ->
-      Util.Sqlite.use_pool db (fun conn ->
-          Util.Sqlite.transact conn (fun () ->
-              let open Util.Syntax in
-              let$! () =
-                Data_store.Queries.delete_reserved_keys_by_did ~did conn
-              in
-              let$! () = Data_store.Queries.delete_actor ~did conn in
-              let user_blobs_dir = Util.Constants.user_blobs_location did in
-              User_store.delete_files did ;
-              ( if Sys.file_exists user_blobs_dir then
-                  try rm_rf user_blobs_dir with _ -> () ) ;
-              Lwt.return_ok () ) )
+      User_store.with_account_lock did (fun () -> delete_data ~did db)
     with e ->
       Errors.(
         log_exn e ;

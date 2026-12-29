@@ -15,7 +15,12 @@ let handler =
       let bytes_stream = Dream.body_stream ctx.req in
       let car_stream = stream_to_seq bytes_stream in
       let%lwt repo = Repository.load did in
-      let%lwt result = Repository.import_car repo car_stream in
+      let before_replacing ~record_count:_ _ =
+        Auth.assert_sender_unchanged ctx.req
+      in
+      let%lwt result =
+        Repository.import_car ~before_replacing repo car_stream
+      in
       match result with
       | Ok _ ->
           Dream.empty `OK
@@ -23,5 +28,7 @@ let handler =
           Errors.invalid_request msg
       | Error (Repository.Keys_unavailable msg) ->
           Errors.internal_error ~msg ()
+      | Error e when Errors.is_xrpc_error e ->
+          Lwt.reraise e
       | Error e ->
           Errors.internal_error ~msg:(Printexc.to_string e) () )

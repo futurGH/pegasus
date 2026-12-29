@@ -1,5 +1,5 @@
 let handler =
-  Xrpc.handler ~auth:Authorization ~allow_deactivated:true
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true ~is_passed_on:true
     (fun ({req; db; auth} as ctx) ->
       if Auth.is_for_other_appview req then Xrpc.service_proxy ctx
       else (

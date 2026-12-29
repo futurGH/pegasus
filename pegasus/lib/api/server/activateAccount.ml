@@ -37,14 +37,17 @@ let renew_if_moved ~did db =
 
 (* the other servers that have to know about the account's repos in spaces are told that
    those are here now *)
-let activate_with_spaces ~did db =
+let activate_with_spaces ~did ~is_new ~also db =
   let%lwt announce_repos = Space.Changes.announce_repos ~did in
   let%lwt store = User_store.connect did in
   let%lwt spaces =
     Space.Store.(read store (fun conn -> list_spaces conn ~limit:1))
   in
   let%lwt () =
-    Sequencer.activate_account db ~did ~is_new:true ~also:announce_repos
+    Sequencer.activate_account db ~did ~is_new ~also:(fun conn ->
+        let open Lwt_result.Syntax in
+        let* () = also conn in
+        announce_repos conn )
   in
   Space.Outbox.wake () ;
   (* it couldn't be published while the account was on its way, and a tool that moved it
@@ -53,15 +56,24 @@ let activate_with_spaces ~did db =
   Lwt.return_unit
 
 (* [prepare] can refuse. nothing else can change the account's repo between that and
-   the account being active *)
-let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
-    ('a, 'e) Lwt_result.t =
+   the account being active. [is_confirmed] is whether the account's identity points
+   here. other servers with spaces may have refused what they were told before that, so
+   they're told again, even if the account was active already *)
+let activate_if ~is_confirmed ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t)
+    : ('a, 'e) Lwt_result.t =
   let activate () =
     let%lwt repo = Repository.load ~ensure_active:false did in
     let is_new = is_moved repo || repo.actor.deactivated_at <> None in
+    let also conn =
+      if is_confirmed then
+        Data_store.Queries.set_identity_confirmed ~did ~identity_confirmed:true
+          conn
+      else Lwt.return_ok ()
+    in
     let%lwt () =
-      if is_new && Env.spaces_enabled then activate_with_spaces ~did db
-      else Sequencer.activate_account db ~did ~is_new
+      if (is_new || is_confirmed) && Env.spaces_enabled then
+        activate_with_spaces ~did ~is_new ~also db
+      else Sequencer.activate_account db ~did ~is_new ~also
     in
     Lwt.return (if is_new then Some repo else None)
   in
@@ -82,8 +94,9 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   in
   Lwt.return_ok prepared
 
-let activate_account ~did db =
-  activate_if ~did db ~prepare:Lwt.return_ok |> Lwt.map Result.get_ok
+let activate_account ?(is_confirmed = false) ~did db =
+  activate_if ~is_confirmed ~did db ~prepare:Lwt.return_ok
+  |> Lwt.map Result.get_ok
 
 type identity_error =
   | Elsewhere  (** nobody would look for the account here *)
@@ -119,7 +132,7 @@ let handler =
       (* another server decides how long this takes, so the account isn't locked yet *)
       match%lwt check_identity ~did ctx.db with
       | Ok () ->
-          let%lwt () = activate_account ~did ctx.db in
+          let%lwt () = activate_account ~is_confirmed:true ~did ctx.db in
           Dream.empty `OK
       | Error Elsewhere ->
           Errors.invalid_request "the account's did doesn't point to this pds"

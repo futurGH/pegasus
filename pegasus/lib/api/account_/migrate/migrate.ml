@@ -646,9 +646,29 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
       ; ( if password_updated then
             Some
               "From now on, sign in here with the password from your old PDS. \
-               It replaces the one you had on this PDS before."
+               It replaces the one this account had here before."
+          else None )
+      ; ( if password_updated then
+            Some
+              "All apps and browsers that were signed in to this account here \
+               before have been signed out, and passkeys and two-factor \
+               authentication from before have been removed. You can set them \
+               up again on your account's security page."
           else None )
       ; ( match (email_in_use, email) with
+        | Some in_use, Some email when email = Ops.no_email ~did ->
+            Some
+              (Printf.sprintf
+                 "This account has no email address here yet, because another \
+                  account on this PDS uses %s. You can add one on your account \
+                  page."
+                 in_use )
+        | None, Some email
+          when email = Ops.no_email ~did
+               && not (Ops.is_email_address state.email) ->
+            Some
+              "This account has no email address here yet, because your old \
+               PDS didn't tell us yours. You can add it on your account page."
         | Some in_use, Some email ->
             Some
               (Printf.sprintf
@@ -716,7 +736,9 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
     in
     Lwt.return_ok login
   in
-  match%lwt Server.ActivateAccount.activate_if ~did ctx.db ~prepare with
+  match%lwt
+    Server.ActivateAccount.activate_if ~is_confirmed:true ~did ctx.db ~prepare
+  with
   | Ok login ->
       complete ctx ~old_client state login
   | Error Already_finished ->
@@ -956,18 +978,12 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
           | Ok _signing_key_did ->
               import ~handle ~new_password_hash:None
           | Error e when String.starts_with ~prefix:"RESUMABLE:" e -> (
-            match%lwt Ops.update_handle ~did ~handle ctx.db with
+            match%lwt
+              Ops.continue_account ~did ~handle ~email ~password ctx.db
+            with
             | Error e ->
                 render_error ctx e
-            | Ok handle ->
-                let%lwt new_password_hash =
-                  match%lwt Data_store.try_login ~id:did ~password ctx.db with
-                  | Some _ ->
-                      Lwt.return_none
-                  | None ->
-                      Lwt.return_some
-                        (Bcrypt.hash password |> Bcrypt.string_of_hash)
-                in
+            | Ok (handle, new_password_hash) ->
                 import ~handle ~new_password_hash )
           | Error e ->
               render_error ctx e ) ) )

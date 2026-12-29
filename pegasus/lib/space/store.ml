@@ -1926,8 +1926,8 @@ let import_records tx (space : Space_uri.space) ~keep ~previous
    the last rev that the space had on the other server.
 
    apps ask for what's newer than the last rev that they know, which can be from there or
-   from here. so whatever is new to the ones that know what was here gets a new rev, and
-   everything else keeps the one that it had there *)
+   from here. so whatever can be new to some of them gets a new rev, and everything else
+   keeps the one that it has *)
 let import_writers tx (space : Space_uri.space) ~latest
     (writers : imported_writer Lwt_seq.t) : unit Lwt.t =
   assert_authority tx space ;
@@ -1974,23 +1974,34 @@ let import_writers tx (space : Space_uri.space) ~latest
     let$! present =
       Queries.get_present_writers ~space:uri ~dids:(json_strings dids) conn
     in
+    let find_present did =
+      List.find_map
+        (fun (known, repo_rev, data, space_rev) ->
+          if known = did then
+            Some ({did; repo_rev; data; space_rev} : imported_writer)
+          else None )
+        present
+    in
     let changed =
       List.filter_map
         (fun ({did; repo_rev; data; space_rev} as writer : imported_writer) ->
-          let is_known =
-            is_own did
-            || List.exists
-                 (fun (known, known_rev, known_data, _) ->
-                   known = did
-                   && ( known_rev > repo_rev
-                      || (known_rev = repo_rev && Bytes.equal known_data data)
-                      ) )
-                 present
-          in
-          if is_known then None
-          else if Option.fold before ~none:true ~some:(( > ) space_rev) then
-            Some writer
-          else Some {writer with space_rev= next_rev ()} )
+          match find_present did with
+          | _ when is_own did ->
+              None
+          (* apps know what the other server had up to [latest], but not this *)
+          | Some known when known.repo_rev > repo_rev ->
+              if Some known.space_rev > latest then None
+              else Some {known with space_rev= next_rev ()}
+          (* apps can have asked for what's newer than a rev between the two *)
+          | Some known
+            when known.repo_rev = repo_rev
+                 && Bytes.equal known.data data
+                 && known.space_rev >= space_rev ->
+              None
+          | _ when Option.fold before ~none:true ~some:(( > ) space_rev) ->
+              Some writer
+          | _ ->
+              Some {writer with space_rev= next_rev ()} )
         writers
     in
     if List.is_empty changed then Lwt.return_unit

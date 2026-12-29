@@ -10,7 +10,7 @@ let handler =
       let space = Common.parse_space space in
       let did = Common.assert_authority ctx space ReadOwnRepo in
       let%lwt store = User_store.connect did in
-      let%lwt file = Spool.create ~owner:did in
+      let%lwt file = Spool.create did ~for_app:(Auth.is_oauth ctx.auth) in
       let headers = [("Content-Type", Space.Meta_archive.content_type)] in
       let write () =
         Space.Store.read store (fun conn ->
