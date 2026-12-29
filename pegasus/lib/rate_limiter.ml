@@ -36,6 +36,7 @@ let clean_up t ~now =
 
 let short_key key = if String.length key > 64 then Digest.string key else key
 
+(* gives them back if [points] is negative *)
 let consume t ~key ~points =
   let now = now_ms () in
   clean_up t ~now ;
@@ -64,7 +65,7 @@ let consume t ~key ~points =
       ; ms_before_next
       ; consumed_points= t.max_points - bucket.points }
   else (
-    bucket.points <- bucket.points - points ;
+    bucket.points <- min t.max_points (bucket.points - points) ;
     Ok
       { limit= t.max_points
       ; duration_ms= t.duration_ms

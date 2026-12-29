@@ -116,9 +116,10 @@ let resume_from_state (state : State.t) =
       let%lwt client = Hermes.resume manager ~session () in
       Lwt.return_ok client
 
-(* where an unfinished move is *)
-let show_step ctx ~(actor : Data_store.Types.actor) ?status ?error ?message
-    (state : State.t) =
+(* where an unfinished move is. [by_itself] is whether the page sent the request
+   without the person doing anything *)
+let show_step ctx ~(actor : Data_store.Types.actor) ?(by_itself = true) ?status
+    ?error ?message (state : State.t) =
   match state with
   | {local_repo= Ask _; _} ->
       render ctx ?status ~state ?error ?message "choose_repo"
@@ -130,7 +131,8 @@ let show_step ctx ~(actor : Data_store.Types.actor) ?status ?error ?message
       render ctx ?status ~state ?error ?message "blob_failures"
   | _ ->
       (* goes on by itself, so there's nothing to explain *)
-      render ctx ?status ~state "importing_data"
+      let error = if by_itself then None else error in
+      render ctx ?status ~state ?error "importing_data"
 
 let get_moved_account did db =
   match%lwt Data_store.get_actor_by_identifier did db with
@@ -315,11 +317,18 @@ let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
 let max_stalls = 3
 
 (* copies blobs until there are none left, and then goes on with [next]. a request
-   only does this for a while, because browsers don't wait forever. it shouldn't be
-   too short either, because the number of requests per hour is limited *)
-let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
-    (state : State.t) ~next =
+   only does this for a while, because browsers don't wait forever. [on_progress] is
+   called if it copied something, but not everything *)
+let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ?imported_before
+    ?(on_progress = ignore) ctx ~old_client (state : State.t) ~next =
   let did = state.did in
+  let imported_before =
+    Option.value imported_before ~default:state.blobs_imported
+  in
+  let show_progress ?wait_until (state : State.t) =
+    if state.blobs_imported > imported_before then on_progress () ;
+    show_blob_progress ctx ~old_client ?wait_until state
+  in
   let open Lwt_result.Syntax in
   let%lwt result =
     let* cids =
@@ -374,18 +383,21 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
   in
   match result with
   | Error e ->
+      unless_finished ctx state
+      @@ fun _ ->
       let%lwt () = save ctx ~old_client state in
       render_error ctx ~state ~step:"error" e
   | Ok (`Done state) ->
       next state
   | Ok (`Wait (state, wait_until)) ->
-      show_blob_progress ctx ~old_client ~wait_until state
+      show_progress ~wait_until state
   | Ok (`Some_missing state) ->
       show_missing_blobs ctx ~old_client state
   | Ok (`More state) when Unix.gettimeofday () < until ->
-      import_blobs ~until ctx ~old_client state ~next
+      import_blobs ~until ~imported_before ~on_progress ctx ~old_client state
+        ~next
   | Ok (`More state) ->
-      show_blob_progress ctx ~old_client state
+      show_progress state
 
 (* tries each of [cids] once. gives up after a while, or when the old PDS doesn't
    send any more *)
@@ -412,7 +424,8 @@ let import_blobs_once ~old_client (state : State.t) cids =
   go state (User_store.Bulk.chunk_list 50 cids)
 
 (* the ones that the person chose to go on without. they can be there by now, or
-   there wasn't enough time to try them *)
+   there wasn't enough time to try them. if more are missing than what they agreed
+   to, they're asked again *)
 let retry_accepted_blobs ~old_client (state : State.t) =
   if state.missing_accepted then
     let%lwt cids = Ops.list_all_missing_blobs ~did:state.did in
@@ -424,7 +437,10 @@ let retry_accepted_blobs ~old_client (state : State.t) =
       Ops.count_missing_blobs ~did:state.did ()
       |> Lwt.map (Result.value ~default:state.blobs_failed)
     in
-    Lwt.return {state with blobs_failed}
+    Lwt.return
+      { state with
+        blobs_failed
+      ; missing_accepted= blobs_failed <= state.blobs_failed }
   else Lwt.return state
 
 (* like import_blobs, but in a single request if possible, because the person has
@@ -438,27 +454,29 @@ let import_new_blobs ctx ~old_client ~known (state : State.t) ~next =
       ( List.length missing
       , List.filter (fun cid -> not (String_set.mem cid known)) missing )
   in
-  let%lwt _, cids = list_new () in
-  let%lwt state, result = import_blobs_once ~old_client state cids in
-  let%lwt blobs_failed, still_missing = list_new () in
-  let state = {state with blobs_failed} in
-  if still_missing = [] then next state
+  let%lwt blobs_failed, cids = list_new () in
+  if cids = [] then next {state with blobs_failed}
   else
-    let state =
-      { state with
-        blobs_cursor= ""
-      ; blob_problem= None
-      ; blobs_stalled= 0
-      ; blobs_refused= false
-      ; blobs_tried= false
-      ; blobs_untried= 0
-      ; missing_accepted= false }
-    in
-    match result with
-    | `Gave_up wait_until ->
-        show_blob_progress ctx ~old_client ?wait_until state
-    | `Tried_all ->
-        show_missing_blobs ctx ~old_client state
+    let%lwt state, result = import_blobs_once ~old_client state cids in
+    let%lwt blobs_failed, still_missing = list_new () in
+    let state = {state with blobs_failed} in
+    if still_missing = [] then next state
+    else
+      let state =
+        { state with
+          blobs_cursor= ""
+        ; blob_problem= None
+        ; blobs_stalled= 0
+        ; blobs_refused= false
+        ; blobs_tried= false
+        ; blobs_untried= 0
+        ; missing_accepted= false }
+      in
+      match result with
+      | `Gave_up wait_until ->
+          show_blob_progress ctx ~old_client ?wait_until state
+      | `Tried_all ->
+          show_missing_blobs ctx ~old_client state
 
 let choose_repo ctx ~old_client state =
   let%lwt () = save ctx ~old_client state in
@@ -480,9 +498,9 @@ let with_latest_changes ctx ~old_client ~is_here (state : State.t) ~next =
     else Lwt.return []
   in
   match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
-  | Ok (Unchanged state) ->
-      next state
-  | Ok (Imported state) ->
+  (* if it's unchanged, the request that copied it can have been interrupted before
+     the media was here too *)
+  | Ok (Unchanged state | Imported state) ->
       import_new_blobs ctx ~old_client ~known state ~next
   | Ok (Undecided state) ->
       choose_repo ctx ~old_client state
@@ -521,9 +539,13 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
   let did = state.did in
   let%lwt () = Session.log_in_did ctx.req did in
   let%lwt () = State.clear ctx.req in
+  let%lwt missing = Ops.count_missing_blobs ~did () in
+  let state =
+    {state with blobs_failed= Result.value missing ~default:state.blobs_failed}
+  in
   let%lwt old_account_deactivated, old_account_deactivation_error =
     (* the missing media can still be recovered from there *)
-    if state.blobs_failed > 0 then Lwt.return (false, None)
+    if missing <> Ok 0 then Lwt.return (false, None)
     else
       match%lwt Remote.deactivate_account old_client with
       | Ok () ->
@@ -962,7 +984,8 @@ let handle_choose_repo (ctx : Xrpc.context) fields choice =
   | `Here, (Replace | Undecided) ->
       kept_copy_gone ctx ~old_client state
 
-let handle_continue_blobs (ctx : Xrpc.context) fields ~without_missing =
+let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
+    ~without_missing =
   with_chosen_repo ctx fields
   @@ fun ~old_client state ->
   let state =
@@ -977,7 +1000,8 @@ let handle_continue_blobs (ctx : Xrpc.context) fields ~without_missing =
           {state with blob_problem= None; blobs_stalled= 0}
         else state
       in
-      import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
+      import_blobs ?on_progress ctx ~old_client state
+        ~next:(finish_import ctx ~old_client)
   in
   if is_did_web state.did then
     let%lwt state =
@@ -1033,30 +1057,47 @@ let handle_cancel (ctx : Xrpc.context) fields =
   render ctx "enter_credentials"
 
 (* the same as loading the page again, but says why nothing happened *)
-let show_current (ctx : Xrpc.context) ?status ?identifier ?(wait = Fun.id) error
-    =
+let show_current (ctx : Xrpc.context) ?by_itself ?status ?identifier
+    ?(wait = Fun.id) error =
   match State.get ctx.req with
   | None ->
       render ctx ?status ?identifier ?error "enter_credentials"
   | Some state ->
       unless_finished ctx state
-      @@ fun actor -> show_step ctx ~actor ?status ?error (wait state)
+      @@ fun actor ->
+      show_step ctx ~actor ?by_itself ?status ?error (wait state)
 
 let get_handler = Xrpc.handler (fun ctx -> show_current ctx None)
 
-let rate_limits =
-  [ Xrpc.Route
-      { duration_ms= Util.Time.hour
-      ; points= 120
-      ; calc_key= None
-      ; calc_points= None }
-  ; Route
-      { duration_ms= Util.Time.day
-      ; points= 300
-      ; calc_key= None
-      ; calc_points= None } ]
+(* takes [points] from what the network has left for this action *)
+let count_request ?(points = 1) ~action ctx =
+  let limits ~per_hour ~per_day =
+    List.map
+      (fun (duration_ms, max_points) ->
+        Xrpc.Route
+          { duration_ms
+          ; points= max_points
+          ; calc_key= None
+          ; calc_points= Some (fun _ -> points) } )
+      [(Util.Time.hour, per_hour); (Util.Time.day, per_day)]
+  in
+  match action with
+  | "cancel_migration" ->
+      ()
+  | "continue_without_blobs" ->
+      (* the way out if there are too many of the others *)
+      Xrpc.apply_rate_limits ~nsid:"migrate-without-blobs"
+        (limits ~per_hour:30 ~per_day:100)
+        ctx
+  | _ ->
+      Xrpc.apply_rate_limits ~nsid:"migrate"
+        (limits ~per_hour:120 ~per_day:300)
+        ctx
 
-let show_rate_limit (ctx : Xrpc.context)
+(* the page sends these by itself *)
+let is_by_itself action = action = "continue_blobs"
+
+let show_rate_limit (ctx : Xrpc.context) ~action
     ({ms_before_next; _} : Rate_limiter.status) =
   let seconds = (ms_before_next / 1000) + 1 in
   let error =
@@ -1068,46 +1109,62 @@ let show_rate_limit (ctx : Xrpc.context)
     let until = int_of_float (Unix.gettimeofday ()) + seconds in
     {state with blobs_wait_until= max until state.blobs_wait_until}
   in
-  show_current ctx ~status:`Too_Many_Requests ~wait (Some error)
+  show_current ctx ~by_itself:(is_by_itself action) ~status:`Too_Many_Requests
+    ~wait (Some error)
+
+let handle_action (ctx : Xrpc.context) fields = function
+  | "start_migration" ->
+      handle_start_migration ctx fields
+  | "continue_blobs" as action ->
+      (* a large account needs hundreds of these, so they only count if they don't
+         get anywhere *)
+      let on_progress () = count_request ~points:(-1) ~action ctx in
+      handle_continue_blobs ctx fields ~on_progress ~without_missing:false
+  | "continue_without_blobs" ->
+      handle_continue_blobs ctx fields ~without_missing:true
+  | "use_old_pds_repo" ->
+      handle_choose_repo ctx fields `Old_pds
+  | "use_local_repo" ->
+      handle_choose_repo ctx fields `Here
+  | "cancel_migration" ->
+      handle_cancel ctx fields
+  | "submit_plc_token" ->
+      handle_submit_plc_token ctx fields
+  | "resend_plc_token" ->
+      handle_resend_plc_token ctx fields
+  | "submit_2fa" ->
+      handle_submit_2fa ctx fields
+  | _ ->
+      render_error ctx "Invalid action"
 
 let post_handler =
   Xrpc.handler (fun ctx ->
-      match Xrpc.apply_rate_limits ~nsid:"migrate" rate_limits ctx with
+      let%lwt form = Dream.form ctx.req in
+      let action =
+        match form with
+        | `Ok fields
+        | `Expired (fields, _)
+        | `Wrong_session fields
+        | `Invalid_token fields
+        | `Missing_token fields
+        | `Many_tokens fields ->
+            List.assoc_opt "action" fields
+            |> Option.value ~default:"" |> String.trim
+        | `Wrong_content_type ->
+            ""
+      in
+      match count_request ~action ctx with
       | exception Rate_limiter.Rate_limit_exceeded status ->
-          show_rate_limit ctx status
+          show_rate_limit ctx ~action status
       | () -> (
-        match%lwt Dream.form ctx.req with
-        | `Ok fields -> (
-            let action =
-              List.assoc_opt "action" fields
-              |> Option.value ~default:"" |> String.trim
-            in
-            match action with
-            | "start_migration" ->
-                handle_start_migration ctx fields
-            | "continue_blobs" ->
-                handle_continue_blobs ctx fields ~without_missing:false
-            | "continue_without_blobs" ->
-                handle_continue_blobs ctx fields ~without_missing:true
-            | "use_old_pds_repo" ->
-                handle_choose_repo ctx fields `Old_pds
-            | "use_local_repo" ->
-                handle_choose_repo ctx fields `Here
-            | "cancel_migration" ->
-                handle_cancel ctx fields
-            | "submit_plc_token" ->
-                handle_submit_plc_token ctx fields
-            | "resend_plc_token" ->
-                handle_resend_plc_token ctx fields
-            | "submit_2fa" ->
-                handle_submit_2fa ctx fields
-            | _ ->
-                render_error ctx "Invalid action" )
+        match form with
+        | `Ok fields ->
+            handle_action ctx fields action
         | `Wrong_content_type ->
             render_error ctx "Invalid form submission"
-        | form ->
-            (* pages can only be used for an hour, and not after the session
-                 has changed *)
+        | _ ->
+            (* pages can only be used for an hour, and not after the session has
+               changed *)
             let identifier =
               match form with
               | `Expired (fields, _) ->
@@ -1115,7 +1172,8 @@ let post_handler =
               | _ ->
                   None
             in
-            show_current ctx ~status:`Bad_Request ?identifier
+            show_current ctx ~by_itself:(is_by_itself action)
+              ~status:`Bad_Request ?identifier
               (Some
                  "That page was open for too long, so nothing was changed. \
                   Please try again." ) ) )

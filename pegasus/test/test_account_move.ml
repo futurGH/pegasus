@@ -869,7 +869,7 @@ let test_blob_limit _db old_pds client =
   let%lwt () = check_stored "keeps what it got" 4 in
   old_pds.blobs_left <- 100 ;
   let%lwt {imported; wait_until; problem; _} = import () in
-  check int "after the wait" 10 imported ;
+  check int "after the wait" 6 imported ;
   check bool "one that's gone is no reason to wait" true
     (wait_until = None && problem = None) ;
   check_stored "all of them" 10
@@ -900,6 +900,39 @@ let test_slow_blobs _db old_pds client =
     (fun () ->
       Ops.max_batch_duration := max_batch_duration ;
       Lwt.return_unit )
+
+(* from two tabs, or a form that was sent twice *)
+let test_same_blobs _db old_pds client =
+  add_blobs old_pds 10 ;
+  old_pds.blobs_left <- 100 ;
+  old_pds.blob_delay <- 0.05 ;
+  old_pds.downloads <- 0 ;
+  let cids = List.map fst old_pds.blobs in
+  let%lwt batches =
+    Lwt_list.map_p (fun _ -> Ops.import_blobs_batch ~did ~cids client) [1; 2; 3]
+  in
+  check (list int) "copied" [0; 0; 10]
+    ( List.map (fun {Ops.imported; _} -> imported) batches
+    |> List.sort Int.compare ) ;
+  check int "each file is only asked for once" 10 old_pds.downloads ;
+  Lwt.return_unit
+
+(* a move that makes progress gets its requests back *)
+let test_request_limit () =
+  let limiter = Rate_limiter.create ~duration_ms:Util.Time.hour ~points:2 in
+  let consume points =
+    match Rate_limiter.consume limiter ~key:"a" ~points with
+    | Ok {remaining_points; _} ->
+        Some remaining_points
+    | Exceeded _ | Skipped ->
+        None
+  in
+  let results = List.map consume [-1; 1; 1; 1; -1; 1; 1] in
+  check
+    (list (option int))
+    "left"
+    [Some 2; Some 1; Some 0; None; Some 1; Some 0; None]
+    results
 
 let test_state () =
   let old =
@@ -984,7 +1017,12 @@ let () =
           , with_db (with_former_account test_blob_limit) )
         ; ( "copies what a slow PDS sends in time"
           , `Quick
-          , with_db (with_former_account test_slow_blobs) ) ] )
+          , with_db (with_former_account test_slow_blobs) )
+        ; ( "copies each file once"
+          , `Quick
+          , with_db (with_former_account test_same_blobs) )
+        ; ("only counts requests without progress", `Quick, test_request_limit)
+        ] )
     ; ( "deleting"
       , [ ("during writes", `Quick, with_db test_deleted_during_writes)
         ; ("during reads", `Quick, with_db test_deleted_during_reads)

@@ -423,6 +423,14 @@ end
 let count_files n =
   if n = 1 then "1 media file is" else Printf.sprintf "%d media files are" n
 
+let describe_untried = function
+  | 0 ->
+      "."
+  | 1 ->
+      ", and 1 of them hasn't been tried yet."
+  | n ->
+      Printf.sprintf ", and %d of them haven't been tried yet." n
+
 module BlobFailuresView = struct
   let[@react.component] make ~csrf_token ~did ~blobs_failed ~blobs_untried
       ~blob_problem () =
@@ -442,10 +450,7 @@ module BlobFailuresView = struct
           <p className="text-sm text-mist-100 mb-2">
             (string
                ( count_files blobs_failed ^ " still missing"
-               ^ ( if blobs_untried > 0 then
-                     Printf.sprintf ", and %d of them haven't been tried yet."
-                       blobs_untried
-                   else "." )
+               ^ describe_untried blobs_untried
                ^
                match blob_problem with
                | Some "too_many_requests" ->

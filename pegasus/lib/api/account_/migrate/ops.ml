@@ -119,7 +119,7 @@ let import_repo ?signing_keys ?before_replacing ~did car_stream =
   let started = Unix.gettimeofday () in
   let%lwt result =
     try%lwt
-      let%lwt repo = Repository.load ~create:true did in
+      let%lwt repo = Repository.load did in
       Repository.import_car ?signing_keys ?before_replacing repo car_stream
     with exn -> Lwt.return_error exn
   in
@@ -267,16 +267,30 @@ let max_batch_duration = ref 30.
 
 let blob_imports = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
 
+(* one batch at a time for each account, or somebody who sends a lot of requests
+   could take everyone else's turns *)
+let importing_blobs = Util.Keyed_lock.create ()
+
 let import_blobs_batch ~did ~cids client =
+  Util.Keyed_lock.with_lock importing_blobs did
+  @@ fun () ->
   Lwt_pool.use blob_imports
   @@ fun () ->
-  let%lwt user_db = User_store.connect ~create:true did in
   let cids = List.sort_uniq String.compare cids in
   let pool = Lwt_pool.create 6 (fun () -> Lwt.return_unit) in
   let until = Unix.gettimeofday () +. !max_batch_duration in
   let is_late () = Unix.gettimeofday () > until in
   let wait_until = ref None in
   let last_tried = ref "" in
+  (* another request can have copied it while this one waited for its turn *)
+  let is_here cid_str =
+    match Cid.of_string cid_str with
+    | Ok cid ->
+        let%lwt user_db = User_store.connect did in
+        User_store.get_blob_metadata user_db cid |> Lwt.map Option.is_some
+    | Error _ ->
+        Lwt.return_false
+  in
   let fetch_one cid_str =
     let rec attempt remaining =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
@@ -306,6 +320,7 @@ let import_blobs_batch ~did ~cids client =
               Lwt.return_false )
             else
               try%lwt
+                let%lwt user_db = User_store.connect did in
                 let%lwt _ = User_store.put_blob user_db cid mimetype data in
                 Lwt.return_true
               with exn ->
@@ -318,7 +333,17 @@ let import_blobs_batch ~did ~cids client =
         if !wait_until <> None || is_late () then Lwt.return_false
         else (
           last_tried := cid_str ;
-          attempt 3 ) )
+          match%lwt is_here cid_str with
+          | true ->
+              Lwt.return_false
+          | false ->
+              attempt 3
+          | exception exn ->
+              (* the account can have been deleted *)
+              Log.warn (fun log ->
+                  log "migration %s: failed to look for blob %s: %s" did cid_str
+                    (Printexc.to_string exn) ) ;
+              Lwt.return_false ) )
   in
   let%lwt stored = Lwt_list.filter_p fetch_one cids in
   let imported = List.length stored in
