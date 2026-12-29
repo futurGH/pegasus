@@ -199,6 +199,16 @@ let test_tombstone () =
       Lwt.return_unit )
     ()
 
+let delete (repo : Repository.t) rkey =
+  Repository.apply_writes repo
+    [ Delete
+        { type'= "com.atproto.repo.applyWrites#delete"
+        ; collection= "app.example.note"
+        ; rkey
+        ; swap_record= None } ]
+    None
+  |> Lwt.map ignore
+
 let write (repo : Repository.t) rkey =
   Repository.apply_writes repo
     [ Create
@@ -267,11 +277,14 @@ let test_import () =
          let%lwt _ = Repository.put_initial_commit there in
          let%lwt () = write there "one" in
          let%lwt before_move = export () in
+         let%lwt () = delete here "one" in
          let%lwt result =
            import before_move ~current:(multikey own_public) ~earlier:[]
          in
          check string "key it never had"
            "repository commit signature is invalid" result ;
+         let%lwt result = import before_move ~current:(multikey own_public) in
+         check string "nothing here yet" "imported" result ;
          let%lwt result = import before_move ~current:(multikey own_public) in
          check string "nothing written since the move" "imported" result ;
          let%lwt () = write here "two" in

@@ -706,8 +706,10 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
               (* reading the stream can take minutes, so what's here is only known
                  now that nothing else can change it *)
               let$! current = User_store.Queries.get_commit conn in
+              let$! record_count = User_store.Queries.count_records () conn in
               match current with
-              | Some (_, data) when is_older_than data ->
+              (* a new account starts with an empty repo, which is fine to replace *)
+              | Some (_, data) when record_count > 0 && is_older_than data ->
                   is_outdated := true ;
                   Lwt.return_ok ()
               | _ ->
