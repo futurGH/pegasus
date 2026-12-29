@@ -1,33 +1,14 @@
 open Lexicons.Com.Atproto.Space.GetRepo.Main
 module Archive = Space.Archive
 
-let chunk_size = 64 * 1024
-
-(* calls [send] with larger chunks than the ones that the archive consists of *)
-let send_chunks (archive : Star.stream) (send : string -> unit Lwt.t) =
-  let buffer = Buffer.create (2 * chunk_size) in
-  let send_buffer () =
-    let chunk = Buffer.contents buffer in
-    (* it could've grown a lot *)
-    Buffer.reset buffer ; send chunk
-  in
-  let%lwt () =
-    Lwt_seq.iter_s
-      (fun bytes ->
-        Buffer.add_bytes buffer bytes ;
-        if Buffer.length buffer < chunk_size then Lwt.return_unit
-        else send_buffer () )
-      archive
-  in
-  send_buffer ()
-
 (* the archive only ends the way it should if the reader gets all of it, so whoever
    gets a part of it can tell *)
 let stream reader archive response =
   try%lwt
-    send_chunks archive (fun chunk ->
-        Archive.send reader ~size:(String.length chunk) (fun () ->
-            let%lwt () = Dream.write response chunk in
+    Archive.chunks archive
+    |> Lwt_seq.iter_s (fun chunk ->
+        Archive.send reader ~size:(Bytes.length chunk) (fun () ->
+            let%lwt () = Dream.write response (Bytes.unsafe_to_string chunk) in
             Dream.flush response ) )
   with Archive.Ended reason ->
     Log.info (fun log -> log "stopped sending a space repo: %s" reason) ;
@@ -61,7 +42,7 @@ let handler =
             match%lwt
               Archive.open_large store space
                 ?address:(Common.reader_address ctx) ~check_account:(fun () ->
-                  Repository.assert_active ~did:repo ctx.db )
+                  Common.check_account ctx ~did:repo )
             with
             | None ->
                 Common.repo_not_found repo

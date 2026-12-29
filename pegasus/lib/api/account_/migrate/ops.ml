@@ -81,7 +81,6 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Data_store.create_migrating_actor ~did ~handle ~email
                     ~password db
                 in
-                let%lwt () = Data_store.deactivate_actor did db in
                 let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
                 let%lwt _ =
                   Sequencer.sequence_account db ~did ~active:false

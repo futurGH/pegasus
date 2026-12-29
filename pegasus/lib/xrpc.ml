@@ -126,11 +126,17 @@ let add_dpop_nonce_if_needed res =
   in
   res
 
-let handler ?(auth : Auth.Verifiers.t = Any)
+(* [allow_deactivated] is for what an account needs to be moved, see Auth *)
+let handler ?(auth : Auth.Verifiers.t = Any) ?(allow_deactivated = false)
     ?(rate_limits : rate_limit_rule list = []) (hdlr : handler) (init : init) =
   let open Errors in
   try
-    let auth = Auth.Verifiers.of_t auth in
+    let auth =
+      Auth.Verifiers.of_t auth
+        ~allow_deactivated:
+          (* what's in another service has nothing to do with moving *)
+          (allow_deactivated && not (Auth.is_for_other_appview init.req))
+    in
     try%lwt
       match%lwt auth init with
       | Ok creds -> (

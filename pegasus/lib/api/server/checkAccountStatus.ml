@@ -34,10 +34,20 @@ let get_account_status did =
       Lwt.return_error "failed to load account data"
 
 let handler =
-  Xrpc.handler (fun {auth; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true (fun {auth; db; _} ->
       let did = Auth.get_authed_did_exn auth in
       match%lwt get_account_status did with
       | Ok status ->
-          status |> output_to_yojson |> Yojson.Safe.to_string |> Dream.json
+          (* whoever moves the account wants to know if they can activate it, or if it's
+             still on another server *)
+          let%lwt valid_did =
+            match%lwt ActivateAccount.check_identity ~did db with
+            | Ok () ->
+                Lwt.return_true
+            | Error _ ->
+                Lwt.return_false
+          in
+          {status with valid_did} |> output_to_yojson |> Yojson.Safe.to_string
+          |> Dream.json
       | Error msg ->
           Errors.internal_error ~msg () )

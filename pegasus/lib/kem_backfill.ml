@@ -570,6 +570,17 @@ let request ~did db =
   | _ ->
       request_now ~did db
 
+(* others need an account's kem key to trust what it has in spaces. nothing that uses
+   those has to fail or wait because of this *)
+let request_soon ~did db =
+  Lwt.async (fun () ->
+      try%lwt request ~did db
+      with exn ->
+        Log.err (fun log ->
+            log "couldn't request a kem key for %s: %s" did
+              (Printexc.to_string exn) ) ;
+        Lwt.return_unit )
+
 (* true if it wasn't too late to stop. [earlier] is what there was before the
    request, such as why the account failed *)
 let withdraw ?earlier ~did db =

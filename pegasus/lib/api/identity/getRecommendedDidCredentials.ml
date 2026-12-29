@@ -1,5 +1,5 @@
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {auth; db; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true (fun {auth; db; _} ->
       let did = Auth.get_authed_did_exn auth in
       match%lwt Data_store.get_actor_by_identifier did db with
       | None ->

@@ -1,5 +1,6 @@
 let handler =
-  Xrpc.handler ~auth:Authorization (fun ({req; auth; db} as ctx) ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true
+    (fun ({req; auth; db} as ctx) ->
       if Auth.is_for_other_appview req then Xrpc.service_proxy ctx
       else (
         Auth.assert_preferences_scope auth ~lxm:"app.bsky.actor.putPreferences" ;

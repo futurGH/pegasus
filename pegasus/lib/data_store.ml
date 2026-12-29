@@ -46,7 +46,8 @@ module Queries = struct
                 signing_key,
                 kem_key,
                 preferences,
-                created_at
+                created_at,
+                deactivated_at
               ) VALUES (
                 0,
                 %string{did},
@@ -56,7 +57,8 @@ module Queries = struct
                 %string{signing_key},
                 %string{kem_key},
                 %Json{preferences},
-                %int{created_at}
+                %int{created_at},
+                %int?{deactivated_at}
               )
         |sql}]
 
@@ -455,11 +457,12 @@ let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
   @@ fun db ->
   Util.Sqlite.commit_to_disk db
     (Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-       ~kem_key ~created_at:now
+       ~kem_key ~created_at:now ~deactivated_at:None
        ~preferences:(Yojson.Safe.from_string "[]") )
 
 (* for a did that already exists, and is moving here. uses the keys reserved for
-   it, which its owner may be about to publish. returns the signing key *)
+   it, which its owner may be about to publish. returns the signing key. the account
+   isn't active until it has moved, or it would be on two servers at once *)
 let create_migrating_actor ~did ~handle ~email ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let created_at = Util.Time.now_ms () in
@@ -481,7 +484,7 @@ let create_migrating_actor ~did ~handle ~email ~password conn =
       let* kem_key = find_or_generate_key Kem db in
       let* () =
         Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-          ~kem_key ~created_at
+          ~kem_key ~created_at ~deactivated_at:(Some created_at)
           ~preferences:(Yojson.Safe.from_string "[]")
           db
       in
@@ -501,13 +504,16 @@ let get_creations dids conn : (string * (int * bool)) list Lwt.t =
          (List.map (fun (did, created_at, has_older_cookies) ->
               (did, (created_at, has_older_cookies)) ) )
 
-(* saves [events] for the firehose in the same step, and returns their numbers *)
-let activate_actor_with_events ~events did conn : int list Lwt.t =
+(* saves [events] for the firehose in the same step, and returns their numbers. [also] is
+   done in that step too *)
+let activate_actor_with_events ?(also = fun _ -> Lwt.return_ok ()) ~events did
+    conn : int list Lwt.t =
   Util.Sqlite.use_pool conn
   @@ fun db ->
   Util.Sqlite.transact ~immediate:true db (fun () ->
       let open Util.Syntax in
       let$! () = Queries.activate_actor ~did db in
+      let$! () = also db in
       let rec save seqs = function
         | [] ->
             Lwt.return_ok (List.rev seqs)

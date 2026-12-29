@@ -19,6 +19,10 @@ let () =
   Rate_limiter.Shared.register ~name:"space-exclusion-hour"
     ~duration_ms:Util.Time.hour ~points:5000 ;
   Rate_limiter.Shared.register ~name:"space-exclusion-day"
+    ~duration_ms:Util.Time.day ~points:35000 ;
+  Rate_limiter.Shared.register ~name:"space-import-hour"
+    ~duration_ms:Util.Time.hour ~points:5000 ;
+  Rate_limiter.Shared.register ~name:"space-import-day"
     ~duration_ms:Util.Time.day ~points:35000
 
 let handlers =
@@ -283,6 +287,13 @@ let handlers =
     , Api.Space_.GetLatestCommit.handler )
   ; (get, "/xrpc/com.atproto.space.listRepoOps", Api.Space_.ListRepoOps.handler)
   ; (get, "/xrpc/com.atproto.space.getRepo", Api.Space_.GetRepo.handler)
+  ; (post, "/xrpc/com.atproto.space.importRepo", Api.Space_.ImportRepo.handler)
+  ; ( get
+    , "/xrpc/com.atproto.space.exportSpaceMeta"
+    , Api.Space_.ExportSpaceMeta.handler )
+  ; ( post
+    , "/xrpc/com.atproto.space.importSpaceMeta"
+    , Api.Space_.ImportSpaceMeta.handler )
   ; ( get
     , "/xrpc/com.atproto.space.getDelegationToken"
     , Api.Space_.GetDelegationToken.handler )

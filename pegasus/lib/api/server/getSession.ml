@@ -1,7 +1,7 @@
 open Lexicons.Com.Atproto.Server.GetSession.Main
 
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {db; auth; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true (fun {db; auth; _} ->
       let did = Auth.get_authed_did_exn auth in
       let%lwt session = Auth.get_session_info did db in
       (* strip email fields if oauth token doesn't have email read permission *)

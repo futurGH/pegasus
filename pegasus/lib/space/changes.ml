@@ -68,6 +68,36 @@ let transact ~did db (f : Store.tx -> 'a Lwt.t) : 'a Lwt.t =
       let%lwt () = Repository.assert_active ~did db in
       f tx )
 
+(* for what [actor] brings along from another server. the account isn't always active yet,
+   but it still has to be the one whose request was authorized, which can be a while ago
+   if there was a lot to receive. someone could've deleted it and created it again *)
+let import (actor : Data_store.Types.actor) db (f : Store.tx -> 'a Lwt.t) :
+    'a Lwt.t =
+  let did = actor.did in
+  let find_actor () =
+    match%lwt Data_store.get_actor_by_identifier did db with
+    | Some found when found.created_at = actor.created_at ->
+        Lwt.return found
+    | _ ->
+        Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
+  in
+  let%lwt {deactivated_at; _} = find_actor () in
+  let%lwt store = User_store.connect did in
+  save ~tell_apps:(deactivated_at = None) db store (fun tx ->
+      let%lwt _ = find_actor () in
+      f tx )
+
+(* for an account that's about to be active here, maybe for the first time. the authority
+   of every space that it has written to is told about its repo, since it can be on another
+   server than before. this has to be done in the same transaction as activating it.
+   [Outbox.wake] sends what that added *)
+let announce_repos ~did : (Caqti_lwt.connection -> _ Lwt_result.t) Lwt.t =
+  let%lwt store = User_store.connect did in
+  let%lwt spaces =
+    Store.read store (fun conn -> Store.list_spaces_of_others store conn)
+  in
+  Lwt.return (Outbox.add_repo_notices ~did spaces)
+
 (* the apps that are registered for a space are told if it's deleted, also the ones whose
    registration has expired *)
 let delete_space (space : Space_uri.space) db : unit Lwt.t =
@@ -88,20 +118,14 @@ let delete_registrations (space : Space_uri.space)
   Updates.forget_registrations space deleted ;
   Lwt.return_unit
 
-(* other servers' clocks can be a bit ahead of this one's. a repo can't have a rev that's
-   far in the future, or it couldn't change anymore until then *)
-let max_clock_skew = 5 * Util.Time.minute
-
 (* for when the server that has [repo], which can be this one, says that there's something
    new in it. raises SpaceNotFound if the repo isn't allowed to be in the space, too, since
    it's nobody else's business that there is one. [limit_new_writers] is called before
    one is added that the space's authority has never heard of *)
 let receive ?(limit_new_writers = ignore) (space : Space_uri.space) ~repo ~rev
     ~data db : unit Lwt.t =
-  if
-    Int64.to_int (fst (Tid.to_timestamp_ms rev))
-    > !Clock.now () + max_clock_skew
-  then Errors.invalid_request ~name:"FutureRev" "repoRev is in the future" ;
+  if Clock.is_in_future rev then
+    Errors.invalid_request ~name:"FutureRev" "repoRev is in the future" ;
   let%lwt signing_key, is_active =
     match%lwt Data_store.get_actor_by_identifier space.authority db with
     | None ->
