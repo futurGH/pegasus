@@ -225,21 +225,27 @@ let test_unused_files =
       let times file =
         sqlite file (fun db ->
             get db
-              "SELECT storage, coalesce(delete_after, 'never') FROM \
-               unused_file ORDER BY storage, s3_key" )
+              "SELECT storage, delete_after FROM unused_file ORDER BY storage, \
+               s3_key" )
+      in
+      let marks file =
+        sqlite file (fun db -> get db "SELECT id FROM backup_mark")
       in
       let rows = list (list string) in
       let%lwt () =
         with_restored (find_account_backup bucket did) (fun restored ->
             check rows "in the backup"
-              [["local"; "3"]; ["s3"; "never"]; ["s3"; "never"]]
+              [["local"; "3"]; ["s3"; "1"]; ["s3"; "2"]]
               (times restored) ;
+            check rows "with a mark, so that nothing happens to them" [["1"]]
+              (marks restored) ;
             check bool "wal mode" true (is_wal restored) ;
             Lwt.return_unit )
       in
       check rows "the server still deletes them"
         [["local"; "3"]; ["s3"; "1"]; ["s3"; "2"]]
         (times (user_db_file did)) ;
+      check rows "without a mark" [] (marks (user_db_file did)) ;
       Lwt.return_unit )
 
 (* listed by when they were created, all but the first hundred would be missing *)

@@ -325,14 +325,16 @@ let create_invite ?(uses = 1) () =
 
 let migrate_blobs ?did () =
   Dream.initialize_log ~level:Env.log_level () ;
-  match did with
-  | Some did ->
-      print_endline ("migrating blobs for user " ^ did) ;
-      let%lwt _ = S3.Blob_migration.migrate_user ~did in
-      Lwt.return_unit
-  | None ->
-      print_endline "migrating all blobs to S3" ;
-      S3.Blob_migration.migrate_all ()
+  let%lwt {errors; _} =
+    match did with
+    | Some did ->
+        print_endline ("migrating blobs for user " ^ did) ;
+        S3.Blob_migration.migrate_user ~did
+    | None ->
+        print_endline "migrating all blobs to S3" ;
+        S3.Blob_migration.migrate_all ()
+  in
+  if errors > 0 then exit 1 else Lwt.return_unit
 
 let rebuild_mst ~did () =
   print_endline ("rebuilding MST for " ^ did) ;

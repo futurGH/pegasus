@@ -12,13 +12,17 @@ CREATE TABLE IF NOT EXISTS unused_file (
   cid TEXT NOT NULL,
   storage TEXT NOT NULL,
   s3_key TEXT NOT NULL,
-  -- null in backups, for files in s3. after a backup was made, the server could start
-  -- to use a file again, and the backup can be tried out next to it. so migrate-blobs
-  -- has to be used before a restored server deletes these files
-  delete_after INTEGER,
+  delete_after INTEGER NOT NULL,
   -- while it's being deleted, which can still happen for a while if the server
   -- stopped or lost its connection
   claimed_until INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (cid, storage, s3_key)
 ) WITHOUT ROWID;
+
+-- has a row in backups of accounts with files in s3. the server could have moved
+-- those files since, or started to use one again, and the backup can be tried out
+-- next to it. so files in s3 aren't moved or deleted until migrate-blobs was used
+CREATE TABLE IF NOT EXISTS backup_mark (
+  id INTEGER PRIMARY KEY CHECK (id = 1)
+);

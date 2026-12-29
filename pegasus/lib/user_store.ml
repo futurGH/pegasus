@@ -427,9 +427,7 @@ module Queries = struct
         {sql| INSERT INTO unused_file (cid, storage, s3_key, delete_after)
               VALUES (%CID{cid}, %string{storage}, %string{s3_key}, %int{now})
               ON CONFLICT (cid, storage, s3_key) DO UPDATE SET
-                delete_after = max(
-                  coalesce(unused_file.delete_after, 0), excluded.delete_after
-                )
+                delete_after = max(unused_file.delete_after, excluded.delete_after)
         |sql}]
 
   (* for a written file that turned out not to be needed *)
@@ -455,18 +453,22 @@ module Queries = struct
               RETURNING @int{delete_after}
         |sql}]
 
-  (* for backups. see 007_private_blobs.sql *)
-  let keep_unused_s3_files =
+  (* see 007_private_blobs.sql *)
+  let mark_backup =
     [%rapper
       execute
-        {sql| UPDATE unused_file SET delete_after = NULL WHERE storage = 's3' |sql}]
-
-  let stop_keeping_unused_files =
-    [%rapper
-      execute
-        {sql| UPDATE unused_file SET delete_after = %int{now}
-              WHERE delete_after IS NULL
+        {sql| INSERT INTO backup_mark (id)
+              SELECT 1 WHERE EXISTS (SELECT 1 FROM blobs WHERE storage = 's3')
+              OR EXISTS (SELECT 1 FROM unused_file WHERE storage = 's3')
+              ON CONFLICT DO NOTHING
         |sql}]
+      ()
+
+  let get_backup_mark =
+    [%rapper get_opt {sql| SELECT @int{id} FROM backup_mark |sql}] ()
+
+  let clear_backup_mark =
+    [%rapper execute {sql| DELETE FROM backup_mark |sql}] ()
 
   (* the longest that a file can have to wait is a lot less than this, unless the
      clock was wrong *)
@@ -1035,9 +1037,11 @@ let account_exists t : bool Lwt.t =
   Data_store.get_actor_by_identifier t.did ds >|= Option.is_some
 
 (* makes a blob's row point to a file that was just written, with the mimetype that
-   [decide] returns. if that's none, the file isn't needed anymore. needs the
-   blob's lock *)
-let start_using_file t cid storage (decide : blob_usage -> string option) :
+   [decide] returns. if that's none, the file isn't needed anymore. [copied_from] is
+   where its contents were, which isn't always where the row said. needs the blob's
+   lock *)
+let start_using_file ?copied_from t cid storage
+    (decide : blob_usage -> string option) :
     [`Saved | `Not_needed | `Lost | `Account_deleted] Lwt.t =
   let storage_column, s3_key = file_columns storage in
   let save conn =
@@ -1065,11 +1069,13 @@ let start_using_file t cid storage (decide : blob_usage -> string option) :
             Lwt.return `Lost
         | _ ->
             let%lwt () =
-              match usage.blob with
-              | Some old when old.storage <> storage ->
-                  discard_file cid old.storage conn
-              | _ ->
-                  Lwt.return_unit
+              Option.to_list copied_from
+              @ List.map
+                  (fun (old : blob) -> old.storage)
+                  (Option.to_list usage.blob)
+              |> List.sort_uniq compare
+              |> List.filter (( <> ) storage)
+              |> Lwt_list.iter_s (fun old -> discard_file cid old conn)
             in
             let$! _ =
               Queries.put_blob cid mimetype
@@ -1173,20 +1179,23 @@ let place_of_file t (blob : blob) : place Lwt.t =
           Hashtbl.remove places key ; Lwt.return_unit ) ;
       place
 
-(* for when [fetch_file] may not have found a file *)
+(* for when [fetch_file] may not have found a file. also returns where it is *)
 let find_file t (blob : blob) (fetched : (bytes option, Blob_store.error) result)
-    : (bytes option, Blob_store.error) Lwt_result.t =
+    : ((bytes * Blob_store.storage) option, Blob_store.error) Lwt_result.t =
+  let in_storage storage =
+    Result.map (Option.map (fun data -> (data, storage)))
+  in
   match fetched with
   | Ok None | Error (Not_allowed _) -> (
     match%lwt place_of_file t blob with
     | Ok (Some storage) ->
-        fetch_file t {blob with storage}
+        fetch_file t {blob with storage} >|= in_storage storage
     | Ok None ->
-        Lwt.return fetched
+        Lwt.return (in_storage blob.storage fetched)
     | Error e ->
         Lwt.return_error e )
   | Ok (Some _) | Error (Refused _ | No_answer _) ->
-      Lwt.return fetched
+      Lwt.return (in_storage blob.storage fetched)
 
 (* limits how many blobs are in memory at once *)
 let moves = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
@@ -1217,7 +1226,7 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
     | Ok None ->
         failed "its file is missing" ;
         Lwt.return `Missing
-    | Ok (Some data) -> (
+    | Ok (Some (data, copied_from)) -> (
       match%lwt matches_cid cid data with
       | false ->
           failed "its file has the wrong contents" ;
@@ -1229,7 +1238,7 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
             Lwt.return `Try_again
         | Ok () -> (
           match%lwt
-            start_using_file t cid storage (fun current ->
+            start_using_file ~copied_from t cid storage (fun current ->
                 if current = usage then Some blob.mimetype else None )
           with
           | `Saved ->
@@ -1316,23 +1325,25 @@ let rec check_file ?(attempts = 3) t cid :
     | Error e ->
         failed e )
 
-(* before a copy of a database is used as a backup, see 007_private_blobs.sql *)
+(* before a copy of a database is used as a backup *)
 let prepare_backup file : unit Lwt.t =
   Util.Sqlite.with_connection (Util.Sqlite.uri_of_file file) (fun conn ->
       let module C = (val conn : Caqti_lwt.CONNECTION) in
       let open Caqti_request.Infix in
       let open Lwt_result.Syntax in
-      let* has_unused_files =
+      (* databases that weren't opened by this version don't have the table, but
+         they also don't have files that could be moved or deleted later *)
+      let* can_be_marked =
         C.find
           (Caqti_type.(unit ->! bool)
              ~oneshot:true
              "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = \
-              'unused_file')" )
+              'backup_mark')" )
           ()
       in
-      if not has_unused_files then Lwt.return_ok ()
+      if not can_be_marked then Lwt.return_ok ()
       else
-        let* () = Queries.keep_unused_s3_files () conn in
+        let* () = Queries.mark_backup conn in
         (* the -wal file isn't part of the backup *)
         let* is_busy, _, _ =
           C.find
@@ -1343,10 +1354,17 @@ let prepare_backup file : unit Lwt.t =
         if is_busy then Lwt.fail_with "couldn't finish the copy"
         else Lwt.return_ok () )
 
+(* whether files in s3 have to stay as they are, see 007_private_blobs.sql *)
+let is_backup t : bool Lwt.t =
+  Util.Sqlite.use_pool t.db Queries.get_backup_mark >|= Option.is_some
+
+let clear_backup_mark t : unit Lwt.t =
+  Util.Sqlite.use_pool t.db Queries.clear_backup_mark
+
 let deletions = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
 
-let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
-    unit Lwt.t =
+let delete_claimed_file t ~is_backup ~claimed_until (cid, storage_column, s3_key)
+    : unit Lwt.t =
   let storage = storage_of_file (storage_column, s3_key) in
   (* false if another process has started to use it again *)
   let forget conn =
@@ -1413,7 +1431,7 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
         delete_file ()
     | Ok true | Error (Not_allowed _) ->
         let%lwt () = write_transaction t try_again_soon in
-        restore_file t cid >|= ignore
+        if is_backup then Lwt.return_unit else restore_file t cid >|= ignore
     | Error e ->
         failed (Blob_store.error_to_string e) ;
         write_transaction t try_again_soon
@@ -1422,8 +1440,8 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
     Lwt.return_unit
 
 (* returns the time at which there's something else to delete *)
-let rec delete_unused_files t : int option Lwt.t =
-  let has_s3 = Blob_store.has_s3 () in
+let rec delete_unused_files t ~is_backup : int option Lwt.t =
+  let has_s3 = Blob_store.has_s3 () && not is_backup in
   let now = Util.Time.now_ms () in
   match%lwt
     Util.Sqlite.use_pool t.db @@ Queries.next_unused_file ~has_s3 ~now
@@ -1443,9 +1461,9 @@ let rec delete_unused_files t : int option Lwt.t =
             Lwt.return files )
       in
       let%lwt () =
-        Lwt_list.iter_p (delete_claimed_file t ~claimed_until) files
+        Lwt_list.iter_p (delete_claimed_file t ~is_backup ~claimed_until) files
       in
-      delete_unused_files t
+      delete_unused_files t ~is_backup
   | time ->
       Lwt.return time
 
@@ -1491,8 +1509,11 @@ let rec tidy state ~retry ~failures : unit Lwt.t =
   state.blobs <- Cid.Set.empty ;
   let%lwt retry, has_failed, next_deletion =
     try%lwt
-      let%lwt retry = move_blobs t ~all cids in
-      let%lwt next_deletion = delete_unused_files t in
+      let%lwt is_backup = is_backup t in
+      let%lwt retry =
+        if is_backup then Lwt.return Cid.Set.empty else move_blobs t ~all cids
+      in
+      let%lwt next_deletion = delete_unused_files t ~is_backup in
       let%lwt _ =
         if all then Blob_store.delete_old_temp_files ~did:t.did
         else Lwt.return_ok ()
@@ -1622,7 +1643,9 @@ let db_location did =
     Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
-let connect ?create did : t Lwt.t =
+(* [is_migration] is for migrate-blobs, which doesn't have to say that it has to be
+   used *)
+let connect ?create ?(is_migration = false) did : t Lwt.t =
   match Hashtbl.find_opt pool_cache did with
   | Some cached ->
       Lwt.return cached
@@ -1646,6 +1669,13 @@ let connect ?create did : t Lwt.t =
               let t = {did; db} in
               Hashtbl.replace pool_cache did t ;
               tidy_blobs ~all:true t ;
+              let%lwt is_backup = is_backup t in
+              if is_backup && Blob_store.has_s3 () && not is_migration then
+                Log.warn (fun log ->
+                    log
+                      "the database of %s is from a backup. its files in S3 \
+                       won't be moved or deleted until you run migrate-blobs"
+                      did ) ;
               if not backfilled then
                 Lwt.async (fun () ->
                     retry_backfill ~delay:!backfill_retry_delay t ) ;
@@ -1840,7 +1870,7 @@ let rec get_blob ?(attempts = 3) t cid : blob_with_contents option Lwt.t =
             Lwt.return_none
           in
           match%lwt find_file t blob fetched with
-          | Ok (Some data) ->
+          | Ok (Some (data, storage)) ->
               Lwt.return_some {cid; mimetype; data; storage}
           | Ok None ->
               failed "its file is missing"
@@ -1965,12 +1995,6 @@ let clear_blob_refs t path cids : unit Lwt.t =
 
 let list_s3_blobs t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_s3_blobs ~limit ~cursor
-
-(* deletes the files that were waiting for it when the backup was made that this
-   database was restored from *)
-let stop_keeping_unused_files t : unit Lwt.t =
-  Util.Sqlite.use_pool t.db
-  @@ Queries.stop_keeping_unused_files ~now:(Util.Time.now_ms ())
 
 let list_local_blobs t ~limit ~cursor : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_local_blobs ~limit ~cursor

@@ -120,14 +120,14 @@ To restore a backup:
 3. Download the latest `backups/pegasus-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/pegasus.db`. Times are in UTC. Newer backups can be missing accounts if the PDS kept running after something went wrong.
 4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/store/{account}.db`. `{account}` is a DID with `_` instead of `:`.
 5. If an account has a `did:web` with a port, put the colon before the port back, like in `store/did_web_example.com:8080.db`.
-6. If blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`). It finds blobs that were moved after the backup was made, and deletes files that aren't needed anymore. Don't go back to the databases from step 2 after this.
+6. If any blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`), and run it again if it reports errors. It finds blobs that were moved after the backup was made, and deletes files that were waiting to be deleted. Until you do this, the PDS doesn't move or delete anything in S3. Don't go back to the databases from step 2 afterwards. Files that were uploaded after the backup was made stay in the bucket.
 7. Start the PDS.
 
 If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one.
 
 To try out a backup while the PDS is still running, use a different `PDS_DATA_DIR`, and leave out all of the `PDS_S3_*` settings, even if blobs are stored in S3. Those blobs won't load then. **Two servers must never use the same bucket**, because each of them deletes and backs up files without knowing about the other.
 
-To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else. If blobs are stored in S3, run `pegasus migrate-blobs {did}` before you start it again.
+To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else. If any of its blobs are stored in S3, run `pegasus migrate-blobs {did}` before you start it again.
 
 ## libraries
 
