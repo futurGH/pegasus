@@ -133,6 +133,15 @@ let create_credential ?(expires_in = credential_expiry_s) ~space ~key
            ; ("sub", `String space)
            ; ("cnf", `Assoc [("kid", `String key)]) ] )
 
+(* a credential's id, and when it expires in seconds *)
+let describe_credential token : string * int =
+  match Jwt.decode_jwt token with
+  | Ok (_, payload) ->
+      let open Yojson.Safe.Util in
+      (payload |> member "jti" |> to_string, payload |> member "exp" |> to_int)
+  | Error e ->
+      invalid_arg e
+
 open struct
   type claims =
     { iss: string
@@ -240,7 +249,7 @@ open struct
     else Ok ()
 
   (* everything that can be checked without the signing key. returns the header's
-     kid with the claims, which can't be trusted yet *)
+     kid and alg with the claims, which can't be trusted yet *)
   let parse kind token =
     let* header, payload =
       Jwt.decode_jwt token |> Result.map_error (fun e -> Malformed e)
@@ -256,6 +265,15 @@ open struct
       else Error (Malformed "unsupported token header \"crit\"")
     in
     let kid = match member "kid" with `String kid -> Some kid | _ -> None in
+    let* alg =
+      match member "alg" with
+      | `String (("ES256" | "ES256K") as alg) ->
+          Ok alg
+      | `String _ ->
+          Error Bad_signature
+      | _ ->
+          Error (Malformed "token \"alg\" must be a string")
+    in
     let* () =
       if kind = Client_attestation || kid = Some signing_key_id then Ok ()
       else
@@ -265,7 +283,7 @@ open struct
     let* claims = parse_claims kind payload in
     let* () = check_claims kind claims in
     let* () = check_times kind claims in
-    Ok (claims, kid)
+    Ok (claims, kid, alg)
 
   (* [get_signing_key] is called again without its cache if the first answer
      isn't the right key, since the issuer's keys may have changed. it can take a
@@ -339,7 +357,7 @@ let verify_credential
       | _ ->
           Error (Malformed "missing or malformed space credential")
     in
-    let* claims, _ = parse Credential token in
+    let* claims, _, _ = parse Credential token in
     let* () = check (claims.sub = space) Wrong_subject in
     let* () = check (Some claims.iss = authority_of_space space) Wrong_issuer in
     Ok (token, claims)
@@ -377,7 +395,7 @@ let verify_delegation
     ~(use_jti : string -> until:int -> bool Lwt.t) ~space token :
     (string, error) Lwt_result.t =
   let checked =
-    let* claims, _ = parse Delegation token in
+    let* claims, _, _ = parse Delegation token in
     let* () = check (claims.sub = space) Wrong_subject in
     let* () = check (is_for_authority_of space claims) Wrong_audience in
     Ok claims
@@ -394,27 +412,33 @@ let verify_delegation
 (* checks a client attestation given to the authority of [space], and returns the
    client id of the app that made it.
 
-   [get_signing_key] is given that client id, and returns the key with this kid
-   from the keys that the client publishes, as a multikey. [use_jti] is as in
-   verify_delegation *)
+   [get_signing_key] is given that client id, and returns the key with this kid and
+   for this alg from the keys that the client publishes, as a multikey. [use_jti] is
+   as in verify_delegation *)
 let verify_client_attestation
     ~(get_signing_key :
           skip_cache:bool
        -> kid:string option
+       -> alg:string
        -> string
        -> (string, string) result Lwt.t ) ~use_jti ~space token :
     (string, error) Lwt_result.t =
   let checked =
-    let* claims, kid = parse Client_attestation token in
+    let* claims, kid, alg = parse Client_attestation token in
     let* () = check (is_for_authority_of space claims) Wrong_audience in
-    Ok (claims, kid)
+    let* () =
+      check
+        (Util.Syntax.is_public_url claims.iss)
+        (Malformed "the issuer of a client attestation must be a client id")
+    in
+    Ok (claims, kid, alg)
   in
   let open Lwt_result.Syntax in
-  let* claims, kid = Lwt.return checked in
+  let* claims, kid, alg = Lwt.return checked in
   let* () =
     check_signature Client_attestation token claims
       ~get_signing_key:(fun ~skip_cache ->
-        get_signing_key ~skip_cache ~kid claims.iss )
+        get_signing_key ~skip_cache ~kid ~alg claims.iss )
   in
   let* () = check_unused Client_attestation ~use_jti claims in
   Lwt.return_ok claims.iss

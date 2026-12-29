@@ -77,6 +77,8 @@ let set req state =
 
 let clear req = Dream.drop_session_field req state_key
 
+let not_here = "This account isn't on this PDS anymore. Please start over."
+
 let already_active =
   "This account is already active on this PDS. Try signing in instead."
 
@@ -86,8 +88,7 @@ let check_unfinished (state : t) db :
     (Data_store.Types.actor, string) Lwt_result.t =
   match%lwt Data_store.get_actor_by_identifier state.did db with
   | None ->
-      Lwt.return_error
-        "This account isn't on this PDS anymore. Please start over."
+      Lwt.return_error not_here
   | Some {deactivated_at= None; _} ->
       Lwt.return_error already_active
   | Some {deactivated_at; _}

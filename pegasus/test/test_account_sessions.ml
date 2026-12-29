@@ -393,6 +393,28 @@ let test_older_cookie ~forget db =
   let%lwt browser = older_cookie db [did] in
   check_accounts db browser "new account" (None, [])
 
+(* everyone is signed out while the account stays *)
+let test_ending_sessions ~forget db =
+  let%lwt () = execute db "UPDATE actors SET has_older_cookies = 1" in
+  let%lwt older = older_cookie db [did; other_did] in
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser did in
+  let ending = Data_store.end_sessions ~did db in
+  (* for example with a password that was checked right before *)
+  let%lwt () = Lwt_unix.sleep 0.1 in
+  let late = new_browser () in
+  let%lwt () = sign_in db late did in
+  let%lwt () = ending in
+  forget () ;
+  let%lwt () = check_accounts db browser "signed out" (None, []) in
+  let%lwt () = check_accounts db late "too early" (None, []) in
+  let%lwt () =
+    check_accounts db older "other accounts stay" (Some other_did, [other_did])
+  in
+  let%lwt () = sign_in db browser did in
+  forget () ;
+  check_accounts db browser "signed in again" (Some did, [did])
+
 (* the server can also go back to an older version for a while, which leaves out what
    it doesn't know *)
 let test_unknown_fields () =
@@ -684,6 +706,125 @@ let test_late_requests db =
           (401, "") )
     scripts
 
+(* the same for apps. a body can take as long as it wants to arrive *)
+let test_late_api_requests db =
+  let service = "did:web:service.invalid" in
+  Ttl_cache.String_cache.set Id_resolver.Did.cache service
+    ( Id_resolver.Did.Document.of_yojson
+        (`Assoc
+           [ ("id", `String service)
+           ; ( "service"
+             , `List
+                 [ `Assoc
+                     [ ("id", `String "#service")
+                     ; ("type", `String "Service")
+                     ; ("serviceEndpoint", `String "https://service.invalid") ]
+                 ] ) ] )
+    |> Result.get_ok ) ;
+  let send ~token ?(headers = []) ~meanwhile (nsid, content_type, body, handler)
+      =
+    let req =
+      Dream.request ~method_:`POST ~target:("/xrpc/" ^ nsid)
+        ~headers:
+          ( [ ("Authorization", "Bearer " ^ token)
+            ; ("Content-Type", content_type) ]
+          @ headers )
+        ""
+    in
+    set_late_body req body meanwhile ;
+    let%lwt response = handler ({req; db} : Xrpc.init) in
+    read response
+  in
+  let json = "application/json" in
+  let requests =
+    [ ( "app.bsky.actor.putPreferences"
+      , json
+      , {|{"preferences": []}|}
+      , Api.Proxy.AppBskyActorPutPreferences.handler )
+    ; ( "com.atproto.repo.uploadBlob"
+      , "text/plain"
+      , "a file"
+      , Api.Repo.UploadBlob.handler )
+    ; ( "com.atproto.server.createInviteCode"
+      , json
+      , {|{"useCount": 1}|}
+      , Xrpc.handler ~auth:Authorization (fun {req; _} ->
+            let%lwt _ = Xrpc.parse_body req Result.ok in
+            Dream.empty `OK ) ) ]
+  in
+  let passed_on =
+    ( "com.example.call"
+    , json
+    , "{}"
+    , fun ({req; db} : Xrpc.init) -> Xrpc.service_proxy_handler db req )
+  in
+  let headers = [("atproto-proxy", service ^ "#service")] in
+  let token () = fst (Jwt.generate_jwt did) in
+  let name (nsid, _, _, _) = nsid in
+  let nothing () = Lwt.return_unit in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun request ->
+        let%lwt result = send ~token:(token ()) request ~meanwhile:nothing in
+        check answer (name request) (200, "") result ;
+        Lwt.return_unit )
+      requests
+  in
+  (* the service isn't there, but was asked *)
+  let%lwt result =
+    send ~token:(token ()) ~headers passed_on ~meanwhile:nothing
+  in
+  check bool "passed on" true (result <> expired) ;
+  let check_refused what what_happens =
+    Lwt_list.iter_s
+      (fun (request, headers) ->
+        let token = token () in
+        let%lwt works = get_session db token in
+        check answer "signed in" (200, "") works ;
+        let%lwt result = send ~token ~headers request ~meanwhile:what_happens in
+        check answer (what ^ ": " ^ name request) expired result ;
+        Lwt.return_unit )
+      ((passed_on, headers) :: List.map (fun request -> (request, [])) requests)
+  in
+  let%lwt () =
+    check_refused "created again" (fun () ->
+        let%lwt () = Data_store.delete_actor did db in
+        create_again db )
+  in
+  let%lwt () =
+    check_refused "signed out everywhere" (fun () ->
+        Data_store.end_sessions ~did db )
+  in
+  let%lwt () =
+    let request = List.hd requests in
+    let%lwt result =
+      send ~token:(token ()) request ~meanwhile:(fun () ->
+          Data_store.delete_actor did db )
+    in
+    check answer "deleted" expired result ;
+    create_again db
+  in
+  (* from the website *)
+  let%lwt () =
+    let browser = new_browser () in
+    let%lwt () = sign_in db browser did in
+    let%lwt response =
+      visit db browser ~method_:`POST ~content_type:json ~body:"{}"
+        ~meanwhile:(fun () -> Data_store.end_sessions ~did db)
+        (Xrpc.handler ~auth:Session (fun {req; _} ->
+             let%lwt _ = Xrpc.parse_body req Result.ok in
+             Dream.empty `OK ) )
+    in
+    let%lwt result = read response in
+    check answer "from the website" expired result ;
+    Lwt.return_unit
+  in
+  (* nothing of it was saved *)
+  let%lwt us = User_store.connect did in
+  let%lwt blobs = User_store.count_blobs us in
+  check int "only the first file" 1 blobs ;
+  Lwt.return_unit
+
 (* an account that's deleted while someone is signing in *)
 let test_deleted_during_sign_in db =
   let%lwt () = Data_store.delete_actor did db in
@@ -848,6 +989,39 @@ let test_migration () =
        [""; "-wal"; "-shm"] ;
      Lwt.return_unit )
 
+(* a database from before accounts could sign everyone out *)
+let test_migration_of_moves () =
+  let path = Filename.temp_file "pegasus-sessions-test" ".db" in
+  Lwt_main.run
+    (let%lwt db =
+       Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+     in
+     let%lwt () = Migrations.run_migrations Data_store db in
+     let%lwt () = create_account db in
+     let%lwt () = add_sessions db did in
+     let%lwt () = add_sessions db other_did in
+     let%lwt () =
+       execute db
+         {|DROP TRIGGER end_sessions;
+           ALTER TABLE actors DROP COLUMN identity_confirmed;
+           DELETE FROM schema_migrations WHERE name = 'continued_moves';|}
+     in
+     let%lwt () = Migrations.run_migrations Data_store db in
+     let%lwt is_confirmed = Data_store.is_identity_confirmed ~did db in
+     check bool "can have been used" true is_confirmed ;
+     let%lwt result = get_counts db did in
+     check counts "nobody is signed out" [1; 1; 1; 1] result ;
+     let%lwt () = Data_store.end_sessions ~did db in
+     let%lwt result = get_counts db did in
+     check counts "until now" [0; 0; 0; 0] result ;
+     let%lwt result = get_counts db other_did in
+     check counts "not from other accounts" [1; 1; 1; 1] result ;
+     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     List.iter
+       (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+       [""; "-wal"; "-shm"] ;
+     Lwt.return_unit )
+
 let () =
   Mirage_crypto_rng_unix.use_default () ;
   let case name f = test_case name `Quick (with_db f) in
@@ -861,12 +1035,15 @@ let () =
         ; case "signing in again" test_signing_in_again
         ; case "several accounts" (with_and_without_memory test_other_accounts)
         ; case "older cookie" (with_and_without_memory test_older_cookie)
+        ; case "ending sessions" (with_and_without_memory test_ending_sessions)
         ; test_case "other versions" `Quick test_unknown_fields
         ; case "pages" test_pages
         ; case "pages of other accounts" test_pages_of_other_accounts
         ; case "deleting on the page" test_deleting_on_the_page
         ; case "late requests" test_late_requests
+        ; case "late requests of apps" test_late_api_requests
         ; case "deleted while signing in" test_deleted_during_sign_in ] )
     ; ( "database"
       , [ case "deleted account" test_database
-        ; test_case "migration" `Quick test_migration ] ) ]
+        ; test_case "migration" `Quick test_migration
+        ; test_case "migration of moves" `Quick test_migration_of_moves ] ) ]

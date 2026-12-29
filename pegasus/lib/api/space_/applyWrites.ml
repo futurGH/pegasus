@@ -65,7 +65,7 @@ let handler =
       if List.compare_length_with writes max_writes > 0 then
         Errors.invalid_request
           (Printf.sprintf "too many writes, the most is %d" max_writes) ;
-      Common.consume_rate_limits ~did
+      Common.consume_rate_limits "space-write" ~did
         ~points:(List.fold_left (fun sum write -> sum + points write) 0 writes) ;
       List.iter check writes ;
       let%lwt () =

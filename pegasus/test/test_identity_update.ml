@@ -143,6 +143,63 @@ let test_old_accounts () =
       Lwt.return_unit )
     ()
 
+(* an account that's here may only be on its way, or have been here before *)
+let test_has_lived_here () =
+  let key, moved_away, on_its_way =
+    let generate () = Kleidos.K256.generate_keypair () |> fst in
+    (generate (), generate (), generate ())
+  in
+  let did_key key =
+    Plc.did_key_of_multikey (Kleidos.K256.privkey_to_multikey key)
+  in
+  let actor signing_key : Data_store.Types.actor =
+    { id= 1
+    ; did
+    ; handle
+    ; email= ""
+    ; email_confirmed_at= None
+    ; password_hash= ""
+    ; signing_key= Kleidos.K256.privkey_to_multikey signing_key
+    ; preferences= `List []
+    ; created_at= 0
+    ; deactivated_at= Some 0
+    ; pending_email= None
+    ; email_2fa_enabled= 0
+    ; totp_secret= None
+    ; totp_verified_at= None
+    ; kem_key= None }
+  in
+  let ask ~endpoint key =
+    (* the directory knows this better than the database *)
+    let%lwt db = Data_store.connect ~create:true () in
+    Api.Account_.Migrate.Ops.has_lived_here ~endpoint (actor key) db
+  in
+  with_audit_log
+    (Yojson.Safe.to_string
+       (`List
+          [ entry "one" (create_operation (did_key key))
+          ; entry "two" (operation (did_key moved_away)) ] ) )
+    (fun ~endpoint ->
+      Lwt_list.iter_s
+        (fun (name, key, expected) ->
+          let%lwt found = ask ~endpoint key in
+          check (result bool string) name (Ok expected) found ;
+          Lwt.return_unit )
+        [ ("its first key", key, true)
+        ; ("a later one", moved_away, true)
+        ; ("one that was never published", on_its_way, false) ] )
+    () ;
+  with_audit_log ~status:`Service_unavailable ""
+    (fun ~endpoint ->
+      let%lwt found = ask ~endpoint key in
+      check (result bool string) "nobody knows"
+        (Error
+           "We couldn't look up the history of your account's identity. Please \
+            try again in a moment." )
+        found ;
+      Lwt.return_unit )
+    ()
+
 let fails ?message ~endpoint () =
   let%lwt latest = Plc.get_latest_operation ~endpoint did in
   ( match (latest, message) with
@@ -519,7 +576,8 @@ let () =
       , [ ("starting in the old format", `Quick, test_old_accounts)
         ; ("unusual answers", `Quick, test_unusual_answers)
         ; ("unreachable directory", `Quick, test_unreachable)
-        ; ("deleted identity", `Quick, test_tombstone) ] )
+        ; ("deleted identity", `Quick, test_tombstone)
+        ; ("who was here before", `Quick, test_has_lived_here) ] )
     ; ("repo", [("importing an older copy", `Quick, test_import)])
     ; ("handles", [("changing", `Quick, test_handles)])
     ; ("errors", [("of the old PDS", `Quick, test_failures)]) ]

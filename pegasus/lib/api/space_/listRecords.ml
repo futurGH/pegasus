@@ -12,7 +12,7 @@ let handler =
       (* the path of the last record *)
       let cursor =
         Common.parse_cursor
-          (fun path -> Option.map (Fun.const path) (Common.split_path path))
+          (fun path -> Option.map (Fun.const path) (Space.Store.split_path path))
           cursor
       in
       Common.with_repo ctx space ~repo (fun store ->
@@ -33,7 +33,7 @@ let handler =
           let pause = Common.pauses () in
           let view ({path; cid; data; _} : Space.Store.record) : record Lwt.t =
             let%lwt () = pause data in
-            let collection, rkey = Option.get (Common.split_path path) in
+            let collection, rkey = Option.get (Space.Store.split_path path) in
             Lwt.return
               { collection
               ; rkey

@@ -208,78 +208,31 @@ module Did = struct
             Lwt.return_error "failed to resolve"
       with e -> Lwt.return_error (Printexc.to_string e)
 
+  let lookups = Lookups.create cache
+
+  (* for when a did has just changed *)
+  let forget = Lookups.forget lookups
+
+  (* without looking it up *)
+  let get_known did : document option = Ttl_cache.String_cache.get cache did
+
+  let look_up did : (document, string) result Lwt.t =
+    if String.starts_with ~prefix:"did:plc:" did then resolve_plc did
+    else if String.starts_with ~prefix:"did:web:" did then resolve_web did
+    else Lwt.return_error "invalid did method"
+
   let resolve ?(skip_cache = false) did =
     match Ttl_cache.String_cache.get cache did with
     | Some from_cache when skip_cache = false ->
         Lwt.return_ok from_cache
-    | _ -> (
-        let%lwt result =
-          match did with
-          | did when String.starts_with ~prefix:"did:plc:" did ->
-              resolve_plc did
-          | did when String.starts_with ~prefix:"did:web:" did ->
-              resolve_web did
-          | _ ->
-              Lwt.return_error "invalid did method"
-        in
-        match result with
-        | Ok doc ->
-            Ttl_cache.String_cache.set cache did doc ;
-            Lwt.return_ok doc
-        | Error err ->
-            Lwt.return_error err )
-
-  (* dids that [resolve_issuer] doesn't look up again yet, with the error if it couldn't *)
-  let settled : string option Ttl_cache.String_cache.t =
-    Ttl_cache.String_cache.create ~max_size:(8 * 1024 * 1024) (30 * 1000) ()
-
-  let time_after_failure = 5 * 1000
-
-  (* for when a did has just changed *)
-  let forget did =
-    Ttl_cache.String_cache.remove cache did ;
-    Ttl_cache.String_cache.remove settled did
-
-  (* the ones that [resolve_issuer] is waiting for *)
-  let lookups : (string, (document, string) result Lwt.t) Hashtbl.t =
-    Hashtbl.create 16
+    | _ ->
+        Lookups.look_up lookups ~look_up did
 
   (* [resolve] for the issuers of tokens. anyone can send lots of tokens that claim to
-     be from some did, so this looks it up only once at a time. with [skip_cache], or if
-     that failed, it doesn't do it again right away *)
-  let resolve_issuer ?(skip_cache = false) ?(resolve = resolve ~skip_cache:true)
-      did : (document, string) result Lwt.t =
-    let settle ?ttl_ms error =
-      Ttl_cache.String_cache.set settled did error ?ttl_ms
-    in
-    let look_up () =
-      let%lwt result = resolve did in
-      ( match result with
-      | Error error ->
-          settle (Some error) ~ttl_ms:time_after_failure
-      | Ok _ ->
-          if skip_cache then settle None ) ;
-      Lwt.return result
-    in
-    let stop_waiting () = Hashtbl.remove lookups did ; Lwt.return_unit in
-    match
-      ( Ttl_cache.String_cache.get cache did
-      , Ttl_cache.String_cache.get settled did )
-    with
-    | Some doc, _ when not skip_cache ->
-        Lwt.return_ok doc
-    | _, Some (Some error) ->
-        Lwt.return_error error
-    | Some doc, Some None ->
-        Lwt.return_ok doc
-    | _ -> (
-      match Hashtbl.find_opt lookups did with
-      | Some lookup ->
-          Lwt.no_cancel lookup
-      | None ->
-          let lookup = Lwt.finalize look_up stop_waiting in
-          if Lwt.is_sleeping lookup then Hashtbl.replace lookups did lookup ;
-          Lwt.no_cancel lookup )
+     be from some did *)
+  let resolve_issuer ?skip_cache ?(look_up = look_up) did :
+      (document, string) result Lwt.t =
+    Lookups.find lookups ?skip_cache ~look_up did
 
   (* the key that signs an account's repo and tokens, as a multikey *)
   let get_signing_key ?skip_cache did : (string, string) result Lwt.t =

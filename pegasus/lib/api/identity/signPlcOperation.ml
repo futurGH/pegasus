@@ -1,7 +1,8 @@
 open Lexicons.Com.Atproto.Identity.SignPlcOperation.Main
 
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {req; auth; db; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true
+    (fun {req; auth; db; _} ->
       let did = Auth.get_authed_did_exn auth in
       Auth.assert_identity_scope auth ~attr:Oauth.Scopes.Any ;
       if not (String.starts_with ~prefix:"did:plc:" did) then

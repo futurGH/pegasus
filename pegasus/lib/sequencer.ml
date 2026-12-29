@@ -690,9 +690,10 @@ let sequence_identity (conn : Data_store.t) ~(did : string)
   Lwt.return seq
 
 (* in one step, because nothing else would tell consumers if the server stopped in
-   between. [is_new] is for an account that they might know from another host *)
-let activate_account (conn : Data_store.t) ~(did : string) ~(is_new : bool) :
-    unit Lwt.t =
+   between. [is_new] is for an account that they might know from another host. [also] is
+   done in that step too *)
+let activate_account ?also (conn : Data_store.t) ~(did : string) ~(is_new : bool)
+    : unit Lwt.t =
   let time_ms = Util.Time.now_ms () in
   let time = Util.Time.ms_to_iso8601 time_ms in
   let account : account_evt = {did; active= true; status= None} in
@@ -705,7 +706,7 @@ let activate_account (conn : Data_store.t) ~(did : string) ~(is_new : bool) :
       else [] )
   in
   let%lwt seqs =
-    Data_store.activate_actor_with_events did conn
+    Data_store.activate_actor_with_events ?also did conn
       ~events:
         (List.map
            (fun (t, event, _) ->

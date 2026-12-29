@@ -55,7 +55,9 @@ let handler =
               let view ({rev; path; cid; prev; data; _} : Space.Store.op) :
                   op_entry Lwt.t =
                 let%lwt () = pause data in
-                let collection, rkey = Option.get (Common.split_path path) in
+                let collection, rkey =
+                  Option.get (Space.Store.split_path path)
+                in
                 Lwt.return
                   { rev
                   ; collection

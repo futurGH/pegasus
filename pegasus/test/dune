@@ -30,9 +30,11 @@
   test_accounts
   test_limits
   test_ttl_cache
+  test_turns
   test_page_requests
   test_account_sessions
-  test_access_control)
+  test_access_control
+  test_outside_moves)
  (modules
   :standard
   \
@@ -40,6 +42,10 @@
   test_remote_records
   test_spaces
   test_space_sync
+  test_space_policies
+  test_space_apps
+  test_space_notices
+  test_space_moves
   space_requests)
  (package pegasus)
  (libraries
@@ -90,11 +96,18 @@
 
 ; have spaces turned on
 
-(tests
- (names test_spaces test_space_sync)
- (modules test_spaces test_space_sync space_requests)
- (package pegasus)
+(library
+ (name space_requests)
+ (modules space_requests)
  (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest)
+ (preprocess
+  (pps lwt_ppx)))
+
+(tests
+ (names test_spaces test_space_sync test_space_policies test_space_moves)
+ (modules test_spaces test_space_sync test_space_policies test_space_moves)
+ (package pegasus)
+ (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
  (preprocess
   (pps lwt_ppx))
  (action
@@ -107,3 +120,24 @@
         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
          (setenv PDS_CRAWLERS relay.invalid
           (run %{test})))))))))))
+
+; the same, with other services on this machine
+
+(tests
+ (names test_space_apps test_space_notices)
+ (modules test_space_apps test_space_notices)
+ (package pegasus)
+ (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
+ (preprocess
+  (pps lwt_ppx))
+ (action
+  (setenv PDS_DISABLE_SSRF_PROTECTION true
+   (setenv PDS_SPACES_ENABLED true
+    (setenv PDS_HOSTNAME oauth-test.invalid
+     (setenv PDS_DATA_DIR data-%{test}
+      (setenv PDS_ADMIN_PASSWORD test-only
+       (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+        (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          (setenv PDS_CRAWLERS relay.invalid
+           (run %{test}))))))))))))

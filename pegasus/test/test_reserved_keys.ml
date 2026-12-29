@@ -302,6 +302,7 @@ let test_create_account db =
     (Plc.get_recommended_credentials ~signing_key:actor.signing_key
        ~kem_key:actor.kem_key ~handle:actor.handle () )
       .verification_methods ;
+  let%lwt () = Data_store.activate_actor did db in
   let%lwt rows = reserved_keys db in
   check
     (list (option string))
@@ -311,6 +312,7 @@ let test_create_account db =
   let%lwt again = reserve_both db did in
   check keys "reserving afterwards gives the account's keys" reserved again ;
   let%lwt () = create_account db ~did:other ~name:"other" () in
+  let%lwt () = Data_store.activate_actor other db in
   let%lwt used = account_keys db other in
   check keys "the other did's are still good" others used ;
   let%lwt rows = reserved_keys db in

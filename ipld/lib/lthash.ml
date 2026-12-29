@@ -42,7 +42,9 @@ let add = combine ( + )
 
 let remove = combine ( - )
 
-(* the 32-byte digest that commits carry *)
+let digest_length = 32
+
+(* what commits carry *)
 let digest (t : t) : bytes =
   Digestif.SHA256.(digest_bytes t |> to_raw_string) |> Bytes.of_string
 

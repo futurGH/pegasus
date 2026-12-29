@@ -23,13 +23,16 @@ let jwk =
     ; x= Jwt.b64_encode (Bytes.sub_string raw 0 32)
     ; y= Jwt.b64_encode (Bytes.sub_string raw 32 32) }
 
-let limiters =
-  List.map
-    (fun name ->
-      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
-        ~points:1_000_000 ;
-      Option.get (Rate_limiter.Shared.get name) )
-    ["space-write-hour"; "space-write-day"]
+let limiters, exclusion_limiters, import_limiters =
+  let register =
+    List.map (fun name ->
+        Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+          ~points:1_000_000 ;
+        Option.get (Rate_limiter.Shared.get name) )
+  in
+  ( register ["space-write-hour"; "space-write-day"]
+  , register ["space-exclusion-hour"; "space-exclusion-day"]
+  , register ["space-import-hour"; "space-import-day"] )
 
 (* requests *)
 
@@ -94,39 +97,59 @@ let auth_headers auth ~method_ ~target =
       [ ("Authorization", "DPoP " ^ token)
       ; ("DPoP", input ^ "." ^ Jwt.b64_encode (Bytes.to_string signature)) ]
 
-let handlers =
-  Api.Space_.
-    [ ("createSpace", (`POST, CreateSpace.handler))
-    ; ("updateSpace", (`POST, UpdateSpace.handler))
-    ; ("deleteSpace", (`POST, DeleteSpace.handler))
-    ; ("getSpace", (`GET, GetSpace.handler))
-    ; ("listSpaces", (`GET, ListSpaces.handler))
-    ; ("createRecord", (`POST, CreateRecord.handler))
-    ; ("putRecord", (`POST, PutRecord.handler))
-    ; ("deleteRecord", (`POST, DeleteRecord.handler))
-    ; ("applyWrites", (`POST, ApplyWrites.handler))
-    ; ("clearRecords", (`POST, ClearRecords.handler))
-    ; ("getRecord", (`GET, GetRecord.handler))
-    ; ("listRecords", (`GET, ListRecords.handler))
-    ; ("getBlob", (`GET, GetBlob.handler))
-    ; ("listBlobs", (`GET, ListBlobs.handler))
-    ; ("getLatestCommit", (`GET, GetLatestCommit.handler))
-    ; ("listRepoOps", (`GET, ListRepoOps.handler))
-    ; ("getRepo", (`GET, GetRepo.handler))
-    ; ("getDelegationToken", (`GET, GetDelegationToken.handler))
-    ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler)) ]
+let member_handlers =
+  Api.Memberspace.
+    [ ("putMembers", (`POST, PutMembers.handler))
+    ; ("removeMembers", (`POST, RemoveMembers.handler))
+    ; ("listMembers", (`GET, ListMembers.handler)) ]
 
-let request ?body ?(query = []) ~auth db name =
+let handlers =
+  member_handlers
+  @ Api.Space_.
+      [ ("createSpace", (`POST, CreateSpace.handler))
+      ; ("updateSpace", (`POST, UpdateSpace.handler))
+      ; ("deleteSpace", (`POST, DeleteSpace.handler))
+      ; ("getSpace", (`GET, GetSpace.handler))
+      ; ("listSpaces", (`GET, ListSpaces.handler))
+      ; ("createRecord", (`POST, CreateRecord.handler))
+      ; ("putRecord", (`POST, PutRecord.handler))
+      ; ("deleteRecord", (`POST, DeleteRecord.handler))
+      ; ("applyWrites", (`POST, ApplyWrites.handler))
+      ; ("clearRecords", (`POST, ClearRecords.handler))
+      ; ("getRecord", (`GET, GetRecord.handler))
+      ; ("listRecords", (`GET, ListRecords.handler))
+      ; ("getBlob", (`GET, GetBlob.handler))
+      ; ("listBlobs", (`GET, ListBlobs.handler))
+      ; ("getLatestCommit", (`GET, GetLatestCommit.handler))
+      ; ("listRepoOps", (`GET, ListRepoOps.handler))
+      ; ("getRepo", (`GET, GetRepo.handler))
+      ; ("importRepo", (`POST, ImportRepo.handler))
+      ; ("exportSpaceMeta", (`GET, ExportSpaceMeta.handler))
+      ; ("importSpaceMeta", (`POST, ImportSpaceMeta.handler))
+      ; ("getDelegationToken", (`GET, GetDelegationToken.handler))
+      ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler))
+      ; ("listWriters", (`GET, ListWriters.handler))
+      ; ("removeWriter", (`POST, RemoveWriter.handler))
+      ; ("notifyRepoUpdate", (`POST, NotifyRepoUpdate.handler))
+      ; ("notifyCredentialsRevoked", (`POST, NotifyCredentialsRevoked.handler))
+      ]
+
+let request ?body ?(content_type = "application/json") ?(query = []) ~auth db
+    name =
   let method_, handler = List.assoc name handlers in
+  let prefix =
+    if List.mem_assoc name member_handlers then "com.atproto.memberspace."
+    else "com.atproto.space."
+  in
   let target =
     Uri.make
-      ~path:("/xrpc/com.atproto.space." ^ name)
+      ~path:("/xrpc/" ^ prefix ^ name)
       ~query:(List.map (fun (k, v) -> (k, [v])) query)
       ()
     |> Uri.to_string
   in
   let headers =
-    (if body = None then [] else [("Content-Type", "application/json")])
+    (if body = None then [] else [("Content-Type", content_type)])
     @ auth_headers auth ~method_ ~target
   in
   Dream.request ~method_ ~target ~headers (Option.value body ~default:"")
@@ -143,27 +166,25 @@ let request ?body ?(query = []) ~auth db name =
      (* like the server does *)
      Util.Http.limit_body (fun req -> handler ({req; db} : Xrpc.init)) req
 
+let query_of fields =
+  List.map
+    (fun (key, value) ->
+      (key, match value with `String s -> s | value -> Json.to_string value) )
+    fields
+
 let parse body = if body = "" then `Null else Json.from_string body
 
-(* sends json, or a query for the methods that take one. returns the status and body *)
+(* sends json, or a query for the methods that take one *)
+let send ~auth db name fields =
+  match fst (List.assoc name handlers) with
+  | `POST ->
+      request ~auth db name ~body:(Json.to_string (`Assoc fields))
+  | _ ->
+      request ~auth db name ~query:(query_of fields)
+
+(* returns the status and body *)
 let call ?(auth = me) db name fields =
-  let%lwt response =
-    match fst (List.assoc name handlers) with
-    | `POST ->
-        request ~auth db name ~body:(Json.to_string (`Assoc fields))
-    | _ ->
-        request ~auth db name
-          ~query:
-            (List.map
-               (fun (key, value) ->
-                 ( key
-                 , match value with
-                   | `String s ->
-                       s
-                   | value ->
-                       Json.to_string value ) )
-               fields )
-  in
+  let%lwt response = send ~auth db name fields in
   let%lwt body = Dream.body response in
   Lwt.return (Dream.status_to_int (Dream.status response), parse body)
 
@@ -227,7 +248,9 @@ let with_db f () =
              (fun (did, name) -> create_account db did name)
              accounts
          in
-         List.iter (fun limiter -> Rate_limiter.reset limiter ~key:did) limiters ;
+         List.iter
+           (fun limiter -> Rate_limiter.reset limiter ~key:did)
+           (limiters @ exclusion_limiters @ import_limiters) ;
          let%lwt () = f db in
          let%lwt () =
            Lwt_list.iter_s
@@ -363,3 +386,196 @@ let all_pages ?(fields = []) db name ~items =
   check int "an empty cursor starts at the first page" (List.length pages)
     (List.length from_empty_cursor) ;
   Lwt.return pages
+
+let parsed space = Option.get (Util.Space_uri.parse_space space)
+
+(* getting credentials *)
+
+(* someone whose account is on another server. their name can't be looked up, so what's in
+   the cache is all that there is to know about them *)
+let reader_did = "did:web:reader.invalid"
+
+let reader_key = Kleidos.K256.generate_keypair () |> fst
+
+let k256 key : Kleidos.key = (key, (module Kleidos.K256))
+
+let did_key key = Kleidos.P256.(pubkey_to_did_key (derive_pubkey ~privkey:key))
+
+let new_key () = fst (Kleidos.P256.generate_keypair ())
+
+let publish_key ?(id = "#atproto") did signing_key =
+  let multikey =
+    let did_key = Kleidos.(pubkey_to_did_key (derive_pubkey signing_key)) in
+    String.sub did_key 8 (String.length did_key - 8)
+  in
+  `Assoc
+    [ ("id", `String did)
+    ; ( "verificationMethod"
+      , `List
+          [ `Assoc
+              [ ("id", `String (did ^ id))
+              ; ("type", `String "Multikey")
+              ; ("controller", `String did)
+              ; ("publicKeyMultibase", `String multikey) ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache did
+
+let get_delegation ?auth db space =
+  succeed ?auth db "getDelegationToken" [("space", `String space)]
+  >|= text "token"
+
+let authorization ?key ?token space fields =
+  let key = Option.value key ~default:(did_key (new_key ())) in
+  ("space", `String space)
+  :: ("credentialKey", `String key)
+  :: (Option.to_list token |> List.map (fun t -> ("delegationToken", `String t)))
+  @ fields
+
+let refuse_authorization ?why db fields expected =
+  refuse ~auth:Anonymous ?why db "authorizeSpaceSync" fields expected
+
+let bad_token = (400, "InvalidDelegationToken")
+
+let not_found = (400, "SpaceNotFound")
+
+let delegation ?(iss = reader_did) ?(signing_key = k256 reader_key)
+    ?(typ = "atproto-space-delegation+jwt") ?aud ?(life = 60) space =
+  let aud = Option.value aud ~default:(did ^ "#atproto_pds") in
+  let now = Util.Time.now_s () in
+  Jwt.sign_jwt ~typ ~kid:"#atproto" ~signing_key
+    (`Assoc
+       [ ("iss", `String iss)
+       ; ("sub", `String space)
+       ; ("aud", `String aud)
+       ; ("iat", `Int (now + min 0 life))
+       ; ("exp", `Int (now + life))
+       ; ("jti", `String (Oauth.Token.next_token_id "")) ] )
+
+(* policies and members *)
+
+let strings items = `List (List.map (fun s -> `String s) items)
+
+let policy name fields : Json.t =
+  `Assoc (("$type", `String ("com.atproto." ^ name ^ ".policy")) :: fields)
+
+let members_policy fields = policy "memberspace" fields
+
+let managed_policy ?(app = "did:web:manager.invalid#forum") fields =
+  policy "managedspace" (("managingApp", `String app) :: fields)
+
+let create_with_policy ?(skey = "own") db policy =
+  succeed db "createSpace"
+    [ ("spaceType", `String space_type)
+    ; ("skey", `String skey)
+    ; ("policy", policy) ]
+  >|= text "space"
+
+let update db space policy =
+  succeed db "updateSpace" [("space", `String space); ("policy", policy)]
+  >|= ignore
+
+let entry (did, read, write) =
+  `Assoc [("did", `String did); ("read", `Bool read); ("write", `Bool write)]
+
+let put_fields space members =
+  [("space", `String space); ("members", `List (List.map entry members))]
+
+let remove_fields space dids = [("space", `String space); ("dids", strings dids)]
+
+let put_members db space members =
+  let%lwt body = succeed db "putMembers" (put_fields space members) in
+  check bool "no body" true (body = `Null) ;
+  Lwt.return_unit
+
+let remove_members db space dids =
+  succeed db "removeMembers" (remove_fields space dids) >|= ignore
+
+let full_policy ?(public_read = false) ?(public_write = false) ?allowed_apps
+    ?(publish_policy = false) ?(publish_members = false) () =
+  members_policy
+    ( [("publicRead", `Bool public_read); ("publicWrite", `Bool public_write)]
+    @ Option.fold allowed_apps ~none:[] ~some:(fun apps ->
+        [("allowedApps", strings apps)] )
+    @ [ ("publishPolicy", `Bool publish_policy)
+      ; ("publishMembers", `Bool publish_members) ] )
+
+(* other services, for tests that need them. they're all on one server on this machine *)
+
+let answers : (string, Dream.request -> Dream.response Lwt.t) Hashtbl.t =
+  Hashtbl.create 10
+
+let requests : Dream.request list ref = ref []
+
+let path_of req = fst (Dream.split_target (Dream.target req))
+
+let serve () =
+  let socket = Unix.socket PF_INET SOCK_STREAM 0 in
+  Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) ;
+  let port =
+    match Unix.getsockname socket with ADDR_INET (_, port) -> port | _ -> 0
+  in
+  Unix.close socket ;
+  Lwt.async (fun () ->
+      Util.Http.serve ~interface:"127.0.0.1" ~port (fun req ->
+          requests := req :: !requests ;
+          match Hashtbl.find_opt answers (path_of req) with
+          | Some answer ->
+              answer req
+          | None ->
+              Dream.empty `Not_Found ) ) ;
+  let origin = Printf.sprintf "http://127.0.0.1:%d" port in
+  let rec wait () =
+    try%lwt Lwt.map ignore (Util.Http.fetch (Uri.of_string origin))
+    with _ ->
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait ()
+  in
+  let%lwt () = wait () in
+  Lwt.return origin
+
+let respond ?(status = `OK) ?(content_type = "application/json") body _ =
+  Dream.respond ~status ~headers:[("Content-Type", content_type)] body
+
+let respond_json json = respond (Json.to_string json)
+
+let redirect_to url _ =
+  Dream.respond ~status:`Found ~headers:[("Location", url)] ""
+
+(* using credentials *)
+
+(* someone else who has spaces, also on another server *)
+let forum = "did:web:forum.invalid"
+
+let forum_key = Kleidos.K256.generate_keypair () |> fst
+
+type reader = {credential: string; key: bytes}
+
+let get_credential ?expires_in ?(signing_key = k256 forum_key) space =
+  let key = new_key () in
+  let credential =
+    Space.Token.create_credential ?expires_in ~space ~key:(did_key key)
+      ~signing_key ()
+    |> Result.get_ok
+  in
+  {credential; key}
+
+let sign ?(scheme = Space.Token.scheme) ?(repo = did) {credential; key} =
+  let authorization = scheme ^ " " ^ credential in
+  let params =
+    {|("authorization" "atproto-space-audience");tag="atproto-space-credential"|}
+  in
+  let base =
+    Printf.sprintf
+      "\"authorization\": %s\n\
+       \"atproto-space-audience\": %s\n\
+       \"@signature-params\": %s"
+      authorization repo params
+  in
+  let signature =
+    Kleidos.P256.sign ~privkey:key ~msg:(Bytes.of_string base)
+    |> Bytes.to_string |> Base64.encode_string
+  in
+  [ ("Authorization", authorization)
+  ; ("Atproto-Space-Audience", repo)
+  ; ("Signature-Input", "sig=" ^ params)
+  ; ("Signature", "sig=:" ^ signature ^ ":") ]

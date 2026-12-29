@@ -27,8 +27,9 @@ let create_repo did =
 
 (* for an account that was just added, which isn't active until it has a repo. if
    this fails, the account is removed, and the person can try again with the same
-   [invite_code] *)
-let set_up_new_account ?invite_code ~did db =
+   [invite_code]. one that [is_moving] here is only active once its owner has imported
+   everything and calls activateAccount *)
+let set_up_new_account ?invite_code ?(is_moving = false) ~did db =
   let had_db = Sys.file_exists (Util.Constants.user_db_filepath did) in
   let remove () =
     User_store.with_account_lock did
@@ -48,7 +49,8 @@ let set_up_new_account ?invite_code ~did db =
     let%lwt repo = create_repo did in
     let%lwt () =
       User_store.with_account_lock did (fun () ->
-          Data_store.activate_actor did db )
+          if is_moving then Data_store.deactivate_actor did db
+          else Data_store.activate_actor did db )
     in
     Lwt.return repo
   with exn ->
@@ -183,8 +185,14 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                 | Error e ->
                     Lwt.return_error e
                 | Ok () ->
-                    let%lwt repo = set_up_new_account ?invite_code ~did db in
-                    let%lwt () = sequence_new_account ~did ~handle repo db in
+                    let%lwt repo =
+                      set_up_new_account ?invite_code ~did db
+                        ~is_moving:(Option.is_none published_keys)
+                    in
+                    let%lwt () =
+                      if Option.is_none published_keys then Lwt.return_unit
+                      else sequence_new_account ~did ~handle repo db
+                    in
                     Lwt.return_ok {did; handle} ) ) ) ) )
 
 let handler =

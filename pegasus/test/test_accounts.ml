@@ -329,10 +329,18 @@ let create ?(name = "newcomer") ?email ?invite_code ~did db =
   let%lwt invite_code =
     match invite_code with Some code -> Lwt.return code | None -> invite db
   in
-  Api.Server.CreateAccount.create_account ~did ~invite_code
-    ~handle:(name ^ "." ^ Env.hostname)
-    ~email:(Option.value email ~default:(name ^ "@example.invalid"))
-    ~password:"test-only" db
+  let%lwt created =
+    Api.Server.CreateAccount.create_account ~did ~invite_code
+      ~handle:(name ^ "." ^ Env.hostname)
+      ~email:(Option.value email ~default:(name ^ "@example.invalid"))
+      ~password:"test-only" db
+  in
+  (* new accounts are active at once, but nothing here can create a did for one *)
+  let%lwt () =
+    if Result.is_ok created then Data_store.activate_actor did db
+    else Lwt.return_unit
+  in
+  Lwt.return created
 
 let create_ok ?name ?email ?invite_code ~did db =
   match%lwt create ?name ?email ?invite_code ~did db with

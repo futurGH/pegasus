@@ -98,6 +98,19 @@ module Queries = struct
         {sql| UPDATE actors SET deactivated_at = %int{deactivated_at} WHERE did = %string{did}
         |sql}]
 
+  let is_identity_confirmed =
+    [%rapper
+      get_opt
+        {sql| SELECT @bool{identity_confirmed} FROM actors WHERE did = %string{did}
+        |sql}]
+
+  let set_identity_confirmed =
+    [%rapper
+      execute
+        {sql| UPDATE actors SET identity_confirmed = %bool{identity_confirmed}
+              WHERE did = %string{did}
+        |sql}]
+
   let delete_actor =
     [%rapper
       execute {sql| DELETE FROM actors WHERE did = %string{did}
@@ -321,6 +334,45 @@ module Queries = struct
               WHERE did = %string{did}
         |sql}]
 
+  (* a trigger deletes the account's sessions and codes *)
+  let set_created_at =
+    [%rapper
+      execute
+        {sql| UPDATE actors SET created_at = %int{created_at}, has_older_cookies = 0
+              WHERE did = %string{did}
+        |sql}]
+
+  let replace_login =
+    [%rapper
+      execute
+        {sql| UPDATE actors SET
+                password_hash = %string{password_hash},
+                email = %string{email},
+                email_confirmed_at =
+                  CASE email WHEN %string{email} THEN email_confirmed_at END,
+                pending_email = NULL,
+                email_2fa_enabled = 0,
+                totp_secret = NULL,
+                totp_verified_at = NULL
+              WHERE did = %string{did}
+        |sql}]
+
+  let delete_passkeys =
+    [%rapper execute {sql| DELETE FROM passkeys WHERE did = %string{did} |sql}]
+
+  let delete_passkey_challenges =
+    [%rapper
+      execute
+        {sql| DELETE FROM passkey_challenges WHERE did = %string{did} |sql}]
+
+  let delete_security_keys =
+    [%rapper
+      execute {sql| DELETE FROM security_keys WHERE did = %string{did} |sql}]
+
+  let delete_backup_codes =
+    [%rapper
+      execute {sql| DELETE FROM backup_codes WHERE did = %string{did} |sql}]
+
   (* firehose *)
   let firehose_insert =
     [%rapper
@@ -498,11 +550,11 @@ let create_actor ?deactivated_at ?invite_code ~did ~handle ~email ~password
    it, which its owner may be about to publish. returns the signing key. the
    account isn't active yet, and its keys stay reserved until it is, so that it
    gets the same ones if it has to be created again *)
-let create_migrating_actor ?deactivated_at ?invite_code ~did ~handle ~email
-    ~password conn =
-  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
+let insert_migrating_actor ?deactivated_at ~did ~handle ~email ~password_hash db
+    =
+  let open Lwt_result.Syntax in
   let created_at = Util.Time.now_ms () in
-  let find_or_generate_key purpose db =
+  let find_or_generate_key purpose =
     get_reserved_key_by_did ~purpose ~did db
     |> Lwt_result.map (function
       | Some {private_key; _} ->
@@ -510,20 +562,35 @@ let create_migrating_actor ?deactivated_at ?invite_code ~did ~handle ~email
       | None ->
           fst (generate_key purpose) )
   in
+  let* signing_key = find_or_generate_key Signing in
+  let* kem_key = find_or_generate_key Kem in
+  let* () =
+    Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
+      ~kem_key ~created_at
+      ~deactivated_at:(Some (Option.value deactivated_at ~default:created_at))
+      ~preferences:(Yojson.Safe.from_string "[]")
+      db
+  in
+  let* () = Queries.set_identity_confirmed ~did ~identity_confirmed:false db in
+  Lwt.return_ok signing_key
+
+let create_migrating_actor ?deactivated_at ?invite_code ~did ~handle ~email
+    ~password conn =
+  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   Util.Sqlite.transaction ~immediate:true ~to_disk:true conn (fun db ->
       let open Util.Syntax in
       let$! () = use_invite_for_actor invite_code db in
-      let$! signing_key = find_or_generate_key Signing db in
-      let$! kem_key = find_or_generate_key Kem db in
-      let$! () =
-        Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-          ~kem_key ~created_at
-          ~deactivated_at:
-            (Some (Option.value deactivated_at ~default:created_at))
-          ~preferences:(Yojson.Safe.from_string "[]")
-          db
+      let$! signing_key =
+        insert_migrating_actor ?deactivated_at ~did ~handle ~email
+          ~password_hash db
       in
       Lwt.return signing_key )
+
+(* whether the did has pointed here since the account was created. always true if it was
+   created before that was saved *)
+let is_identity_confirmed ~did conn =
+  Util.Sqlite.use_pool conn @@ Queries.is_identity_confirmed ~did
+  |> Lwt.map (Option.value ~default:false)
 
 (* handles and email addresses are in lower case, except for a few that already
    differed from another one only by case *)
@@ -591,13 +658,16 @@ let get_creations dids conn : (string * (int * bool)) list Lwt.t =
          (List.map (fun (did, created_at, has_older_cookies) ->
               (did, (created_at, has_older_cookies)) ) )
 
-(* saves [events] for the firehose in the same step, and returns their numbers *)
-let activate_actor_with_events ~events did conn : int list Lwt.t =
+(* saves [events] for the firehose in the same step, and returns their numbers. [also] is
+   done in that step too *)
+let activate_actor_with_events ?(also = fun _ -> Lwt.return_ok ()) ~events did
+    conn : int list Lwt.t =
   Util.Sqlite.use_pool conn
   @@ fun db ->
   Util.Sqlite.transact ~immediate:true db (fun () ->
       let open Util.Syntax in
       let$! () = mark_as_active ~did db in
+      let$! () = also db in
       let rec save seqs = function
         | [] ->
             Lwt.return_ok (List.rev seqs)
@@ -755,6 +825,47 @@ let update_password ~did ~password conn =
 
 let update_email ~did ~email conn =
   updating_credentials ~did conn (Queries.update_email ~did ~email)
+
+(* nobody is signed in to the account anymore after this. tokens and cookies have to be
+   newer than the account, and tokens only know the second they were made in. so this
+   returns in the next one. [also] is done in the same step, and has to work twice *)
+let end_sessions ?(also = fun _ -> Lwt.return_ok ()) ~did conn : unit Lwt.t =
+  let update ~created_at =
+    Util.Sqlite.use_pool conn
+    @@ fun db ->
+    Util.Sqlite.transact ~immediate:true db (fun () ->
+        let open Util.Syntax in
+        let$! () = also db in
+        Queries.set_created_at ~did ~created_at db )
+  in
+  (* there's enough time for requests that are being answered. see also
+     Auth.find_account *)
+  let next = (((Util.Time.now_ms () + 500) / 1000) + 1) * 1000 in
+  let rec wait () =
+    match next - Util.Time.now_ms () with
+    | left when left > 0 ->
+        let%lwt () = Lwt_unix.sleep (float_of_int left /. 1000.) in
+        wait ()
+    | _ ->
+        Lwt.return_unit
+  in
+  let%lwt () = update ~created_at:next in
+  let%lwt () = wait () in
+  (* they can have saved something after the first time *)
+  update ~created_at:(next + 1)
+
+(* the only way to sign in from now on is with this password. [also] is done in the
+   same step *)
+let replace_login ?(also = fun _ -> Lwt.return_ok ()) ~did ~email ~password_hash
+    conn =
+  end_sessions ~did conn ~also:(fun db ->
+      let open Util.Syntax in
+      let$! () = Queries.replace_login ~did ~email ~password_hash db in
+      let$! () = Queries.delete_passkeys ~did db in
+      let$! () = Queries.delete_passkey_challenges ~did db in
+      let$! () = Queries.delete_security_keys ~did db in
+      let$! () = Queries.delete_backup_codes ~did db in
+      also db )
 
 let confirm_email ~did conn =
   let confirmed_at = Util.Time.now_ms () in

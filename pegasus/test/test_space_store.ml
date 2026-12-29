@@ -310,8 +310,32 @@ let test_random_batches =
         Option.value (Hashtbl.find_opt models space) ~default:empty_model
       in
       let failures = ref 0 in
+      (* those of blobs that are stored *)
+      let stored = Hashtbl.create 4 in
+      let is_used cid =
+        Hashtbl.fold
+          (fun _ {records; _} is_used ->
+            is_used
+            || String_map.exists
+                 (fun _ (_, blobs) -> List.mem cid blobs)
+                 records )
+          models false
+      in
+      (* what was given up goes away at once, if nothing else uses it *)
+      let give_up =
+        List.iter (fun cid ->
+            if not (is_used cid) then Hashtbl.remove stored cid )
+      in
+      let blobs_at paths records =
+        List.concat_map
+          (fun path ->
+            Option.fold (String_map.find_opt path records) ~none:[] ~some:snd )
+          paths
+      in
       let step i =
         let name = Printf.sprintf "step %d" i in
+        (* it can't make a difference how many are saved at once *)
+        Store.writes_per_batch := pick [1; 2; 5; 250] ;
         let space = pick spaces in
         let before = model space in
         let%lwt () =
@@ -339,6 +363,7 @@ let test_random_batches =
                   ; rev= Some rev
                   ; ops= 0
                   ; log_start= String_map.mapi cid_of kept } ;
+                give_up (blobs_at paths before.records) ;
                 Lwt.return_unit )
           else
             let writes =
@@ -375,7 +400,10 @@ let test_random_batches =
             in
             let%lwt () =
               List.concat_map (fun (_, _, _, blobs) -> blobs) writes
-              |> Lwt_list.iter_s (fun text -> upload store text >|= ignore)
+              |> Lwt_list.iter_s (fun text ->
+                  let%lwt cid = upload store text in
+                  Hashtbl.replace stored cid () ;
+                  Lwt.return_unit )
             in
             let expected =
               List.fold_left
@@ -420,6 +448,11 @@ let test_random_batches =
                     records
                   ; rev= Some repo.rev
                   ; ops= before.ops + List.length writes } ;
+                List.iter
+                  (fun (action, path, _, blobs) ->
+                    give_up (blobs_at [path] before.records) ;
+                    if action <> `Delete then give_up (List.map blob_cid blobs) )
+                  writes ;
                 Lwt.return_unit
             | None, result -> (
                 incr failures ;
@@ -443,6 +476,12 @@ let test_random_batches =
              (SELECT cid FROM blobs)"
         in
         check (list string) (name ^ ": no blob is missing") [] missing ;
+        let%lwt rows = query store.db "SELECT cid FROM blobs" in
+        check (list string)
+          (name ^ ": blobs that are left")
+          ( Hashtbl.to_seq_keys stored |> List.of_seq |> List.map Cid.to_string
+          |> List.sort compare )
+          (List.sort compare rows) ;
         Lwt.return_unit
       in
       let%lwt () = Lwt_list.iter_s step (List.init 400 Fun.id) in
@@ -458,6 +497,7 @@ let test_random_batches =
         query store.db "SELECT \"table\" FROM pragma_foreign_key_check"
       in
       check (list string) "foreign keys" [] problems ;
+      Store.writes_per_batch := 250 ;
       Lwt.return_unit )
 
 let test_errors =
@@ -623,12 +663,13 @@ let test_spaces =
           [ Printf.sprintf "INSERT INTO space_member VALUES ('%s', 'did', 1, 1)"
               uri
           ; Printf.sprintf
-              "INSERT INTO space_writer VALUES ('%s', 'did', 'b', 'a', x'00', \
-               NULL)"
+              "INSERT INTO space_writer VALUES ('%s', 'did', '3222222222222', \
+               'a', x'00', NULL)"
               uri
           ; Printf.sprintf
-              "INSERT INTO space_registration VALUES ('%s', 'e', 't', 1, 0)" uri
-          ]
+              "INSERT INTO space_registration VALUES ('%s', 'e', 't', 1, 0, \
+               'c')"
+              uri ]
       in
       let%lwt before = get_repo ~space:own store in
       let%lwt deleted = delete_space () in
@@ -646,7 +687,6 @@ let test_spaces =
                  "SELECT count(*) || '%s' FROM %s WHERE space = '%s'" table
                  table uri ) )
           [ "space_member"
-          ; "space_writer"
           ; "space_registration"
           ; "space_repo"
           ; "space_record"
@@ -656,6 +696,15 @@ let test_spaces =
       List.iter
         (List.iter (fun row -> check char ("no rows left: " ^ row) '0' row.[0]))
         left ;
+      let%lwt writers =
+        Store.read store (fun conn -> Store.list_writers conn own ~limit:10)
+      in
+      check (list string) "it's still known who wrote to it" ["did"; did]
+        (List.map
+           (fun ({did; state; _} : Store.writer) ->
+             check bool "nobody is a writer" true (state = Removed) ;
+             did )
+           writers ) ;
       let%lwt has_blob = User_store.get_blob_metadata store blob in
       check bool "its blob is deleted" true (has_blob = None) ;
       let%lwt has_shared = User_store.get_blob store shared in
@@ -901,6 +950,75 @@ let test_rev_after_clock_change =
       in
       Lwt.return_unit )
 
+(* an app that wasn't told that a space was deleted finds out who isn't a writer anymore *)
+let test_former_writers =
+  with_store (fun store ->
+      let another = {own with skey= "another"} in
+      let first = Mist.Tid.of_timestamp_us ~clockid:7 4_000_000_000_000_000L in
+      let revs =
+        List.init 600 Fun.id
+        |> List.fold_left_map
+             (fun rev _ -> (Mist.Tid.next (Some rev), rev))
+             first
+        |> snd
+      in
+      let last = List.nth revs 599 in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun space ->
+            let%lwt () = create_space ~space store in
+            List.mapi
+              (fun i rev ->
+                Printf.sprintf "('%s', 'did:plc:%d', '%s', 'a', x'00', %s)"
+                  (Space_uri.space_to_string space)
+                  i rev
+                  (* some were removed before *)
+                  (if i mod 100 = 50 then "77" else "NULL") )
+              revs
+            |> String.concat ", "
+            |> ( ^ ) "INSERT INTO space_writer VALUES "
+            |> execute store.db )
+          [own; another]
+      in
+      let writers_of ?cursor space =
+        Store.read store (fun conn ->
+            Store.list_writers ?cursor conn space ~limit:1000 )
+      in
+      let removed () =
+        query store.db
+          (Printf.sprintf
+             "SELECT did || space_rev || removed_at FROM space_writer WHERE \
+              space = '%s' AND removed_at IS NOT NULL ORDER BY space_rev"
+             (Space_uri.space_to_string own) )
+      in
+      let is_removed (writer : Store.writer) = writer.state = Removed in
+      let%lwt others = writers_of another in
+      let%lwt removed_before = removed () in
+      check int "a few" 6 (List.length removed_before) ;
+      let%lwt deleted =
+        Store.transact store (fun tx -> Store.delete_space tx own)
+      in
+      check bool "deleted" true deleted ;
+      let%lwt all = writers_of own in
+      check int "everyone" 600 (List.length all) ;
+      check bool "is removed" true (List.for_all is_removed all) ;
+      let%lwt news = writers_of ~cursor:last own in
+      check int "it's news, except for those who were before" 594
+        (List.length news) ;
+      let news =
+        List.map (fun ({space_rev; _} : Store.writer) -> space_rev) news
+      in
+      check bool "valid" true (List.for_all Mist.Tid.is_valid news) ;
+      check (list string) "each has a rev of its own"
+        (List.sort_uniq compare news)
+        news ;
+      let%lwt removed_after = removed () in
+      check (list string) "nothing new about those" removed_before
+        (List.take 6 removed_after) ;
+      let%lwt others_after = writers_of another in
+      check bool "the other space is as before" true (others = others_after) ;
+      Lwt.return_unit )
+
 let test_list_spaces =
   with_store (fun store ->
       let space authority space_type skey : Space_uri.space =
@@ -1123,9 +1241,7 @@ let test_simultaneous_writes =
         if store == second then
           (* like Store.transact, without its lock *)
           Util.Sqlite.transaction ~immediate:true store.db (fun conn ->
-              Store.apply_writes
-                {store; conn; changed_blobs= []; released_blobs= []}
-                other writes )
+              Store.apply_writes (Store.new_tx store conn) other writes )
         else write store writes
       in
       let%lwt commits =
@@ -1326,6 +1442,7 @@ let () =
           ; ("order and pages", test_order_and_pages)
           ; ("log", test_log)
           ; ("revs after a clock change", test_rev_after_clock_change)
+          ; ("former writers", test_former_writers)
           ; ("list spaces", test_list_spaces)
           ; ("not backfilled", test_not_backfilled)
           ; ("shared blobs", test_shared_blobs)

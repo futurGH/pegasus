@@ -210,7 +210,10 @@ let test_protected_methods db =
       Lwt.return_unit )
     [ "com.atproto.server.deactivateAccount"
     ; "com.atproto.server.updateEmail"
-    ; "com.atproto.identity.signPlcOperation" ]
+    ; "com.atproto.identity.signPlcOperation"
+    ; "com.atproto.space.notifyRepoUpdate"
+    ; "com.atproto.space.notifyCredentialsRevoked"
+    ; "com.atproto.space.NOTIFYREPOUPDATE" ]
 
 let test_upload_with_service_token db =
   Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;

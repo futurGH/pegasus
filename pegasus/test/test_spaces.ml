@@ -74,14 +74,8 @@ let test_policies db =
   let policy ?(fields = []) name = `Assoc (("$type", `String name) :: fields) in
   let unsupported = (400, "UnsupportedPolicy") in
   let refused =
-    [ (policy "com.atproto.memberspace.policy", unsupported)
-    ; ( policy "com.atproto.memberspace.policy"
-          ~fields:[("publicRead", `Bool true)]
-      , unsupported )
-    ; ( policy "com.atproto.managedspace.policy"
-          ~fields:[("managingApp", `String "did:web:example.com#forum")]
-      , unsupported )
-    ; (policy "com.example.policy", unsupported)
+    [ (policy "com.example.policy", unsupported)
+    ; (policy "com.atproto.memberspace.member", unsupported)
     ; (policy "com.atproto.personalspace.policy#main", unsupported)
     ; (policy "", unsupported)
     ; (`Assoc [], invalid)
@@ -177,7 +171,9 @@ let test_space_rev db =
   in
   let%lwt () = succeed db "deleteSpace" [("space", `String own)] >|= ignore in
   let%lwt own = create_space db "own" in
-  rev own >|= check (option string) "starts again" None
+  let%lwt again = rev own in
+  check bool "it goes on after that" true (again > next) ;
+  Lwt.return_unit
 
 let bad_spaces =
   [ ""
@@ -580,8 +576,7 @@ let test_clear db =
         let%lwt () = Lwt_unix.sleep 0.2 in
         let%lwt _ =
           Store.read store (fun conn ->
-              Store.apply_writes
-                {store; conn; changed_blobs= []; released_blobs= []}
+              Store.apply_writes (Store.new_tx store conn)
                 (Option.get (Util.Space_uri.parse_space empty))
                 [ Create
                     { collection= "com.example.like"
@@ -650,6 +645,9 @@ let test_own_repo_only db =
             [("space", `String space); ("policy", personal)]
             not_authorized ~auth
         in
+        let%lwt () =
+          refuse db "removeWriter" (in_repo space []) not_authorized ~auth
+        in
         refuse db "deleteSpace" [("space", `String space)] not_authorized ~auth )
       [ (Session other_did, space)
       ; (Session other_did, uri "never")
@@ -682,19 +680,26 @@ let test_authentication db =
       [ ( "Authorization"
         , "Basic " ^ Base64.encode_string ("admin:" ^ Env.admin_password) ) ]
   in
-  let path = "com.example.post/a" in
+  let path = "com.example.post/a" and written = "com.example.post/written" in
+  let%lwt () =
+    succeed db "createRecord" (at space written [("record", record "hi")])
+    >|= ignore
+  in
   let requests =
-    [ ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
+    [ ("putMembers", [("space", `String space); ("members", `List [])])
+    ; ("removeMembers", [("space", `String space); ("dids", `List [])])
+    ; ("listMembers", [("space", `String space)])
+    ; ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
     ; ("updateSpace", [("space", `String space); ("policy", personal)])
     ; ("deleteSpace", [("space", `String space)])
     ; ("getSpace", [("space", `String space)])
     ; ("listSpaces", [])
     ; ("createRecord", at space path [("record", record "a")])
     ; ("putRecord", at space path [("record", record "a")])
-    ; ("deleteRecord", at space path [])
+    ; ("deleteRecord", at space written [])
     ; ("applyWrites", in_repo space (apply [create_ path]))
     ; ("clearRecords", in_repo space [])
-    ; ("getRecord", at space path [])
+    ; ("getRecord", at space written [])
     ; ("listRecords", in_repo space [])
     ; ( "getBlob"
       , in_repo space
@@ -705,18 +710,36 @@ let test_authentication db =
     ; ("getLatestCommit", in_repo space [])
     ; ("listRepoOps", in_repo space [])
     ; ("getRepo", in_repo space [])
-    ; ("getDelegationToken", [("space", `String space)]) ]
+    ; ("exportSpaceMeta", [("space", `String space)])
+    ; ("getDelegationToken", [("space", `String space)])
+    ; ("removeWriter", in_repo space []) ]
   in
-  (* the other one is for those who don't have an account here *)
+  (* it's only known what they're about once there's an archive, see
+     test_space_moves.ml *)
+  let imports = ["importRepo"; "importSpaceMeta"] in
+  let for_others =
+    [ "authorizeSpaceSync"
+    ; "listWriters"
+    ; "notifyRepoUpdate"
+    ; "notifyCredentialsRevoked" ]
+  in
   check (list string) "every method"
-    (List.filter (( <> ) "authorizeSpaceSync") (List.map fst handlers))
+    (List.filter
+       (fun name -> not (List.mem name (for_others @ imports)))
+       (List.map fst handlers) )
     (List.map fst requests) ;
+  let check_status what auth (name, fields) expected =
+    let%lwt response = send ~auth db name fields in
+    check int
+      (name ^ " with " ^ what)
+      expected
+      (Dream.status_to_int (Dream.status response)) ;
+    (* archives have to be read to the end *)
+    Lwt.map ignore (Dream.body response)
+  in
   let refuse_all what auth expected_status =
     Lwt_list.iter_s
-      (fun (name, fields) ->
-        let%lwt status, _ = call ~auth db name fields in
-        check int (name ^ " with " ^ what) expected_status status ;
-        Lwt.return_unit )
+      (fun request -> check_status what auth request expected_status)
       requests
   in
   let%lwt () = refuse_all "nothing" Anonymous 401 in
@@ -730,9 +753,33 @@ let test_authentication db =
       (App "transition:generic transition:chat.bsky repo:* blob:*/*") 401
   in
   let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = refuse_all "a deactivated account" (bearer access) 400 in
+  (* it can still read what it has, to take that somewhere else *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((name, _) as request) ->
+        check_status "a deactivated account" (bearer access) request
+          ( match name with
+          | "getSpace"
+          | "listSpaces"
+          | "getRecord"
+          | "listRecords"
+          | "listBlobs"
+          | "listRepoOps"
+          | "getLatestCommit"
+          | "getRepo"
+          | "exportSpaceMeta" ->
+              200
+          | _ ->
+              400 ) )
+      requests
+  in
+  let%lwt () =
+    refuse db "createSpace"
+      (List.assoc "createSpace" requests)
+      (400, "AccountDeactivated")
+  in
   let%lwt () = Data_store.activate_actor did db in
-  let%lwt () = check_paths db space [] in
+  let%lwt () = check_paths db space [written] in
   succeed db "getSpace" [("space", `String space)] >|= ignore
 
 (* whether an app may do each thing. records are written to com.example.post *)
@@ -1560,9 +1607,7 @@ let test_put_race db =
           let%lwt () = Lwt_unix.sleep 0.2 in
           let%lwt _ =
             Store.read store (fun conn ->
-                Store.apply_writes
-                  {store; conn; changed_blobs= []; released_blobs= []}
-                  parsed [write] )
+                Store.apply_writes (Store.new_tx store conn) parsed [write] )
           in
           Lwt.return result )
     in
@@ -1695,7 +1740,11 @@ let test_rate_limits db =
       [("spaceType", `String space_type); ("policy", personal)]
   in
   let%lwt () =
-    costs 2 "updateSpace" [("space", `String space); ("policy", personal)]
+    costs 2 "updateSpace"
+      [("space", `String space); ("policy", members_policy [])]
+  in
+  let%lwt () =
+    costs 0 "updateSpace" [("space", `String space); ("policy", personal)]
   in
   let%lwt () = costs 0 "listSpaces" [] in
   let%lwt () = costs 0 "listRecords" (in_repo space []) in
@@ -1718,8 +1767,9 @@ let test_rate_limits db =
       ; ("putRecord", at space path value, 200)
       ; ("deleteRecord", at space path [], 429)
       ; ("clearRecords", in_repo space [], 429)
-      ; ("deleteSpace", [("space", `String space)], 429)
-      ; ("listRecords", in_repo space [], 200) ]
+      ; ("listRecords", in_repo space [], 200)
+        (* nobody can be kept from closing a space *)
+      ; ("deleteSpace", [("space", `String space)], 200) ]
   in
   (* everyone has their own *)
   succeed db "createSpace"

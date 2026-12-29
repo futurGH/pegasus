@@ -126,11 +126,20 @@ let add_dpop_nonce_if_needed res =
   in
   res
 
-let handler ?(auth : Auth.Verifiers.t = Any)
-    ?(rate_limits : rate_limit_rule list = []) (hdlr : handler) (init : init) =
+(* [allow_deactivated] is for what an account needs to be moved, see Auth. [is_passed_on]
+   is for methods that are passed on to another appview if the request says so. what's
+   there has nothing to do with moving *)
+let handler ?(auth : Auth.Verifiers.t = Any) ?(allow_deactivated = false)
+    ?(is_passed_on = false) ?(rate_limits : rate_limit_rule list = [])
+    (hdlr : handler) (init : init) =
   let open Errors in
   try
-    let auth = Auth.Verifiers.of_t auth in
+    let auth =
+      Auth.Verifiers.of_t auth
+        ~allow_deactivated:
+          ( allow_deactivated
+          && not (is_passed_on && Auth.is_for_other_appview init.req) )
+    in
     try%lwt
       match%lwt auth init with
       | Ok creds -> (
@@ -208,7 +217,7 @@ let parse_query (req : Dream.request)
    more space as json *)
 let allow_large_json req = Util.Http.allow_body req ~max_size:(5 * 1024 * 1024)
 
-let parse_body (req : Dream.request)
+let read_body (req : Dream.request)
     (of_yojson : Yojson.Safe.t -> ('a, string) result) : 'a Lwt.t =
   try%lwt
     let%lwt body_assoc =
@@ -234,9 +243,14 @@ let parse_body (req : Dream.request)
         | _ ->
             Lwt.return (`Assoc []) )
     in
-    (* what's in a space is only for those who can read it *)
-    if not (String.starts_with ~prefix:"com.atproto.space." (extract_nsid req))
-    then Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
+    (* what's in a space, and who can read it, is only for those who can *)
+    let is_about_space =
+      List.exists
+        (fun prefix -> String.starts_with ~prefix (extract_nsid req))
+        ["com.atproto.space."; "com.atproto.memberspace."]
+    in
+    if not is_about_space then
+      Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
     match of_yojson body_assoc with
     | Error e ->
         Log.debug (fun log -> log "error parsing body: %s" e) ;
@@ -250,6 +264,11 @@ let parse_body (req : Dream.request)
       Errors.invalid_request "request body is nested too deeply"
   | _ ->
       Errors.invalid_request "invalid request body"
+
+let parse_body req of_yojson =
+  let%lwt body = read_body req of_yojson in
+  let%lwt () = Auth.assert_sender_unchanged req in
+  Lwt.return body
 
 let parse_proxy_header req =
   match Dream.header req "atproto-proxy" with
@@ -337,11 +356,15 @@ let proxy_timeout = ref 30.0
 let proxied_body req =
   (* these can also be files, for services that take uploads *)
   Util.Http.allow_body req ~max_size:max_int ;
-  try%lwt
-    Lwt_unix.with_timeout !proxy_timeout (fun () ->
-        Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
-  with Lwt_unix.Timeout ->
-    Errors.internal_error ~msg:"timed out waiting for the request body" ()
+  let%lwt body =
+    try%lwt
+      Lwt_unix.with_timeout !proxy_timeout (fun () ->
+          Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
+    with Lwt_unix.Timeout ->
+      Errors.internal_error ~msg:"timed out waiting for the request body" ()
+  in
+  let%lwt () = Auth.assert_sender_unchanged req in
+  Lwt.return body
 
 let service_proxy ?lxm ?aud (ctx : context) =
   let {did; service_did; fragment; token_aud; token_lxm} =
