@@ -127,3 +127,34 @@ let of_cbor encoded : repo_record =
       String_map.map of_ipld m
   | _ ->
       raise (Failure "Decoded non-record value")
+
+(* the blobs that a record uses, without decoding it. that can take a hundred times as
+   much memory as the record. [of_cbor] fails for the same records.
+
+   like in [of_ipld], something is a blob if it has exactly the properties of one. others
+   that say they're a blob, and link to one, count as well *)
+let blob_cids_of_cbor encoded : Cid.t list =
+  let cids = ref [] in
+  let add cid = cids := cid :: !cids in
+  let on_map ~depth ~(properties : (string * Dag_cbor.skimmed) list) ~others =
+    let get name = List.assoc_opt name properties in
+    (* a record can't be a blob itself *)
+    if depth > 0 then
+      match (get "$type", get "ref", get "cid", get "mimeType") with
+      | Some (Text "blob"), Some (Link cid), _, _ ->
+          add cid
+      | _, _, Some (Text cid), Some (Text mime_type)
+        when others = 0 && List.length properties = 2 && mime_type <> "" ->
+          Result.iter add (Cid.of_string cid)
+      | _ ->
+          ()
+  in
+  match
+    Dag_cbor.skim encoded ~on_map ~names:["$type"; "ref"; "cid"; "mimeType"]
+  with
+  | Map ->
+      List.sort_uniq
+        (fun (a : Cid.t) (b : Cid.t) -> Bytes.compare a.bytes b.bytes)
+        !cids
+  | _ ->
+      raise (Failure "Decoded non-record value")

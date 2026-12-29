@@ -109,11 +109,77 @@ let test_private_source_addresses () =
   check bool "mapped loopback" true (is_private "::ffff:127.0.0.1") ;
   check bool "public" false (is_private "1.1.1.1")
 
+(* imports find them without decoding the records *)
+let test_blobs_without_decoding () =
+  let random = Random.State.make [|20261229|] in
+  let one_of values = List.nth values (Random.State.int random (List.length values)) in
+  let cid codec = Cid.create codec (Bytes.of_string (one_of ["1"; "2"; "3"])) in
+  let text = Cid.to_string (cid Raw) in
+  let rec value depth : Dag_cbor.value =
+    if depth = 0 then
+      one_of
+        [ `Null
+        ; `String (one_of ["blob"; ""; "image/png"; text; "bafkrei"; "other"])
+        ; `Link (cid (one_of [Cid.Raw; Cid.Dcbor]))
+        ; `Integer 5L
+        ; `Float 5.5 ]
+    else
+      one_of
+        [ `Array (Array.init 3 (fun _ -> value (depth - 1)))
+        ; map depth []
+        ; map depth [("$type", `String "blob")]
+        ; map depth
+            [ ("$type", `String "blob")
+            ; ("ref", `Link (cid Raw))
+            ; ("mimeType", `String "image/png")
+            ; ("size", `Integer 5L) ]
+        ; map depth [("cid", `String text); ("mimeType", `String "image/png")] ]
+  and map depth properties : Dag_cbor.value =
+    let set map _ =
+      let name =
+        one_of ["$type"; "ref"; "mimeType"; "size"; "cid"; "$link"; "other"]
+      in
+      if Random.State.bool random then Dag_cbor.String_map.remove name map
+      else Dag_cbor.String_map.add name (value (depth - 1)) map
+    in
+    `Map
+      (List.fold_left set
+         (Dag_cbor.String_map.of_list properties)
+         (List.init (Random.State.int random 3) Fun.id) )
+  in
+  let sorted cids = List.map Cid.to_string cids |> List.sort String.compare in
+  let blobs = ref 0 and none = ref 0 in
+  for _ = 1 to 20_000 do
+    let data = Dag_cbor.encode (value (1 + Random.State.int random 3)) in
+    match Mist.Lex.of_cbor data with
+    | record ->
+        let expected =
+          Util.find_blob_refs record
+          |> List.map (fun (blob : Mist.Blob_ref.t) -> blob.ref)
+          |> sorted
+        in
+        if List.is_empty expected then incr none else incr blobs ;
+        if sorted (Mist.Lex.blob_cids_of_cbor data) <> expected then
+          failf "%s: %s instead of %s"
+            (Yojson.Safe.to_string (Dag_cbor.decode_to_yojson data))
+            (String.concat ", " (sorted (Mist.Lex.blob_cids_of_cbor data)))
+            (String.concat ", " expected)
+    | exception Failure reason -> (
+      match Mist.Lex.blob_cids_of_cbor data with
+      | exception Failure other when other = reason ->
+          ()
+      | _ ->
+          fail "found blobs in something that isn't a record" )
+  done ;
+  if !blobs < 1000 || !none < 1000 then
+    failf "%d with blobs and %d without" !blobs !none
+
 let () =
   run "migration_util"
     [ ( "blob references"
       , [ ("nested and duplicate", `Quick, test_nested_blob_refs_are_unique)
-        ; ("malformed", `Quick, test_malformed_blob_refs) ] )
+        ; ("malformed", `Quick, test_malformed_blob_refs)
+        ; ("without decoding", `Quick, test_blobs_without_decoding) ] )
     ; ( "repository security"
       , [("signed commit", `Quick, test_repository_commit_signature)] )
     ; ( "source security"

@@ -61,6 +61,10 @@ let routes =
     ; Dream.get "/repo" (fun req ->
           let%lwt db = Data_store.connect () in
           Api.Sync.GetRepo.handler {req; db} )
+    ; Dream.post "/import" (fun req ->
+          track (fun () ->
+              let%lwt db = Data_store.connect () in
+              Api.Repo.ImportRepo.handler {req; db} ) )
     ; Dream.post "/upload" (fun req ->
           let%lwt body = Dream.body req in
           uploads := String.length body :: !uploads ;
@@ -358,6 +362,71 @@ let test_repo =
           Printf.sprintf "%d files open instead of %d" (open_files ()) files )
         (fun () -> open_files () <= files) )
 
+(* an import that stops in the middle changes nothing, and doesn't leave anything
+   behind *)
+let test_import =
+  with_repo (fun () ->
+      let download () =
+        let%lwt repo = Repository.load did in
+        let%lwt stream = Repository.export_car repo in
+        Lwt.map Bytes.to_string (Car.collect_stream stream)
+      in
+      let%lwt repo = download () in
+      let half = String.sub repo 0 (String.length repo / 2) in
+      let send headers =
+        request "/import" ~meth:"POST"
+          ~headers:(("Authorization: Bearer " ^ fst (Jwt.generate_jwt did)) :: headers)
+        ^ half
+      in
+      let upload =
+        send [Printf.sprintf "Content-Length: %d" (String.length repo)]
+      in
+      let check_status name status socket =
+        let%lwt response = Lwt_io.(read_line (of_fd ~mode:input socket)) in
+        Alcotest.(check string) name ("HTTP/1.1 " ^ status) response ;
+        Lwt.return_unit
+      in
+      let files = open_files () in
+      let nothing_left () =
+        let%lwt () =
+          eventually
+            (fun () ->
+              Printf.sprintf "%d files open instead of %d, %d handlers running"
+                (open_files ()) files !running )
+            (fun () -> open_files () <= files && !running = 0)
+        in
+        Alcotest.(check int) "places" 0 (Space.Spool.count did) ;
+        let%lwt now = download () in
+        Alcotest.(check bool) "same repo" true (String.equal repo now) ;
+        Lwt.return_unit
+      in
+      let%lwt () = leaves ~read:false upload () in
+      let%lwt () = nothing_left () in
+      let start () =
+        let%lwt socket = connect () in
+        let%lwt () = write socket upload in
+        Lwt.return socket
+      in
+      (* too many at once *)
+      let%lwt sockets = Lwt_list.map_p start (List.init clients Fun.id |> List.map ignore) in
+      let%lwt () =
+        eventually
+          (fun () -> "they didn't start")
+          (fun () -> Space.Spool.count did = clients)
+      in
+      let%lwt socket = start () in
+      let%lwt () = check_status "one more" "429 Too Many Requests" socket in
+      let%lwt () = Lwt_list.iter_p close (socket :: sockets) in
+      let%lwt () = nothing_left () in
+      (* one that sends nothing more *)
+      let stall = !Space.Archive.max_stall in
+      Space.Archive.max_stall := 0.2 ;
+      let%lwt socket = start () in
+      let%lwt () = check_status "stalled" "400 Bad Request" socket in
+      Space.Archive.max_stall := stall ;
+      let%lwt () = close socket in
+      nothing_left () )
+
 let check_no_readers () =
   Alcotest.(check int) "readers left" 0 (Hashtbl.length User_store.readers) ;
   Alcotest.(check int) "locks left" 0 (Hashtbl.length User_store.reader_locks)
@@ -542,7 +611,8 @@ let () =
         ; test "half a chunked upload"
             (test_upload
                ["Transfer-Encoding: chunked"]
-               ("2710\r\n" ^ String.make 5000 'a') ) ] )
+               ("2710\r\n" ^ String.make 5000 'a') )
+        ; test "half an import" test_import ] )
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
