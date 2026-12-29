@@ -1,0 +1,194 @@
+(* requests that are passed on to another service, from clients that are slow or
+   leave. unlike in the other tests, that service can be on this machine *)
+
+open Alcotest
+open Pegasus
+
+let () = Sys.(set_signal sigpipe Signal_ignore)
+
+let did = "did:plc:proxytest"
+
+let service = "did:web:service.invalid"
+
+let time_limit = 0.3
+
+(* bodies the service got *)
+let received = ref []
+
+let services_routes =
+  Dream.router
+    [ Dream.post "/xrpc/**" (fun req ->
+          let%lwt body = Dream.body req in
+          received := body :: !received ;
+          Dream.json ~status:`Accepted (string_of_int (String.length body)) )
+    ; Dream.get "/xrpc/**" (fun req -> Dream.respond (Dream.target req)) ]
+
+let free_port () =
+  let socket = Unix.socket PF_INET SOCK_STREAM 0 in
+  Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) ;
+  let port =
+    match Unix.getsockname socket with ADDR_INET (_, port) -> port | _ -> 0
+  in
+  Unix.close socket ; port
+
+let connect port =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  let%lwt () =
+    Lwt_unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port))
+  in
+  Lwt.return socket
+
+let serve routes =
+  let port = free_port () in
+  Lwt.async (fun () -> Util.Http.serve ~interface:"127.0.0.1" ~port routes) ;
+  let rec wait () =
+    try%lwt Lwt.bind (connect port) Lwt_unix.close
+    with Unix.Unix_error (ECONNREFUSED, _, _) ->
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait ()
+  in
+  let%lwt () = wait () in
+  Lwt.return port
+
+let write socket data =
+  let%lwt n = Lwt_unix.write_string socket data 0 (String.length data) in
+  check int "sent" (String.length data) n ;
+  Lwt.return_unit
+
+let read_response socket =
+  let buffer = Bytes.create 10_000 in
+  let%lwt n = Lwt_unix.read socket buffer 0 10_000 in
+  Lwt.return (Bytes.sub_string buffer 0 n)
+
+let contains = Util.str_contains
+
+let request ?(meth = "POST") ?(headers = []) () =
+  String.concat "\r\n"
+    ( [ meth ^ " /xrpc/app.example.doThing?a=b HTTP/1.1"
+      ; "Host: localhost"
+      ; "Authorization: Bearer " ^ fst (Jwt.generate_jwt did)
+      ; "Content-Type: application/json"
+      ; "atproto-proxy: " ^ service ^ "#test_service" ]
+    @ headers @ ["\r\n"] )
+
+let half = String.make 500 'a'
+
+let whole = half ^ half
+
+let with_length = request ~headers:["Content-Length: 1000"]
+
+let chunked = request ~headers:["Transfer-Encoding: chunked"]
+
+let half_chunked = "1f4\r\n" ^ half ^ "\r\n"
+
+let test_get port =
+  let%lwt socket = connect port in
+  let%lwt () = write socket (request ~meth:"GET" ()) in
+  let%lwt response = read_response socket in
+  check bool response true
+    (contains response ~affix:"/xrpc/app.example.doThing?a=b") ;
+  Lwt_unix.close socket
+
+let test_whole parts port =
+  received := [] ;
+  let%lwt socket = connect port in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun part ->
+        let%lwt () = write socket part in
+        Lwt_unix.sleep (time_limit /. 10.) )
+      parts
+  in
+  let%lwt response = read_response socket in
+  check bool response true (String.starts_with response ~prefix:"HTTP/1.1 202") ;
+  check (list string) "passed on" [whole] !received ;
+  Lwt_unix.close socket
+
+(* some of these leave before the time limit, and some are still there then *)
+let test_cut_short data port =
+  received := [] ;
+  let leave how after =
+    let%lwt socket = connect port in
+    let%lwt () = write socket data in
+    let%lwt () = Lwt_unix.sleep after in
+    if how = `Reset then Lwt_unix.setsockopt_optint socket SO_LINGER (Some 0) ;
+    Lwt_unix.close socket
+  in
+  let%lwt () =
+    Lwt.join
+      (List.concat_map
+         (fun after -> [leave `Close after; leave `Reset after])
+         [0.; 0.05; time_limit; time_limit +. 0.1] )
+  in
+  let%lwt () = Lwt_unix.sleep (time_limit +. 0.3) in
+  check (list string) "passed on" [] !received ;
+  Lwt.return_unit
+
+let test_too_slow data rest port =
+  received := [] ;
+  let%lwt socket = connect port in
+  let%lwt () = write socket data in
+  let%lwt response = read_response socket in
+  check bool response true
+    (contains response ~affix:"timed out waiting for the request body") ;
+  let%lwt () = write socket rest in
+  let%lwt () = Lwt_unix.sleep 0.2 in
+  check (list string) "passed on" [] !received ;
+  Lwt_unix.close socket
+
+let start () =
+  let path = Filename.temp_file "pegasus-proxy-test" ".db" in
+  at_exit (fun () ->
+      List.iter
+        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+        [""; "-wal"; "-shm"] ) ;
+  let%lwt db =
+    Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+  in
+  let%lwt () = Migrations.run_migrations Data_store db in
+  let%lwt () =
+    Data_store.create_actor db ~did ~handle:"proxy-test.invalid"
+      ~email:"test@example.invalid" ~password:"test-only"
+      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  let%lwt service_port = serve services_routes in
+  `Assoc
+    [ ("id", `String service)
+    ; ( "service"
+      , `List
+          [ `Assoc
+              [ ("id", `String "#test_service")
+              ; ("type", `String "TestService")
+              ; ( "serviceEndpoint"
+                , `String (Printf.sprintf "http://127.0.0.1:%d" service_port) )
+              ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache service ;
+  Xrpc.proxy_timeout := time_limit ;
+  let handler = Xrpc.service_proxy_handler db in
+  serve
+    (Dream.router [Dream.get "/xrpc/**" handler; Dream.post "/xrpc/**" handler])
+
+let () =
+  Dream.initialize_log ~enable:false () ;
+  let port = Lwt_main.run (start ()) in
+  let test name f =
+    test_case name `Quick (fun () ->
+        Lwt_main.run (Lwt_unix.with_timeout 10. (fun () -> f port)) )
+  in
+  run "proxy"
+    [ ( "passed on"
+      , [ test "get" test_get
+        ; test "post" (test_whole [with_length () ^ whole])
+        ; test "in parts" (test_whole [with_length (); half; half])
+        ; test "in chunks"
+            (test_whole [chunked (); half_chunked; half_chunked; "0\r\n\r\n"])
+        ] )
+    ; ( "not passed on"
+      , [ test "no body" (test_cut_short (with_length ()))
+        ; test "half a body" (test_cut_short (with_length () ^ half))
+        ; test "some chunks" (test_cut_short (chunked () ^ half_chunked))
+        ; test "too slow" (test_too_slow (with_length () ^ half) half)
+        ; test "chunks that are too slow"
+            (test_too_slow (chunked () ^ half_chunked) "0\r\n\r\n") ] ) ]

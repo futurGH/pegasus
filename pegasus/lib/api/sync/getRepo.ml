@@ -14,7 +14,7 @@ let handler =
           let%lwt () = close_db () in
           raise exn
       in
-      Dream.stream
+      Util.Http.stream
         ~headers:[("Content-Type", "application/vnd.ipld.car")]
         (fun res_stream ->
           let%lwt () =
