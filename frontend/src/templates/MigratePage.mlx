@@ -893,8 +893,7 @@ let[@react.component] make
     | ImportingData ->
         <BlobProgress csrf_token did blobs_imported blobs_failed blobs_wait />
     | BlobFailures ->
-        <BlobFailuresView
-          csrf_token did blobs_failed blobs_untried blob_problem
+        <BlobFailuresView csrf_token did blobs_failed blobs_untried blob_problem
         />
     | EnterPlcToken ->
         <PlcTokenForm csrf_token did />
