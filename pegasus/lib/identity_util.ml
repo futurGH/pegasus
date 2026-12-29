@@ -56,7 +56,8 @@ let update_handle ?plc_endpoint ~did ~handle db =
     Data_store.get_actor_by_identifier handle db
     |> Lwt.map (function
       | Some (owner : Data_store.Types.actor) ->
-          owner.did <> did
+          (* accounts are also found by their email address, which isn't a handle *)
+          owner.did <> did || owner.handle <> handle
       | None ->
           false )
   in
@@ -76,7 +77,9 @@ let update_handle ?plc_endpoint ~did ~handle db =
          (fun name ->
            name <> "at://" ^ handle
            && name <> "at://" ^ prev_handle
-           && not (String.ends_with ~suffix:("." ^ Env.hostname) name) )
+           && not
+                ( String.starts_with ~prefix:"at://" name
+                && String.ends_with ~suffix:("." ^ Env.hostname) name ) )
          also_known_as
   in
   let update_plc ~prev_handle =

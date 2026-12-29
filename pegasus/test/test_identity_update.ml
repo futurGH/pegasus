@@ -340,6 +340,9 @@ let test_import () =
          let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
          Lwt.return_unit ) )
 
+(* names from elsewhere, which stay when the handle changes *)
+let aliases = ["at://alias.invalid"; "https://blog." ^ Env.hostname]
+
 (* a directory that keeps what it's sent. [delay] is how long it takes to answer *)
 let with_handles f =
   let logs = Hashtbl.create 2 in
@@ -380,10 +383,10 @@ let with_handles f =
             Hashtbl.replace logs did
               [ entry "op0"
                   (operation
-                     ~also_known_as:["at://" ^ handle; "at://alias.invalid"]
+                     ~also_known_as:(("at://" ^ handle) :: aliases)
                      (Kleidos.K256.pubkey_to_did_key public) ) ] ;
             Data_store.create_actor db ~did ~handle
-              ~email:(Printf.sprintf "%d@example.invalid" i)
+              ~email:(Printf.sprintf "mail%d@test.%s" i Env.hostname)
               ~password:"test-only"
               ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key)
               ~kem_key:
@@ -408,7 +411,7 @@ let with_handles f =
         let%lwt latest = Plc.get_latest_operation ~endpoint did in
         check (list string)
           (message ^ ": in the directory")
-          ["at://" ^ handle; "at://alias.invalid"]
+          (("at://" ^ handle) :: aliases)
           (Result.get_ok latest).operation.also_known_as ;
         Lwt.return_unit
       in
@@ -430,6 +433,15 @@ let test_handles =
       let%lwt () = check_names "changed" "first" in
       let%lwt result = update ~did:other "first" in
       check string "someone else's" "handle already taken" result ;
+      let before = operations did in
+      let%lwt results = Lwt.both (update "mail0@test") (update "mail1@test") in
+      check (pair string string) "email addresses"
+        ("handle already taken", "handle already taken")
+        results ;
+      let%lwt result = update "first" in
+      check string "their own handle" "ok" result ;
+      check int "nothing is sent" before (operations did) ;
+      let%lwt () = check_names "still the same" "first" in
       delay := 0.1 ;
       let%lwt results =
         Lwt.both (update "second")
