@@ -19,6 +19,7 @@
   hermes_cli
   html_of_jsx
   ipaddr
+  ipaddr.unix
   ipld
   kleidos
   letters

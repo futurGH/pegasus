@@ -17,7 +17,11 @@ type moment = Before | After
 let objects : (string, string) Hashtbl.t = Hashtbl.create 16
 
 (* what goes wrong with a request, if anything *)
-type problem = Fails of moment | Never_returns of moment | Is_late
+type problem =
+  | Is_refused of moment  (** After: it was done anyway *)
+  | Fails of moment
+  | Never_returns of moment
+  | Is_late
 
 let problem : (string -> string -> problem option) ref = ref (fun _ _ -> None)
 
@@ -37,7 +41,10 @@ let request name key f =
   let%lwt () = !delay name in
   let result =
     match problem with
-    | None | Some (Fails After) | Some (Never_returns After) ->
+    | None
+    | Some (Is_refused After)
+    | Some (Fails After)
+    | Some (Never_returns After) ->
         Some (f ())
     | Some Is_late ->
         Queue.add (fun () -> ignore (f ())) late ;
@@ -49,17 +56,25 @@ let request name key f =
   match (problem, result) with
   | Some (Never_returns _), _ ->
       let%lwt () = fst !hung in
-      Lwt.return_error "server is gone"
+      Lwt.return_error (Blob_store.No_answer "server is gone")
+  | Some (Is_refused _), _ ->
+      Lwt.return_error (Blob_store.Refused "s3 is busy")
   | Some (Fails _ | Is_late), _ | None, None ->
-      Lwt.return_error "s3 is down"
+      Lwt.return_error (Blob_store.No_answer "s3 is down")
   | None, Some result ->
       Lwt.return_ok result
 
 let fake_s3 : Blob_store.s3 =
+  let to_string result =
+    Lwt_result.map_error Blob_store.delete_error_to_string result
+  in
   { put=
       (fun ~key data ->
-        request "put" key (fun () -> Hashtbl.replace objects key data) )
-  ; get= (fun ~key -> request "get" key (fun () -> Hashtbl.find_opt objects key))
+        request "put" key (fun () -> Hashtbl.replace objects key data)
+        |> to_string )
+  ; get=
+      (fun ~key ->
+        request "get" key (fun () -> Hashtbl.find_opt objects key) |> to_string )
   ; delete=
       (fun ~key -> request "delete" key (fun () -> Hashtbl.remove objects key))
   }
@@ -486,10 +501,9 @@ let test_uploaded_again =
 let test_failures =
   with_store (fun _ store _ ->
       use_s3 () ;
-      let while_failing ?(moment = Before) name f =
+      let while_failing problem' name f =
         (problem :=
-           fun request _ -> if request = name then Some (Fails moment) else None
-        ) ;
+           fun request _ -> if request = name then Some problem' else None ) ;
         Lwt.finalize f (fun () ->
             (problem := fun _ _ -> None) ;
             Lwt.return_unit )
@@ -500,14 +514,14 @@ let test_failures =
       in
       let%lwt () =
         Lwt_list.iter_s
-          (fun moment ->
-            while_failing ~moment "put" (fun () ->
+          (fun problem ->
+            while_failing problem "put" (fun () ->
                 match%lwt upload store "hello" with
                 | _ ->
                     fail "upload should have failed"
                 | exception Failure _ ->
                     Lwt.return_unit ) )
-          [Before; After]
+          [Is_refused Before; Fails Before; Fails After]
       in
       let%lwt cids = User_store.list_blobs store ~limit:10 ~cursor:"" in
       check int "not uploaded" 0 (List.length cids) ;
@@ -516,12 +530,12 @@ let test_failures =
       let%lwt cid = upload store "hello" in
       let%lwt () =
         Lwt_list.iteri_s
-          (fun i (name, moment) ->
+          (fun i (name, problem') ->
             let rkey = string_of_int i in
             let name' = Printf.sprintf "%s fails (%d)" name i in
             let%lwt () = space_create store rkey [cid] in
             let%lwt () =
-              while_failing ~moment name (fun () ->
+              while_failing problem' name (fun () ->
                   let%lwt () = public_create rkey [cid] in
                   let%lwt () = User_store.wait_for_tidying store in
                   let%lwt () = Lwt_unix.sleep 0.05 in
@@ -532,7 +546,7 @@ let test_failures =
             in
             let%lwt () = settle (name' ^ " on the way to public") in
             let%lwt () =
-              while_failing ~moment name (fun () ->
+              while_failing problem' name (fun () ->
                   let%lwt () = public_delete rkey in
                   let%lwt () = User_store.wait_for_tidying store in
                   Lwt_unix.sleep 0.05 )
@@ -540,38 +554,48 @@ let test_failures =
             let%lwt () = settle (name' ^ " on the way back") in
             space_delete store rkey
             >>= fun () -> upload store "hello" >|= ignore )
-          [ ("put", Before)
-          ; ("put", After)
-          ; ("get", Before)
-          ; ("delete", Before)
-          ; ("delete", After) ]
+          [ ("put", Is_refused Before)
+          ; ("put", Fails Before)
+          ; ("put", Fails After)
+          ; ("get", Fails Before)
+          ; ("delete", Is_refused Before)
+          ; ("delete", Is_refused After)
+          ; ("delete", Fails Before)
+          ; ("delete", Fails After) ]
       in
-      (* a file that can't be deleted is tried again later and later *)
-      let%lwt () = space_create store "last" [cid] in
+      (* a file that can't be deleted is tried again later and later. if s3 has said
+         no, that's soon at first *)
       let%lwt () =
-        while_failing "delete" (fun () ->
-            let%lwt () = space_delete store "last" in
-            let%lwt () = User_store.wait_for_tidying store in
-            let%lwt first =
-              query store.db
-                "SELECT CAST(delete_after AS TEXT) FROM unused_file"
+        Lwt_list.iter_s
+          (fun (problem', expected) ->
+            let%lwt _ = upload store "hello" in
+            let%lwt () = space_create store "last" [cid] in
+            let%lwt () =
+              while_failing problem' "delete" (fun () ->
+                  let minutes_left () =
+                    let%lwt times =
+                      query store.db
+                        "SELECT CAST(delete_after AS TEXT) FROM unused_file"
+                    in
+                    let left =
+                      int_of_string (List.hd times) - Util.Time.now_ms ()
+                    in
+                    Lwt.return ((left + 30_000) / Util.Time.minute)
+                  in
+                  let%lwt () = space_delete store "last" in
+                  let%lwt () = User_store.wait_for_tidying store in
+                  let%lwt first = minutes_left () in
+                  let%lwt () = pass_time store in
+                  let%lwt second = minutes_left () in
+                  let%lwt () = pass_time store in
+                  let%lwt third = minutes_left () in
+                  check (list int) "minutes until the next attempt" expected
+                    [first; second; third] ;
+                  Lwt.return_unit )
             in
-            let%lwt () = pass_time store in
-            let%lwt () = pass_time store in
-            let%lwt attempts =
-              query store.db "SELECT CAST(attempts AS TEXT) FROM unused_file"
-            in
-            check (list string) "attempts" ["3"] attempts ;
-            let%lwt third =
-              query store.db
-                "SELECT CAST(delete_after AS TEXT) FROM unused_file"
-            in
-            let time row = int_of_string (List.hd row) in
-            check bool "waits longer" true
-              (time third - time first > 10 * Util.Time.minute) ;
-            Lwt.return_unit )
+            settle "at the end" )
+          [(Is_refused Before, [5; 10; 20]); (Fails Before, [125; 130; 140])]
       in
-      let%lwt () = settle "at the end" in
       (* files that can't be moved don't hold up the others *)
       let%lwt lost = upload store "lost" in
       let%lwt wrong = upload store "wrong" in
@@ -720,6 +744,33 @@ let test_claimed_files =
       let%lwt current = storage_of store cid in
       check storage "moved" (Some S3) current ;
       let%lwt () = check_files "moved" store in
+      (* the clock was wrong when it was claimed. anything signed back then is
+         refused by s3 *)
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = public_delete "a" in
+      let%lwt () = settle store in
+      let%lwt () = claim "s3" (now + (2 * User_store.claim_duration)) in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "moved despite the claim" (Some S3) current ;
+      let%lwt () = space_delete store "a" in
+      let%lwt () = settle store in
+      let%lwt () = check_files "moved despite the claim" store in
+      let old = cid_of "old" in
+      Hashtbl.replace objects (public_key old) "old" ;
+      let%lwt () = claim ~cid:old "s3" (now + (365 * Util.Time.day)) in
+      let%lwt () = claim "s3" (now + (365 * Util.Time.day)) in
+      User_store.tidy_blobs store ;
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt late =
+        query store.db
+          (Printf.sprintf "SELECT cid FROM unused_file WHERE delete_after > %d"
+             (now + (2 * Util.Time.hour)) )
+      in
+      check (list string) "doesn't wait for a year" [] late ;
+      let%lwt () = settle store in
+      let%lwt () = check_files "after the clock was wrong" store in
       (* a file that's deleted between writing it and saving its row *)
       let other = cid_of "other" in
       let attempts = ref 0 in
@@ -737,6 +788,26 @@ let test_claimed_files =
            else Lwt.return_unit ) ;
       let%lwt _ = upload store "other" in
       check int "written again" 2 !attempts ;
+      (* also if s3 said that it didn't delete it *)
+      attempts := 0 ;
+      let slow = cid_of "slow upload" in
+      (problem :=
+         fun name _ ->
+           if name = "put" then incr attempts ;
+           if name = "delete" then Some (Is_refused After) else None ) ;
+      (delay :=
+         fun name ->
+           if name = "put" && !attempts = 1 && Hashtbl.length objects > 0 then
+             let%lwt () =
+               execute store.db
+                 (Printf.sprintf
+                    "UPDATE unused_file SET delete_after = 0 WHERE cid = '%s'"
+                    (Cid.to_string slow) )
+             in
+             User_store.delete_unused_files store >|= ignore
+           else Lwt.return_unit ) ;
+      let%lwt _ = upload store "slow upload" in
+      check int "written again after a refusal" 2 !attempts ;
       (delay := fun _ -> Lwt.return_unit) ;
       (problem := fun _ _ -> None) ;
       let%lwt () = settle store in
@@ -763,6 +834,29 @@ let test_claimed_files =
       check bool "someone else's claim" true (has_file ()) ;
       let%lwt () = delete (now + 60_000) in
       check bool "its own claim" false (has_file ()) ;
+      use_s3 () ;
+      (problem :=
+         fun name _ ->
+           if name = "delete" then Some (Is_refused Before) else None ) ;
+      let theirs = now + User_store.claim_duration in
+      let%lwt () = claim ~cid:slow "s3" theirs in
+      let refused claimed_until =
+        let%lwt () =
+          User_store.delete_claimed_file store ~claimed_until (slow, "s3", "")
+        in
+        query store.db
+          (Printf.sprintf
+             "SELECT CAST(claimed_until > %d AS TEXT) FROM unused_file WHERE \
+              cid = '%s'"
+             now (Cid.to_string slow) )
+      in
+      let%lwt claims = refused (theirs - 1000) in
+      check (list string) "someone else's claim stays" ["1"] claims ;
+      let%lwt claims = refused theirs in
+      check (list string) "its own claim ends" ["0"] claims ;
+      (problem := fun _ _ -> None) ;
+      let%lwt () = settle store in
+      use_s3 ~upload:false ~cdn:false () ;
       check_files "deleted once" store )
 
 (* s3 can act on a request a while after we gave up on it, when the blob could be in
@@ -1060,7 +1154,10 @@ let test_random =
             (problem :=
                fun _ _ ->
                  if is_reliable || int 6 > 0 then None
-                 else Some (Fails (if int 2 = 0 then Before else After)) ) ;
+                 else
+                   let moment = if int 2 = 0 then Before else After in
+                   Some (if int 2 = 0 then Is_refused moment else Fails moment)
+            ) ;
             let%lwt () = Lwt_list.iter_p step (List.init 40 Fun.id) in
             let%lwt () =
               if round mod 5 = 4 then (

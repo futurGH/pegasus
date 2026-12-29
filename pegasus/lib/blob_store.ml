@@ -34,12 +34,19 @@ let content_type mimetype =
 let s3_public_key ~did ~cid =
   Printf.sprintf "blobs/%s/%s" did (Cid.to_string cid)
 
+type delete_error =
+  | Refused of string  (** nothing will happen to the file anymore *)
+  | No_answer of string
+      (** it could be gone already, or still be deleted a while from now *)
+
+let delete_error_to_string = function Refused e | No_answer e -> e
+
 (* what we need from s3 *)
 type s3 =
   { put: key:string -> string -> (unit, string) Lwt_result.t
   ; get: key:string -> (string option, string) Lwt_result.t
         (** none if there's no such file *)
-  ; delete: key:string -> (unit, string) Lwt_result.t
+  ; delete: key:string -> (unit, delete_error) Lwt_result.t
         (** fine if there's no such file *) }
 
 (* User_store.write_file relies on this being much shorter than an hour *)
@@ -50,31 +57,34 @@ let s3_delete_timeout = 60.
 let connect_s3
     ({credentials_obj= credentials; endpoint_obj= endpoint; bucket; _} :
       Env.s3_config ) : s3 =
-  let run ~timeout ?not_found request =
-    match%lwt Util.S3_client.with_timeout timeout request with
-    | Ok result ->
+  let open Util.S3_client in
+  let or_none result request =
+    match%lwt request with
+    | Error Not_found ->
         Lwt.return_ok result
-    | Error Not_found when Option.is_some not_found ->
-        Lwt.return_ok (Option.get not_found)
-    | Error e ->
-        Lwt.return_error (Util.S3_client.error_to_string e)
-    | exception exn ->
-        Lwt.return_error (Printexc.to_string exn)
+    | result ->
+        Lwt.return result
   in
   { put=
       (fun ~key data ->
-        run ~timeout:s3_transfer_timeout
-          (Util.S3_client.put ~credentials ~endpoint ~bucket ~key ~data)
-        |> Lwt_result.map ignore )
+        with_timeout s3_transfer_timeout
+          (put ~credentials ~endpoint ~bucket ~key ~data)
+        |> Lwt_result.map ignore
+        |> Lwt_result.map_error error_to_string )
   ; get=
       (fun ~key ->
-        run ~timeout:s3_transfer_timeout ~not_found:None (fun () ->
-            Util.S3_client.get ~credentials ~endpoint ~bucket ~key ()
-            |> Lwt_result.map Option.some ) )
+        with_timeout s3_transfer_timeout
+          (get ~credentials ~endpoint ~bucket ~key)
+        |> Lwt_result.map Option.some |> or_none None
+        |> Lwt_result.map_error error_to_string )
   ; delete=
       (fun ~key ->
-        run ~timeout:s3_delete_timeout ~not_found:()
-          (Util.S3_client.delete ~credentials ~endpoint ~bucket ~key) ) }
+        with_timeout s3_delete_timeout
+          (delete ~credentials ~endpoint ~bucket ~key)
+        |> or_none ()
+        |> Lwt_result.map_error (fun e ->
+            if is_refusal e then Refused (error_to_string e)
+            else No_answer (error_to_string e) ) ) }
 
 type config =
   { s3: s3 option
@@ -112,12 +122,10 @@ let new_private_storage ~did : storage =
 
 let public_storage () : storage = if !config.upload_to_s3 then S3 else Local
 
+let no_s3 = "S3 isn't configured"
+
 let with_s3 f =
-  match !config.s3 with
-  | Some s3 ->
-      f s3
-  | None ->
-      Lwt.return_error "S3 isn't configured"
+  match !config.s3 with Some s3 -> f s3 | None -> Lwt.return_error no_s3
 
 let local_path ~did ~cid =
   Filename.concat (Util.Constants.user_blobs_location did) cid
@@ -206,14 +214,22 @@ let fetch ~did ~cid ~storage : (bytes option, string) Lwt_result.t =
       get_s3 key
 
 (* fine if there's no file *)
-let delete ~did ~cid ~storage : (unit, string) Lwt_result.t =
+let delete ~did ~cid ~storage : (unit, delete_error) Lwt_result.t =
+  let delete_s3 key =
+    match !config.s3 with
+    | Some s3 ->
+        s3.delete ~key
+    | None ->
+        Lwt.return_error (Refused no_s3)
+  in
   match storage with
   | Local ->
       run_local (fun () -> delete_local ~did ~cid)
+      |> Lwt_result.map_error (fun e -> Refused e)
   | S3 ->
-      with_s3 (fun s3 -> s3.delete ~key:(s3_public_key ~did ~cid))
+      delete_s3 (s3_public_key ~did ~cid)
   | S3_private key ->
-      with_s3 (fun s3 -> s3.delete ~key)
+      delete_s3 key
 
 (* also none if it can't be read *)
 let get ~did ~cid ~storage : bytes option Lwt.t =

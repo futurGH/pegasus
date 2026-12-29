@@ -63,6 +63,11 @@ end
 
 open Types
 
+(* how long a claimed file can take to be deleted, in ms. s3 can still act on a
+   request that we gave up on, but refuses one that was signed more than 15 minutes
+   ago. that's half an hour if our clock is wrong, so this has to be a lot longer *)
+let claim_duration = 2 * Util.Time.hour
+
 module Queries = struct
   (* mst block storage *)
   let get_block cid =
@@ -380,6 +385,7 @@ module Queries = struct
 
   (* unused files. their s3_key can't be null, see 007_private_blobs.sql *)
 
+  (* a claim that lasts longer than it can is from when the clock was wrong *)
   let is_claimed ~cid ~storage ~s3_key ~now =
     [%rapper
       get_opt
@@ -388,8 +394,10 @@ module Queries = struct
               AND storage = %string{storage}
               AND s3_key = %string{s3_key}
               AND claimed_until > %int{now}
+              AND claimed_until < %int{latest}
         |sql}]
       ~cid ~storage ~s3_key ~now
+      ~latest:(now + claim_duration + Util.Time.hour)
 
   (* for a file that's about to be written *)
   let expect_file =
@@ -435,15 +443,34 @@ module Queries = struct
               RETURNING @int{delete_after}
         |sql}]
 
-  (* the earliest time at which there's something to delete *)
-  let next_unused_file ~has_s3 =
+  (* the longest that a file can have to wait is a lot less than this, unless the
+     clock was wrong *)
+  let latest_deletion ~now = now + (2 * Util.Time.day)
+
+  (* the earliest time at which there's something to do *)
+  let next_unused_file ~has_s3 ~now =
     [%rapper
       get_one
-        {sql| SELECT min(max(delete_after, claimed_until)) AS @int?{time}
+        {sql| SELECT min(
+                CASE WHEN delete_after > %int{latest} THEN 0
+                ELSE max(delete_after, claimed_until) END
+              ) AS @int?{time}
               FROM unused_file
               WHERE storage = 'local' OR %int{has_s3} = 1
         |sql}]
       ~has_s3:(if has_s3 then 1 else 0)
+      ~latest:(latest_deletion ~now)
+
+  (* as if they had just been written *)
+  let fix_deletion_times ~now =
+    [%rapper
+      execute
+        {sql| UPDATE unused_file SET
+                delete_after = %int{delete_after},
+                claimed_until = min(claimed_until, 1)
+              WHERE delete_after > %int{latest}
+        |sql}]
+      ~delete_after:(now + Util.Time.hour) ~latest:(latest_deletion ~now)
 
   let keep_used_files =
     [%rapper
@@ -477,6 +504,20 @@ module Queries = struct
               RETURNING @CID{cid}, @string{storage}, @string{s3_key}
         |sql}]
       ~has_s3:(if has_s3 then 1 else 0)
+
+  (* for when a file wasn't deleted, and won't be until the next attempt. it can't
+     be used before it's written again, because another attempt could have worked *)
+  let release_unused_file =
+    [%rapper
+      execute
+        {sql| UPDATE unused_file SET
+                claimed_until = 1,
+                delete_after = %int{now} + 300000 * (1 << min(attempts - 1, 8))
+              WHERE cid = %CID{cid}
+              AND storage = %string{storage}
+              AND s3_key = %string{s3_key}
+              AND claimed_until = %int{claimed_until}
+        |sql}]
 
   let forget_unused_file =
     [%rapper
@@ -1024,7 +1065,8 @@ let start_using_file t cid storage (decide : blob_usage -> string option) :
         | Error e ->
             Log.warn (fun log ->
                 log "failed to delete blob %s of deleted account %s: %s"
-                  (Cid.to_string cid) t.did e ) ;
+                  (Cid.to_string cid) t.did
+                  (Blob_store.delete_error_to_string e) ) ;
             Lwt.return_unit
       in
       (* writing the file created this again. it's only deleted if it's empty *)
@@ -1108,11 +1150,6 @@ let move_blob_to_s3 t cid =
     | _ ->
         None )
 
-(* how long a claimed file can take to be deleted, in ms. s3 can still act on a
-   request that we gave up on, but refuses one that was signed more than 15 minutes
-   ago. that's half an hour if our clock is wrong, so this has to be a lot longer *)
-let claim_duration = 2 * Util.Time.hour
-
 let deletions = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
 
 let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
@@ -1126,18 +1163,30 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
     in
     Lwt.return (Option.is_some file)
   in
-  let delete () =
-    match%lwt Blob_store.delete ~did:t.did ~cid ~storage with
-    | Ok () ->
-        Lwt.return_unit
-    | Error e ->
-        Lwt.fail_with e
+  let try_again_soon conn =
+    let$! () =
+      Queries.release_unused_file ~cid ~storage:storage_column ~s3_key
+        ~claimed_until ~now:(Util.Time.now_ms ()) conn
+    in
+    Lwt.return_unit
   in
+  let failed e =
+    Log.warn (fun log ->
+        log "failed to delete an old file of blob %s of %s: %s"
+          (Cid.to_string cid) t.did e )
+  in
+  let delete () = Blob_store.delete ~did:t.did ~cid ~storage in
   try%lwt
     match storage with
     | Local ->
         write_transaction t (fun conn ->
-            if%lwt forget conn then delete () else Lwt.return_unit )
+            if%lwt forget conn then
+              match%lwt delete () with
+              | Ok () ->
+                  Lwt.return_unit
+              | Error e ->
+                  Lwt.fail_with (Blob_store.delete_error_to_string e)
+            else Lwt.return_unit )
     | S3 | S3_private _ ->
         Lwt_pool.use deletions (fun () ->
             let time_left = claimed_until - Util.Time.now_ms () in
@@ -1145,26 +1194,33 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
               (* after waiting for others. it's tried again later *)
               Lwt.return_unit
             else
-              let%lwt () = delete () in
-              let%lwt _ = write_transaction t forget in
-              Lwt.return_unit )
+              match%lwt delete () with
+              | Ok () ->
+                  let%lwt _ = write_transaction t forget in
+                  Lwt.return_unit
+              | Error (Refused e) ->
+                  failed e ;
+                  write_transaction t try_again_soon
+              | Error (No_answer e) ->
+                  failed e ; Lwt.return_unit )
   with exn ->
-    Log.warn (fun log ->
-        log "failed to delete an old file of blob %s of %s: %s"
-          (Cid.to_string cid) t.did (Printexc.to_string exn) ) ;
+    failed (Printexc.to_string exn) ;
     Lwt.return_unit
 
 (* returns the time at which there's something else to delete *)
 let rec delete_unused_files t : int option Lwt.t =
   let has_s3 = Blob_store.has_s3 () in
   let now = Util.Time.now_ms () in
-  match%lwt Util.Sqlite.use_pool t.db @@ Queries.next_unused_file ~has_s3 with
+  match%lwt
+    Util.Sqlite.use_pool t.db @@ Queries.next_unused_file ~has_s3 ~now
+  with
   | Some time when time <= now ->
       let claimed_until = now + claim_duration in
       (* on disk, because a row that comes back after a power cut would point to a
          file that's gone *)
       let%lwt files =
         write_transaction ~to_disk:true t (fun conn ->
+            let$! () = Queries.fix_deletion_times ~now conn in
             let$! () = Queries.keep_used_files ~now conn in
             let$! files =
               Queries.claim_unused_files ~has_s3 ~now ~claimed_until ~limit:50

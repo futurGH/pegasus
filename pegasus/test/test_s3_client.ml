@@ -4,8 +4,8 @@ module S3 = Util.S3_client
 
 (* a server that remembers what it received, and sends [answer] as soon as it gets
    something. [f] gets its endpoint and connections, which end once the client has
-   closed them *)
-let with_server ?(answer = "") f () =
+   closed them. it only starts to read from one after [wait] *)
+let with_server ?(answer = "") ?(wait = Lwt.return_unit) f () =
   Lwt_main.run
     (let connections = Queue.create () in
      let socket = Lwt_unix.(socket PF_INET SOCK_STREAM 0) in
@@ -19,6 +19,7 @@ let with_server ?(answer = "") f () =
        | ADDR_UNIX _ ->
            assert false
      in
+     Lwt_unix.setsockopt_int socket SO_RCVBUF 65_536 ;
      Lwt_unix.listen socket 10 ;
      let receive client =
        let received = Buffer.create 100 in
@@ -35,10 +36,12 @@ let with_server ?(answer = "") f () =
          | length ->
              Buffer.add_subbytes received buffer 0 length ;
              let%lwt _ =
-               Lwt_unix.write_string client answer 0 (String.length answer)
+               Lwt_result.catch (fun () ->
+                   Lwt_unix.write_string client answer 0 (String.length answer) )
              in
              go ()
        in
+       let%lwt () = wait in
        go ()
      in
      let rec accept () =
@@ -72,6 +75,13 @@ let credentials = Aws_s3.Credentials.make ~access_key:"a" ~secret_key:"b" ()
 let delete endpoint () =
   S3.delete ~credentials ~endpoint ~bucket:"test" ~key:"a" ()
 
+let put endpoint data () =
+  S3.put ~credentials ~endpoint ~bucket:"test" ~key:"a" ~data ()
+  |> Lwt_result.map ignore
+
+(* more than what fits into the buffers of both sockets *)
+let large_file = String.make 50_000_000 'x'
+
 let result = Alcotest.result unit string
 
 let error_to_string = Lwt_result.map_error S3.error_to_string
@@ -98,21 +108,84 @@ let test_no_answer =
       let%lwt received = next connections in
       check bool "request" true (String.starts_with ~prefix:"DELETE" received) ;
       check bool "one connection" true (Queue.is_empty connections) ;
-      (* the upload doesn't fit into the socket's buffers *)
-      let data = String.make 1_000_000 'x' in
-      let%lwt actual =
-        S3.with_timeout 0.1
-          (S3.put ~credentials ~endpoint ~bucket:"test" ~key:"a" ~data)
-        |> Lwt_result.map ignore |> error_to_string
-      in
-      check result "gives up on an upload" (Error "timed out") actual ;
-      let%lwt _ = next connections in
       Lwt.return_unit )
+
+(* what's left of an upload isn't sent after we gave up on it, or it could end up in s3
+   after its file was deleted *)
+let test_unfinished_upload () =
+  List.iter
+    (fun data ->
+      let started, start = Lwt.wait () in
+      with_server ~wait:started
+        (fun endpoint connections ->
+          let%lwt actual =
+            S3.with_timeout 0.2 (put endpoint data) |> error_to_string
+          in
+          check result "gives up" (Error "timed out") actual ;
+          let%lwt () = Lwt_unix.sleep 0.05 in
+          Lwt.wakeup_later start () ;
+          let%lwt received = next connections in
+          check bool "incomplete" true
+            (String.length received < String.length data) ;
+          Lwt.return_unit )
+        () )
+    [ large_file
+    ; (* the system has all of this one already, but the server doesn't *)
+      String.make 1_000_000 'x' ]
+
+(* it doesn't have to be sent if the answer doesn't depend on it either *)
+let test_early_answer =
+  with_server ~answer:"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    ~wait:(Lwt_unix.sleep 0.05) (fun endpoint connections ->
+      let%lwt actual =
+        S3.with_timeout 5. (put endpoint large_file) |> error_to_string
+      in
+      check result "refused" (Error "forbidden") actual ;
+      let%lwt received = next connections in
+      check bool "incomplete" true
+        (String.length received < String.length large_file) ;
+      Lwt.return_unit )
+
+(* only an answer means that nothing will happen later *)
+let test_refusals () =
+  let check_all expected answers =
+    List.iter
+      (fun answer ->
+        with_server ~answer
+          (fun endpoint _ ->
+            match%lwt S3.with_timeout 0.2 (delete endpoint) with
+            | Ok () ->
+                fail "should have failed"
+            | Error e ->
+                check bool (String.escaped answer) expected (S3.is_refusal e) ;
+                Lwt.return_unit )
+          () )
+      answers
+  in
+  let answer ?(body = "<Error><Code>Some</Code><Message>x</Message></Error>")
+      status =
+    Printf.sprintf "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n%s" status
+      (String.length body) body
+  in
+  check_all true
+    [ answer "403 Forbidden"
+    ; answer "404 Not Found"
+    ; answer "429 Too Many Requests"
+    ; answer "500 Internal Server Error"
+    ; answer "503 Slow Down" ] ;
+  check_all false
+    [ ""
+    ; "HTTP/1.1 503"
+    ; "nonsense\r\n\r\n"
+    ; answer "502 Bad Gateway"
+    ; answer "504 Gateway Timeout"
+    ; answer ~body:"<html>" "502 Bad Gateway"
+    ; answer ~body:"<html>" "504 Gateway Timeout" ]
 
 (* looking up the host and connecting can take longer than the timeout *)
 let test_connected_too_late =
   with_server (fun endpoint connections ->
-      let request = S3.{is_abandoned= true; close= ignore} in
+      let request = S3.{is_abandoned= true; abort= ignore} in
       let%lwt actual =
         Lwt.with_value S3.Io.current (Some request) (delete endpoint)
         |> error_to_string
@@ -127,4 +200,7 @@ let () =
     [ ( "timeouts"
       , [ test_case "answer" `Quick test_answer
         ; test_case "no answer" `Quick test_no_answer
+        ; test_case "unfinished upload" `Quick test_unfinished_upload
+        ; test_case "early answer" `Quick test_early_answer
+        ; test_case "refusals" `Quick test_refusals
         ; test_case "connected too late" `Quick test_connected_too_late ] ) ]

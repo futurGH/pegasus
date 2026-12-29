@@ -1,31 +1,103 @@
 (* aws-s3, with a way to give up on a request. by itself, the request would carry on
    without anyone waiting for it, and keep its connection open *)
 
-type request = {mutable is_abandoned: bool; mutable close: unit -> unit}
+type request = {mutable is_abandoned: bool; mutable abort: unit -> unit}
 
 module Io = struct
   include Aws_s3_lwt.Io
 
   let current : request Lwt.key = Lwt.new_key ()
 
+  let open_connection ~inet ~host ~port ~scheme =
+    let family : Unix.socket_domain =
+      match inet with `V4 -> PF_INET | `V6 -> PF_INET6
+    in
+    let%lwt ip =
+      match%lwt
+        Lwt_unix.getaddrinfo host "" [AI_FAMILY family; AI_SOCKTYPE SOCK_STREAM]
+      with
+      | {ai_addr= ADDR_INET (ip, _); _} :: _ ->
+          Lwt.return (Ipaddr_unix.of_inet_addr ip)
+      | _ ->
+          Lwt.fail_with ("couldn't find the address of " ^ host)
+    in
+    let server =
+      match scheme with
+      | `Http ->
+          `TCP (`IP ip, `Port port)
+      | `Https ->
+          `TLS (`Hostname host, `IP ip, `Port port)
+    in
+    match%lwt
+      Conduit_lwt_unix.(connect ~ctx:(Lazy.force default_ctx) server)
+    with
+    | TCP {fd; _}, input, output ->
+        Lwt.return (fd, input, output)
+    | _ ->
+        Lwt.fail_with "unexpected kind of connection"
+
   module Net = struct
+    (* the one in aws-s3-lwt only closes a connection once everything has been sent,
+       even if nobody wants that anymore, or the server has stopped reading *)
     let connect ?connect_timeout_ms ~inet ~host ~port ~scheme () =
       let request = Lwt.get current in
-      let%lwt connection =
-        Aws_s3_lwt.Io.Net.connect ?connect_timeout_ms ~inet ~host ~port ~scheme
-          ()
-      in
-      match (connection, request) with
-      | Ok (reader, writer), Some request ->
-          let close () = Pipe.close writer ; Pipe.close_reader reader in
-          if request.is_abandoned then (
-            close () ;
-            Lwt.return_error Lwt_unix.Timeout )
-          else (
-            request.close <- close ;
-            Lwt.return connection )
-      | _ ->
-          Lwt.return connection
+      let connect () = open_connection ~inet ~host ~port ~scheme in
+      match%lwt
+        match connect_timeout_ms with
+        | Some ms ->
+            Lwt_unix.with_timeout (float_of_int ms /. 1000.) connect
+        | None ->
+            connect ()
+      with
+      | exception exn ->
+          Lwt.return_error exn
+      | fd, input, output -> (
+          let reader, received = Pipe.create () in
+          let to_send, writer = Pipe.create () in
+          let rec receive () =
+            match%lwt Lwt_io.read ~count:(Lwt_io.buffer_size input) input with
+            | "" ->
+                Lwt.return_unit
+            | _ when Pipe.is_closed received ->
+                Lwt.return_unit
+            | data ->
+                let%lwt () = Pipe.write received data in
+                receive ()
+          in
+          let rec send () =
+            match%lwt Pipe.read to_send with
+            | Some data ->
+                let%lwt () = Lwt_io.write output data in
+                send ()
+            | None ->
+                Lwt.return_unit
+          in
+          let run f =
+            Lwt.async (fun () -> try%lwt f () with _ -> Lwt.return_unit)
+          in
+          run (fun () ->
+              let%lwt () = Pipe.closed reader in
+              Lwt_unix.close fd ) ;
+          run (fun () ->
+              Lwt.finalize receive (fun () ->
+                  Pipe.close received ; Lwt.return_unit ) ) ;
+          (* the server could have answered already, so an error doesn't matter yet *)
+          run send ;
+          let abort () =
+            (* the system would still send what it has *)
+            ( try Lwt_unix.setsockopt_optint fd SO_LINGER (Some 0)
+              with Unix.Unix_error _ -> () ) ;
+            Pipe.close writer ; Pipe.close_reader reader
+          in
+          match request with
+          | Some {is_abandoned= true; _} ->
+              abort () ;
+              Lwt.return_error Lwt_unix.Timeout
+          | Some request ->
+              request.abort <- abort ;
+              Lwt.return_ok (reader, writer)
+          | None ->
+              Lwt.return_ok (reader, writer) )
   end
 end
 
@@ -33,14 +105,24 @@ include Aws_s3.S3.Make (Io)
 
 let with_timeout seconds (f : unit -> ('a, error) Lwt_result.t) :
     ('a, error) Lwt_result.t =
-  let request = {is_abandoned= false; close= ignore} in
+  let request = {is_abandoned= false; abort= ignore} in
   try%lwt
     Lwt_unix.with_timeout seconds (fun () ->
         Lwt.with_value Io.current (Some request) f )
-  with Lwt_unix.Timeout ->
+  with exn ->
     request.is_abandoned <- true ;
-    request.close () ;
-    Lwt.return_error (Failed Lwt_unix.Timeout)
+    request.abort () ;
+    Lwt.return_error (Failed exn)
+
+(* whether s3 has answered that it won't do it. after any other error, it could have
+   done it anyway, or still be about to *)
+let is_refusal : error -> bool = function
+  | Redirect _ | Throttled | Forbidden | Not_found ->
+      true
+  | Unknown (status, _) ->
+      400 <= status && status < 500
+  | Failed _ ->
+      false
 
 let error_to_string : error -> string = function
   | Redirect endpoint ->
