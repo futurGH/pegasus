@@ -189,6 +189,17 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
+  let list_record_sizes_reverse =
+    [%rapper
+      get_many
+        {sql| SELECT length(data) AS @int{size} FROM space_record
+              WHERE space = %string{space}
+              AND path > %string{after}
+              AND path < %string{before}
+              ORDER BY path DESC
+              LIMIT %int{limit}
+        |sql}]
+
   let next_path =
     [%rapper
       get_opt
@@ -398,23 +409,25 @@ let get_record conn space ~collection ~rkey : record option Lwt.t =
   in
   Lwt.return (Option.map record_of_row row)
 
+(* what the paths of the records on a page are between *)
+let page_range ?collection ?cursor ~reverse () =
+  let after, before =
+    Option.fold collection ~none:all_paths ~some:collection_range
+  in
+  match cursor with
+  | None ->
+      (after, before)
+  | Some cursor when reverse ->
+      (after, min before cursor)
+  | Some cursor ->
+      (max after cursor, before)
+
 (* in the order of their paths. that's not the order of their collections, since
    there are characters before the slash, but it's the one that archives need.
    [cursor] is the path of the last record on the previous page *)
 let list_records ?collection ?cursor ?(reverse = false) ?(with_data = true) conn
     space ~limit : record list Lwt.t =
-  let after, before =
-    Option.fold collection ~none:all_paths ~some:collection_range
-  in
-  let after, before =
-    match cursor with
-    | None ->
-        (after, before)
-    | Some cursor when reverse ->
-        (after, min before cursor)
-    | Some cursor ->
-        (max after cursor, before)
-  in
+  let after, before = page_range ?collection ?cursor ~reverse () in
   let list =
     if reverse then Queries.list_records_reverse else Queries.list_records
   in
@@ -424,6 +437,26 @@ let list_records ?collection ?cursor ?(reverse = false) ?(with_data = true) conn
       ~after ~before ~with_data:(Bool.to_int with_data) ~limit conn
   in
   Lwt.return (List.map record_of_row rows)
+
+(* how many records a page that [list_records ~reverse:true] returns can have before
+   they're more than [max_size] bytes together. at least one, or [limit] if there are
+   fewer records than that *)
+let count_records_that_fit ?collection ?cursor conn space ~limit ~max_size :
+    int Lwt.t =
+  let after, before = page_range ?collection ?cursor ~reverse:true () in
+  let$! sizes =
+    Queries.list_record_sizes_reverse
+      ~space:(Space_uri.space_to_string space)
+      ~after ~before ~limit conn
+  in
+  let rec go count total = function
+    | [] ->
+        limit
+    | size :: rest ->
+        if count > 0 && total + size > max_size then count
+        else go (count + 1) (total + size) rest
+  in
+  Lwt.return (go 0 0 sizes)
 
 let list_collections conn space : string list Lwt.t =
   let space = Space_uri.space_to_string space in

@@ -47,11 +47,16 @@ let dns_client = Id_resolver.Handle.dns_client
 
 (* resolve did authority for nsid *)
 let resolve_did_authority nsid =
-  let domain = Util.Syntax.nsid_domain nsid in
+  let domain = "_lexicon." ^ Util.Syntax.nsid_domain nsid in
+  (* the details are about how this server is set up, not about the lexicon *)
+  let failed details =
+    Log.warn (fun log -> log "couldn't look up %s: %s" domain details) ;
+    Lwt.return_error ("couldn't look up " ^ domain)
+  in
   try%lwt
     let%lwt result =
       Dns_client_lwt.getaddrinfo dns_client Dns.Rr_map.Txt
-        (Domain_name.of_string_exn ("_lexicon." ^ domain))
+        (Domain_name.of_string_exn domain)
     in
     match result with
     | Ok (_, t) -> (
@@ -64,8 +69,8 @@ let resolve_did_authority nsid =
         | _ ->
             Lwt.return_error "invalid did in dns record" )
     | Error (`Msg e) ->
-        Lwt.return_error e
-  with exn -> Lwt.return_error (Printexc.to_string exn)
+        failed e
+  with exn -> failed (Printexc.to_string exn)
 
 (* fetch lexicon document from authority's repo *)
 let fetch_lexicon ~did ~nsid =
@@ -186,3 +191,69 @@ let resolve_space nsid :
         Lwt.return_error ("not a space lexicon: " ^ nsid) )
 
 let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid
+
+(* the collections that a space type declares are part of what some apps may do, so
+   this can't be as easily upset as other lookups. a declaration that worked before
+   is used while there's no answer, everyone who's waiting shares one lookup, and
+   one that failed isn't tried again right away *)
+
+let last_declarations : string list Ttl_cache.String_cache.t =
+  Ttl_cache.String_cache.create ~capacity:1000 (7 * Util.Time.day) ()
+
+let failed_declarations : string Ttl_cache.String_cache.t =
+  Ttl_cache.String_cache.create ~capacity:1000 Util.Time.minute ()
+
+let declaration_lookups : (string, (string list, string) result Lwt.t) Hashtbl.t
+    =
+  Hashtbl.create 16
+
+(* in seconds *)
+let declaration_timeout = ref 10.
+
+let declared_collections ?(resolve = resolve_space) nsid :
+    (string list, string) Lwt_result.t =
+  let look_up () =
+    let%lwt result =
+      try%lwt
+        Lwt_unix.with_timeout !declaration_timeout (fun () ->
+            resolve nsid
+            |> Lwt_result.map
+                 (fun
+                   ({collections; _} : Hermes_cli.Lexicon_types.space_spec) ->
+                   collections ) )
+      with
+      | Lwt_unix.Timeout ->
+          Lwt.return_error "timed out"
+      | exn ->
+          Lwt.return_error (Printexc.to_string exn)
+    in
+    ( match result with
+    | Ok collections ->
+        Ttl_cache.String_cache.set last_declarations nsid collections
+    | Error e ->
+        Log.warn (fun log ->
+            log "couldn't look up the space type %s: %s" nsid e ) ;
+        Ttl_cache.String_cache.set failed_declarations nsid e ) ;
+    Hashtbl.remove declaration_lookups nsid ;
+    Lwt.return result
+  in
+  let%lwt result =
+    match
+      ( Hashtbl.find_opt declaration_lookups nsid
+      , Ttl_cache.String_cache.get failed_declarations nsid )
+    with
+    | Some lookup, _ ->
+        Lwt.no_cancel lookup
+    | None, Some e ->
+        Lwt.return_error e
+    | None, None ->
+        let lookup = look_up () in
+        if Lwt.is_sleeping lookup then
+          Hashtbl.replace declaration_lookups nsid lookup ;
+        Lwt.no_cancel lookup
+  in
+  match (result, Ttl_cache.String_cache.get last_declarations nsid) with
+  | Error _, Some collections ->
+      Lwt.return_ok collections
+  | _ ->
+      Lwt.return result

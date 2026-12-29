@@ -4,7 +4,11 @@ exception InternalServerError of (string * string)
 
 exception AuthError of (string * string)
 
+exception ForbiddenError of (string * string)
+
 exception NotFoundError of (string * string)
+
+exception NotImplementedError of string
 
 exception Redirect of string
 
@@ -18,7 +22,9 @@ let is_xrpc_error = function
   | InvalidRequestError _
   | InternalServerError _
   | AuthError _
-  | NotFoundError _ ->
+  | ForbiddenError _
+  | NotFoundError _
+  | NotImplementedError _ ->
       true
   | _ ->
       false
@@ -32,7 +38,11 @@ let internal_error ?(name = "InternalServerError")
 
 let auth_required ?(name = "AuthRequired") msg = raise (AuthError (name, msg))
 
+let forbidden ?(name = "Forbidden") msg = raise (ForbiddenError (name, msg))
+
 let not_found ?(name = "NotFound") msg = raise (NotFoundError (name, msg))
+
+let not_implemented msg = raise (NotImplementedError msg)
 
 let dpop_auth error = raise (DpopAuthError error)
 
@@ -45,8 +55,12 @@ let printer = function
       Some (Printf.sprintf "Internal server error (%s): %s" error message)
   | AuthError (error, message) ->
       Some (Printf.sprintf "Auth error (%s): %s" error message)
+  | ForbiddenError (error, message) ->
+      Some (Printf.sprintf "Forbidden (%s): %s" error message)
   | NotFoundError (error, message) ->
       Some (Printf.sprintf "Not found (%s): %s" error message)
+  | NotImplementedError message ->
+      Some (Printf.sprintf "Not implemented: %s" message)
   | DpopAuthError error ->
       Some (Printf.sprintf "DPoP auth error (%s)" error)
   | DpopResourceError error ->
@@ -69,9 +83,15 @@ let exn_to_response exn =
   | AuthError (error, message) ->
       Log.debug (fun log -> log "auth error: %s - %s" error message) ;
       format_response error message `Unauthorized
+  | ForbiddenError (error, message) ->
+      Log.debug (fun log -> log "forbidden error: %s - %s" error message) ;
+      format_response error message `Forbidden
   | NotFoundError (error, message) ->
       Log.debug (fun log -> log "not found error: %s - %s" error message) ;
       format_response error message `Not_Found
+  | NotImplementedError message ->
+      Log.debug (fun log -> log "not implemented: %s" message) ;
+      format_response "MethodNotImplemented" message `Not_Implemented
   | DpopAuthError e ->
       Log.debug (fun log -> log "dpop auth error") ;
       Dream.json ~status:`Bad_Request

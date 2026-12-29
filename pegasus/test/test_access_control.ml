@@ -1237,6 +1237,43 @@ let test_own_records () =
      let%lwt () = Data_store.deactivate_actor own_did db in
      fails "deactivated account" (fun () -> fetch "self") )
 
+(* spaces are off here. clients can tell, whoever they are and whatever they send *)
+let test_spaces_off db =
+  let jwt = fst (Jwt.generate_jwt did) in
+  Lwt_list.iter_s
+    (fun (method_, (handler : Xrpc.init -> Dream.response Lwt.t)) ->
+      Lwt_list.iter_s
+        (fun headers ->
+          let req =
+            Dream.request ~method_ ~target:"/xrpc/test" ~headers "not json"
+          in
+          let%lwt response = handler {req; db} in
+          let%lwt body = Dream.body response in
+          check int "status" 501 (Dream.status_to_int (Dream.status response)) ;
+          check string "error" "MethodNotImplemented"
+            Yojson.Safe.(
+              from_string body |> Util.member "error" |> Util.to_string ) ;
+          Lwt.return_unit )
+        [ []
+        ; [("Authorization", "Bearer " ^ jwt)]
+        ; [ ("Authorization", "Bearer " ^ jwt)
+          ; ("atproto-proxy", "did:web:proxy.invalid#test_service") ] ] )
+    Api.Space_.
+      [ (`POST, CreateSpace.handler)
+      ; (`POST, UpdateSpace.handler)
+      ; (`POST, DeleteSpace.handler)
+      ; (`GET, GetSpace.handler)
+      ; (`GET, ListSpaces.handler)
+      ; (`POST, CreateRecord.handler)
+      ; (`POST, PutRecord.handler)
+      ; (`POST, DeleteRecord.handler)
+      ; (`POST, ApplyWrites.handler)
+      ; (`POST, ClearRecords.handler)
+      ; (`GET, GetRecord.handler)
+      ; (`GET, ListRecords.handler)
+      ; (`GET, GetBlob.handler)
+      ; (`GET, ListBlobs.handler) ]
+
 let () =
   Mirage_crypto_rng_unix.use_default () ;
   run "access control"
@@ -1278,6 +1315,7 @@ let () =
     ; ( "dids from requests"
       , [ ("are checked", `Quick, test_did_file_names)
         ; ("have short keys", `Quick, test_key_length) ] )
+    ; ("spaces", [("can be off", `Quick, with_db test_spaces_off)])
     ; ( "proxy"
       , [ ("destinations", `Quick, with_db test_proxy_destinations)
         ; ("nothing is sent", `Quick, test_nothing_is_sent)

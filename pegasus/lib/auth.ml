@@ -123,6 +123,49 @@ let assert_rpc_scope credentials ~lxm ~aud =
   | _ ->
       ()
 
+let allows_space_scope ?(declared = []) credentials opts =
+  match credentials with
+  | OAuth {scopes; _} ->
+      Oauth.Scopes.allows_space scopes ~declared opts
+  | _ ->
+      true
+
+let assert_space_scope ?declared credentials (opts : Oauth.Scopes.space_match) =
+  if not (allows_space_scope ?declared credentials opts) then
+    Errors.auth_required ~name:"InsufficientScope"
+      (Printf.sprintf "scope doesn't allow %s in spaces of type %s"
+         (Oauth.Scopes.show_space_operation opts.op)
+         opts.space_type )
+
+(* the collections that a space type declares, if one of [writes] is only allowed
+   because of them. they can come from another server, so this has to be done before
+   a transaction starts *)
+let get_declared_collections credentials (writes : Oauth.Scopes.space_match list)
+    : string list Lwt.t =
+  let depends_on_declaration (opts : Oauth.Scopes.space_match) =
+    match opts.op with
+    | WriteRecord (_, collection) ->
+        (not (allows_space_scope credentials opts))
+        && allows_space_scope ~declared:[collection] credentials opts
+    | _ ->
+        false
+  in
+  match List.find_opt depends_on_declaration writes with
+  | None ->
+      Lwt.return []
+  | Some {space_type; _} -> (
+    match%lwt Lexicon_resolver.declared_collections space_type with
+    | Ok declared ->
+        Lwt.return declared
+    | Error e ->
+        Errors.internal_error ~name:"LexiconUnavailable"
+          ~msg:
+            (Printf.sprintf
+               "this app may only write what the space type %s declares, but \
+                its lexicon couldn't be looked up: %s"
+               space_type e )
+          () )
+
 (* the appview that preferences are stored on behalf of. they need the same
    permission as proxying a request to it would *)
 let preferences_appview = "did:web:api.bsky.app#bsky_appview"

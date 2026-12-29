@@ -135,10 +135,13 @@ let handler ?(auth : Auth.Verifiers.t = Any)
           try
             let nsid = extract_nsid init.req in
             apply_rate_limits ~nsid rate_limits ctx ;
-            try%lwt hdlr ctx
-            with e ->
-              if not (is_xrpc_error e) then log_exn e ;
-              exn_to_response e
+            try%lwt hdlr ctx with
+            | Rate_limiter.Rate_limit_exceeded status ->
+                (* from a limit that depends on what's in the request *)
+                rate_limit_response status
+            | e ->
+                if not (is_xrpc_error e) then log_exn e ;
+                exn_to_response e
           with Rate_limiter.Rate_limit_exceeded status ->
             rate_limit_response status )
       | Error e ->
