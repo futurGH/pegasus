@@ -70,13 +70,16 @@ let with_connection db_uri f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
-let last_priority = ref 0.
+(* stays above 0, which closing a pool waits with. closing doesn't wake anyone who
+   still waits, so it has to come last *)
+let next_priority = ref 1e15
 
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
-  (* first come, first served. callers with the same priority have no order *)
-  last_priority := !last_priority -. 1. ;
-  let priority = !last_priority in
+  (* those who wait get their turn in the order they came in. with the same
+     priority they'd have no order *)
+  let priority = !next_priority in
+  next_priority := priority -. 1. ;
   (* the pool doesn't support cancellation, so a caller that gives up still waits
      for its turn, but then does nothing with it *)
   let gave_up = ref false in

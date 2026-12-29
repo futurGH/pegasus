@@ -516,6 +516,54 @@ let test_giving_up () =
       Alcotest.(check int) "only one of them wrote" 1 latest ;
       Lwt.return_unit )
 
+(* everyone who still waits is served before the pool closes *)
+let test_closing_the_database () =
+  with_db (fun conn ->
+      let freed, free = Lwt.wait () in
+      let holder =
+        Util.Sqlite.use_pool conn (fun _ -> Lwt.map Result.ok freed)
+      in
+      let query _ =
+        Lwt.map ignore
+          (Util.Sqlite.use_pool ~timeout:5. conn (fun _ -> Lwt.return_ok ()))
+      in
+      let before = List.map query (range 1 20) in
+      let closed = Caqti_lwt_unix.Pool.drain conn in
+      let after = List.map query (range 1 20) in
+      Lwt.wakeup_later free () ;
+      let%lwt () = Lwt.join ((holder :: before) @ after) in
+      let%lwt () = closed in
+      Alcotest.(check int) "closed" 0 (Caqti_lwt_unix.Pool.size conn) ;
+      query () )
+
+let test_cursor_parameter () =
+  let parse = Api.Sync.SubscribeRepos.parse_cursor in
+  List.iter
+    (fun (param, expected) ->
+      Alcotest.(check (option int))
+        (Option.value param ~default:"none")
+        expected (parse param) )
+    [ (None, None)
+    ; (Some "", None)
+    ; (Some "0", Some 0)
+    ; (Some "17", Some 17)
+    ; (Some "-3", Some 0)
+    ; (Some "4611686018427387903", Some max_int) ] ;
+  with_db (fun db ->
+      Lwt_list.iter_s
+        (fun cursor ->
+          let req =
+            Dream.request
+              ~target:("/xrpc/com.atproto.sync.subscribeRepos?cursor=" ^ cursor)
+              ""
+          in
+          let%lwt res = Api.Sync.SubscribeRepos.handler {req; db} in
+          Alcotest.(check int)
+            cursor 400
+            (Dream.status_to_int (Dream.status res)) ;
+          Lwt.return_unit )
+        ["abc"; "1.5"; "17a"; "99999999999999999999"; "null"; "%00"] )
+
 (* consumers that were away get the same bytes as those that weren't *)
 let test_same_frames () =
   with_db (fun conn ->
@@ -598,4 +646,6 @@ let () =
         ; ("slow consumer", `Quick, run_test test_slow_consumer)
         ; ("database stays usable", `Quick, run_test test_database_stays_usable)
         ; ("giving up", `Quick, run_test test_giving_up)
+        ; ("closing the database", `Quick, run_test test_closing_the_database)
+        ; ("cursor parameter", `Quick, run_test test_cursor_parameter)
         ; ("same frames", `Quick, run_test test_same_frames) ] ) ]
