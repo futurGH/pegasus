@@ -30,6 +30,7 @@ type update_handle_error =
   | HandleTaken
   | TooShort of string
   | TooLong of string
+  | CannotSign  (** the directory wouldn't accept an update from this PDS *)
   | InternalServerError of string
 
 let update_handle_error_to_string = function
@@ -37,10 +38,82 @@ let update_handle_error_to_string = function
       "handle " ^ m
   | HandleTaken ->
       "handle already taken"
+  | CannotSign ->
+      Plc.cannot_sign_next
   | InternalServerError msg ->
       msg
 
-let update_handle ~did ~handle db =
+(* for people, on the account and admin pages *)
+let cannot_change_handle =
+  "The handle can't be changed here: " ^ Plc.cannot_sign_next ^ "."
+
+let update_handle ?plc_endpoint ~did ~handle db =
+  let is_taken () =
+    Data_store.get_actor_by_identifier handle db
+    |> Lwt.map (function
+      | Some (owner : Data_store.Types.actor) ->
+          (* accounts are also found by their email address, which isn't a handle *)
+          owner.did <> did || owner.handle <> handle
+      | None ->
+          false )
+  in
+  let update_actor () =
+    match%lwt Data_store.update_actor_handle ~did ~handle db with
+    | () ->
+        Lwt.return_ok ()
+    | exception exn ->
+        (* someone else can have taken it while the directory was answering *)
+        if%lwt is_taken () then Lwt.return_error HandleTaken else Lwt.fail exn
+  in
+  (* the first name is the one that counts. others stay, unless they're from here:
+     those can only be left from a change that the directory didn't get *)
+  let rename ~prev_handle also_known_as =
+    ("at://" ^ handle)
+    :: List.filter
+         (fun name ->
+           name <> "at://" ^ handle
+           && name <> "at://" ^ prev_handle
+           && not
+                ( String.starts_with ~prefix:"at://" name
+                && String.ends_with ~suffix:("." ^ Env.hostname) name ) )
+         also_known_as
+  in
+  let update_plc ~prev_handle =
+    match%lwt Plc.get_latest_operation ?endpoint:plc_endpoint did with
+    | Error e ->
+        Lwt.return_error (InternalServerError ("failed to fetch did doc: " ^ e))
+    | Ok {operation; _}
+      when prev_handle = handle
+           && operation.also_known_as
+              = rename ~prev_handle operation.also_known_as ->
+        Lwt.return_ok ()
+    | Ok {operation= {rotation_keys; _}; _}
+      when not (Plc.can_sign_next ~rotation_keys) ->
+        Lwt.return_error CannotSign
+    | Ok {cid; operation; _} -> (
+      match%lwt update_actor () with
+      | Error e ->
+          Lwt.return_error e
+      | Ok () -> (
+          let signed =
+            Plc.sign_operation Env.rotation_key
+              (Operation
+                 { type'= "plc_operation"
+                 ; prev= Some cid
+                 ; also_known_as= rename ~prev_handle operation.also_known_as
+                 ; rotation_keys= operation.rotation_keys
+                 ; verification_methods= operation.verification_methods
+                 ; services= operation.services } )
+          in
+          match%lwt Plc.submit_operation ?endpoint:plc_endpoint did signed with
+          | Ok _ ->
+              Lwt.return_ok ()
+          | Error (status, msg) ->
+              Lwt.return_error
+                (InternalServerError
+                   (Printf.sprintf "failed to submit plc operation: %d %s"
+                      status msg ) ) ) )
+  in
   match validate_handle handle with
   | Error (InvalidFormat e) ->
       Lwt.return_error (InvalidFormat e)
@@ -49,56 +122,17 @@ let update_handle ~did ~handle db =
   | Error (TooLong e) ->
       Lwt.return_error (TooLong e)
   | Ok () -> (
-    match%lwt Data_store.get_actor_by_identifier handle db with
-    | Some _ ->
-        Lwt.return_error HandleTaken
-    | None -> (
+      Plc.with_update_lock did
+      @@ fun () ->
+      if%lwt is_taken () then Lwt.return_error HandleTaken
+      else
         let%lwt {handle= prev_handle; _} =
           Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
         in
-        let%lwt () = Data_store.update_actor_handle ~did ~handle db in
         let%lwt plc_result =
           if String.starts_with ~prefix:"did:plc:" did then
-            Plc.with_update_lock did
-            @@ fun () ->
-            match%lwt Plc.get_audit_log did with
-            | Error e ->
-                Lwt.return_error
-                  (InternalServerError ("failed to fetch did doc: " ^ e))
-            | Ok log -> (
-                let latest = List.rev log |> List.hd in
-                let aka =
-                  match
-                    List.mem ("at://" ^ handle) latest.operation.also_known_as
-                  with
-                  | true ->
-                      latest.operation.also_known_as
-                  | false ->
-                      ("at://" ^ handle) :: latest.operation.also_known_as
-                in
-                let aka =
-                  List.filter (fun x -> x <> "at://" ^ prev_handle) aka
-                in
-                let signed =
-                  Plc.sign_operation Env.rotation_key
-                    (Operation
-                       { type'= "plc_operation"
-                       ; prev= Some latest.cid
-                       ; also_known_as= aka
-                       ; rotation_keys= latest.operation.rotation_keys
-                       ; verification_methods=
-                           latest.operation.verification_methods
-                       ; services= latest.operation.services } )
-                in
-                match%lwt Plc.submit_operation did signed with
-                | Ok _ ->
-                    Lwt.return_ok ()
-                | Error (status, msg) ->
-                    Lwt.return_error
-                      (InternalServerError
-                         (Printf.sprintf "failed to submit plc operation: %d %s"
-                            status msg ) ) )
-          else Lwt.return_ok ()
+            update_plc ~prev_handle
+          else update_actor ()
         in
         match plc_result with
         | Error e ->
@@ -106,4 +140,4 @@ let update_handle ~did ~handle db =
         | Ok () ->
             let () = Ttl_cache.String_cache.remove Id_resolver.Did.cache did in
             let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-            Lwt.return_ok () ) )
+            Lwt.return_ok () )

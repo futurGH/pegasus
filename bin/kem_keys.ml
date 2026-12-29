@@ -286,10 +286,15 @@ let generate () =
   else say "Made keys for %s. They haven't been published." (accounts count) ;
   say
     "\n\
-     Next, back up %s. Stop the server while you copy it. If a key is lost \
-     after it was published, nobody can use that account's spaces until it \
-     gets a new one. To check your copy: pegasus kem-keys check-backup <file>"
-    Util.Constants.pegasus_db_filepath ;
+     Next, back up %s. %s. If a key is lost after it was published, nobody can \
+     use that account's spaces until it gets a new one. To check your copy: \
+     pegasus kem-keys check-backup <file>"
+    Util.Constants.pegasus_db_filepath
+    ( match Env.s3_config with
+    | Some {backups_enabled= true; _} ->
+        "Stop the server while you copy it, or download its next S3 backup"
+    | _ ->
+        "Stop the server while you copy it" ) ;
   Lwt.return_unit
 
 let check_backup path =

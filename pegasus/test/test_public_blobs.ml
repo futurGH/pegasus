@@ -608,6 +608,57 @@ let test_backfill_missing_blobs =
         |> List.sort compare ) ;
       Lwt.return_unit )
 
+(* a blob that's only linked to stays for as long as the link does *)
+let test_editing_linked_blobs =
+  with_repo ~backfilled:false (fun db store ->
+      let path = collection ^ "/old" in
+      let%lwt text = upload store "in text" in
+      let%lwt link = upload store "as a link" in
+      let%lwt typed_blob = upload store "blob" in
+      let value ?(title = "a") blobs =
+        `Assoc
+          [ ("$type", `String collection)
+          ; ("title", `String title)
+          ; ( "text"
+            , `String
+                (String.concat " "
+                   (List.map
+                      (fun cid -> "![](/getBlob?cid=" ^ Cid.to_string cid ^ ")")
+                      blobs ) ) )
+          ; ("links", `List (List.map Cid.to_yojson blobs)) ]
+      in
+      let edit value =
+        write
+          (Repository.Update
+             { type'= "com.atproto.repo.applyWrites#update"
+             ; collection
+             ; rkey= "old"
+             ; value=
+                 Repository.Lex.repo_record_of_yojson value |> Result.get_ok
+             ; swap_record= None } )
+      in
+      let%lwt () =
+        put_raw store path
+          (`Assoc
+             [ ("text", `String ("see " ^ Cid.to_string text))
+             ; ("link", Cid.to_yojson link)
+             ; ("blob", typed typed_blob) ] )
+      in
+      let%lwt () = backfill store in
+      let%lwt () = edit (value [text; link; typed_blob]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_served db typed_blob "blob" in
+      let%lwt () = edit (value ~title:"b" [text; link]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_not_found db typed_blob in
+      let%lwt () = edit (value [link]) in
+      let%lwt () = check_not_found db text in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = delete "old" in
+      check_not_found db link )
+
 (* repos where a server would look for them, for tests that connect to them *)
 let with_files dids f () =
   let remove did =
@@ -649,6 +700,78 @@ let forget_backfill store =
   execute store
     (Printf.sprintf "DELETE FROM schema_migrations WHERE id = %d"
        Migrations.first_code_migration )
+
+(* the first thing to open a repo after an update can be something that only reads
+   it, like getRepo *)
+let test_read_only_after_update =
+  with_file (fun did ->
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt () = execute store "DROP TABLE pending_events" in
+      let%lwt () =
+        execute store
+          "DELETE FROM schema_migrations WHERE name = 'pending_events'"
+      in
+      let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+      Hashtbl.remove User_store.pool_cache did ;
+      let%lwt store = User_store.connect_readonly did in
+      let%lwt events = User_store.list_pending_events store in
+      check int "is up to date" 0 (List.length events) ;
+      let%lwt () =
+        match%lwt User_store.delete_pending_event store "a" with
+        | () ->
+            fail "can write"
+        | exception Caqti_error.Exn _ ->
+            Lwt.return_unit
+      in
+      Caqti_lwt_unix.Pool.drain store.db )
+
+(* each download has its own connection, which it shouldn't leave open *)
+let test_getrepo_closes_its_connection =
+  with_repo (fun db store ->
+      let file = Util.Constants.user_db_filepath did in
+      let remove () =
+        List.iter
+          (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+          [""; "-wal"; "-shm"]
+      in
+      let open_files () = Array.length (Sys.readdir "/dev/fd") in
+      let get_repo () =
+        call db ("com.atproto.sync.getRepo?did=" ^ did) Api.Sync.GetRepo.handler
+      in
+      let%lwt blob = upload store "blob" in
+      let%lwt () = create "one" [blob] in
+      Util.mkfile_p file ~perm:0o644 ;
+      remove () ;
+      Lwt.finalize
+        (fun () ->
+          let%lwt () = execute store (Printf.sprintf "VACUUM INTO '%s'" file) in
+          (* opening it normally puts it in wal mode. apple's sqlite can only open
+             it read-only once something was read, too *)
+          let%lwt copy =
+            Util.Sqlite.connect (Util.Constants.user_db_location did)
+          in
+          let%lwt () =
+            execute {store with db= copy} "SELECT count(*) FROM records"
+          in
+          let%lwt () = Caqti_lwt_unix.Pool.drain copy in
+          let%lwt status, first = get_repo () in
+          check int "status" 200 status ;
+          let before = open_files () in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun _ ->
+                let%lwt _, body = get_repo () in
+                check bool "same repo" true (body = first) ;
+                Lwt.return_unit )
+              (List.init 10 Fun.id)
+          in
+          check int "open files" before (open_files ()) ;
+          let%lwt () = Data_store.deactivate_actor did db in
+          let%lwt status, _ = get_repo () in
+          check int "deactivated" 400 status ;
+          check int "open files afterwards" before (open_files ()) ;
+          Lwt.return_unit )
+        (fun () -> remove () ; Lwt.return_unit) )
 
 (* another process, like a backup, can be writing when the server starts *)
 let test_backfill_waits_for_lock =
@@ -867,36 +990,6 @@ let test_backfill_holds_up_one_account =
       check int "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
       Lwt.return_unit )
 
-let test_connect_lock () =
-  let running = ref 0 in
-  let lock ?(fails = false) did =
-    User_store.with_connect_lock did (fun () ->
-        incr running ;
-        let%lwt () = Lwt_unix.sleep 0.01 in
-        let count = !running in
-        decr running ;
-        if fails then failwith "failed" else Lwt.return count )
-  in
-  let count = check int in
-  Lwt_main.run
-    (let first = lock ~fails:true "a" in
-     let second = lock "a" in
-     let%lwt () =
-       match%lwt first with
-       | _ ->
-           fail "should have failed"
-       | exception Failure _ ->
-           Lwt.return_unit
-     in
-     (* the second one has the lock by now *)
-     let%lwt third = lock "a" and second = second in
-     count "second" 1 second ;
-     count "third" 1 third ;
-     let%lwt one = lock "a" and other = lock "b" in
-     count "different accounts" 3 (one + other) ;
-     count "no locks are left" 0 (Hashtbl.length User_store.connecting) ;
-     Lwt.return_unit )
-
 (* a new sql file has to run even though this ran first *)
 let test_migration_ids =
   with_repo ~backfilled:false (fun _ store ->
@@ -944,6 +1037,11 @@ let () =
         ; test_case "odd records" `Quick test_backfill_odd_records
         ; test_case "unreadable records" `Quick test_backfill_unreadable_records
         ; test_case "missing blobs" `Quick test_backfill_missing_blobs
+        ; test_case "editing linked blobs" `Quick test_editing_linked_blobs
+        ; test_case "opening read-only after an update" `Quick
+            test_read_only_after_update
+        ; test_case "a download closes its connection" `Quick
+            test_getrepo_closes_its_connection
         ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
         ; test_case "is retried" `Quick test_backfill_is_retried
         ; test_case "is retried after connecting" `Quick
@@ -952,6 +1050,5 @@ let () =
             test_failed_backfill_frees_space
         ; test_case "holds up one account" `Quick
             test_backfill_holds_up_one_account
-        ; test_case "connecting twice" `Quick test_connect_lock
         ; test_case "migration ids" `Quick test_migration_ids
         ; test_case "transaction errors" `Quick test_transaction_errors ] ) ]

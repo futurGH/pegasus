@@ -85,7 +85,6 @@ let handler =
       let swap_commit = Repository.parse_swap "swapCommit" input.swap_commit in
       let%lwt repo = Repository.load did in
       let path = input.collection ^ "/" ^ input.rkey in
-      let%lwt existing = User_store.get_record_cid repo.db path in
       let respond ~uri ~cid ~commit =
         (* an omitted commit is left out rather than sent as null *)
         let fields =
@@ -103,22 +102,28 @@ let handler =
         in
         Dream.json @@ Yojson.Safe.to_string (`Assoc fields)
       in
-      match
-        plan ~collection:input.collection ~rkey:input.rkey ~value ~existing
-          ~swap_record ~swap_commit
-          ~current_commit:(Option.map fst repo.commit)
+      match%lwt
+        Repository.apply_planned_writes repo
+          (fun ~current_commit ->
+            let%lwt existing = Repository.get_record_cid repo path in
+            match
+              plan ~collection:input.collection ~rkey:input.rkey ~value
+                ~existing ~swap_record ~swap_commit
+                ~current_commit:(Some current_commit)
+            with
+            | Unchanged cid ->
+                Lwt.return_error cid
+            | Write write ->
+                Lwt.return_ok [write] )
+          swap_commit
       with
-      | Unchanged existing_cid ->
+      | Error unchanged_cid ->
           respond
             ~uri:(Format.sprintf "at://%s/%s" did path)
-            ~cid:existing_cid ~commit:None
-      | Write write -> (
-          let%lwt {commit= commit_cid, {rev; _}; results} =
-            Repository.apply_writes repo [write] swap_commit
-          in
-          match List.hd results with
-          | Create {uri; cid; _} | Update {uri; cid; _} ->
-              respond ~uri ~cid
-                ~commit:(Some {cid= Cid.to_string commit_cid; rev})
-          | _ ->
-              Errors.invalid_request "unexpected delete result" ) )
+            ~cid:unchanged_cid ~commit:None
+      | Ok {commit= commit_cid, {rev; _}; results} -> (
+        match List.hd results with
+        | Create {uri; cid; _} | Update {uri; cid; _} ->
+            respond ~uri ~cid ~commit:(Some {cid= Cid.to_string commit_cid; rev})
+        | _ ->
+            Errors.invalid_request "unexpected delete result" ) )

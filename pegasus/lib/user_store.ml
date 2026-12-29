@@ -5,9 +5,6 @@ module Block_map = Mist.Storage.Block_map
 module Lex = Mist.Lex
 module Tid = Mist.Tid
 
-let delete_blob_file ~did ~cid ~storage =
-  Lwt.async (fun () -> Blob_store.delete ~did ~cid ~storage)
-
 module Types = struct
   open struct
     let cid_link_of_yojson = function
@@ -344,10 +341,13 @@ module Queries = struct
 
   let delete_blob_refs_for_path path =
     [%rapper
-      execute
-        {sql| DELETE FROM blobs_records WHERE record_path = %string{path} |sql}]
+      get_many
+        {sql| DELETE FROM blobs_records WHERE record_path = %string{path}
+              RETURNING @CID{blob_cid}
+        |sql}]
       ~path
 
+  (* until backfill_blob_refs has run, a blob without refs might still be used *)
   let delete_unreferenced_blobs cids =
     [%rapper
       get_many
@@ -357,24 +357,39 @@ module Queries = struct
                   SELECT 1 FROM blobs_records
                   WHERE blob_cid = blobs.cid
               )
+              AND EXISTS (
+                  SELECT 1 FROM schema_migrations
+                  WHERE name = 'backfill_blob_refs'
+              )
               RETURNING @CID{cid}, @string{storage}
         |sql}]
       ~cids
 
-  let delete_orphaned_blobs_by_record_path path =
+  let put_pending_event =
+    [%rapper
+      execute
+        {sql| INSERT INTO pending_events (rev, data)
+              VALUES (%string{rev}, %Blob{data})
+        |sql}]
+
+  let list_pending_events =
     [%rapper
       get_many
-        {sql| DELETE FROM blobs
-              WHERE cid IN (
-                  SELECT blob_cid FROM blobs_records WHERE record_path = %string{path}
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM blobs_records
-                  WHERE blob_cid = blobs.cid AND record_path != %string{path}
-              )
-              RETURNING @CID{cid}, @string{storage}
-        |sql}]
-      ~path
+        {sql| SELECT @string{rev}, @Blob{data} FROM pending_events ORDER BY rev |sql}]
+
+  let has_pending_events_table =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_events') AS @bool{found} |sql}]
+
+  let has_pending_events =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM pending_events) AS @bool{found} |sql}]
+
+  let delete_pending_event =
+    [%rapper
+      execute {sql| DELETE FROM pending_events WHERE rev = %string{rev} |sql}]
 
   let list_blob_refs path =
     [%rapper
@@ -415,28 +430,28 @@ module Bulk = struct
         (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c)))
         data ;
       Buffer.contents buf
-
-    let chunk_list n lst =
-      if n <= 0 then invalid_arg "negative n passed to chunk_list" ;
-      let rec take_n acc remaining xs =
-        match (remaining, xs) with
-        | _, [] ->
-            (List.rev acc, [])
-        | 0, rest ->
-            (List.rev acc, rest)
-        | _, x :: xs' ->
-            take_n (x :: acc) (remaining - 1) xs'
-      in
-      let rec go xs =
-        match xs with
-        | [] ->
-            []
-        | _ ->
-            let chunk, rest = take_n [] n xs in
-            chunk :: go rest
-      in
-      go lst
   end
+
+  let chunk_list n lst =
+    if n <= 0 then invalid_arg "negative n passed to chunk_list" ;
+    let rec take_n acc remaining xs =
+      match (remaining, xs) with
+      | _, [] ->
+          (List.rev acc, [])
+      | 0, rest ->
+          (List.rev acc, rest)
+      | _, x :: xs' ->
+          take_n (x :: acc) (remaining - 1) xs'
+    in
+    let rec go xs =
+      match xs with
+      | [] ->
+          []
+      | _ ->
+          let chunk, rest = take_n [] n xs in
+          chunk :: go rest
+    in
+    go lst
 
   let put_blocks (blocks : (Cid.t * bytes) list) conn =
     if List.is_empty blocks then Lwt.return_ok ()
@@ -594,9 +609,26 @@ let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
 (* locks for the accounts whose pools are being created. they can take a while to
    be ready, which shouldn't hold up other accounts *)
-let connecting = Util.Key_lock.create ()
+let connecting = Util.Keyed_lock.create ()
 
-let with_connect_lock did f = Util.Key_lock.with_lock connecting did f
+let with_connect_lock did f = Util.Keyed_lock.with_lock connecting did f
+
+let write_locks = Util.Keyed_lock.create ()
+
+let blob_locks = Util.Keyed_lock.create ()
+
+(* everything that writes to an account's store takes turns, so that what a write
+   is based on can't change before it's saved. waiting for sqlite's own lock would
+   also block one of the few threads that all queries run on, which whoever has the
+   lock needs to finish. can't be nested *)
+let with_account_lock did f = Util.Keyed_lock.with_lock write_locks did f
+
+let with_write_lock t f = with_account_lock t.did f
+
+(* for changes to a blob's file, which have to agree with its row. the write lock
+   can be taken inside of this one, but not the other way around *)
+let with_blob_lock t cid f =
+  Util.Keyed_lock.with_lock blob_locks (t.did ^ "/" ^ Cid.to_string cid) f
 
 (* like Util.find_blob_refs, but something that only looks like a blob is skipped,
    where Lex.of_cbor would refuse the whole record *)
@@ -710,7 +742,8 @@ let rec retry_backfill ~delay t : unit Lwt.t =
   let%lwt () = Lwt_unix.sleep delay in
   match Hashtbl.find_opt pool_cache t.did with
   | Some current when current == t ->
-      if%lwt backfill_blob_refs t.db then Lwt.return_unit
+      if%lwt with_write_lock t (fun () -> backfill_blob_refs t.db) then
+        Lwt.return_unit
       else retry_backfill ~delay:(Float.min 600. (delay *. 2.)) t
   | _ ->
       Lwt.return_unit
@@ -764,8 +797,9 @@ let connect_readonly ?create did =
   let location = db_location did in
   if create = Some true then
     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  (* runs the migrations, which can't be done without writing *)
+  let%lwt _ = connect ?create did in
   let%lwt db = Util.Sqlite.connect ?create ~write:false location in
-  let%lwt () = Migrations.run_migrations User_store db in
   Lwt.return {did; db}
 
 (* mst blocks; implements Writable_blockstore *)
@@ -828,10 +862,6 @@ let delete_many t cids : (int, exn) Lwt_result.t =
   @@ fun () ->
   Util.Sqlite.use_pool t.db @@ Queries.delete_blocks cids >|= List.length
 
-let clear_mst t : unit Lwt.t =
-  let%lwt () = Util.Sqlite.use_pool t.db Queries.clear_mst in
-  Lwt.return_unit
-
 (* mst misc *)
 
 let count_blocks t : int Lwt.t =
@@ -883,13 +913,6 @@ let get_repo_blocks t cids : Block_map.with_missing Lwt.t =
             List.filter (fun cid -> not (Block_map.has cid blocks)) missing }
         : Block_map.with_missing )
 
-let put_commit t commit : (Cid.t, exn) Lwt_result.t =
-  let data = commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson in
-  let cid = Cid.create Dcbor data in
-  ( Lwt_result.catch
-  @@ fun () -> Util.Sqlite.use_pool t.db @@ Queries.put_commit cid data )
-  |> Lwt_result.map (fun () -> cid)
-
 (* records *)
 
 let get_record t path : record option Lwt.t =
@@ -924,6 +947,8 @@ let count_records t : int Lwt.t =
 let list_collections t : string list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_collections
 
+(* this and the next one only change the row, which leaves the repo out of step.
+   see commit_changes *)
 let put_record t record path : (Cid.t * bytes) Lwt.t =
   let cid, data = Lex.to_cbor_block record in
   let since = Tid.now () in
@@ -934,20 +959,6 @@ let put_record t record path : (Cid.t * bytes) Lwt.t =
 
 let put_record_raw t ~path ~cid ~data ~since : unit Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.put_record ~path ~cid ~data ~since
-
-let delete_record t path : unit Lwt.t =
-  Util.Sqlite.use_pool t.db (fun conn ->
-      Util.Sqlite.transact conn (fun () ->
-          let$! deleted_blobs =
-            Queries.delete_orphaned_blobs_by_record_path path conn
-          in
-          let$! () = Queries.delete_record path conn in
-          List.iter
-            (fun (cid, storage_str) ->
-              let storage = Blob_store.storage_of_string storage_str in
-              delete_blob_file ~did:t.did ~cid ~storage )
-            deleted_blobs ;
-          Lwt.return_ok () ) )
 
 (* blobs *)
 
@@ -1005,35 +1016,96 @@ let count_imported_blobs t : int Lwt.t =
 let count_missing_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ()
 
+let log_undeleted_blob cid exn =
+  Logs.warn (fun m ->
+      m "failed to delete the file of blob %s: %s" (Cid.to_string cid)
+        (Printexc.to_string exn) )
+
+(* saves the rows of blobs whose files were just stored, or deletes the files
+   again if the account was deleted in the meantime *)
+let save_stored_blobs t (blobs : (Cid.t * Blob_store.storage) list)
+    (save : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t
+    =
+  let%lwt ds = Data_store.connect () in
+  match%lwt
+    with_write_lock t (fun () ->
+        match%lwt Data_store.get_actor_by_identifier t.did ds with
+        | Some _ ->
+            Util.Sqlite.use_pool t.db save |> Lwt.map Option.some
+        | None ->
+            Lwt.return_none )
+  with
+  | Some result ->
+      Lwt.return result
+  | None ->
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (cid, storage) ->
+            try%lwt Blob_store.delete ~did:t.did ~cid ~storage
+            with exn -> log_undeleted_blob cid exn ; Lwt.return_unit )
+          blobs
+      in
+      (* storing them created it again. it can only be deleted if it's empty *)
+      ( try Sys.rmdir (Util.Constants.user_blobs_location t.did)
+        with Sys_error _ -> () ) ;
+      Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
+
 let put_blob t cid mimetype data : Cid.t Lwt.t =
-  let%lwt storage = Blob_store.put ~did:t.did ~cid ~data in
-  let storage_str = Blob_store.storage_to_string storage in
-  Util.Sqlite.use_pool t.db @@ Queries.put_blob cid mimetype storage_str
+  with_blob_lock t cid (fun () ->
+      let%lwt storage = Blob_store.put ~did:t.did ~cid ~data in
+      save_stored_blobs t
+        [(cid, storage)]
+        (Queries.put_blob cid mimetype (Blob_store.storage_to_string storage)) )
 
 let put_blobs t blobs : unit Lwt.t =
-  Util.Sqlite.use_pool t.db (fun conn ->
-      Util.Sqlite.transact conn (fun () -> Bulk.put_blobs blobs conn) )
+  save_stored_blobs t
+    (List.map
+       (fun (cid, _, storage) -> (cid, Blob_store.storage_of_string storage))
+       blobs )
+    (fun conn -> Util.Sqlite.transact conn (fun () -> Bulk.put_blobs blobs conn))
+
+(* deletes the rows of those of the given blobs that nothing uses. meant to run
+   inside of a transaction with the write lock; the returned blobs' files can be
+   deleted with delete_blob_files once it's committed *)
+let delete_unused_blobs cids conn : (Cid.t * Blob_store.storage) list Lwt.t =
+  List.sort_uniq Cid.compare cids
+  |> Bulk.chunk_list 500
+  |> Lwt_list.fold_left_s
+       (fun acc cids ->
+         let$! blobs = Queries.delete_unreferenced_blobs cids conn in
+         Lwt.return
+           (List.fold_left
+              (fun acc (cid, storage) ->
+                (cid, Blob_store.storage_of_string storage) :: acc )
+              acc blobs ) )
+       []
+
+(* deletes the files of blobs whose rows were deleted, in the background. one of
+   them could have been uploaded again since then *)
+let delete_blob_files t (blobs : (Cid.t * Blob_store.storage) list) : unit =
+  let delete (cid, storage) =
+    try%lwt
+      with_blob_lock t cid (fun () ->
+          match%lwt get_blob_metadata t cid with
+          | Some blob when blob.storage = storage ->
+              Lwt.return_unit
+          | _ ->
+              Blob_store.delete ~did:t.did ~cid ~storage )
+    with exn -> log_undeleted_blob cid exn ; Lwt.return_unit
+  in
+  if not (List.is_empty blobs) then
+    Lwt.async (fun () -> Lwt_list.iter_s delete blobs)
 
 let delete_blob t cid : unit Lwt.t =
-  let%lwt blob_opt = get_blob_metadata t cid in
-  ( match blob_opt with
-  | Some {storage; _} ->
-      delete_blob_file ~did:t.did ~cid ~storage
-  | None ->
-      () ) ;
-  Util.Sqlite.use_pool t.db @@ Queries.delete_blob cid
-
-let delete_orphaned_blobs_by_record_path t path :
-    (Cid.t * Blob_store.storage) list Lwt.t =
-  let%lwt results =
-    Util.Sqlite.use_pool t.db
-    @@ Queries.delete_orphaned_blobs_by_record_path path
+  let%lwt blob = get_blob_metadata t cid in
+  let%lwt () =
+    with_write_lock t (fun () ->
+        Util.Sqlite.use_pool t.db @@ Queries.delete_blob cid )
   in
-  Lwt.return
-  @@ List.map
-       (fun (cid, storage_str) ->
-         (cid, Blob_store.storage_of_string storage_str) )
-       results
+  Option.iter
+    (fun ({storage; _} : blob) -> delete_blob_files t [(cid, storage)])
+    blob ;
+  Lwt.return_unit
 
 let list_blob_refs t path : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_blob_refs path
@@ -1048,36 +1120,127 @@ let put_blob_refs t path cids : (unit, exn) Lwt_result.t =
     @@ Util.Sqlite.multi_query t.db
          (List.map (fun cid -> Queries.put_blob_ref cid path) cids)
 
-(* done in one transaction, since public reads of a blob depend on its refs *)
-let replace_blob_refs t path cids : unit Lwt.t =
-  Util.Sqlite.use_pool t.db (fun conn ->
-      Util.Sqlite.transact conn (fun () ->
-          let$! () = Queries.delete_blob_refs_for_path path conn in
-          Bulk.put_blob_refs (List.map (fun cid -> (path, cid)) cids) conn ) )
-
 let clear_blob_refs t path cids : unit Lwt.t =
   if List.is_empty cids then Lwt.return_unit
   else Util.Sqlite.use_pool t.db @@ Queries.clear_blob_refs path cids
 
-let delete_unreferenced_blobs t cids : unit Lwt.t =
-  if List.is_empty cids then Lwt.return_unit
-  else
-    let%lwt results =
-      Util.Sqlite.use_pool t.db @@ Queries.delete_unreferenced_blobs cids
-    in
-    List.iter
-      (fun (cid, storage_str) ->
-        let storage = Blob_store.storage_of_string storage_str in
-        delete_blob_file ~did:t.did ~cid ~storage )
-      results ;
-    Lwt.return_unit
-
 let update_blob_storage t cid storage : unit Lwt.t =
   let storage_str = Blob_store.storage_to_string storage in
-  Util.Sqlite.use_pool t.db @@ Queries.update_blob_storage cid storage_str
+  with_write_lock t (fun () ->
+      Util.Sqlite.use_pool t.db @@ Queries.update_blob_storage cid storage_str )
 
 let list_blobs_by_storage t ~storage ~limit ~cursor :
     (Cid.t * string) list Lwt.t =
   let storage_str = Blob_store.storage_to_string storage in
   Util.Sqlite.use_pool t.db
   @@ Queries.list_blobs_by_storage ~storage:storage_str ~limit ~cursor
+
+(* changes to the repo *)
+
+(* events of commits that are saved, but maybe not in the firehose yet. that's in
+   another database, so if one is only added once its commit is saved, it could
+   get lost in between. by rev, so the oldest is first *)
+let list_pending_events t : (string * bytes) list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_pending_events ()
+
+let delete_pending_event t rev : unit Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.delete_pending_event ~rev
+
+(* only looks into the file if the store isn't open yet, so that it's cheap enough
+   to do for every account. the lock is because connect fails if it has to change a
+   new file while this has it open *)
+let has_pending_events did : bool Lwt.t =
+  with_connect_lock did
+  @@ fun () ->
+  match Hashtbl.find_opt pool_cache did with
+  | Some t ->
+      let%lwt events = list_pending_events t in
+      Lwt.return (not (List.is_empty events))
+  | None ->
+      let location = db_location did in
+      if not (Sys.file_exists (Util.Constants.user_db_filepath did)) then
+        Lwt.return_false
+      else
+        Util.Sqlite.with_connection
+          (Uri.add_query_param' location ("create", "false"))
+          (fun conn ->
+            let$! is_migrated = Queries.has_pending_events_table () conn in
+            if is_migrated then Queries.has_pending_events () conn
+            else Lwt.return_ok false )
+
+type record_change =
+  | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}
+  | Remove
+
+(* moves the repo from the commit [expected] to [commit], along with everything
+   that has to agree with it, or changes nothing at all. needs the write lock.
+   returns false if the repo isn't at [expected], which only happens when another
+   process has written to it. [event] is what the firehose has to be told about it,
+   see list_pending_events *)
+let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
+    ~commit:(commit_cid, commit_data) ~(blocks : (Cid.t * bytes) list)
+    ~(records : (string * record_change) list) : bool Lwt.t =
+  let committed = ref false in
+  let deleted_blobs = ref [] in
+  let%lwt () =
+    Util.Sqlite.use_pool ~timeout:600. t.db (fun conn ->
+        Util.Sqlite.transact ~immediate:true conn (fun () ->
+            let$! current = Queries.get_commit conn in
+            if not (Option.equal Cid.equal (Option.map fst current) expected)
+            then Lwt.return_ok ()
+            else
+              let$! () =
+                if replace_mst then Queries.clear_mst conn else Lwt.return_ok ()
+              in
+              let$! () = Bulk.put_blocks blocks conn in
+              let%lwt unused =
+                Lwt_list.fold_left_s
+                  (fun unused (path, change) ->
+                    let$! old_blobs =
+                      Queries.delete_blob_refs_for_path path conn
+                    in
+                    let%lwt () =
+                      match change with
+                      | Put {cid; data; since; blobs} ->
+                          let$! () =
+                            Queries.put_record ~path ~cid ~data ~since conn
+                          in
+                          (* some refs are to blobs that are only linked to, see
+                             backfill_blob_refs *)
+                          let linked =
+                            if List.is_empty old_blobs then []
+                            else
+                              let raw_cids = find_raw_cids data in
+                              List.filter
+                                (fun blob -> Cid.Set.mem blob raw_cids)
+                                old_blobs
+                          in
+                          Lwt_list.iter_s
+                            (fun blob ->
+                              let$! () = Queries.put_blob_ref blob path conn in
+                              Lwt.return_unit )
+                            (blobs @ linked)
+                      | Remove ->
+                          let$! () = Queries.delete_record path conn in
+                          Lwt.return_unit
+                    in
+                    Lwt.return (List.rev_append old_blobs unused) )
+                  [] records
+              in
+              (* a blob can move from one record to another, so this has to wait
+                 until all of the refs are up to date *)
+              let%lwt blobs = delete_unused_blobs unused conn in
+              deleted_blobs := blobs ;
+              let$! () = Queries.put_commit commit_cid commit_data conn in
+              let$! () =
+                match event with
+                | Some (rev, data) ->
+                    Queries.put_pending_event ~rev ~data conn
+                | None ->
+                    Lwt.return_ok ()
+              in
+              committed := true ;
+              Lwt.return_ok () ) )
+  in
+  delete_blob_files t !deleted_blobs ;
+  Lwt.return !committed

@@ -187,6 +187,9 @@ let handlers =
     , "/xrpc/com.atproto.server.reserveSigningKey"
     , Api.Server.ReserveSigningKey.handler )
   ; ( post
+    , "/xrpc/com.atproto.server.reserveKemKey"
+    , Api.Server.ReserveKemKey.handler )
+  ; ( post
     , "/xrpc/com.atproto.server.requestAccountDelete"
     , Api.Server.RequestAccountDelete.handler )
   ; ( post
@@ -292,6 +295,7 @@ let serve () =
   @@ Logs.Src.list () ;
   let%lwt db = Data_store.connect ~create:true () in
   S3.Backup.start () ;
+  Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
   Dream.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline

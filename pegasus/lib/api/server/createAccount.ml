@@ -49,8 +49,6 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
       | [_; Some _] ->
           Lwt.return_error HandleAlreadyExists
       | _ -> (
-          let signing_key, signing_pubkey = Kleidos.K256.generate_keypair () in
-          let kem_key, kem_pubkey = Kleidos.P256.generate_keypair () in
           (* create or validate DID *)
           let%lwt did_result =
             match did with
@@ -59,26 +57,28 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
               | Some _ ->
                   Lwt.return_error DidAlreadyExists
               | None ->
-                  Lwt.return_ok did )
+                  Lwt.return_ok (did, None) )
             | None -> (
-                let sk_did = Kleidos.K256.pubkey_to_did_key signing_pubkey in
+                let signing_key, signing_did_key =
+                  Data_store.generate_key Signing
+                in
+                let kem_key, kem_did_key = Data_store.generate_key Kem in
                 let rotation_did_keys =
                   match recovery_key with Some rk -> [rk] | None -> []
                 in
                 match%lwt
-                  Plc.submit_genesis Env.rotation_key sk_did
-                    ~kem_did_key:(Kleidos.P256.pubkey_to_did_key kem_pubkey)
-                    ~rotation_did_keys handle
+                  Plc.submit_genesis Env.rotation_key signing_did_key
+                    ~kem_did_key ~rotation_did_keys handle
                 with
                 | Ok did ->
-                    Lwt.return_ok did
+                    Lwt.return_ok (did, Some (signing_key, kem_key))
                 | Error e ->
                     Lwt.return_error (PlcError e) )
           in
           match did_result with
           | Error e ->
               Lwt.return_error e
-          | Ok did -> (
+          | Ok (did, published_keys) -> (
               (* use invite code *)
               let%lwt invite_used =
                 match invite_code with
@@ -96,14 +96,15 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                   Lwt.return_error e
               | Ok () ->
                   (* create actor *)
-                  let sk_priv_mk =
-                    Kleidos.K256.privkey_to_multikey signing_key
-                  in
                   let%lwt () =
-                    Data_store.create_actor ~did ~handle ~email ~password
-                      ~signing_key:sk_priv_mk
-                      ~kem_key:(Kleidos.P256.privkey_to_multikey kem_key)
-                      db
+                    match published_keys with
+                    | Some (signing_key, kem_key) ->
+                        Data_store.create_actor ~did ~handle ~email ~password
+                          ~signing_key ~kem_key db
+                    | None ->
+                        Data_store.create_migrating_actor ~did ~handle ~email
+                          ~password db
+                        |> Lwt.map ignore
                   in
                   let () =
                     Util.mkfile_p

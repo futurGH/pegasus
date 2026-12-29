@@ -106,7 +106,7 @@ let post_handler =
                     | Ok credentials -> (
                         Plc.with_update_lock did
                         @@ fun () ->
-                        match%lwt Plc.get_audit_log did with
+                        match%lwt Plc.get_latest_operation did with
                         | Error e ->
                             Dream.json ~status:`Internal_Server_Error
                               (Yojson.Safe.to_string
@@ -114,8 +114,13 @@ let post_handler =
                                     { error=
                                         Some ("Failed to get audit log: " ^ e)
                                     } ) )
-                        | Ok log -> (
-                            let latest = Mist.Util.last log |> Option.get in
+                        | Ok {operation= {rotation_keys; _}; _}
+                          when not (Plc.can_sign_next ~rotation_keys) ->
+                            Dream.json ~status:`Bad_Request
+                              (Yojson.Safe.to_string
+                                 (post_response_to_yojson
+                                    {error= Some Plc.cannot_sign_next} ) )
+                        | Ok latest -> (
                             let unsigned_op : Plc.unsigned_operation =
                               Operation
                                 { type'= "plc_operation"

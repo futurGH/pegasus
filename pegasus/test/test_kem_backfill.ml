@@ -17,12 +17,12 @@ let db =
      let%lwt () = Migrations.run_migrations Data_store db in
      Lwt.return db )
 
-(* like another process that uses the same database *)
 (* db_close can crash if the garbage collector gets to it as well *)
 let close database =
   ignore (Sqlite3.db_close database) ;
   ignore (Sys.opaque_identity database)
 
+(* like another process that uses the same database *)
 let sql ?(path = db_path) query =
   let database = Sqlite3.db_open path in
   Sqlite3.busy_timeout database 5000 ;
@@ -52,6 +52,8 @@ module Directory = struct
     { logs: (string, entry list) Hashtbl.t  (** the latest operation is first *)
     ; mutable requests: (request * string) list
     ; mutable etag: string -> string option  (** from the latest cid *)
+    ; mutable needs_if_match: bool
+          (** the backfill always has to send it, but other updates don't *)
     ; mutable intercept: interceptor }
 
   let cid_of operation =
@@ -89,7 +91,9 @@ module Directory = struct
     match latest t did with
     | exception Not_found ->
         error 404 "DID not registered"
-    | {cid; _} when if_match <> Some (Printf.sprintf "%S" cid) ->
+    | {cid; _}
+      when if_match <> Some (Printf.sprintf "%S" cid)
+           && (t.needs_if_match || if_match <> None) ->
         error 412 "Not the latest operation"
     | {cid; _} when member "prev" operation <> `String cid ->
         error 409 "Conflict"
@@ -176,6 +180,7 @@ module Directory = struct
       { logs= Hashtbl.create 16
       ; requests= []
       ; etag= (fun cid -> Some (Printf.sprintf "%S" cid))
+      ; needs_if_match= true
       ; intercept= as_usual }
     in
     let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
@@ -1097,7 +1102,29 @@ let test_update_lock ~endpoint directory =
   check string "outcome" "done" outcome ;
   check (list string) "kept" ["at://renamed.invalid"]
     (latest directory did).also_known_as ;
-  check_published ~operations:3 directory did
+  let%lwt () = check_published ~operations:3 directory did in
+  (* handle changes wait for it too *)
+  directory.needs_if_match <- false ;
+  let handle = "robert." ^ Env.hostname in
+  let requests = List.length directory.requests in
+  let%lwt renaming =
+    Plc.with_update_lock did (fun () ->
+        let renaming =
+          Identity_util.update_handle ~plc_endpoint:endpoint ~did ~handle db
+        in
+        let%lwt () = Lwt_unix.sleep 0.1 in
+        check int "a handle change waits" requests
+          (List.length directory.requests) ;
+        Lwt.return [renaming] )
+  in
+  let%lwt renamed = List.hd renaming in
+  check (result unit string) "renamed" (Ok ())
+    (Result.map_error Identity_util.update_handle_error_to_string renamed) ;
+  check string "new handle" ("at://" ^ handle)
+    (List.hd (latest directory did).also_known_as) ;
+  let%lwt held = held_key did in
+  check (option string) "still has the key" held (published_key directory did) ;
+  Lwt.return_unit
 
 let test_withdrawn ~endpoint directory =
   let withdraw did = Kem_backfill.withdraw ~did db in
@@ -1515,6 +1542,21 @@ let test_backup ~endpoint:_ directory =
   check accounts "with its wal" (Ok []) none ;
   let%lwt held = held_key carol in
   check bool "has a key" true (held <> None) ;
+  (* like an s3 backup that's been downloaded *)
+  Sys.remove copy ;
+  Sys.remove (copy ^ "-wal") ;
+  let%lwt damage =
+    Util.Sqlite.copy (Util.Sqlite.uri_of_file db_path) ~file:copy
+  in
+  check (option string) "not damaged" None damage ;
+  let%lwt none = missing copy in
+  check accounts "from a backup" (Ok []) none ;
+  let _ = new_account directory "dave" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt dave = missing copy in
+  check accounts "older backup" (Ok ["dave.invalid"]) dave ;
+  check (list string) "nothing left behind either" ["copy.db"]
+    (Array.to_list (Sys.readdir dir)) ;
   close keep_wal ;
   Array.iter
     (fun file -> Sys.remove (Filename.concat dir file))
@@ -1571,11 +1613,11 @@ let test_did_web_keys ~endpoint:_ _ =
   check_methods [signing_method; (did ^ "#atproto_kem", Option.get held)]
 
 let test_key_lock () =
-  let locks = Util.Key_lock.create () in
+  let locks = Util.Keyed_lock.create () in
   let order = ref [] in
   let step name = order := name :: !order in
   let hold name key =
-    Util.Key_lock.with_lock locks key (fun () ->
+    Util.Keyed_lock.with_lock locks key (fun () ->
         step (name ^ " starts") ;
         let%lwt () = Lwt_unix.sleep 0.02 in
         step (name ^ " ends") ;
@@ -1593,7 +1635,7 @@ let test_key_lock () =
        (List.take 2 (List.rev !order)) ;
      let%lwt () =
        match%lwt
-         Util.Key_lock.with_lock locks "x" (fun () -> failwith "oops")
+         Util.Keyed_lock.with_lock locks "x" (fun () -> failwith "oops")
        with
        | () ->
            fail "expected an exception"

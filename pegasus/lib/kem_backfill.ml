@@ -685,33 +685,8 @@ let missing_from_backup ~path db =
     | _ ->
         Error (Sqlite3.errmsg database)
   in
-  let keys =
-    (* otherwise sqlite would put new files next to it *)
-    let immutable =
-      match Unix.stat (path ^ "-wal") with
-      | {st_size; _} ->
-          st_size = 0
-      | exception Unix.Unix_error _ ->
-          true
-    in
-    let uri =
-      Printf.sprintf "file:%s?immutable=%d"
-        (Uri.pct_encode ~component:`Path path)
-        (Bool.to_int immutable)
-    in
-    match Sqlite3.db_open ~mode:`READONLY ~uri:true uri with
-    | database ->
-        Fun.protect
-          ~finally:(fun () ->
-            ignore (Sqlite3.db_close database) ;
-            (* db_close can crash if the garbage collector gets to it as well *)
-            ignore (Sys.opaque_identity database) )
-          (fun () -> read database)
-    | exception Sqlite3.Error e ->
-        Error e
-  in
-  match keys with
-  | Error e ->
+  match Util.Sqlite.with_copy path read with
+  | Error e | (exception Sqlite3.Error e) ->
       Lwt.return_error e
   | Ok keys ->
       fold_accounts

@@ -186,8 +186,9 @@ let verify_commit_signature ~public_key commit =
     ~msg:(commit_signing_bytes commit)
     ~signature:commit.signature
 
-let put_commit t ?(previous : signed_commit option = None) mst_root :
-    (Cid.t * signed_commit) Lwt.t =
+(* signs a commit for the mst at [data]. returns its block as well *)
+let create_commit t ~(previous : signed_commit option) data :
+    Cid.t * signed_commit * bytes =
   let tid_now = Tid.now () in
   let rev =
     match previous with
@@ -203,19 +204,38 @@ let put_commit t ?(previous : signed_commit option = None) mst_root :
     | _ ->
         tid_now
   in
-  let commit = {version= 3; did= t.did; prev= None; rev; data= mst_root} in
-  let signed = sign_commit t commit in
-  let%lwt commit_cid =
-    User_store.put_commit t.db signed |> Lwt_result.get_exn
+  let commit = sign_commit t {version= 3; did= t.did; prev= None; rev; data} in
+  let block = commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson in
+  (Cid.create Dcbor block, commit, block)
+
+(* runs [f] while nothing else in this process can write to the repo. another one
+   still can, like the rebuild-mst command. [f] returns none if that happened, and
+   then starts over *)
+let with_write_lock t (f : unit -> 'a option Lwt.t) : 'a Lwt.t =
+  let rec go attempts =
+    match%lwt f () with
+    | Some result ->
+        Lwt.return result
+    | None when attempts > 1 ->
+        go (attempts - 1)
+    | None ->
+        failwith ("another process keeps writing to the repo of " ^ t.did)
   in
-  t.commit <- Some (commit_cid, signed) ;
-  Lwt.return (commit_cid, signed)
+  User_store.with_write_lock t.db (fun () -> go 10)
 
 let put_initial_commit t : (Cid.t * signed_commit) Lwt.t =
-  let%lwt commit = User_store.get_commit t.db in
-  if commit <> None then failwith ("commit already exists for " ^ t.did) ;
-  let%lwt {root; _} = Mst.create_empty t.db |> Lwt_result.get_exn in
-  put_commit t root
+  with_write_lock t (fun () ->
+      let store = Cached_store.create t.db in
+      let%lwt {root; _} = Cached_mst.create_empty store |> Lwt_result.get_exn in
+      let cid, commit, block = create_commit t ~previous:None root in
+      if%lwt
+        User_store.commit_changes t.db ~expected:None ~commit:(cid, block)
+          ~blocks:(Block_map.entries (Cached_store.get_pending_writes store))
+          ~records:[]
+      then (
+        t.commit <- Some (cid, commit) ;
+        Lwt.return_some (cid, commit) )
+      else failwith ("commit already exists for " ^ t.did) )
 
 let record_with_type collection (value : Lex.repo_record) : Lex.repo_record =
   if String_map.mem "$type" value then value
@@ -257,30 +277,55 @@ let check_path t (write : repo_write) : unit Lwt.t =
         | None ->
             Errors.invalid_request "invalid collection or rkey" )
 
-let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
-    : write_result Lwt.t =
+(* what a batch of writes adds up to *)
+type prepared_writes =
+  { mst: Cached_mst.t
+  ; records: (string * User_store.record_change) list
+  ; ops: Sequencer.Types.commit_evt_op list
+  ; leaves: Block_map.t
+  ; results: apply_writes_result list }
+
+(* works out the result of [writes], without saving any of it *)
+let prepare_writes t (writes : repo_write list) ~(previous : signed_commit) :
+    prepared_writes Lwt.t =
   let open Sequencer.Types in
-  (* the writes are saved one by one, so check all of them before the first *)
   let%lwt () = Lwt_list.iter_s (check_path t) writes in
-  let%lwt prev_commit =
-    match%lwt User_store.get_commit t.db with
-    | Some (_, commit) ->
-        Lwt.return commit
+  let mst = ref (Cached_mst.create (Cached_store.create t.db) previous.data) in
+  let records : User_store.record_change String_map.t ref =
+    ref String_map.empty
+  in
+  let ops_rev : commit_evt_op list ref = ref [] in
+  let leaves = ref Block_map.empty in
+  let error_invalid_swap fmt =
+    Printf.ksprintf (Errors.invalid_request ~name:"InvalidSwap") fmt
+  in
+  let cid_str = Option.fold ~none:"null" ~some:Cid.to_string in
+  (* later writes see what earlier ones did *)
+  let current_cid path =
+    match String_map.find_opt path !records with
+    | Some (Put {cid; _}) ->
+        Lwt.return_some cid
+    | Some Remove ->
+        Lwt.return_none
     | None ->
-        failwith ("failed to retrieve commit for " ^ t.did)
+        get_record_cid t path
   in
-  if swap_commit <> None && swap_commit <> Option.map fst t.commit then
-    Errors.invalid_request ~name:"InvalidSwap"
-      (Format.sprintf "swapCommit cid %s did not match last commit cid %s"
-         (Cid.to_string (Option.get swap_commit))
-         (match t.commit with Some (c, _) -> Cid.to_string c | None -> "null") ) ;
-  let cached_store = Cached_store.create t.db in
-  let mst : Cached_mst.t ref =
-    ref (Cached_mst.create cached_store prev_commit.data)
+  let put path collection value =
+    let cid, data =
+      Lex.to_cbor_block (`LexMap (record_with_type collection value))
+    in
+    let blobs =
+      Util.find_blob_refs value |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
+    in
+    records :=
+      String_map.add path
+        (User_store.Put {cid; data; since= Tid.now (); blobs})
+        !records ;
+    leaves := Block_map.set cid data !leaves ;
+    let%lwt new_mst = Cached_mst.add !mst path cid in
+    mst := new_mst ;
+    Lwt.return cid
   in
-  (* ops to emit, built in loop because prev_data (previous cid) is otherwise inaccessible *)
-  let commit_ops_rev : commit_evt_op list ref = ref [] in
-  let added_leaves = ref Block_map.empty in
   let%lwt results =
     Lwt_list.map_s
       (fun (w : repo_write) ->
@@ -290,38 +335,18 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
             let path = Format.sprintf "%s/%s" collection rkey in
             let uri = Format.sprintf "at://%s/%s" t.did path in
             let%lwt () =
-              match%lwt User_store.get_record_cid t.db path with
+              match%lwt current_cid path with
               | Some cid ->
-                  Errors.invalid_request ~name:"InvalidSwap"
-                    (Format.sprintf
-                       "attempted to write record %s that already exists with \
-                        cid %s"
-                       path (Cid.to_string cid) )
+                  error_invalid_swap
+                    "attempted to write record %s that already exists with cid \
+                     %s"
+                    path (Cid.to_string cid)
               | None ->
-                  Lwt.return ()
+                  Lwt.return_unit
             in
-            let%lwt cid, block =
-              User_store.put_record t.db
-                (`LexMap (record_with_type collection value))
-                path
-            in
-            added_leaves := Block_map.set cid block !added_leaves ;
-            commit_ops_rev :=
-              {action= `Create; path; cid= Some cid; prev= None}
-              :: !commit_ops_rev ;
-            let%lwt new_mst = Cached_mst.add !mst path cid in
-            mst := new_mst ;
-            let refs =
-              Util.find_blob_refs value
-              |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
-            in
-            let%lwt () =
-              match%lwt User_store.put_blob_refs t.db path refs with
-              | Ok () ->
-                  Lwt.return ()
-              | Error err ->
-                  raise err
-            in
+            let%lwt cid = put path collection value in
+            ops_rev :=
+              {action= `Create; path; cid= Some cid; prev= None} :: !ops_rev ;
             Lwt.return
               (Create
                  {type'= "com.atproto.repo.applyWrites#createResult"; uri; cid}
@@ -329,88 +354,31 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
         | Update {collection; rkey; value; swap_record; _} ->
             let path = Format.sprintf "%s/%s" collection rkey in
             let uri = Format.sprintf "at://%s/%s" t.did path in
-            let%lwt existing_record = User_store.get_record t.db path in
-            let old_cid =
-              Option.map (fun (r : record) -> r.cid) existing_record
-            in
-            ( if
-                (swap_record <> None && swap_record <> old_cid)
-                || (swap_record = None && old_cid = None)
-              then
-                let cid_str =
-                  match old_cid with
-                  | Some cid ->
-                      Cid.to_string cid
-                  | None ->
-                      "null"
-                in
-                Errors.invalid_request ~name:"InvalidSwap"
-                  (Format.sprintf "attempted to update record %s with cid %s"
-                     path cid_str ) ) ;
-            let old_blob_refs =
-              match existing_record with
-              | Some record ->
-                  Util.find_blob_refs record.value
-                  |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
-              | None ->
-                  []
-            in
-            let%lwt new_cid, new_block =
-              User_store.put_record t.db
-                (`LexMap (record_with_type collection value))
-                path
-            in
-            added_leaves := Block_map.set new_cid new_block !added_leaves ;
-            commit_ops_rev :=
-              {action= `Update; path; cid= Some new_cid; prev= old_cid}
-              :: !commit_ops_rev ;
-            let%lwt new_mst = Cached_mst.add !mst path new_cid in
-            mst := new_mst ;
-            let new_blob_refs =
-              Util.find_blob_refs value
-              |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
-            in
-            let%lwt () = User_store.replace_blob_refs t.db path new_blob_refs in
-            let removed_blob_refs =
-              List.filter
-                (* include old refs such that *)
-                (fun old_ref ->
-                  (* there isn't a new ref such that *)
-                  not
-                    (List.exists
-                       (* the new ref equals the old ref *)
-                       (fun new_ref -> Cid.equal old_ref new_ref )
-                       new_blob_refs ) )
-                old_blob_refs
-            in
-            let%lwt () =
-              User_store.delete_unreferenced_blobs t.db removed_blob_refs
-            in
+            let%lwt old_cid = current_cid path in
+            if
+              (swap_record <> None && swap_record <> old_cid)
+              || (swap_record = None && old_cid = None)
+            then
+              error_invalid_swap "attempted to update record %s with cid %s"
+                path (cid_str old_cid) ;
+            let%lwt cid = put path collection value in
+            ops_rev :=
+              {action= `Update; path; cid= Some cid; prev= old_cid} :: !ops_rev ;
             Lwt.return
               (Update
-                 { type'= "com.atproto.repo.applyWrites#updateResult"
-                 ; uri
-                 ; cid= new_cid } )
+                 {type'= "com.atproto.repo.applyWrites#updateResult"; uri; cid}
+              )
         | Delete {collection; rkey; swap_record; _} ->
             let path = Format.sprintf "%s/%s" collection rkey in
-            let%lwt cid = get_record_cid t path in
-            ( if cid = None || (swap_record <> None && swap_record <> cid) then
-                let cid_str =
-                  match cid with
-                  | Some cid ->
-                      Cid.to_string cid
-                  | None ->
-                      "null"
-                in
-                Errors.invalid_request ~name:"InvalidSwap"
-                  (Format.sprintf "attempted to delete record %s with cid %s"
-                     path cid_str ) ) ;
-            let%lwt () = User_store.delete_record t.db path in
+            let%lwt cid = current_cid path in
+            if cid = None || (swap_record <> None && swap_record <> cid) then
+              error_invalid_swap "attempted to delete record %s with cid %s"
+                path (cid_str cid) ;
+            records := String_map.add path User_store.Remove !records ;
             let%lwt () =
               if Mist.Util.is_valid_mst_key path then (
-                commit_ops_rev :=
-                  {action= `Delete; path; cid= None; prev= cid}
-                  :: !commit_ops_rev ;
+                ops_rev :=
+                  {action= `Delete; path; cid= None; prev= cid} :: !ops_rev ;
                 let%lwt new_mst = Cached_mst.delete !mst path in
                 mst := new_mst ;
                 Lwt.return_unit )
@@ -422,42 +390,154 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
               (Delete {type'= "com.atproto.repo.applyWrites#deleteResult"}) )
       writes
   in
-  let commit_ops = List.rev !commit_ops_rev in
-  let new_mst = !mst in
-  (* flush all writes, ensuring all blocks are written or none are *)
-  let%lwt () =
-    match%lwt Cached_store.flush_writes cached_store with
-    | Ok () ->
-        Lwt.return_unit
-    | Error e ->
-        raise e
-  in
-  let%lwt new_commit = put_commit t new_mst.root ~previous:(Some prev_commit) in
-  let new_commit_cid, new_commit_signed = new_commit in
-  let commit_block =
-    new_commit_signed |> signed_commit_to_yojson |> Dag_cbor.encode_yojson
-  in
-  let proof_keys =
-    List.map (fun ({path; _} : commit_evt_op) -> path) commit_ops
-  in
+  Lwt.return
+    { mst= !mst
+    ; records= String_map.bindings !records
+    ; ops= List.rev !ops_rev
+    ; leaves= !leaves
+    ; results }
+
+(* the part of the repo that a commit event has to include *)
+let commit_event_blocks {mst; ops; leaves; _} (commit_cid, commit_block) :
+    bytes Lwt.t =
   let%lwt proof_blocks =
-    Cached_mst.proof_for_keys new_mst new_mst.root proof_keys
+    List.map (fun ({path; _} : Sequencer.Types.commit_evt_op) -> path) ops
+    |> Cached_mst.proof_for_keys mst mst.root
   in
-  let proof_blocks = Block_map.merge proof_blocks !added_leaves in
-  let block_stream =
-    proof_blocks |> Block_map.entries |> Lwt_seq.of_list
-    |> Lwt_seq.cons (new_commit_cid, commit_block)
-  in
-  let%lwt blocks =
-    Car.blocks_to_stream new_commit_cid block_stream |> Car.collect_stream
-  in
+  Block_map.merge proof_blocks leaves
+  |> Block_map.entries |> Lwt_seq.of_list
+  |> Lwt_seq.cons (commit_cid, commit_block)
+  |> Car.blocks_to_stream commit_cid
+  |> Car.collect_stream
+
+(* tells the firehose about commits that it doesn't know of yet. needs the write
+   lock, so that they stay in order. one can be announced twice if this is cut
+   short, but consumers ignore a rev that they've already seen *)
+let announce_commits t ds : unit Lwt.t =
+  let%lwt events = User_store.list_pending_events t.db in
+  Lwt_list.iter_s
+    (fun (rev, data) ->
+      let%lwt () =
+        match Sequencer.Parse.parse_commit data with
+        | Ok evt ->
+            Sequencer.sequence_commit ds evt ~data |> Lwt.map ignore
+        | Error e ->
+            (* it could never be sent, and would be in the way of later ones *)
+            Log.err (fun log ->
+                log "skipping unreadable event for commit %s of %s: %s" rev
+                  t.did e ) ;
+            Lwt.return_unit
+      in
+      User_store.delete_pending_event t.db rev )
+    events
+
+(* the next write does this too, but that could take a while *)
+let rec retry_announcing ?(delay = 1.) t ds : unit Lwt.t =
+  let%lwt () = Lwt_unix.sleep delay in
+  try%lwt
+    User_store.with_write_lock t.db (fun () ->
+        match%lwt Data_store.get_actor_by_identifier t.did ds with
+        | Some {deactivated_at= None; _} ->
+            announce_commits t ds
+        | _ ->
+            (* consumers were told to forget about the account. if it's activated
+               again, this is up to the next write *)
+            Lwt.return_unit )
+  with _ -> retry_announcing ~delay:(Float.min 600. (delay *. 2.)) t ds
+
+let announce_or_retry t ds : unit Lwt.t =
+  try%lwt announce_commits t ds
+  with exn ->
+    Log.err (fun log ->
+        log "commits of %s aren't in the firehose yet: %s" t.did
+          (Printexc.to_string exn) ) ;
+    Lwt.async (fun () -> retry_announcing t ds) ;
+    Lwt.return_unit
+
+(* the account could have been deleted or deactivated since the repo was loaded.
+   needs the write lock *)
+let check_active t ds : unit Lwt.t =
+  match%lwt Data_store.get_actor_by_identifier t.did ds with
+  | Some {deactivated_at= None; _} ->
+      Lwt.return_unit
+  | Some _ ->
+      Errors.invalid_request ~name:"RepoDeactivated"
+        ("repository " ^ t.did ^ " is deactivated")
+  | None ->
+      Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
+
+(* like apply_writes, but [plan] decides what to write once nothing else can
+   change the repo. it gets the cid of the current commit, and can run more than
+   once. nothing is written if it returns an error *)
+let apply_planned_writes (t : t)
+    (plan : current_commit:Cid.t -> (repo_write list, 'e) Lwt_result.t)
+    (swap_commit : Cid.t option) : (write_result, 'e) Lwt_result.t =
   let%lwt ds = Data_store.connect () in
-  let%lwt _ =
-    Sequencer.sequence_commit ds ~did:t.did ~commit:new_commit_cid
-      ~rev:new_commit_signed.rev ~blocks ~ops:commit_ops ~since:prev_commit.rev
-      ~prev_data:prev_commit.data ()
-  in
-  Lwt.return {commit= new_commit; results}
+  with_write_lock t (fun () ->
+      let%lwt () = check_active t ds in
+      (* events have to be in the same order as their commits *)
+      let%lwt () = announce_commits t ds in
+      let%lwt previous_cid, previous =
+        match%lwt User_store.get_commit t.db with
+        | Some commit ->
+            Lwt.return commit
+        | None ->
+            failwith ("failed to retrieve commit for " ^ t.did)
+      in
+      ( match swap_commit with
+      | Some cid when not (Cid.equal cid previous_cid) ->
+          Errors.invalid_request ~name:"InvalidSwap"
+            (Format.sprintf "swapCommit cid %s did not match last commit cid %s"
+               (Cid.to_string cid)
+               (Cid.to_string previous_cid) )
+      | _ ->
+          () ) ;
+      match%lwt plan ~current_commit:previous_cid with
+      | Error e ->
+          Lwt.return_some (Error e)
+      | Ok writes ->
+          let%lwt ({mst; records; ops; results; _} as prepared) =
+            prepare_writes t writes ~previous
+          in
+          let commit_cid, commit, commit_block =
+            create_commit t ~previous:(Some previous) mst.root
+          in
+          let%lwt event_blocks =
+            commit_event_blocks prepared (commit_cid, commit_block)
+          in
+          let event =
+            Sequencer.encode_commit ~did:t.did ~commit:commit_cid
+              ~rev:commit.rev ~blocks:event_blocks ~ops ~since:previous.rev
+              ~prev_data:previous.data ()
+          in
+          let%lwt committed =
+            User_store.commit_changes t.db ~expected:(Some previous_cid)
+              ~commit:(commit_cid, commit_block)
+              ~blocks:
+                ( Cached_store.get_pending_writes mst.blockstore
+                |> Block_map.entries )
+              ~records ~event:(commit.rev, event)
+          in
+          if not committed then Lwt.return_none
+          else (
+            t.commit <- Some (commit_cid, commit) ;
+            let%lwt () = announce_or_retry t ds in
+            Lwt.return_some (Ok {commit= (commit_cid, commit); results}) ) )
+
+type nothing = |
+
+(* saves all of [writes], or none if any of them fail *)
+let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
+    : write_result Lwt.t =
+  match%lwt
+    apply_planned_writes t
+      (fun ~current_commit:_ -> Lwt.return_ok writes)
+      swap_commit
+  with
+  | Ok result ->
+      Lwt.return result
+  | Error (_ : nothing) ->
+      .
 
 let load ?create ?(ensure_active = false) ?user_db did : t Lwt.t =
   let%lwt ds_conn = Data_store.connect () in
@@ -484,6 +564,43 @@ let load ?create ?(ensure_active = false) ?user_db did : t Lwt.t =
   let key = Kleidos.parse_multikey_str actor.signing_key in
   let%lwt commit = User_store.get_commit user_db in
   Lwt.return {key; did; actor; db= user_db; commit}
+
+(* if the process stops right after a commit was saved, the firehose doesn't know
+   of it yet, and it could be a long time until the account's next write *)
+let announce_all_pending ds : unit Lwt.t =
+  let announce did =
+    if%lwt User_store.has_pending_events did then
+      let%lwt t = load did in
+      User_store.with_write_lock t.db (fun () ->
+          let%lwt () = check_active t ds in
+          announce_or_retry t ds )
+  in
+  let rec go cursor =
+    match%lwt Data_store.list_actors_filtered ~cursor ~filter:"" ds with
+    | [] ->
+        Lwt.return_unit
+    | actors ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun ({did; deactivated_at; _} : Data_store.Types.actor) ->
+              if deactivated_at <> None then Lwt.return_unit
+              else
+                try%lwt announce did
+                with exn ->
+                  Log.err (fun log ->
+                      log "failed to look for unannounced commits of %s: %s" did
+                        (Printexc.to_string exn) ) ;
+                  Lwt.return_unit )
+            actors
+        in
+        go (List.nth actors (List.length actors - 1)).did
+  in
+  try%lwt go ""
+  with exn ->
+    Log.err (fun log ->
+        log "failed to look for unannounced commits: %s"
+          (Printexc.to_string exn) ) ;
+    Lwt.return_unit
 
 let export_car t : Car.stream Lwt.t =
   let%lwt root, commit =
@@ -557,7 +674,44 @@ let export_car t : Car.stream Lwt.t =
   let all_blocks = Lwt_seq.cons (root, commit_block) blocks_stream in
   Lwt.return @@ Car.blocks_to_stream root all_blocks
 
-let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
+(* the keys that a repo that's being imported can be signed with *)
+type signing_keys =
+  { current: Kleidos.key
+  ; earlier: unit -> Kleidos.key list Lwt.t
+        (** only looked up if it isn't signed with the current one *) }
+
+let published_signing_keys did : signing_keys Lwt.t =
+  let%lwt did_doc =
+    match%lwt Id_resolver.Did.resolve ~skip_cache:true did with
+    | Ok doc ->
+        Lwt.return doc
+    | Error e ->
+        Lwt.fail_with ("could not resolve commit signer: " ^ e)
+  in
+  let current =
+    match Id_resolver.Did.Document.get_verification_key did_doc "#atproto" with
+    | Some key ->
+        Kleidos.parse_multikey_str key
+    | None ->
+        failwith "DID document is missing the atproto signing key"
+  in
+  let earlier () =
+    if not (String.starts_with ~prefix:"did:plc:" did) then Lwt.return []
+    else
+      match%lwt Plc.get_signing_keys did with
+      | Ok keys ->
+          List.filter_map
+            (fun key ->
+              try Some (Kleidos.parse_multikey_str key) with _ -> None )
+            keys
+          |> Lwt.return
+      | Error e ->
+          Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+  in
+  Lwt.return {current; earlier}
+
+let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
+    : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
     let%lwt roots, blocks_seq = Car.read_car_stream stream in
@@ -606,24 +760,21 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
     (* A CAR can be internally hash-consistent while still being forged. Verify
        the signed root commit against the account's current atproto key before
        any imported data is committed to local storage. *)
-    let%lwt did_doc =
-      match%lwt Id_resolver.Did.resolve ~skip_cache:true commit.did with
-      | Ok doc ->
-          Lwt.return doc
-      | Error e ->
-          Lwt.fail_with ("could not resolve commit signer: " ^ e)
+    let%lwt keys = signing_keys commit.did in
+    let is_signed_with public_key commit =
+      try verify_commit_signature ~public_key commit with _ -> false
     in
-    let public_key =
-      match
-        Id_resolver.Did.Document.get_verification_key did_doc "#atproto"
-      with
-      | Some key ->
-          Kleidos.parse_multikey_str key
-      | None ->
-          failwith "DID document is missing the atproto signing key"
+    let has_current_signature = is_signed_with keys.current commit in
+    let%lwt is_valid =
+      if has_current_signature then Lwt.return_true
+      else
+        (* moving an account changes its key, but the repo is only signed again
+           by the next write. so if there hasn't been one since the last move,
+           this is signed with an earlier key *)
+        keys.earlier ()
+        |> Lwt.map (List.exists (fun key -> is_signed_with key commit))
     in
-    if not (verify_commit_signature ~public_key commit) then
-      failwith "repository commit signature is invalid" ;
+    if not is_valid then failwith "repository commit signature is invalid" ;
     let mst_blocks, leaves =
       Mist.Mst.blocks_and_leaves_from_blocks ~strict:true all_blocks commit.data
     in
@@ -652,48 +803,103 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
         ([], []) leaves
     in
     let record_data = List.rev record_data in
-    let%lwt _ =
-      Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
-          Util.Sqlite.transact conn (fun () ->
-              let$! _ = User_store.Queries.put_commit root commit_bytes conn in
-              let$! () = User_store.Queries.clear_mst conn in
-              let$! () = User_store.Bulk.put_blocks mst_blocks conn in
-              let$! () =
-                [%rapper execute {sql| DELETE FROM records |sql}] () conn
-              in
-              let$! () = User_store.Bulk.put_records record_data conn in
-              let$! () = User_store.Bulk.put_blob_refs blob_refs conn in
-              Lwt.return_ok () ) )
+    (* a copy from before the account moved here can only be missing what was written
+       since. if the account lives somewhere else, what's here is the older one *)
+    let lives_here =
+      Kleidos.(
+        pubkey_to_did_key keys.current = pubkey_to_did_key (derive_pubkey t.key) )
     in
-    t.commit <- Some (root, commit) ;
+    let is_older_than current_bytes =
+      (not has_current_signature)
+      && lives_here
+      &&
+      match
+        current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
+      with
+      | Ok current ->
+          commit.rev < current.rev
+      | Error _ | (exception _) ->
+          false
+    in
+    let is_outdated = ref false in
+    let%lwt () =
+      User_store.with_write_lock t.db (fun () ->
+          let%lwt () =
+            Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
+                Util.Sqlite.transact ~immediate:true conn (fun () ->
+                    (* reading the stream can take minutes, so what's here is
+                       only known now that nothing else can change it *)
+                    let$! current = User_store.Queries.get_commit conn in
+                    let$! record_count =
+                      User_store.Queries.count_records () conn
+                    in
+                    match current with
+                    (* a new account starts with an empty repo, which is fine to
+                       replace *)
+                    | Some (_, data) when record_count > 0 && is_older_than data
+                      ->
+                        is_outdated := true ;
+                        Lwt.return_ok ()
+                    | _ ->
+                        let$! _ =
+                          User_store.Queries.put_commit root commit_bytes conn
+                        in
+                        let$! () = User_store.Queries.clear_mst conn in
+                        let$! () = User_store.Bulk.put_blocks mst_blocks conn in
+                        let$! () =
+                          [%rapper execute {sql| DELETE FROM records |sql}]
+                            () conn
+                        in
+                        let$! () =
+                          User_store.Bulk.put_records record_data conn
+                        in
+                        let$! () =
+                          User_store.Bulk.put_blob_refs blob_refs conn
+                        in
+                        Lwt.return_ok () ) )
+          in
+          if !is_outdated then
+            failwith "this repository is older than the one that's already here" ;
+          t.commit <- Some (root, commit) ;
+          Lwt.return_unit )
+    in
     Lwt.return_ok t
   with exn -> Lwt.return_error exn
 
 let rebuild_mst t : (Cid.t * signed_commit, exn) Lwt_result.t =
-  try%lwt
-    let%lwt record_cids, invalid =
-      User_store.get_all_record_cids t.db
-      |> Lwt.map
-           (List.partition (fun (path, _) -> Mist.Util.is_valid_mst_key path))
-    in
-    List.iter
-      (fun (path, _) ->
-        Logs.warn (fun m -> m "skipping record with invalid path %S" path) )
-      invalid ;
-    let record_count = List.length record_cids in
-    Logs.info (fun m -> m "rebuilding MST from %d records" record_count) ;
-    let%lwt () = User_store.clear_mst t.db in
-    Logs.info (fun m -> m "cleared existing MST blocks") ;
-    let%lwt mst_result = Mst.of_assoc t.db record_cids in
-    Logs.info (fun m ->
-        m "built new MST with root %s" (Cid.to_string mst_result.root) ) ;
-    let%lwt prev_commit = User_store.get_commit t.db in
-    let%lwt new_commit =
-      put_commit t mst_result.root ~previous:(Option.map snd prev_commit)
-    in
-    let commit_cid, commit = new_commit in
-    Logs.info (fun m ->
-        m "inserted new commit %s with rev %s" (Cid.to_string commit_cid)
-          commit.rev ) ;
-    Lwt.return_ok new_commit
-  with exn -> Lwt.return_error exn
+  Lwt_result.catch (fun () ->
+      with_write_lock t (fun () ->
+          let%lwt previous = User_store.get_commit t.db in
+          let%lwt record_cids, invalid =
+            User_store.get_all_record_cids t.db
+            |> Lwt.map
+                 (List.partition (fun (path, _) ->
+                      Mist.Util.is_valid_mst_key path ) )
+          in
+          List.iter
+            (fun (path, _) ->
+              Logs.warn (fun m ->
+                  m "skipping record with invalid path %S" path ) )
+            invalid ;
+          Logs.info (fun m ->
+              m "rebuilding MST from %d records" (List.length record_cids) ) ;
+          let store = Cached_store.create t.db in
+          let%lwt {root; _} = Cached_mst.of_assoc store record_cids in
+          Logs.info (fun m ->
+              m "built new MST with root %s" (Cid.to_string root) ) ;
+          let cid, commit, block =
+            create_commit t ~previous:(Option.map snd previous) root
+          in
+          if%lwt
+            User_store.commit_changes t.db ~replace_mst:true
+              ~expected:(Option.map fst previous) ~commit:(cid, block)
+              ~blocks:
+                (Block_map.entries (Cached_store.get_pending_writes store))
+              ~records:[]
+          then (
+            t.commit <- Some (cid, commit) ;
+            Logs.info (fun m ->
+                m "inserted new commit %s with rev %s" (Cid.to_string cid)
+                  commit.rev ) ;
+            Lwt.return_some (cid, commit) )
+          else Lwt.return_none ) )

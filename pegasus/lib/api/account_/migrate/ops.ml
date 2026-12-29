@@ -67,16 +67,9 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
             | Error e ->
                 Lwt.return_error e
             | Ok () ->
-                let signing_key, signing_pubkey =
-                  Kleidos.K256.generate_keypair ()
-                in
-                let sk_priv_mk = Kleidos.K256.privkey_to_multikey signing_key in
-                let kem_key, _ = Kleidos.P256.generate_keypair () in
-                let%lwt () =
-                  Data_store.create_actor ~did ~handle ~email ~password
-                    ~signing_key:sk_priv_mk
-                    ~kem_key:(Kleidos.P256.privkey_to_multikey kem_key)
-                    db
+                let%lwt signing_key =
+                  Data_store.create_migrating_actor ~did ~handle ~email
+                    ~password db
                 in
                 let%lwt () = Data_store.deactivate_actor did db in
                 let () =
@@ -89,8 +82,7 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Sequencer.sequence_account db ~did ~active:false
                     ~status:`Deactivated ()
                 in
-                Lwt.return_ok (Kleidos.K256.pubkey_to_did_key signing_pubkey) )
-        ) ) )
+                Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) )
 
 let friendly_exception = function
   | Failure message | Invalid_argument message ->

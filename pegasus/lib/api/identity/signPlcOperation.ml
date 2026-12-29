@@ -22,10 +22,14 @@ let handler =
             Plc.with_update_lock did (fun () ->
                 (* it can only be submitted if nothing else is before that *)
                 let%lwt () = Kem_backfill.hold_off ~did db in
-                Plc.get_audit_log did )
+                Plc.get_latest_operation did )
           with
-          | Ok log ->
-              let latest = Mist.Util.last log |> Option.get in
+          | Ok latest ->
+              if
+                not
+                  (Plc.can_sign_next
+                     ~rotation_keys:latest.operation.rotation_keys )
+              then Errors.invalid_request Plc.cannot_sign_next ;
               let input_vm =
                 Option.map
                   (fun v ->
