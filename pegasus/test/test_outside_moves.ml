@@ -334,7 +334,8 @@ let test_moving_here db =
     && Json.Util.member "activated" status = `Bool false ) ;
   let%lwt {deactivated_at; _} = actor db in
   check bool "still isn't active" true (deactivated_at <> None) ;
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt activated = Api.Server.ActivateAccount.activate_account ~did db in
+  check bool "activated" true (activated = Ok ()) ;
   let%lwt found = events db in
   check (list string) "now relays are told"
     ["#account"; "#identity"; "#sync"]

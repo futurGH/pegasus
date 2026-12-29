@@ -14,7 +14,7 @@ let reserve_key ~purpose ~did db =
   match did with
   | None ->
       Errors.invalid_request "did is required"
-  | Some did when not (Util.Syntax.is_did did) ->
+  | Some did when not (User_store.is_supported_did did) ->
       Errors.invalid_request "invalid did"
   | Some did -> (
     match%lwt Data_store.reserve_key ~purpose ~did db with

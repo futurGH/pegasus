@@ -3,7 +3,7 @@ services:
         build: .
         image: ghcr.io/futurgh/pegasus:latest
         ports:
-            - "8008:8008"
+            - "127.0.0.1:8008:8008"
         volumes:
             - pds:/data
         environment:
@@ -17,6 +17,7 @@ services:
             - PDS_ADMIN_PASSWORD=${PDS_ADMIN_PASSWORD:?}
             - PDS_CRAWLERS=${PDS_CRAWLERS:-https://bsky.network}
             - PDS_DPOP_NONCE_SECRET=${PDS_DPOP_NONCE_SECRET:-}
+            - PDS_TRUSTED_PROXIES=${PDS_TRUSTED_PROXIES:-}
             - PDS_DISABLE_SSRF_PROTECTION=${PDS_DISABLE_SSRF_PROTECTION:-false}
             - PDS_FAVICON_URL=${PDS_FAVICON_URL:-}
 

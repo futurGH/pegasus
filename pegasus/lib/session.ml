@@ -223,9 +223,7 @@ let is_logged_in req did =
   | None ->
       Lwt.return false
 
-(* someone whose database can't be used still has to be able to switch accounts and
-   sign out, so this never fails *)
-let get_avatar did : string option Lwt.t =
+let find_avatar did =
   try%lwt
     let%lwt us = User_store.connect did in
     match%lwt User_store.get_record us "app.bsky.actor.profile/self" with
@@ -243,8 +241,10 @@ let get_avatar did : string option Lwt.t =
     | None ->
         Lwt.return_none
   with exn ->
+    (* like an account that was interrupted while it was being created. its owner
+       needs the page to finish it *)
     Log.warn (fun log ->
-        log "couldn't get the avatar of %s: %s" did (Printexc.to_string exn) ) ;
+        log "failed to find the avatar of %s: %s" did (Printexc.to_string exn) ) ;
     Lwt.return_none
 
 let list_logged_in_actors req db =
@@ -258,7 +258,7 @@ let list_logged_in_actors req db =
           (fun did ->
             match%lwt Data_store.get_actor_by_identifier did db with
             | Some {handle; _} ->
-                let%lwt avatar_data_uri = get_avatar did in
+                let%lwt avatar_data_uri = find_avatar did in
                 Lwt.return_some {did; handle; avatar_data_uri}
             | _ ->
                 Lwt.return_none )

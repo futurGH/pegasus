@@ -33,8 +33,7 @@ let handler =
               Errors.internal_error ~msg:"actor not found" () )
         | _ -> (
             let%lwt {email} = Xrpc.parse_body req input_of_yojson in
-            let email = String.lowercase_ascii email in
-            match%lwt Data_store.get_actor_by_identifier email db with
+            match%lwt Data_store.get_actor_by_login email db with
             | Some actor ->
                 Lwt.return_some actor
             | None ->

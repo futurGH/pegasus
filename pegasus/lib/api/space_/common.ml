@@ -212,7 +212,7 @@ let repo_not_found repo =
 let reader_address (ctx : Xrpc.context) =
   match ctx.auth with
   | SpaceCredential _ ->
-      Some (Util.request_ip ctx.req)
+      Some (Util.request_network ctx.req)
   | _ ->
       None
 
@@ -232,7 +232,7 @@ let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
       then
         Errors.invalid_request ~name:"InvalidCredential"
           "the space credential is for something else" ;
-      let address = Util.request_ip ctx.req in
+      let address = Util.request_network ctx.req in
       Space.Turns.with_turn ~did:repo ~address (fun () ->
           match%lwt Data_store.get_actor_by_identifier repo ctx.db with
           | Some {deactivated_at= None; _} ->

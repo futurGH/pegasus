@@ -111,6 +111,13 @@ module Queries = struct
     [%rapper get_one {sql| SELECT @int{COUNT(*)} FROM mst |sql}]
 
   (* repo commit *)
+  let count_tables =
+    [%rapper
+      get_one
+        {sql| SELECT @int{COUNT(*)} FROM sqlite_master
+              WHERE type = 'table' AND name = %string{name}
+        |sql}]
+
   let get_commit =
     [%rapper
       get_opt
@@ -1701,7 +1708,11 @@ let rec retry_backfill ~delay t : unit Lwt.t =
 
 (* a did becomes part of a file name. the only percent-encoded character dids need
    is the colon before a did:web's port *)
-let db_location did =
+(* most filesystems have a limit of 255 bytes. sqlite adds .db-journal *)
+let max_did_length = 244
+
+(* whether we can have an account with this did *)
+let is_supported_did did =
   let rec is_safe i =
     match did.[i] with
     | exception Invalid_argument _ ->
@@ -1717,8 +1728,10 @@ let db_location did =
     | _ ->
         false
   in
-  if Util.Syntax.is_did did && is_safe 0 then
-    Util.Constants.user_db_location did
+  String.length did <= max_did_length && Util.Syntax.is_did did && is_safe 0
+
+let db_location did =
+  if is_supported_did did then Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
 (* an open database takes about three files, and a process can often have only 1,024 *)
@@ -1796,10 +1809,8 @@ let connect ?create ?(is_migration = false) did : t Lwt.t =
           | None ->
               let file = Util.Constants.user_db_filepath did in
               (* the pool itself can't create it. otherwise something that still
-                 uses the pool after the account was deleted would bring it back.
-                 closing an existing one would drop any locks that sqlite has on it *)
-              if create = Some true && not (Sys.file_exists file) then
-                Util.mkfile_p file ~perm:0o644 ;
+                 uses the pool after the account was deleted would bring it back *)
+              if create = Some true then Util.mkfile_p file ~perm:0o644 ;
               connect_exn ~is_migration did )
 
 (* runs [f], which can delete the account's database. a pool that stayed open would
@@ -1957,15 +1968,109 @@ let count_blocks t : int Lwt.t =
 
 (* repo commit *)
 
+let decode_commit (cid, data) : Cid.t * signed_commit =
+  ( cid
+  , data |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
+    |> Result.get_ok )
+
 let get_commit t : (Cid.t * signed_commit) option Lwt.t =
   let%lwt commit = Util.Sqlite.use_pool t.db Queries.get_commit in
-  Lwt.return
-  @@ Option.map
-       (fun (cid, data) ->
-         ( cid
-         , data |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
-           |> Result.get_ok ) )
-       commit
+  Lwt.return @@ Option.map decode_commit commit
+
+(* why the server can't use the files of an account's database, if they're the
+   problem. someone has to change them then *)
+let find_file_problem did : string option =
+  let file = Util.Constants.user_db_filepath did in
+  let check path =
+    match Unix.stat path with
+    | {st_kind= S_REG; _} -> (
+      match Unix.access path [R_OK; W_OK] with
+      | () ->
+          None
+      | exception Unix.Unix_error ((EACCES | EPERM), _, _) ->
+          Some (path ^ " can't be read and written")
+      | exception Unix.Unix_error _ ->
+          None )
+    | _ ->
+        Some (path ^ " isn't a file")
+    | exception Unix.Unix_error _ ->
+        None
+  in
+  List.find_map check [file; file ^ "-wal"; file ^ "-shm"]
+
+(* the latest commit, for looking at many accounts. [connect] keeps a database open,
+   and there can be more accounts than files that can be open at once.
+
+   none if there's no repo, or if it can't be read until someone repairs it. it fails
+   if there's another problem, which might be gone the next time *)
+let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
+  let has_file () =
+    is_supported_did did
+    && Sys.file_exists (Util.Constants.user_db_filepath did)
+  in
+  let read_file () =
+    let uri =
+      Uri.add_query_params' (db_location did)
+        [("create", "false"); ("write", "true")]
+    in
+    Util.Sqlite.with_connection uri (fun conn ->
+        let open Lwt_result.Syntax in
+        (* the server might have stopped before it was set up *)
+        let* tables = Queries.count_tables ~name:"repo_commit" conn in
+        if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
+  in
+  let read () =
+    try%lwt
+      match%lwt
+        (* so that the account isn't deleted and created again until it's closed.
+           closing deletes the -wal file, which would be the one of the new
+           database *)
+        with_connect_lock did (fun () ->
+            match (Hashtbl.find_opt pool_cache did, find_file_problem did) with
+            | Some t, _ ->
+                Lwt.return_ok (`Open t)
+            | None, Some problem ->
+                Lwt.return_error problem
+            | None, None ->
+                let%lwt commit = read_file () in
+                Lwt.return_ok (`Read commit) )
+      with
+      | Ok (`Open t) ->
+          Util.Sqlite.use_pool t.db Queries.get_commit |> Lwt.map Result.ok
+      | Ok (`Read commit) ->
+          Lwt.return_ok commit
+      | Error problem ->
+          Lwt.return_error problem
+    with exn when Util.Sqlite.is_unusable exn ->
+      Lwt.return_error
+        (Option.value
+           (Util.Sqlite.explain_error exn)
+           ~default:(Printexc.to_string exn) )
+  in
+  let skip_empty () =
+    Log.warn (fun log -> log "%s isn't listed, because it has no repo" did) ;
+    Lwt.return_none
+  in
+  let skip_broken problem =
+    Log.err (fun log -> log "%s isn't listed: %s" did problem) ;
+    Lwt.return_none
+  in
+  if not (has_file ()) then skip_empty ()
+  else
+    match%lwt read () with
+    | Ok None ->
+        skip_empty ()
+    | Ok (Some commit) -> (
+      match decode_commit commit with
+      | commit ->
+          Lwt.return_some commit
+      | exception _ ->
+          skip_broken "its commit is damaged" )
+    | Error problem ->
+        skip_broken problem
+    (* it was just deleted *)
+    | exception _ when not (has_file ()) ->
+        skip_empty ()
 
 (* like get_blocks, but also finds the current signed commit, which lives in
    repo_commit rather than the mst block table; used to serve sync.getBlocks *)

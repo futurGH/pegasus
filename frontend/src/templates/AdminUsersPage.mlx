@@ -168,8 +168,11 @@ let[@react.component] make
       ( match error with
       | Some err ->
           <div className="mb-4">
-            <span className="inline-flex items-center text-phoenix-100 text-sm">
-              <CircleAlertIcon className="w-4 h-4 mr-2" /> (string err)
+            <span
+              className="inline-flex items-center text-phoenix-100 text-sm \
+                         wrap-anywhere">
+              <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
+              (string err)
             </span>
           </div>
       | None ->

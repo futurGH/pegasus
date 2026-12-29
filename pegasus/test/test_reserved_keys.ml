@@ -43,14 +43,18 @@ let with_db_file f () =
            [""; "-wal"; "-shm"] ;
          Lwt.return_unit ) )
 
+(* repositories always use the main database, so this takes its place *)
 let with_db f =
   with_db_file (fun path ->
       let%lwt db = connect path in
+      Data_store.pool := Some db ;
       Lwt.finalize
         (fun () ->
           let%lwt () = Migrations.run_migrations Data_store db in
           f db )
-        (fun () -> Util.Sqlite.close db) )
+        (fun () ->
+          Data_store.pool := None ;
+          Util.Sqlite.close db ) )
 
 let query db request params =
   Util.Sqlite.use_pool db (fun conn ->
@@ -144,9 +148,7 @@ let create_account db ?(did = did) ?(name = "moving") ?(email = name) () =
   let%lwt invite_code =
     Api.Server.CreateInviteCode.create_invite_code ~db ~did:"admin" ~use_count:1
   in
-  (* setting up the repo needs the server's own database, which isn't there in
-     tests, so the response doesn't say if the account was made *)
-  let%lwt _ =
+  let%lwt status, body =
     post db nsid Api.Server.CreateAccount.handler
       ~token:
         (Jwt.generate_service_jwt ~did ~aud:Env.did ~lxm:nsid
@@ -160,7 +162,7 @@ let create_account db ?(did = did) ?(name = "moving") ?(email = name) () =
               ; ("inviteCode", `String invite_code)
               ; ("did", `String did) ] ) )
   in
-  Lwt.return_unit
+  check int body 200 status ; Lwt.return_unit
 
 (* the endpoints *)
 
@@ -223,7 +225,7 @@ let test_bad_input db =
             ; "did:plc:' OR 1=1 --"
             ; "did:plc:\xc3\xa9"
             ; "did:plc:\xff"
-            ; "did:plc:" ^ String.make 2048 'a' ]
+            ; "did:plc:" ^ String.make 237 'a' ]
         in
         let%lwt () =
           Lwt_list.iter_s
@@ -260,7 +262,7 @@ let test_bad_input db =
   in
   let%lwt rows = reserved_keys db in
   check int "nothing was reserved" 0 (List.length rows) ;
-  let longest = "did:plc:" ^ String.make 2040 'a' in
+  let longest = "did:plc:" ^ String.make 236 'a' in
   let%lwt first = reserve_both db longest in
   let%lwt again = reserve_both db longest in
   check keys "the longest did" first again ;
@@ -300,6 +302,7 @@ let test_create_account db =
     (Plc.get_recommended_credentials ~signing_key:actor.signing_key
        ~kem_key:actor.kem_key ~handle:actor.handle () )
       .verification_methods ;
+  let%lwt () = Data_store.activate_actor did db in
   let%lwt rows = reserved_keys db in
   check
     (list (option string))
@@ -309,6 +312,7 @@ let test_create_account db =
   let%lwt again = reserve_both db did in
   check keys "reserving afterwards gives the account's keys" reserved again ;
   let%lwt () = create_account db ~did:other ~name:"other" () in
+  let%lwt () = Data_store.activate_actor other db in
   let%lwt used = account_keys db other in
   check keys "the other did's are still good" others used ;
   let%lwt rows = reserved_keys db in
@@ -356,7 +360,10 @@ let test_migration_page db =
   let%lwt used = account_keys db did in
   check keys "has the reserved keys" reserved used ;
   let%lwt rows = reserved_keys db in
-  check int "none left" 0 (List.length rows) ;
+  check int "still reserved" 2 (List.length rows) ;
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt rows = reserved_keys db in
+  check int "none left once it's active" 0 (List.length rows) ;
   Lwt.return_unit
 
 let create_actor db ~did ~name =
@@ -421,6 +428,11 @@ let test_deleted_account db =
   let%lwt _ = create_actor db ~did ~name:"moving" in
   let%lwt () = Data_store.delete_actor did db in
   let%lwt second = reserve_both db did in
+  check keys "the same keys if it was never active" first second ;
+  let%lwt _ = create_actor db ~did ~name:"moving" in
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt () = Data_store.delete_actor did db in
+  let%lwt second = reserve_both db did in
   check bool "new keys if it comes back" true
     (fst first <> fst second && snd first <> snd second) ;
   let%lwt () = Data_store.delete_reserved_keys_by_did ~did db in
@@ -470,6 +482,7 @@ let test_reserving_during_creation path =
                   let%lwt _ =
                     create_actor db ~did ~name:(Printf.sprintf "racing%d" i)
                   in
+                  let%lwt () = Data_store.activate_actor did db in
                   reserve db
                 else
                   let%lwt () = reserve db in
