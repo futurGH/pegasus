@@ -23,7 +23,7 @@ let jwk =
     ; x= Jwt.b64_encode (Bytes.sub_string raw 0 32)
     ; y= Jwt.b64_encode (Bytes.sub_string raw 32 32) }
 
-let limiters, exclusion_limiters =
+let limiters, exclusion_limiters, import_limiters =
   let register =
     List.map (fun name ->
         Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
@@ -31,7 +31,8 @@ let limiters, exclusion_limiters =
         Option.get (Rate_limiter.Shared.get name) )
   in
   ( register ["space-write-hour"; "space-write-day"]
-  , register ["space-exclusion-hour"; "space-exclusion-day"] )
+  , register ["space-exclusion-hour"; "space-exclusion-day"]
+  , register ["space-import-hour"; "space-import-day"] )
 
 (* requests *)
 
@@ -122,6 +123,9 @@ let handlers =
       ; ("getLatestCommit", (`GET, GetLatestCommit.handler))
       ; ("listRepoOps", (`GET, ListRepoOps.handler))
       ; ("getRepo", (`GET, GetRepo.handler))
+      ; ("importRepo", (`POST, ImportRepo.handler))
+      ; ("exportSpaceMeta", (`GET, ExportSpaceMeta.handler))
+      ; ("importSpaceMeta", (`POST, ImportSpaceMeta.handler))
       ; ("getDelegationToken", (`GET, GetDelegationToken.handler))
       ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler))
       ; ("listWriters", (`GET, ListWriters.handler))
@@ -130,7 +134,8 @@ let handlers =
       ; ("notifyCredentialsRevoked", (`POST, NotifyCredentialsRevoked.handler))
       ]
 
-let request ?body ?(query = []) ~auth db name =
+let request ?body ?(content_type = "application/json") ?(query = []) ~auth db
+    name =
   let method_, handler = List.assoc name handlers in
   let prefix =
     if List.mem_assoc name member_handlers then "com.atproto.memberspace."
@@ -144,7 +149,7 @@ let request ?body ?(query = []) ~auth db name =
     |> Uri.to_string
   in
   let headers =
-    (if body = None then [] else [("Content-Type", "application/json")])
+    (if body = None then [] else [("Content-Type", content_type)])
     @ auth_headers auth ~method_ ~target
   in
   Dream.request ~method_ ~target ~headers (Option.value body ~default:"")
@@ -169,15 +174,17 @@ let query_of fields =
 
 let parse body = if body = "" then `Null else Json.from_string body
 
-(* sends json, or a query for the methods that take one. returns the status and body *)
+(* sends json, or a query for the methods that take one *)
+let send ~auth db name fields =
+  match fst (List.assoc name handlers) with
+  | `POST ->
+      request ~auth db name ~body:(Json.to_string (`Assoc fields))
+  | _ ->
+      request ~auth db name ~query:(query_of fields)
+
+(* returns the status and body *)
 let call ?(auth = me) db name fields =
-  let%lwt response =
-    match fst (List.assoc name handlers) with
-    | `POST ->
-        request ~auth db name ~body:(Json.to_string (`Assoc fields))
-    | _ ->
-        request ~auth db name ~query:(query_of fields)
-  in
+  let%lwt response = send ~auth db name fields in
   let%lwt body = Dream.body response in
   Lwt.return (Dream.status_to_int (Dream.status response), parse body)
 
@@ -243,7 +250,7 @@ let with_db f () =
          in
          List.iter
            (fun limiter -> Rate_limiter.reset limiter ~key:did)
-           (limiters @ exclusion_limiters) ;
+           (limiters @ exclusion_limiters @ import_limiters) ;
          let%lwt () = f db in
          let%lwt () =
            Lwt_list.iter_s

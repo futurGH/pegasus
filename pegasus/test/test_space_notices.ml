@@ -3397,6 +3397,63 @@ let test_deactivated_authority_and_apps db origin =
     (check (list string) "expired" ["registrationExpired"]
        (List.map type_of (get_updates ~token:"expired" ())) )
 
+(* a space that's imported can be one that apps already know from here *)
+let test_imports db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let%lwt _ = put db space path in
+  let export () =
+    let%lwt response =
+      request ~auth:me db "exportSpaceMeta" ~query:[("space", space)]
+    in
+    check int "exported" 200 (Dream.status_to_int (Dream.status response)) ;
+    Dream.body response
+  in
+  let import archive =
+    let%lwt response =
+      request ~auth:me db "importSpaceMeta" ~body:archive
+        ~content_type:Space.Archive.content_type
+    in
+    check int "imported" 200 (Dream.status_to_int (Dream.status response)) ;
+    settle ()
+  in
+  let%lwt before = export () in
+  let%lwt () = tell db (notice space) in
+  let%lwt after = export () in
+  let%lwt _ = register db space origin in
+  let get_rev () =
+    let%lwt store = User_store.connect did in
+    Store.read store (fun conn -> Store.get_space_rev conn (parsed space))
+  in
+  let check_update what expected previous =
+    match get_updates () with
+    | [update] ->
+        check string what expected (type_of update) ;
+        check string "whose" reader_did (text "repo" update) ;
+        check (option string) "comes after what they know" previous
+          Json.Util.(member "prevSpaceRev" update |> to_string_option) ;
+        forget_received () ;
+        let%lwt rev = get_rev () in
+        check (option string) "is the last one" rev
+          (Some (text "spaceRev" update)) ;
+        Lwt.return_unit
+    | updates ->
+        failf "%s: told %d times" what (List.length updates)
+  in
+  let%lwt () = import after in
+  check int "nothing has changed" 0 (count_received notify_space_update ()) ;
+  let%lwt rev = get_rev () in
+  let%lwt () = import before in
+  let%lwt () = check_update "one is gone" "repoRemoved" rev in
+  let%lwt rev = get_rev () in
+  let%lwt () = import after in
+  let%lwt () = check_update "and back" "repoWrite" rev in
+  (* the other server still is the one that tells them *)
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = import before in
+  check int "not while it's inactive" 0 (count_received notify_space_update ()) ;
+  check_outbox db "nor later" []
+
 (* credentials that aren't good anymore *)
 
 let notify_revoked = "notifyCredentialsRevoked"
@@ -3800,7 +3857,8 @@ let () =
         ; test "deletion" test_deletion
         ; test "a space that's created again" test_created_again
         ; test "deletion while sending" test_deletion_while_sending
-        ; test "deactivated authority" test_deactivated_authority_and_apps ] )
+        ; test "deactivated authority" test_deactivated_authority_and_apps
+        ; test "imports" test_imports ] )
     ; ( "revoked credentials"
       , [ test "rejected" test_revoking
         ; test "registrations" test_revoking_registrations ] )

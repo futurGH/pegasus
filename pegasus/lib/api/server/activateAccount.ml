@@ -35,14 +35,46 @@ let renew_if_moved ~did db =
   let%lwt () = User_store.delete_dropped_blobs repo.db in
   if is_moved repo then renew_repo repo db else Lwt.return_unit
 
+(* the other servers that have to know about the account's repos in spaces are told that
+   those are here now *)
+let activate_with_spaces ~did ~is_new ~also db =
+  let%lwt announce_repos = Space.Changes.announce_repos ~did in
+  let%lwt store = User_store.connect did in
+  let%lwt spaces =
+    Space.Store.(read store (fun conn -> list_spaces conn ~limit:1))
+  in
+  let%lwt () =
+    Sequencer.activate_account db ~did ~is_new ~also:(fun conn ->
+        let open Lwt_result.Syntax in
+        let* () = also conn in
+        announce_repos conn )
+  in
+  Space.Outbox.wake () ;
+  (* it couldn't be published while the account was on its way, and a tool that moved it
+     may not have done that either *)
+  if not (List.is_empty spaces) then Kem_backfill.request_soon ~did db ;
+  Lwt.return_unit
+
 (* [prepare] can refuse. nothing else can change the account's repo between that and
-   the account being active *)
-let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
-    ('a, 'e) Lwt_result.t =
+   the account being active. [is_confirmed] is whether the account's identity points
+   here. other servers with spaces may have refused what they were told before that, so
+   they're told again, even if the account was active already *)
+let activate_if ~is_confirmed ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t)
+    : ('a, 'e) Lwt_result.t =
   let activate () =
     let%lwt repo = Repository.load ~ensure_active:false did in
     let is_new = is_moved repo || repo.actor.deactivated_at <> None in
-    let%lwt () = Sequencer.activate_account db ~did ~is_new in
+    let also conn =
+      if is_confirmed then
+        Data_store.Queries.set_identity_confirmed ~did ~identity_confirmed:true
+          conn
+      else Lwt.return_ok ()
+    in
+    let%lwt () =
+      if (is_new || is_confirmed) && Env.spaces_enabled then
+        activate_with_spaces ~did ~is_new ~also db
+      else Sequencer.activate_account db ~did ~is_new ~also
+    in
     Lwt.return (if is_new then Some repo else None)
   in
   let open Lwt_result.Syntax in
@@ -62,11 +94,52 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   in
   Lwt.return_ok prepared
 
-let activate_account ~did db =
-  activate_if ~did db ~prepare:Lwt.return_ok |> Lwt.map Result.get_ok
+let activate_account ?(is_confirmed = false) ~did db =
+  activate_if ~is_confirmed ~did db ~prepare:Lwt.return_ok
+  |> Lwt.map Result.get_ok
 
+type identity_error =
+  | Elsewhere  (** nobody would look for the account here *)
+  | Other_key  (** nobody could verify what it posts here *)
+  | Unknown of string
+
+(* whether everyone else expects the account to be on this server *)
+let check_identity ?(resolve = Id_resolver.Did.resolve ~skip_cache:true) ~did db
+    : (unit, identity_error) Lwt_result.t =
+  match%lwt Data_store.get_actor_by_identifier did db with
+  | None ->
+      Lwt.return_error (Unknown "the account was deleted")
+  | Some actor ->
+      let%lwt document = resolve did in
+      Lwt.return
+        ( match document with
+        | Error reason ->
+            Error (Unknown reason)
+        | Ok document -> (
+          match Identity_util.find_location document ~actor with
+          | Here ->
+              Ok ()
+          | Here_with_other_key _ ->
+              Error Other_key
+          | Elsewhere _ ->
+              Error Elsewhere ) )
+
+(* the last step of a move to this server with an outside tool. the account's owner can
+   also activate it on the account page, which doesn't have to be about moving *)
 let handler =
-  Xrpc.handler ~auth:Bearer (fun ctx ->
+  Xrpc.handler ~auth:Bearer ~allow_deactivated:true (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
-      let%lwt () = activate_account ~did ctx.db in
-      Dream.empty `OK )
+      (* another server decides how long this takes, so the account isn't locked yet *)
+      match%lwt check_identity ~did ctx.db with
+      | Ok () ->
+          let%lwt () = activate_account ~is_confirmed:true ~did ctx.db in
+          Dream.empty `OK
+      | Error Elsewhere ->
+          Errors.invalid_request "the account's did doesn't point to this pds"
+      | Error Other_key ->
+          Errors.invalid_request
+            "the account's did has another signing key than the account"
+      | Error (Unknown reason) ->
+          Log.warn (fun log ->
+              log "failed to look up %s to activate it: %s" did reason ) ;
+          Errors.internal_error ~msg:"failed to resolve the account's did" () )

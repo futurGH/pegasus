@@ -2,7 +2,7 @@ open Lexicons.Com.Atproto.Repo.ListMissingBlobs
 open Main
 
 let handler =
-  Xrpc.handler (fun ctx ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true (fun ctx ->
       let {limit; cursor} = Xrpc.parse_query ctx.req params_of_yojson in
       let limit =
         match limit with
@@ -12,7 +12,7 @@ let handler =
             500
       in
       let did = Auth.get_authed_did_exn ctx.auth in
-      let%lwt {db; _} = Repository.load ~ensure_active:true did in
+      let%lwt {db; _} = Repository.load did in
       let%lwt blobs = User_store.list_missing_blobs ~limit ?cursor db in
       let next_cursor = ref None in
       let blobs =

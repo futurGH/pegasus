@@ -25,6 +25,42 @@ let validate_handle handle =
       | _ ->
           Ok ()
 
+let normalize_endpoint s =
+  let uri = Uri.of_string s in
+  let scheme = Uri.scheme uri |> Option.map String.lowercase_ascii in
+  let host = Uri.host uri |> Option.map String.lowercase_ascii in
+  let port =
+    match (scheme, Uri.port uri) with
+    | Some "https", Some 443 | Some "http", Some 80 ->
+        None
+    | _, port ->
+        port
+  in
+  Uri.make ?scheme ?host ?port ~path:"" () |> Uri.to_string
+
+let is_this_pds endpoint =
+  normalize_endpoint endpoint = normalize_endpoint Env.host_endpoint
+
+(* what a DID document says about an account on this PDS *)
+type location =
+  | Here
+  | Here_with_other_key of string option
+      (** nobody can verify its posts then. this is the published key *)
+  | Elsewhere of string option  (** the endpoint of its PDS, if it has one *)
+
+let find_location (doc : Id_resolver.Did.document)
+    ~(actor : Data_store.Types.actor) =
+  match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
+  | Some endpoint when is_this_pds endpoint ->
+      let key = Id_resolver.Did.Document.get_verification_key doc "#atproto" in
+      if
+        Option.map (( ^ ) "did:key:") key
+        = Some (Plc.did_key_of_multikey actor.signing_key)
+      then Here
+      else Here_with_other_key key
+  | endpoint ->
+      Elsewhere endpoint
+
 type update_handle_error =
   | InvalidFormat of string
   | HandleTaken

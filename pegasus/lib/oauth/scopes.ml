@@ -710,14 +710,11 @@ let accept_matches_mime pattern mime =
 let blob_permission_matches perm (opts : blob_match) =
   List.exists (fun pat -> accept_matches_mime pat opts.mime) perm.accept
 
-(* [declared] is the collections listed by the lexicon of the space's type *)
-let space_permission_matches (perm : space_permission) ~declared
-    (opts : space_match) =
-  (perm.space_type = AnySpaceType || perm.space_type = SpaceType opts.space_type)
-  && (perm.authority = AnyAuthority || perm.authority = Authority opts.authority)
-  && (perm.skey = AnySpaceKey || perm.skey = SpaceKey opts.skey)
-  &&
-  match opts.op with
+let space_authority_matches (perm : space_permission) authority =
+  perm.authority = AnyAuthority || perm.authority = Authority authority
+
+(* whether it's allowed in the spaces that the permission is for *)
+let space_operation_matches (perm : space_permission) ~declared = function
   | ReadOwnRepo ->
       List.mem SpaceRead perm.actions || List.mem SpaceReadSelf perm.actions
   | ReadSpace ->
@@ -738,6 +735,14 @@ let space_permission_matches (perm : space_permission) ~declared
       List.mem (SpaceWrite Delete) perm.actions
   | ManageSpace action ->
       List.mem action perm.manage
+
+(* [declared] is the collections listed by the lexicon of the space's type *)
+let space_permission_matches (perm : space_permission) ~declared
+    (opts : space_match) =
+  (perm.space_type = AnySpaceType || perm.space_type = SpaceType opts.space_type)
+  && space_authority_matches perm opts.authority
+  && (perm.skey = AnySpaceKey || perm.skey = SpaceKey opts.skey)
+  && space_operation_matches perm ~declared opts.op
 
 type t = scope list
 
@@ -802,6 +807,18 @@ let allows_space scopes ~declared opts =
       match scope with
       | Space perm ->
           space_permission_matches perm ~declared opts
+      | _ ->
+          false )
+    scopes
+
+(* whether there can be a space that it's allowed in, for when it isn't known yet which
+   one it's about. [authority] is who it belongs to, if that's known *)
+let allows_some_space ?authority scopes op =
+  List.exists
+    (function
+      | Space perm ->
+          Option.fold authority ~none:true ~some:(space_authority_matches perm)
+          && space_operation_matches perm ~declared:[] op
       | _ ->
           false )
     scopes

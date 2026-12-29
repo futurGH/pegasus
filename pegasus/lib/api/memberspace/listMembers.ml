@@ -2,7 +2,7 @@ open Lexicons.Com.Atproto.Memberspace.ListMembers.Main
 module Common = Space_.Common
 
 let handler =
-  Common.handler (fun ctx ->
+  Common.handler ~allow_deactivated:true (fun ctx ->
       let {space; limit; cursor} = Xrpc.parse_query ctx.req params_of_yojson in
       let space = Common.parse_space space in
       let did = Common.assert_authority ctx space ReadOwnRepo in

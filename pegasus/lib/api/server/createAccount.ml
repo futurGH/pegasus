@@ -12,6 +12,24 @@ type create_account_error =
 
 type create_account_result = {did: string; handle: string}
 
+(* tells relays about a new account *)
+let sequence_new_account ~did ~handle repo db =
+  let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
+  let%lwt _ = Sequencer.sequence_account db ~did ~active:true () in
+  let%lwt {commit= commit_cid, commit; _} =
+    Repository.apply_writes repo [] None
+  in
+  let commit_block =
+    commit |> User_store.Types.signed_commit_to_yojson |> Dag_cbor.encode_yojson
+  in
+  let block_stream = Lwt_seq.of_list [(commit_cid, commit_block)] in
+  let%lwt blocks =
+    Car.blocks_to_stream commit_cid block_stream |> Car.collect_stream
+  in
+  Sequencer.sequence_sync db ~did ~rev:commit.rev ~blocks () |> Lwt.map ignore
+
+(* an account that already has a [did] is about to move here. it's not active until its
+   owner has imported everything and calls activateAccount *)
 let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
   let email = String.lowercase_ascii email in
   (* validate invite code if required *)
@@ -113,26 +131,9 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                   in
                   let%lwt repo = Repository.load ~create:true did in
                   let%lwt _ = Repository.put_initial_commit repo in
-                  let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-                  let%lwt _ =
-                    Sequencer.sequence_account db ~did ~active:true ()
-                  in
-                  let%lwt {commit= commit_cid, commit; _} =
-                    Repository.apply_writes repo [] None
-                  in
-                  let commit_block =
-                    commit |> User_store.Types.signed_commit_to_yojson
-                    |> Dag_cbor.encode_yojson
-                  in
-                  let block_stream =
-                    Lwt_seq.of_list [(commit_cid, commit_block)]
-                  in
-                  let%lwt blocks =
-                    Car.blocks_to_stream commit_cid block_stream
-                    |> Car.collect_stream
-                  in
-                  let%lwt _ =
-                    Sequencer.sequence_sync db ~did ~rev:commit.rev ~blocks ()
+                  let%lwt () =
+                    if Option.is_none published_keys then Lwt.return_unit
+                    else sequence_new_account ~did ~handle repo db
                   in
                   Lwt.return_ok {did; handle} ) ) ) )
 

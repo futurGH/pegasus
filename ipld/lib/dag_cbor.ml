@@ -484,3 +484,28 @@ let decode = Decoder.decode
 let encode_yojson = Encoder.encode_yojson
 
 let decode_to_yojson = Decoder.decode_to_yojson
+
+(* whether atproto's data can have this. it has no floats, and text is always valid *)
+let rec is_in_data_model : value -> bool = function
+  | `Float _ ->
+      false
+  | `String s ->
+      String.is_valid_utf_8 s
+  | `Array items ->
+      Array.for_all is_in_data_model items
+  | `Map map ->
+      String_map.for_all
+        (fun key value -> String.is_valid_utf_8 key && is_in_data_model value)
+        map
+  | `Null | `Boolean _ | `Integer _ | `Bytes _ | `Link _ ->
+      true
+
+(* [decode] accepts some data that nothing in atproto should've encoded, such as maps
+   whose keys aren't sorted. it would change if it was encoded again, and so would its
+   cid. raises invalid_arg for that, too *)
+let decode_canonical buf : value =
+  let value = decode buf in
+  if not (is_in_data_model value) then
+    invalid_arg "it contains a value that isn't allowed" ;
+  if not (Bytes.equal (encode value) buf) then invalid_arg "it isn't canonical" ;
+  value

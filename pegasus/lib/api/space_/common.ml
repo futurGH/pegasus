@@ -27,10 +27,11 @@ let rate_limit_by_address : Xrpc.rate_limit_rule =
     ; calc_points= None }
 
 (* a cache must never give one account's answer to another *)
-let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
-    ?(cache_control = "private") hdlr : Xrpc.init -> Dream.response Lwt.t =
+let handler ?(auth : Auth.Verifiers.t = Authorization) ?allow_deactivated
+    ?(rate_limits = []) ?(cache_control = "private") hdlr :
+    Xrpc.init -> Dream.response Lwt.t =
   if Env.spaces_enabled then
-    Xrpc.handler ~auth ~rate_limits (fun ctx ->
+    Xrpc.handler ~auth ?allow_deactivated ~rate_limits (fun ctx ->
         let%lwt res = hdlr ctx in
         Dream.set_header res "Cache-Control" cache_control ;
         Dream.add_header res "Vary" "Authorization" ;
@@ -45,8 +46,9 @@ let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
           (Errors.NotImplementedError
              "this server doesn't have spaces turned on" )
 
-(* for methods that take space credentials *)
-let read_handler hdlr = handler ~auth:SpaceRead hdlr
+(* for methods that take space credentials. an account can always read what it has itself,
+   since it may have to take that somewhere else *)
+let read_handler hdlr = handler ~auth:SpaceRead ~allow_deactivated:true hdlr
 
 let respond ?headers json = Dream.json ?headers (Yojson.Safe.to_string json)
 
@@ -101,15 +103,6 @@ let parse_cid cid : Cid.t =
       cid
   | Error _ ->
       Errors.invalid_request "invalid cid"
-
-(* the collection and rkey of a record *)
-let split_path path =
-  match String.split_on_char '/' path with
-  | [collection; rkey]
-    when Util.Syntax.is_nsid collection && Util.Syntax.is_record_key rkey ->
-      Some (collection, rkey)
-  | _ ->
-      None
 
 (* has to be called with each record on a page. others get their turn in between, since
    large records take a while *)
@@ -255,21 +248,27 @@ let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
       assert_scope ctx space ReadOwnRepo ;
       Lwt.bind (User_store.connect did) f
 
+(* for reads that take a while. raises an exception if they have to end, because the
+   account was deleted, or deactivated and someone else is reading *)
+let check_account (ctx : Xrpc.context) ~did : unit Lwt.t =
+  match ctx.auth with
+  | SpaceCredential _ ->
+      Repository.assert_active ~did ctx.db
+  | _ -> (
+    match%lwt Data_store.get_actor_by_identifier did ctx.db with
+    | Some _ ->
+        Lwt.return_unit
+    | None ->
+        repo_not_found did )
+
 (* writing *)
 
 let transact (ctx : Xrpc.context) ~did f = Space.Changes.transact ~did ctx.db f
 
-(* others need an account's kem key to trust what it writes. ones from before spaces
-   get theirs when they first use one, unless an admin was faster. the write is done
-   by now, so nothing about this can make it fail or wait *)
+(* accounts from before spaces get their kem keys when they first use one, unless an admin
+   was faster *)
 let request_kem_key (ctx : Xrpc.context) ~did =
-  Lwt.async (fun () ->
-      try%lwt Kem_backfill.request ~did ctx.db
-      with exn ->
-        Log.err (fun log ->
-            log "couldn't request a kem key for %s: %s" did
-              (Printexc.to_string exn) ) ;
-        Lwt.return_unit )
+  Kem_backfill.request_soon ~did ctx.db
 
 (* changes the settings of a space with [f] *)
 let change_settings (ctx : Xrpc.context) space ~did
@@ -282,3 +281,97 @@ let change_settings (ctx : Xrpc.context) space ~did
         Store.apply_writes tx space writes )
   in
   request_kem_key ctx ~did ; Lwt.return_unit
+
+(* archives from other servers *)
+
+let max_archive_size = ref (1024 * 1024 * 1024)
+
+(* in bytes. an archive costs one point, and another one for each time it has this many *)
+let size_per_point = 1024 * 1024
+
+(* what's in the body of a request. whoever sends it can take a while, but has to go on
+   sending *)
+let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
+  let read = Util.Http.body_reader ctx.req in
+  let started_at = Unix.gettimeofday () in
+  let too_slow () =
+    Errors.invalid_request "it took too long to get the archive"
+  in
+  let rec from size () =
+    if Unix.gettimeofday () -. started_at > !Space.Archive.max_duration then
+      too_slow () ;
+    match%lwt Lwt_unix.with_timeout !Space.Archive.max_stall read with
+    | None ->
+        Lwt.return Lwt_seq.Nil
+    | Some chunk ->
+        let next_size = size + String.length chunk in
+        let points = (next_size / size_per_point) - (size / size_per_point) in
+        if points > 0 then consume_rate_limits "space-import" ~did ~points ;
+        Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, from next_size))
+    | exception Lwt_unix.Timeout ->
+        too_slow ()
+    | exception Util.Http.Client_gone ->
+        Errors.invalid_request "the end of the archive is missing"
+  in
+  from 0
+
+(* every request counts, whatever is in it. so apps can only make them if there's a space
+   that they could be allowed to do this in, or any app could use up what their owner needs
+   for moving *)
+let count_import (ctx : Xrpc.context) ?authority ~did ops =
+  ( match ctx.auth with
+  | OAuth {scopes; _} ->
+      List.iter
+        (fun op ->
+          if not (Scopes.allows_some_space ?authority scopes op) then
+            Errors.auth_required ~name:"InsufficientScope"
+              ( "scope doesn't allow "
+              ^ Scopes.show_space_operation op
+              ^ " in any space" ) )
+        ops
+  | _ ->
+      () ) ;
+  consume_rate_limits "space-import" ~did ~points:1
+
+(* imports the archive that the account sends. [check] gets it as it arrives, has to read
+   all of it, and returns what has to be done in a transaction. that gets the same
+   archive again, because it isn't kept in the memory, and nobody can wait for whoever is
+   sending it. it needs to be allowed to do [ops], in spaces of [authority] if there is one.
+   [error] is for archives that something is wrong with *)
+let import_archive (ctx : Xrpc.context) ?authority ~ops ~error
+    (check : Star.stream -> (Star.stream -> Store.tx -> unit Lwt.t) Lwt.t) :
+    Dream.response Lwt.t =
+  let did = Auth.get_authed_did_exn ctx.auth in
+  count_import ctx ?authority ~did ops ;
+  match%lwt Data_store.get_actor_by_identifier did ctx.db with
+  | None ->
+      repo_not_found did
+  | Some actor ->
+      let%lwt () =
+        try%lwt
+          Space.Spool.with_file did ~for_app:(Auth.is_oauth ctx.auth)
+            (fun file ->
+              Util.Http.allow_body ctx.req ~max_size:!max_archive_size ;
+              Util.Turns.(with_turn imports) ~owner:did
+              @@ fun turn ->
+              let%lwt save =
+                receive_archive ctx ~did
+                |> Util.Turns.while_reading turn
+                |> Space.Spool.save file |> check
+              in
+              Space.Changes.import actor ctx.db (save (Space.Spool.read file)) )
+        with Star.Parse_error reason ->
+          Errors.invalid_request ~name:error ("invalid archive: " ^ reason)
+      in
+      (* it can't be published before the account has moved *)
+      if actor.deactivated_at = None then request_kem_key ctx ~did ;
+      Dream.empty `OK
+
+(* reads all of a part of an archive, to see if there's something wrong with it *)
+let read_all part : unit Lwt.t =
+  let unpaused = ref 0 in
+  Lwt_seq.iter_s
+    (fun _ ->
+      incr unpaused ;
+      if !unpaused mod 64 = 0 then Lwt.pause () else Lwt.return_unit )
+    part
