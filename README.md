@@ -91,10 +91,31 @@ The PDS can email users for password changes, identity updates, and account dele
 The PDS can be configured to back up server data to and/or store blobs in S3(-compatible storage).
 
 - `PDS_S3_BLOBS_ENABLED=false` — Whether to store blobs in S3. By default, blobs are stored locally in `{PDS_DATA_DIR}/blobs/[did]/`.
-- `PDS_S3_BACKUPS_ENABLED=false` — Whether to back up data to S3.
-- `PDS_S3_BACKUP_INTERVAL_S=3600` — How often to back up to S3, in seconds.
+- `PDS_S3_BACKUPS_ENABLED=false` — Whether to [back up](#s3-backups) databases to S3.
+- `PDS_S3_BACKUP_INTERVAL_S=3600` — How long to wait between backups to S3, in seconds. The first one starts when the PDS does.
 - `PDS_S3_ENDPOINT`, `PDS_S3_REGION`, `PDS_S3_BUCKET`, `PDS_S3_ACCESS_KEY`, `PDS_S3_SECRET_KEY` — S3 configuration.
 - `PDS_S3_CDN_URL` — You may optionally set this to redirect `getBlob` requests to `{PDS_S3_CDN_URL}/blobs/{did}/{cid}`. When unset, blobs will be fetched either from local storage or from S3, depending on `PDS_S3_BLOBS_ENABLED`.
+
+#### <a id="s3-backups"></a>Backups
+
+Every backup has a complete copy of the main database and of each account's database, including deactivated accounts. A few things to know:
+
+- Blobs that are stored locally aren't backed up, and neither are your environment variables. You need the same `PDS_ROTATION_KEY_MULTIBASE` and `PDS_JWK_MULTIBASE` to restore a backup, so keep a copy of them somewhere safe.
+- Old backups are never deleted. You can set up a lifecycle rule in your bucket that deletes files in `backups/` after some time.
+- A copy is made in `PDS_DATA_DIR` before it's uploaded, so there has to be enough free disk space for a copy of your largest database, plus the same again or 100 MB, whichever is less.
+- The PDS logs `S3 backup completed` when everything was uploaded, and `S3 backup is incomplete` or `S3 backup stopped` with the reasons when it wasn't.
+
+To restore a backup:
+
+1. Stop the PDS.
+2. Move everything in `PDS_DATA_DIR` except for `blobs/` somewhere else. Files that end in `-wal` or `-shm` belong to the old databases, and would damage the restored ones.
+3. Download the latest `backups/pegasus-{time}-{random}.db` to `{PDS_DATA_DIR}/pegasus.db`. Times are in UTC.
+4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` to `{PDS_DATA_DIR}/store/{account}.db`.
+5. Start the PDS.
+
+If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one before those instead.
+
+To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else.
 
 ## libraries
 

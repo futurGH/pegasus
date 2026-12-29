@@ -175,6 +175,10 @@ module Queries = struct
         |sql}
         record_out]
 
+  let list_dids =
+    [%rapper get_many {sql| SELECT @string{did} FROM actors ORDER BY did |sql}]
+      ()
+
   let list_all_actors =
     [%rapper
       get_many
@@ -483,6 +487,9 @@ let try_login ~id ~password conn =
 
 let list_actors ?(cursor = "") ?(limit = 100) conn =
   Util.Sqlite.use_pool conn @@ Queries.list_actors ~cursor ~limit
+
+(* of every account, also deactivated ones *)
+let list_dids conn = Util.Sqlite.use_pool conn Queries.list_dids
 
 let put_preferences ~did ~prefs conn =
   Util.Sqlite.use_pool conn @@ Queries.put_preferences ~did ~preferences:prefs

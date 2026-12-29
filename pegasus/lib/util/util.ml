@@ -36,6 +36,9 @@ let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
   Mist.Lex.String_map.fold (fun _ value acc -> visit acc value) record []
   |> List.sort_uniq (fun (r1 : Mist.Blob_ref.t) r2 -> Cid.compare r1.ref r2.ref)
 
+(* how many bytes can still be written to the disk that [path] is on *)
+external free_space : string -> int = "pegasus_free_space"
+
 let mkfile_p path ~perm =
   Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
   Core_unix.openfile ~mode:[O_CREAT; O_WRONLY] ~perm path |> Core_unix.close

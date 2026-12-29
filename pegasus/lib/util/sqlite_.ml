@@ -70,6 +70,73 @@ let with_connection db_uri f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+(* the file that a database is in. caqti decodes the path like this too *)
+let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
+
+(* the first problem that sqlite finds in a database, if it's damaged.
+
+   uses caqti because Sqlite3.db_close can crash the whole process: if the handle isn't
+   used after it, the garbage collector can close it a second time *)
+let find_damage file : string option Lwt.t =
+  let uri =
+    Uri.make ~scheme:"sqlite3" ~host:""
+      ~path:(Uri.pct_encode ~component:`Path file)
+      ~query:[("create", ["false"]); ("write", ["true"])]
+      ()
+  in
+  match%lwt
+    with_connection uri (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        let open Caqti_request.Infix in
+        let open Caqti_type in
+        C.find ((unit ->! string) ~oneshot:true "PRAGMA quick_check(1)") () )
+  with
+  | "ok" ->
+      Lwt.return_none
+  | problem ->
+      Lwt.return_some problem
+  | exception Caqti_error.Exn (#Caqti_error.call_or_retrieve as e) ->
+      Lwt.return_some (Caqti_error.show e)
+
+(* writes a complete copy of a database to [file], as it was at one point in time.
+   the database can be in use while this runs. [check_size] gets the largest size in
+   bytes that the copy can have, and can raise an exception to stop it. returns the
+   first problem that sqlite finds in the copy, if it's damaged.
+
+   nothing else should read a database's files. the .db file doesn't have the
+   changes that are still in the -wal file, and closing it drops the locks that
+   sqlite has on it. another process can then delete the -wal file while it's
+   still being written to *)
+let copy ?(check_size = fun (_ : int) -> ()) db_uri ~file : string option Lwt.t
+    =
+  let uri =
+    Uri.add_query_params' db_uri [("create", "false"); ("write", "true")]
+  in
+  let%lwt () =
+    with_connection uri (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        let open Lwt_result.Syntax in
+        let open Caqti_request.Infix in
+        let open Caqti_type in
+        let* size =
+          C.find
+            ((unit ->! int) ~oneshot:true
+               "SELECT page_count * page_size FROM pragma_page_count(), \
+                pragma_page_size()" )
+            ()
+        in
+        check_size size ;
+        C.exec ((string ->. unit) ~oneshot:true "VACUUM INTO ?") file )
+  in
+  (* this also turns on wal mode, which the copy doesn't have yet. a read-only
+     connection can't do that, so it couldn't open the copy otherwise *)
+  find_damage file
+
+let remove_files file =
+  List.iter
+    (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+    [""; "-wal"; "-shm"; "-journal"]
+
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
   match%lwt
