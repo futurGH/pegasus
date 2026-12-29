@@ -142,10 +142,157 @@ let test_old_accounts () =
       Lwt.return_unit )
     ()
 
-let fails ~endpoint =
+let fails ?message ~endpoint () =
   let%lwt latest = Plc.get_latest_operation ~endpoint did in
-  check bool "is an error" true (Result.is_error latest) ;
+  ( match (latest, message) with
+  | Ok _, _ ->
+      fail "expected an error"
+  | Error e, Some message ->
+      check string "says why" message e
+  | Error _, None ->
+      () ) ;
   Lwt.return_unit
+
+let refuses ?status ?message body =
+  with_audit_log ?status body (fun ~endpoint -> fails ?message ~endpoint ())
+
+let test_unusual_answers () =
+  refuses "[]" () ;
+  refuses ~status:`Not_found "{}" () ;
+  let not_a_log = "the PLC directory's answer isn't an audit log" in
+  List.iter
+    (fun body -> refuses ~message:not_a_log body ())
+    [""; "<html>"; "null"; "{}"; "[1, 2]"] ;
+  refuses {|[{"nullified": false, "cid": "x"}]|} () ;
+  let entries = [entry "one" (operation (new_key ())); entry "two" `Null] in
+  with_audit_log
+    (Yojson.Safe.to_string (`List entries))
+    (fun ~endpoint ->
+      let%lwt () = fails ~endpoint () in
+      (* one that isn't understood doesn't hide the others *)
+      let%lwt keys = Plc.get_signing_keys ~endpoint did in
+      check (result int string) "keys" (Ok 1) (Result.map List.length keys) ;
+      Lwt.return_unit )
+    ()
+
+let test_unreachable () = Lwt_main.run (fails ~endpoint:"http://127.0.0.1:1" ())
+
+let test_tombstone () =
+  let tombstone =
+    `Assoc
+      [ ("type", `String "plc_tombstone")
+      ; ("prev", `String "one")
+      ; ("sig", `String "") ]
+  in
+  let log nullified =
+    Yojson.Safe.to_string
+      (`List
+         [entry "one" (operation (new_key ())); entry ~nullified "two" tombstone]
+      )
+  in
+  refuses ~message:"this identity has been deleted from the PLC directory"
+    (log false) () ;
+  with_audit_log (log true)
+    (fun ~endpoint ->
+      let%lwt latest = Plc.get_latest_operation ~endpoint did in
+      check bool "undone" true (Result.is_ok latest) ;
+      Lwt.return_unit )
+    ()
+
+let write (repo : Repository.t) rkey =
+  Repository.apply_writes repo
+    [ Create
+        { type'= "com.atproto.repo.applyWrites#create"
+        ; collection= "app.example.note"
+        ; rkey= Some rkey
+        ; value=
+            `Assoc [("$type", `String "app.example.note")]
+            |> Repository.Lex.repo_record_of_yojson |> Result.get_ok } ]
+    None
+  |> Lwt.map ignore
+
+let test_import () =
+  Lwt_main.run
+    (let%lwt db = Data_store.connect ~create:true () in
+     let key () = Kleidos.K256.generate_keypair () in
+     let old_key, old_public = key () in
+     let own_key, own_public = key () in
+     let _, other_public = key () in
+     let multikey key =
+       Kleidos.K256.pubkey_to_did_key key
+       |> multikey |> Kleidos.parse_multikey_str
+     in
+     let%lwt () =
+       Data_store.create_actor db ~did ~handle ~email:"identity@example.invalid"
+         ~password:"test-only"
+         ~signing_key:(Kleidos.K256.privkey_to_multikey own_key)
+         ~kem_key:
+           ( Kleidos.P256.generate_keypair ()
+           |> fst |> Kleidos.P256.privkey_to_multikey )
+     in
+     Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+     Lwt.finalize
+       (fun () ->
+         let%lwt here = Repository.load ~create:true did in
+         let there =
+           { here with
+             key=
+               Kleidos.K256.privkey_to_multikey old_key
+               |> Kleidos.parse_multikey_str }
+         in
+         let export () =
+           let%lwt repo = Repository.load did in
+           let%lwt stream = Repository.export_car repo in
+           Car.collect_stream stream
+         in
+         let import ?(earlier = [multikey old_public]) ~current car =
+           let%lwt repo = Repository.load did in
+           Repository.import_car repo
+             ~signing_keys:(fun _ ->
+               Lwt.return
+                 Repository.{current; earlier= (fun () -> Lwt.return earlier)} )
+             (Lwt_seq.return car)
+           |> Lwt.map
+                (Result.fold
+                   ~ok:(fun _ -> "imported")
+                   ~error:(function Failure e -> e | e -> Printexc.to_string e) )
+         in
+         let check_records expected =
+           let%lwt records = User_store.get_all_record_cids here.db in
+           check (list string) "records" expected
+             ( List.map (fun (path, _) -> Filename.basename path) records
+             |> List.sort String.compare ) ;
+           Lwt.return_unit
+         in
+         let%lwt _ = Repository.put_initial_commit there in
+         let%lwt () = write there "one" in
+         let%lwt before_move = export () in
+         let%lwt result =
+           import before_move ~current:(multikey own_public) ~earlier:[]
+         in
+         check string "key it never had"
+           "repository commit signature is invalid" result ;
+         let%lwt result = import before_move ~current:(multikey own_public) in
+         check string "nothing written since the move" "imported" result ;
+         let%lwt () = write here "two" in
+         let%lwt after_move = export () in
+         let%lwt result = import before_move ~current:(multikey own_public) in
+         check string "written since the move"
+           "this repository is older than the one that's already here" result ;
+         let%lwt () = check_records ["one"; "two"] in
+         (* the account moved on, so what's here was signed with an earlier key *)
+         let%lwt result =
+           import before_move ~current:(multikey other_public)
+             ~earlier:[multikey old_public; multikey own_public]
+         in
+         check string "moved on" "imported" result ;
+         let%lwt () = check_records ["one"] in
+         let%lwt result = import after_move ~current:(multikey own_public) in
+         check string "current key" "imported" result ;
+         check_records ["one"; "two"] )
+       (fun () ->
+         let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+         Lwt.return_unit ) )
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;
@@ -158,7 +305,7 @@ let () =
       )
     ; ( "history"
       , [ ("starting in the old format", `Quick, test_old_accounts)
-        ; ("empty", `Quick, with_audit_log "[]" fails)
-        ; ( "unknown account"
-          , `Quick
-          , with_audit_log ~status:`Not_found "{}" fails ) ] ) ]
+        ; ("unusual answers", `Quick, test_unusual_answers)
+        ; ("unreachable directory", `Quick, test_unreachable)
+        ; ("deleted identity", `Quick, test_tombstone) ] )
+    ; ("repo", [("importing an older copy", `Quick, test_import)]) ]

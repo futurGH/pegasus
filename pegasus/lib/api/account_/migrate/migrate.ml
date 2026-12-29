@@ -517,8 +517,7 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                     with
                     | Error e ->
                         render_err ~step:"enter_plc_token" ~did:state.did
-                          ~handle:state.handle ~old_pds:state.old_pds
-                          ("Failed to sign PLC operation: " ^ e)
+                          ~handle:state.handle ~old_pds:state.old_pds e
                     | Ok signed_operation -> (
                       match%lwt
                         Plc.signed_operation_of_yojson signed_operation

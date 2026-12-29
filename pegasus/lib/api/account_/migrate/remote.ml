@@ -9,8 +9,17 @@ type auth_result =
 (* the text is shown to the user *)
 let describe_failure what exn =
   match exn with
-  | Hermes.Xrpc_error {status; error; _} when status > 0 ->
-      Printf.sprintf "%s: %d %s." what status error
+  | Hermes.Xrpc_error {status; error; message} when status > 0 -> (
+      let reason =
+        if status >= 400 && status < 500 then
+          Option.bind message (Util.Syntax.display_text ~max_length:200)
+        else None
+      in
+      match reason with
+      | Some reason ->
+          Printf.sprintf "%s. Your current PDS says: \"%s\"" what reason
+      | None ->
+          Printf.sprintf "%s: %d %s." what status error )
   | exn ->
       Log.warn (fun log ->
           log "migration: %s: %s" what (Printexc.to_string exn) ) ;

@@ -24,10 +24,7 @@ let handler =
                 not
                   (Plc.can_sign_next
                      ~rotation_keys:latest.operation.rotation_keys )
-              then
-                Errors.invalid_request
-                  "this PDS can't update the identity because its key isn't \
-                   one of the identity's rotation keys" ;
+              then Errors.invalid_request Plc.cannot_sign_next ;
               let input_vm =
                 Option.map
                   (fun v ->

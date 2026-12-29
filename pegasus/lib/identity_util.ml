@@ -56,14 +56,18 @@ let update_handle ~did ~handle db =
         let%lwt {handle= prev_handle; _} =
           Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
         in
-        let%lwt () = Data_store.update_actor_handle ~did ~handle db in
+        let update_actor () = Data_store.update_actor_handle ~did ~handle db in
         let%lwt plc_result =
           if String.starts_with ~prefix:"did:plc:" did then
             match%lwt Plc.get_latest_operation did with
             | Error e ->
                 Lwt.return_error
                   (InternalServerError ("failed to fetch did doc: " ^ e))
+            | Ok {operation= {rotation_keys; _}; _}
+              when not (Plc.can_sign_next ~rotation_keys) ->
+                Lwt.return_error (InternalServerError Plc.cannot_sign_next)
             | Ok latest -> (
+                let%lwt () = update_actor () in
                 let aka =
                   match
                     List.mem ("at://" ^ handle) latest.operation.also_known_as
@@ -95,7 +99,7 @@ let update_handle ~did ~handle db =
                       (InternalServerError
                          (Printf.sprintf "failed to submit plc operation: %d %s"
                             status msg ) ) )
-          else Lwt.return_ok ()
+          else update_actor () |> Lwt.map Result.ok
         in
         match plc_result with
         | Error e ->

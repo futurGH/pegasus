@@ -557,7 +557,44 @@ let export_car t : Car.stream Lwt.t =
   let all_blocks = Lwt_seq.cons (root, commit_block) blocks_stream in
   Lwt.return @@ Car.blocks_to_stream root all_blocks
 
-let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
+(* the keys that a repo that's being imported can be signed with *)
+type signing_keys =
+  { current: Kleidos.key
+  ; earlier: unit -> Kleidos.key list Lwt.t
+        (** only looked up if it isn't signed with the current one *) }
+
+let published_signing_keys did : signing_keys Lwt.t =
+  let%lwt did_doc =
+    match%lwt Id_resolver.Did.resolve ~skip_cache:true did with
+    | Ok doc ->
+        Lwt.return doc
+    | Error e ->
+        Lwt.fail_with ("could not resolve commit signer: " ^ e)
+  in
+  let current =
+    match Id_resolver.Did.Document.get_verification_key did_doc "#atproto" with
+    | Some key ->
+        Kleidos.parse_multikey_str key
+    | None ->
+        failwith "DID document is missing the atproto signing key"
+  in
+  let earlier () =
+    if not (String.starts_with ~prefix:"did:plc:" did) then Lwt.return []
+    else
+      match%lwt Plc.get_signing_keys did with
+      | Ok keys ->
+          List.filter_map
+            (fun key ->
+              try Some (Kleidos.parse_multikey_str key) with _ -> None )
+            keys
+          |> Lwt.return
+      | Error e ->
+          Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+  in
+  Lwt.return {current; earlier}
+
+let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
+    : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
     let%lwt roots, blocks_seq = Car.read_car_stream stream in
@@ -606,43 +643,19 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
     (* A CAR can be internally hash-consistent while still being forged. Verify
        the signed root commit against the account's current atproto key before
        any imported data is committed to local storage. *)
-    let%lwt did_doc =
-      match%lwt Id_resolver.Did.resolve ~skip_cache:true commit.did with
-      | Ok doc ->
-          Lwt.return doc
-      | Error e ->
-          Lwt.fail_with ("could not resolve commit signer: " ^ e)
+    let%lwt keys = signing_keys commit.did in
+    let is_signed_with public_key commit =
+      try verify_commit_signature ~public_key commit with _ -> false
     in
-    let public_key =
-      match
-        Id_resolver.Did.Document.get_verification_key did_doc "#atproto"
-      with
-      | Some key ->
-          Kleidos.parse_multikey_str key
-      | None ->
-          failwith "DID document is missing the atproto signing key"
-    in
+    let has_current_signature = is_signed_with keys.current commit in
     let%lwt is_valid =
-      if verify_commit_signature ~public_key commit then Lwt.return_true
-      else if not (String.starts_with ~prefix:"did:plc:" commit.did) then
-        Lwt.return_false
+      if has_current_signature then Lwt.return_true
       else
         (* moving an account changes its key, but the repo is only signed again
            by the next write. so if there hasn't been one since the last move,
            this is signed with an earlier key *)
-        match%lwt Plc.get_signing_keys commit.did with
-        | Ok keys ->
-            Lwt.return
-            @@ List.exists
-                 (fun key ->
-                   try
-                     verify_commit_signature
-                       ~public_key:(Kleidos.parse_multikey_str key)
-                       commit
-                   with _ -> false )
-                 keys
-        | Error e ->
-            Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+        keys.earlier ()
+        |> Lwt.map (List.exists (fun key -> is_signed_with key commit))
     in
     if not is_valid then failwith "repository commit signature is invalid" ;
     let mst_blocks, leaves =
@@ -673,19 +686,45 @@ let import_car t (stream : Car.stream) : (t, exn) Lwt_result.t =
         ([], []) leaves
     in
     let record_data = List.rev record_data in
+    (* signed with the current key means that it was written after the last move, so
+       it's newer than anything signed with an earlier one *)
+    let is_older_than current_bytes =
+      (not has_current_signature)
+      &&
+      match
+        current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
+      with
+      | Ok current ->
+          is_signed_with keys.current current
+      | Error _ | (exception _) ->
+          false
+    in
+    let is_outdated = ref false in
     let%lwt _ =
       Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
-          Util.Sqlite.transact conn (fun () ->
-              let$! _ = User_store.Queries.put_commit root commit_bytes conn in
-              let$! () = User_store.Queries.clear_mst conn in
-              let$! () = User_store.Bulk.put_blocks mst_blocks conn in
-              let$! () =
-                [%rapper execute {sql| DELETE FROM records |sql}] () conn
-              in
-              let$! () = User_store.Bulk.put_records record_data conn in
-              let$! () = User_store.Bulk.put_blob_refs blob_refs conn in
-              Lwt.return_ok () ) )
+          Util.Sqlite.transact ~immediate:true conn (fun () ->
+              (* reading the stream can take minutes, so what's here is only known
+                 now that nothing else can change it *)
+              let$! current = User_store.Queries.get_commit conn in
+              match current with
+              | Some (_, data) when is_older_than data ->
+                  is_outdated := true ;
+                  Lwt.return_ok ()
+              | _ ->
+                  let$! _ =
+                    User_store.Queries.put_commit root commit_bytes conn
+                  in
+                  let$! () = User_store.Queries.clear_mst conn in
+                  let$! () = User_store.Bulk.put_blocks mst_blocks conn in
+                  let$! () =
+                    [%rapper execute {sql| DELETE FROM records |sql}] () conn
+                  in
+                  let$! () = User_store.Bulk.put_records record_data conn in
+                  let$! () = User_store.Bulk.put_blob_refs blob_refs conn in
+                  Lwt.return_ok () ) )
     in
+    if !is_outdated then
+      failwith "this repository is older than the one that's already here" ;
     t.commit <- Some (root, commit) ;
     Lwt.return_ok t
   with exn -> Lwt.return_error exn
