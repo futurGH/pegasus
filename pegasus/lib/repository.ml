@@ -778,6 +778,30 @@ let published_signing_keys did : signing_keys Lwt.t =
   in
   Lwt.return {current; earlier}
 
+(* some refs are to blobs that are only linked to, see User_store.backfill_blob_refs.
+   adds the ones to any of [blobs], and returns the blobs that nothing links to *)
+let add_linked_blobs ~records blobs conn : Cid.Set.t Lwt.t =
+  let open Util.Syntax in
+  if Cid.Set.is_empty blobs then Lwt.return blobs
+  else
+    let seen = ref 0 in
+    let%lwt links =
+      Lwt_list.fold_left_s
+        (fun links (path, _, data, _) ->
+          incr seen ;
+          let%lwt () =
+            if !seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
+          in
+          User_store.find_raw_cids data
+          |> Cid.Set.inter blobs |> Cid.Set.elements
+          |> List.map (fun cid -> (path, cid))
+          |> Fun.flip List.rev_append links
+          |> Lwt.return )
+        [] records
+    in
+    let$! () = User_store.Bulk.put_blob_refs ~only_uploaded:true links conn in
+    Lwt.return (Cid.Set.diff blobs (Cid.Set.of_list (List.map snd links)))
+
 (* [before_replacing] can refuse the new repo by raising. nothing else can write to
    the account's repo while it runs, or between that and replacing it *)
 let import_car ?(signing_keys = published_signing_keys)
@@ -880,18 +904,19 @@ let import_car ?(signing_keys = published_signing_keys)
       Kleidos.(
         pubkey_to_did_key keys.current = pubkey_to_did_key (derive_pubkey t.key) )
     in
-    let is_older_than current_bytes =
-      (not has_current_signature)
-      && lives_here
-      &&
+    let compare_rev current_bytes =
       match
         current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
       with
       | Ok current ->
-          commit.rev < current.rev
+          String.compare commit.rev current.rev
       | Error _ | (exception _) ->
-          false
+          0
     in
+    let is_older_than current_bytes =
+      (not has_current_signature) && lives_here && compare_rev current_bytes < 0
+    in
+    let is_active = t.actor.deactivated_at = None in
     let is_outdated = ref false in
     let%lwt () =
       User_store.with_write_lock t.db (fun () ->
@@ -915,6 +940,9 @@ let import_car ?(signing_keys = published_signing_keys)
                         is_outdated := true ;
                         Lwt.return_ok ()
                     | _ ->
+                        let$! old_blobs =
+                          User_store.Queries.list_referenced_blobs conn
+                        in
                         let$! _ =
                           User_store.Queries.put_commit root commit_bytes conn
                         in
@@ -929,6 +957,43 @@ let import_car ?(signing_keys = published_signing_keys)
                         in
                         let$! () =
                           User_store.Bulk.put_blob_refs blob_refs conn
+                        in
+                        let old_blobs = Cid.Set.of_list old_blobs in
+                        let dropped =
+                          Cid.Set.diff old_blobs
+                            (Cid.Set.of_list (List.map snd blob_refs))
+                        in
+                        let$! unused =
+                          User_store.Queries.list_unused_blobs conn
+                        in
+                        let%lwt unused =
+                          add_linked_blobs ~records:record_data
+                            (Cid.Set.union dropped (Cid.Set.of_list unused))
+                            conn
+                        in
+                        (* an older copy doesn't say that anything was deleted, and
+                           a newer one can still replace it. neither does one from
+                           a host that the account has left, unless it isn't active
+                           here yet *)
+                        let is_newer =
+                          ( has_current_signature || (not lives_here)
+                          || not is_active )
+                          && Option.fold current ~none:false
+                               ~some:(fun (_, data) -> compare_rev data > 0 )
+                        in
+                        let%lwt () =
+                          if is_newer then
+                            User_store.add_dropped_blobs
+                              (Cid.Set.elements (Cid.Set.inter dropped unused))
+                              conn
+                          else Lwt.return_unit
+                        in
+                        (* here already, so that nothing's left if the server
+                           stops right after this *)
+                        let%lwt () =
+                          if is_active then
+                            User_store.delete_dropped_blobs_in_transaction conn
+                          else Lwt.return_unit
                         in
                         Lwt.return_ok () ) )
           in

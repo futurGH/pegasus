@@ -314,11 +314,22 @@ let get_wait_until client =
   in
   now +. Float.min 3600. (Float.max 30. seconds)
 
-let fetch_blob ~did ~cid client : (bytes * string, blob_error) Lwt_result.t =
+(* the mimetype is none if the file came from somewhere other than the old PDS, like
+   its cdn, which might not know what it is *)
+let fetch_blob ~did ~cid client :
+    (bytes * string option, blob_error) Lwt_result.t =
+  let is_redirected = ref false in
+  let get_redirected ~headers uri =
+    is_redirected := true ;
+    let%lwt {response; body; _} =
+      Util.Http.get ~public_only:true ~headers uri
+    in
+    Lwt.return (response, body)
+  in
   try%lwt
     let%lwt body, content_type =
       Lwt_unix.with_timeout 30.0 (fun () ->
-          Hermes.query_stream client "com.atproto.sync.getBlob"
+          Hermes.query_stream ~get_redirected client "com.atproto.sync.getBlob"
             (`Assoc [("did", `String did); ("cid", `String cid)]) )
     in
     let stream = Cohttp_lwt.Body.to_stream body in
@@ -336,7 +347,8 @@ let fetch_blob ~did ~cid client : (bytes * string, blob_error) Lwt_result.t =
             read () )
     in
     let%lwt () = Lwt_unix.with_timeout 120.0 read in
-    Lwt.return_ok (Buffer.to_bytes buffer, content_type)
+    let mimetype = if !is_redirected then None else Some content_type in
+    Lwt.return_ok (Buffer.to_bytes buffer, mimetype)
   with
   | Hermes.Xrpc_error {status= 429; _} ->
       Lwt.return_error (Wait_until (get_wait_until client))

@@ -283,6 +283,60 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
+  let list_referenced_blobs =
+    [%rapper
+      get_many {sql| SELECT DISTINCT @CID{blob_cid} FROM blobs_records |sql}]
+      ()
+
+  (* neither by a record nor in a space *)
+  let list_unused_blobs =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE NOT EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM space_record_blob WHERE blob_cid = blobs.cid
+              )
+        |sql}]
+      ()
+
+  let add_dropped_blobs cids =
+    [%rapper
+      execute
+        {sql| INSERT INTO dropped_blob (cid)
+              SELECT cid FROM blobs WHERE cid IN (%list{%CID{cids}})
+              ON CONFLICT DO NOTHING
+        |sql}]
+      ~cids
+
+  let list_dropped_blobs =
+    [%rapper get_many {sql| SELECT @CID{cid} FROM dropped_blob |sql}] ()
+
+  (* like delete_unreferenced_blobs, not until backfill_blob_refs has run *)
+  let clear_dropped_blobs =
+    [%rapper
+      execute
+        {sql| DELETE FROM dropped_blob
+              WHERE EXISTS (
+                SELECT 1 FROM schema_migrations
+                WHERE name = 'backfill_blob_refs'
+              )
+        |sql}]
+      ()
+
+  let list_records_with_blob =
+    [%rapper
+      get_many
+        {sql| SELECT CAST(records.data AS TEXT) AS @Blob{data}
+              FROM blobs_records
+              JOIN records ON records.path = blobs_records.record_path
+              WHERE blobs_records.blob_cid = %CID{cid}
+              ORDER BY records.path
+              LIMIT 20
+        |sql}]
+
   let list_missing_blobs =
     [%rapper
       get_many
@@ -838,13 +892,13 @@ let with_blob_lock t cid f =
 
 (* like Util.find_blob_refs, but something that only looks like a blob is skipped,
    where Lex.of_cbor would refuse the whole record *)
-let find_blob_cids data : Cid.t list =
+let find_blobs data : Mist.Blob_ref.t list =
   let rec visit acc (value : Dag_cbor.value) =
     match value with
     | `Map map -> (
       match Mist.Blob_ref.of_ipld value with
-      | {ref; _} ->
-          ref :: acc
+      | blob ->
+          blob :: acc
       | exception _ ->
           Dag_cbor.String_map.fold (fun _ value acc -> visit acc value) map acc
       )
@@ -853,7 +907,12 @@ let find_blob_cids data : Cid.t list =
     | _ ->
         acc
   in
-  visit [] (Dag_cbor.decode data) |> List.sort_uniq Cid.compare
+  visit [] (Dag_cbor.decode data)
+
+let find_blob_cids data : Cid.t list =
+  find_blobs data
+  |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
+  |> List.sort_uniq Cid.compare
 
 (* every raw cid in [data], whether it's a link or in a string. blobs always have
    raw cids, so this finds the ones in records and blob refs that can't be read *)
@@ -1989,6 +2048,27 @@ let list_missing_blobs ?(limit = 500) ?(cursor = "") t :
     (string * Cid.t) list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_missing_blobs ~limit ~cursor
 
+(* what the first records that use a blob say it is. they can say anything *)
+let get_declared_mimetype t cid : string option Lwt.t =
+  let is_valid mimetype =
+    String.contains mimetype '/'
+    && String.length mimetype <= 255
+    && String.for_all (fun c -> c >= ' ' && c <= '~' && c <> '*') mimetype
+  in
+  let get_type data =
+    match find_blobs data with
+    | blobs ->
+        List.find_map
+          (fun ({ref; mime_type; _} : Mist.Blob_ref.t) ->
+            if Cid.equal ref cid && is_valid mime_type then Some mime_type
+            else None )
+          blobs
+    | exception _ ->
+        None
+  in
+  Util.Sqlite.use_pool t.db @@ Queries.list_records_with_blob ~cid
+  |> Lwt.map (List.find_map get_type)
+
 let count_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_blobs ()
 
@@ -2051,6 +2131,35 @@ let delete_unused_blobs cids conn : unit Lwt.t =
         (fun (cid, storage, s3_key) ->
           discard_file cid (Blob_store.storage_of_row (storage, s3_key)) conn )
         blobs )
+
+let add_dropped_blobs cids conn : unit Lwt.t =
+  Bulk.chunk_list 500 cids
+  |> Lwt_list.iter_s (fun cids ->
+      let$! () = Queries.add_dropped_blobs cids conn in
+      Lwt.return_unit )
+
+(* the ones that lost their last record when the repo was replaced. only for active
+   accounts *)
+let delete_dropped_blobs_in_transaction conn : unit Lwt.t =
+  let$! cids = Queries.list_dropped_blobs conn in
+  let%lwt () = delete_unused_blobs cids conn in
+  let$! () = Queries.clear_dropped_blobs conn in
+  Lwt.return_unit
+
+(* if it fails, that's no reason to fail what it's a part of *)
+let delete_dropped_blobs t : unit Lwt.t =
+  try%lwt
+    match%lwt Util.Sqlite.use_pool t.db Queries.list_dropped_blobs with
+    | [] ->
+        Lwt.return_unit
+    | _ ->
+        let%lwt () = write_transaction t delete_dropped_blobs_in_transaction in
+        tidy_blobs t ; Lwt.return_unit
+  with exn ->
+    Log.warn (fun log ->
+        log "failed to delete unused blobs of %s: %s" t.did
+          (Printexc.to_string exn) ) ;
+    Lwt.return_unit
 
 (* even if something still uses it *)
 let delete_blob t cid : unit Lwt.t =
