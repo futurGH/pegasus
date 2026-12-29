@@ -27,12 +27,10 @@ let with_store f () =
            [""; "-wal"; "-shm"] ;
          Lwt.return_unit ) )
 
-(* an mst block plus a signed commit pointing at it, stored the way
-   Repository.put_commit stores them *)
+(* an mst block plus a signed commit pointing at it *)
 let seed store =
   let mst_data = Dag_cbor.encode_yojson (`Assoc [("e", `List [])]) in
   let mst_cid = Cid.create Dcbor mst_data in
-  let%lwt _ = User_store.put_block store mst_cid mst_data in
   let commit : User_store.Types.signed_commit =
     { did
     ; version= 3
@@ -41,9 +39,17 @@ let seed store =
     ; prev= None
     ; signature= Bytes.make 64 '\x01' }
   in
-  let%lwt commit_cid =
-    User_store.put_commit store commit |> Lwt_result.get_exn
+  let commit_data =
+    commit |> User_store.Types.signed_commit_to_yojson |> Dag_cbor.encode_yojson
   in
+  let commit_cid = Cid.create Dcbor commit_data in
+  let%lwt committed =
+    User_store.commit_changes store ~expected:None
+      ~commit:(commit_cid, commit_data)
+      ~blocks:[(mst_cid, mst_data)]
+      ~records:[]
+  in
+  check bool "seeded" true committed ;
   Lwt.return (mst_cid, commit_cid)
 
 let test_commit_block_is_served =
@@ -132,7 +138,8 @@ let test_deleted_record_not_served =
       let%lwt _ = seed store in
       let%lwt record_cid, _ = put_profile store in
       let%lwt () =
-        User_store.delete_record store "app.bsky.actor.profile/self"
+        Util.Sqlite.use_pool store.db
+        @@ User_store.Queries.delete_record "app.bsky.actor.profile/self"
       in
       let%lwt {missing; _} = User_store.get_repo_blocks store [record_cid] in
       check (list cid_testable) "deleted record reported missing" [record_cid]

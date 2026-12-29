@@ -295,6 +295,7 @@ let serve () =
   @@ Logs.Src.list () ;
   let%lwt db = Data_store.connect ~create:true () in
   S3.Backup.start () ;
+  Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Dream.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger

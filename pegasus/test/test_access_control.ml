@@ -56,8 +56,11 @@ let with_db f () =
              ~kem_key:
                Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
          in
-         cache_did did ; f db )
+         cache_did did ;
+         Data_store.pool := Some db ;
+         f db )
        (fun () ->
+         Data_store.pool := None ;
          let%lwt () = Caqti_lwt_unix.Pool.drain db in
          List.iter
            (fun suffix ->
@@ -271,9 +274,11 @@ let test_import_scope db =
   let access, _ = Jwt.generate_jwt did in
   Lwt_list.iter_s
     (fun auth ->
-      (* there's no repo to import into, so getting past the check is a 500 *)
-      let%lwt status, _ = import db auth in
-      check int "allowed" 500 status ;
+      (* it isn't a car, so getting past the check is a 400 *)
+      let%lwt status, body = import db auth in
+      check int "allowed" 400 status ;
+      check bool "has the scope" false
+        (Util.str_contains ~affix:"InsufficientScope" body) ;
       Lwt.return_unit )
     [App "atproto account:repo?action=manage"; Bearer access]
 

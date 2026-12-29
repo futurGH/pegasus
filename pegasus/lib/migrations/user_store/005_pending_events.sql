@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS pending_events (
+  rev TEXT PRIMARY KEY,
+  data BLOB NOT NULL
+);

@@ -58,6 +58,9 @@ let routes =
     ; Dream.get "/endless-slow"
         (stream chunk ~pause:(fun () -> Lwt_unix.sleep 0.001))
     ; Dream.get "/ws" echo
+    ; Dream.get "/repo" (fun req ->
+          let%lwt db = Data_store.connect () in
+          Api.Sync.GetRepo.handler {req; db} )
     ; Dream.post "/upload" (fun req ->
           let%lwt body = Dream.body req in
           uploads := String.length body :: !uploads ;
@@ -206,6 +209,85 @@ let test_close_frame () =
   Alcotest.(check int) "handler told" 1 !told ;
   close socket
 
+let did = "did:plc:disconnectstest"
+
+(* a repo of about 6 MB, where handlers look for it *)
+let with_repo f () =
+  let data = Filename.temp_file "pegasus-disconnects-test" ".db" in
+  let remove () =
+    List.iter
+      (fun file ->
+        List.iter
+          (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+          [""; "-wal"; "-shm"] )
+      [data; Util.Constants.user_db_filepath did]
+  in
+  remove () ;
+  let%lwt db =
+    Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ data))
+  in
+  Lwt.finalize
+    (fun () ->
+      let%lwt () = Migrations.run_migrations Data_store db in
+      Data_store.pool := Some db ;
+      let%lwt () =
+        Data_store.create_actor db ~did ~handle:"disconnects-test.invalid"
+          ~email:"test@example.invalid" ~password:"test-only"
+          ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+          ~kem_key:
+            Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+      in
+      Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+      let%lwt repo = Repository.load did in
+      let%lwt _ = Repository.put_initial_commit repo in
+      let create i : Repository.repo_write =
+        Create
+          { type'= "com.atproto.repo.applyWrites#create"
+          ; collection= "app.test.text"
+          ; rkey= Some (string_of_int i)
+          ; value=
+              Repository.Lex.repo_record_of_yojson
+                (`Assoc
+                   [("$type", `String "app.test.text"); ("text", `String chunk)]
+                )
+              |> Result.get_ok }
+      in
+      let%lwt repo = Repository.load did in
+      let%lwt _ = Repository.apply_writes repo (List.init 100 create) None in
+      f () )
+    (fun () ->
+      Data_store.pool := None ;
+      Hashtbl.remove User_store.pool_cache did ;
+      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      remove () ; Lwt.return_unit )
+
+(* every download has its own database connection, which has to be closed too *)
+let test_repo =
+  with_repo (fun () ->
+      let download = request ("/repo?did=" ^ did) in
+      let whole _ =
+        let%lwt socket = connect () in
+        let%lwt () =
+          write socket
+            (request ~headers:["Connection: close"] ("/repo?did=" ^ did))
+        in
+        let%lwt response = read_until_closed socket in
+        let%lwt () = close socket in
+        Lwt.return (String.length response)
+      in
+      (* all at once, because the shared databases keep some connections open *)
+      let%lwt lengths = Lwt_list.map_p whole (List.init clients Fun.id) in
+      let length = List.hd lengths in
+      Alcotest.(check bool) "large" true (length > 5_000_000) ;
+      let%lwt () = leaves ~read:false download () in
+      let%lwt () = leaves download () in
+      let%lwt again = whole () in
+      Alcotest.(check (list int))
+        "same length"
+        (List.map (fun _ -> again) lengths)
+        lengths ;
+      Lwt.return_unit )
+
 let test_other_errors () =
   let hook = !Lwt.async_exception_hook and errors = ref [] in
   (Lwt.async_exception_hook := fun exn -> errors := exn :: !errors) ;
@@ -247,6 +329,7 @@ let () =
         ; get "/endless-small" ~expect_told:all
         ; get "/endless-pausing" ~expect_told:all
         ; get "/endless-slow" ~expect_told:all
+        ; test "repo" test_repo
         ; test "websocket" (leaves upgrade ~expect_told:all)
         ; test "half an upload"
             (test_upload ["Content-Length: 10000"] (String.make 5000 'a'))

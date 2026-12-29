@@ -552,7 +552,8 @@ module Bus = struct
               if seq > head then List.rev acc
               else
                 let it = ring.(seq mod ring_size) in
-                collect (it :: acc) (seq + 1)
+                (* some events are published after later ones *)
+                if it.seq <> seq then [] else collect (it :: acc) (seq + 1)
             in
             Lwt.return (collect [] first) )
 
@@ -723,11 +724,10 @@ module Live = struct
           (fun () -> Bus.unsubscribe sub)
 end
 
-let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
-    ~(rev : string) ?since ~(blocks : bytes) ~(ops : commit_evt_op list)
-    ?(prev_data : Cid.t option) () : int Lwt.t =
-  let time_ms = Util.Time.now_ms () in
-  let time_iso = Util.Time.ms_to_iso8601 time_ms in
+(* the event for a commit, in the form that it's saved in *)
+let encode_commit ~(did : string) ~(commit : Cid.t) ~(rev : string) ?since
+    ~(blocks : bytes) ~(ops : commit_evt_op list) ?(prev_data : Cid.t option) ()
+    : bytes =
   let evt : commit_evt =
     { rebase= false
     ; too_big= false
@@ -740,8 +740,14 @@ let sequence_commit (conn : Data_store.t) ~(did : string) ~(commit : Cid.t)
     ; ops
     ; prev_data }
   in
-  let raw = Dag_cbor.encode_yojson @@ Encode.format_commit evt in
-  let%lwt seq = DB.append_event conn ~t:`Commit ~time:time_ms ~data:raw in
+  Dag_cbor.encode_yojson @@ Encode.format_commit evt
+
+(* [data] is what encode_commit returned for the event *)
+let sequence_commit (conn : Data_store.t) (evt : commit_evt) ~(data : bytes) :
+    int Lwt.t =
+  let time_ms = Util.Time.now_ms () in
+  let time_iso = Util.Time.ms_to_iso8601 time_ms in
+  let%lwt seq = DB.append_event conn ~t:`Commit ~time:time_ms ~data in
   let frame = Frame.encode_message ~seq ~time:time_iso (Commit evt) in
   let%lwt () = Bus.publish {seq; bytes= frame} in
   Lwt.return seq
