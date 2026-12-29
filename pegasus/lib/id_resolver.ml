@@ -213,6 +213,9 @@ module Did = struct
   (* for when a did has just changed *)
   let forget = Lookups.forget lookups
 
+  (* without looking it up *)
+  let get_known did : document option = Ttl_cache.String_cache.get cache did
+
   let look_up did : (document, string) result Lwt.t =
     if String.starts_with ~prefix:"did:plc:" did then resolve_plc did
     else if String.starts_with ~prefix:"did:web:" did then resolve_web did

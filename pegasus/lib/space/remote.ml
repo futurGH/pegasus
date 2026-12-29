@@ -71,6 +71,21 @@ let call ?token ~endpoint ~nsid (input : Yojson.Safe.t) : answer Lwt.t =
                 if is_temporary status then Unavailable reason
                 else Rejected reason ) )
 
+(* [call] for notices. how long that takes decides how many others can be sent there *)
+let tell ?token ~endpoint ~nsid input : answer Lwt.t =
+  let started = Unix.gettimeofday () in
+  let%lwt answer = call ?token ~endpoint ~nsid input in
+  Room.note_speed
+    (host_of_endpoint endpoint)
+    ~answered:
+      ( match answer with
+      | Accepted _ | Rejected _ ->
+          true
+      | Unavailable _ ->
+          false )
+    ~seconds:(Unix.gettimeofday () -. started) ;
+  Lwt.return answer
+
 (* where the spaces of an account are *)
 type host =
   | Here of Data_store.Types.actor
@@ -125,3 +140,15 @@ let find_host ?(skip_cache = false) ~did db : (host, string) result Lwt.t =
           find ~skip_cache:true
       | found ->
           Lwt.return found )
+
+(* the host of the server that an account's spaces are on, if that's known without asking
+   anyone, and isn't this one *)
+let known_host did : string option =
+  match
+    Option.bind (Id_resolver.Did.get_known did) (fun document ->
+        Document.get_service document "#atproto_pds" )
+  with
+  | Some endpoint when not (is_this_server endpoint) ->
+      Some (host_of_endpoint endpoint)
+  | _ ->
+      None

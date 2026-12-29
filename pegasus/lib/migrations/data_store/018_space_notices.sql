@@ -1,10 +1,12 @@
 -- what others still have to be told about spaces. did is the account that a notice is
 -- from. there are two kinds of them:
 -- repo: its repo in someone else's space changed, for the space's authority. endpoint
---   and token are empty then, and recipient is the authority's did
+--   and token are empty then
 -- deleted, expired: its space was deleted, or an app's registration for it expired, for
---   the app at endpoint. recipient is the host that it's at. space_rev is what the
---   space was at when an app's registration expired
+--   the app at endpoint. space_rev is what the space was at when an app's registration
+--   expired
+-- recipient is the host that it goes to, or the authority's did if that isn't known, or
+-- if it's this server.
 -- there's only one for each recipient, and a newer one replaces it. version tells
 -- whether that happened while it was being sent
 CREATE TABLE IF NOT EXISTS space_notice (

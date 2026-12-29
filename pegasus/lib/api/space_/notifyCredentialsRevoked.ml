@@ -88,8 +88,7 @@ let handler =
       (* apps that registered with one of them aren't told about the space anymore *)
       let%lwt () =
         if%lwt is_here authority then
-          let%lwt store = User_store.connect authority in
-          Store.transact store (fun tx ->
+          Space.Changes.delete_registrations space (fun tx ->
               Store.delete_registrations_by_credential tx space credentials )
       in
       Dream.empty `OK )

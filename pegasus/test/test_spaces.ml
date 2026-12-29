@@ -171,7 +171,9 @@ let test_space_rev db =
   in
   let%lwt () = succeed db "deleteSpace" [("space", `String own)] >|= ignore in
   let%lwt own = create_space db "own" in
-  rev own >|= check (option string) "starts again" None
+  let%lwt again = rev own in
+  check bool "it goes on after that" true (again > next) ;
+  Lwt.return_unit
 
 let bad_spaces =
   [ ""

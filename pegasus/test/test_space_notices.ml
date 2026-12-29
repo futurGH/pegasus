@@ -8,6 +8,7 @@ open Space_requests
 module Outbox = Space.Outbox
 module Notifier = Space.Notifier
 module Updates = Space.Updates
+module Room = Space.Room
 module Remote = Space.Remote
 module Clock = Space.Clock
 module Tid = Mist.Tid
@@ -100,6 +101,11 @@ let publish ?(key = k256 forum_key) ~endpoint did =
 let make_known did =
   Ttl_cache.String_cache.set Id_resolver.Did.lookups.settled did None
 
+(* nor can a new lookup find it. no test may ask a real server *)
+let make_unknown did =
+  Ttl_cache.String_cache.set Id_resolver.Did.lookups.settled did
+    (Some "can't be looked up")
+
 (* what's still there to be sent *)
 
 type row =
@@ -147,7 +153,31 @@ let wait_until what condition =
 (* until every app that isn't slow has got everything *)
 let settle () =
   wait_until "apps were told" (fun () ->
-      !Updates.ready = [] && !Updates.sending = [] )
+      Hashtbl.length Updates.ready = 0 && Updates.room.taken = [] )
+
+(* other names of this machine. each counts as a host of its own *)
+let other_hosts =
+  let ( let* ) list f = List.concat_map f list in
+  let* a = ["0x7f"; "127"] in
+  let* b = ["0"; "00"; "0x0"] in
+  let* c = ["0"; "00"; "0x0"] in
+  let* d = ["1"; "01"; "001"] in
+  let host = String.concat "." [a; b; c; d] in
+  if host = "127.0.0.1" then [] else [host]
+
+let at_host host origin =
+  Str.global_replace (Str.regexp_string "127.0.0.1") host origin
+
+(* until [f] is done *)
+let with_limits (room : Room.t) limits f =
+  let before = room.limits in
+  room.limits <- limits ;
+  Lwt.finalize f (fun () ->
+      room.limits <- before ;
+      Lwt.return_unit )
+
+let prove origin =
+  Room.note_speed (Remote.host_of_endpoint origin) ~answered:true ~seconds:0.
 
 let with_db f =
   with_db (fun db ->
@@ -156,9 +186,15 @@ let with_db f =
       Hashtbl.reset Rate_limiter.Route.limiters ;
       Hashtbl.reset Auth.Verifiers.space_credentials.buckets ;
       Hashtbl.reset Notifier.running ;
+      Notifier.turns_again_at := 0. ;
       Hashtbl.reset Updates.apps ;
-      Updates.ready := [] ;
-      Updates.sending := [] ;
+      Hashtbl.reset Updates.ready ;
+      Hashtbl.reset Room.speeds ;
+      List.iter
+        (fun (room : Room.t) ->
+          room.taken <- [] ;
+          Hashtbl.reset room.served )
+        [Notifier.room; Updates.room] ;
       sleepers := [] ;
       time := Util.Time.now_ms () ;
       (Clock.now := fun () -> !time) ;
@@ -170,9 +206,8 @@ let with_db f =
         ~key:(k256 reader_key) ;
       publish did ~endpoint:Env.host_endpoint ~key:Env.jwt_key ;
       publish other_did ~endpoint:Env.host_endpoint ~key:Env.jwt_key ;
-      List.iter
-        (Ttl_cache.String_cache.remove Id_resolver.Did.lookups.settled)
-        [forum; reader_did; did; other_did] ;
+      Ttl_cache.String_cache.clear Id_resolver.Did.lookups.settled ;
+      List.iter make_known [forum; reader_did; did; other_did] ;
       let%lwt () = f db origin in
       settle () )
 
@@ -575,6 +610,46 @@ let test_unsaved_changes db _ =
     (check (list json) "how it is now" [expected]
        (List.map (fun {body; _} -> body) (get_received notify_repo_update)) )
 
+(* a notice can be sent as soon as it's written down, which is before the change that it's
+   about is saved *)
+let test_change_being_saved db _ =
+  answer_status notify_repo_update 200 ;
+  let%lwt _ = put db lobby path in
+  let%lwt () = run db in
+  forget_received () ;
+  let ready, noted = Lwt.wait () and go_on, save = Lwt.wait () in
+  (* it can be someone else who saves it, with a connection of their own *)
+  let theirs = Hashtbl.find User_store.pool_cache did in
+  Hashtbl.remove User_store.pool_cache did ;
+  let%lwt _ = User_store.connect did in
+  let change =
+    Space.Changes.save ~tell_apps:true db theirs (fun tx ->
+        let%lwt _ =
+          Store.apply_writes tx (parsed lobby)
+            [ Create
+                { collection= "com.example.post"
+                ; rkey= "b"
+                ; value= Mist.Lex.String_map.empty } ]
+        in
+        let%lwt () = Outbox.put_repo_notices ~did [parsed lobby] db in
+        Lwt.wakeup_later noted () ; go_on )
+  in
+  let%lwt () = ready in
+  let running = run db in
+  let%lwt () = Lwt_unix.sleep 0.05 in
+  check int "waits" 0 (count_received notify_repo_update ()) ;
+  check int "for that" 1 (List.length Notifier.room.taken) ;
+  Lwt.wakeup_later save () ;
+  let%lwt () = change in
+  let%lwt () = running in
+  let%lwt () = run db in
+  let%lwt expected = latest_update lobby in
+  List.iter
+    (fun {body; _} -> check json "how it is now" expected body)
+    (get_received notify_repo_update) ;
+  check bool "told" true (count_received notify_repo_update () > 0) ;
+  check_outbox db "nothing left" []
+
 let test_clock_changes db _ =
   answer_status notify_repo_update 500 ;
   let%lwt _ = put db lobby path in
@@ -651,7 +726,7 @@ let test_moved_authority db origin =
   let%lwt () = check_outbox db "nobody to tell" [] in
   (* that could be out of date too *)
   publish forum ~endpoint:Env.host_endpoint ;
-  Ttl_cache.String_cache.remove Id_resolver.Did.lookups.settled forum ;
+  make_unknown forum ;
   let%lwt _ = put db lobby path ~value:(record "c") in
   let%lwt () = run db in
   let%lwt () = check_outbox db "can't be looked up now" [("repo", lobby, "")] in
@@ -670,6 +745,8 @@ let test_moved_authority db origin =
   let%lwt () = run db in
   let%lwt () = check_outbox db "refused" [] in
   check int "asked once" 1 (count_received notify_repo_update ()) ;
+  check bool "that's an answer too" true
+    (Room.is_proven (Remote.host_of_endpoint origin)) ;
   let host = Env.hostname in
   List.iter
     (fun (endpoint, expected) ->
@@ -682,127 +759,537 @@ let test_moved_authority db origin =
     ; ("", false) ] ;
   Lwt.return_unit
 
+let write_as ~repo db space ~text =
+  succeed db "putRecord" ~auth:(Session repo)
+    (at ~repo space path [("record", record text)])
+  >|= ignore
+
+let is_for authority {body; _} =
+  (parsed (text "space" body)).authority = authority
+
+(* the places are only shared out by sender and host *)
+let same_limits n : Room.limits =
+  {all= n; busy= n; unproven= n; unproven_busy= n; sender= 3; host= 3}
+
 let test_fairness db origin =
-  let limits =
-    [Notifier.max_running; Notifier.max_running_for_one; Notifier.batch_size]
-  in
-  let before = List.map ( ! ) limits in
-  List.iter2 ( := ) limits [6; 3; 2] ;
-  let released, release = Lwt.wait () in
   (* a server that never answers, and one that does *)
   let slow = "did:web:slow.invalid" in
-  publish slow ~endpoint:origin ;
+  publish slow ~endpoint:(at_host "localhost" origin) ;
+  let released, release = Lwt.wait () in
   let done_ = ref 0 and at_once = ref 0 and most = ref 0 in
-  answer_with notify_repo_update (fun {body; _} ->
-      if Util.str_contains ~affix:slow (text "space" body) then (
-        incr at_once ;
-        most := max !most !at_once ;
-        let%lwt () = released in
-        decr at_once ; Dream.empty `OK )
+  let count_at_once answer =
+    incr at_once ;
+    most := max !most !at_once ;
+    let%lwt () = answer in
+    decr at_once ; Dream.empty `OK
+  in
+  answer_with notify_repo_update (fun request ->
+      if is_for slow request then count_at_once released
       else (incr done_ ; Dream.empty `OK) ) ;
   let%lwt () =
     Lwt_list.iter_s
       (fun i ->
         let%lwt () = advance 1 in
-        put db (uri ~authority:slow (string_of_int i)) path >|= ignore )
+        write_as ~repo:did db (uri ~authority:slow (string_of_int i)) ~text:"a" )
       (List.init 10 Fun.id)
   in
-  let auth = Session other_did in
   let%lwt () =
     Lwt_list.iter_s
       (fun i ->
         let%lwt () = advance 1 in
         Lwt_list.iter_s
           (fun authority ->
-            succeed ~auth db "putRecord"
-              (at ~repo:other_did
-                 (uri ~authority (string_of_int i))
-                 path
-                 [("record", record "hi")] )
-            >|= ignore )
+            write_as ~repo:other_did db
+              (uri ~authority (string_of_int i))
+              ~text:"a" )
           [slow; forum] )
       (List.init 10 Fun.id)
   in
-  let running = run db in
-  let%lwt () = wait_until "the others are done" (fun () -> !done_ = 10) in
-  check int "only some of the slow ones" 3 !most ;
-  Lwt.wakeup_later release () ;
-  let%lwt () = running in
+  let%lwt () =
+    with_limits Notifier.room (same_limits 6) (fun () ->
+        let running = run db in
+        let%lwt () =
+          wait_until "the others are done" (fun () -> !done_ = 10 && !most >= 3)
+        in
+        check int "only some of the slow ones" 3 !most ;
+        Lwt.wakeup_later release () ;
+        running )
+  in
   check int "never more" 3 !most ;
   let%lwt () = check_outbox db "all of them" [] in
   (* no more than that in all, whoever they're from *)
-  List.iter2 ( := ) limits [1; 3; 200] ;
   most := 0 ;
-  answer_with notify_repo_update (fun _ ->
-      incr at_once ;
-      most := max !most !at_once ;
-      let%lwt () = Lwt_unix.sleep 0.05 in
-      decr at_once ; Dream.empty `OK ) ;
-  let space = uri ~authority:forum "all" in
-  let%lwt _ = put db space path in
-  let%lwt _ =
-    succeed ~auth db "putRecord"
-      (at ~repo:other_did space path [("record", record "hi")])
-  in
-  let%lwt () = run db in
-  List.iter2 ( := ) limits before ;
+  answer_with notify_repo_update (fun _ -> count_at_once (Lwt_unix.sleep 0.05)) ;
+  let%lwt () = write_as ~repo:did db (uri ~authority:slow "all") ~text:"a" in
+  let%lwt () = write_as ~repo:other_did db lobby ~text:"a" in
+  let%lwt () = with_limits Notifier.room (same_limits 1) (fun () -> run db) in
   check int "one after the other" 1 !most ;
   check_outbox db "both" []
 
-(* even if those who have slow ones on the way are many *)
-let test_room_for_others db origin =
-  set_up_app () ;
-  let%lwt space = create_public db in
-  let%lwt _ = register db space origin in
-  let limits =
-    [ Notifier.max_running
-    ; Notifier.max_running_for_busy
-    ; Notifier.max_running_for_one
-    ; Notifier.batch_size ]
-  in
-  let before = List.map ( ! ) limits in
-  List.iter2 ( := ) limits [6; 4; 3; 2] ;
-  let released, release = Lwt.wait () in
-  let slow = List.init 10 (Printf.sprintf "did:web:slow%d.invalid") in
-  let at_once = ref 0 in
-  answer_with notify_repo_update (fun _ ->
-      incr at_once ;
-      let%lwt () = released in
-      decr at_once ; Dream.empty `OK ) ;
+(* accounts whose notices all go to servers that never answer, each to another one *)
+let test_silent_servers db origin =
+  let accounts = List.init 12 (Printf.sprintf "did:plc:silent%d") in
   let%lwt () =
     Lwt_list.iteri_s
-      (fun i authority ->
-        publish authority ~endpoint:origin ;
-        let auth, repo =
-          if i mod 2 = 0 then (me, did) else (Session other_did, other_did)
-        in
-        succeed ~auth db "putRecord"
-          (at ~repo (uri ~authority "a") path [("record", record "hi")])
-        >|= ignore )
-      slow
+      (fun i account -> create_account db account ("silent" ^ string_of_int i))
+      accounts
   in
-  let running = run db in
-  let%lwt () = wait_until "some are sent" (fun () -> !at_once = 4) in
-  let%lwt () = Lwt_unix.sleep 0.05 in
-  check int "there's still room" 4 !at_once ;
-  let%lwt () = advance 1 in
-  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  let silent = Hashtbl.create 36 in
+  let hosts = ref other_hosts in
   let%lwt () =
-    wait_until "it doesn't have to wait" (fun () ->
-        count_received notify_space_update () = 1 )
+    Lwt_list.iter_s
+      (fun n ->
+        Lwt_list.iter_s
+          (fun account ->
+            let authority =
+              Printf.sprintf "did:web:%d.%s.invalid" n
+                (List.nth (String.split_on_char ':' account) 2)
+            in
+            let host = List.hd !hosts in
+            hosts := List.tl !hosts ;
+            publish authority ~endpoint:(at_host host origin) ;
+            make_known authority ;
+            Hashtbl.replace silent authority () ;
+            let%lwt () = advance 1 in
+            write_as ~repo:account db (uri ~authority "a") ~text:"a" )
+          accounts )
+      [1; 2; 3]
   in
-  Lwt.wakeup_later release () ;
+  let asked = ref [] and waiting = ref [] in
+  answer_with notify_repo_update (fun {body; _} ->
+      if Hashtbl.mem silent (parsed (text "space" body)).authority then (
+        asked := text "repo" body :: !asked ;
+        let answer, answered = Lwt.wait () in
+        waiting := answered :: !waiting ;
+        let%lwt () = answer in
+        Dream.empty `Gateway_Timeout )
+      else Dream.empty `OK ) ;
+  let told () =
+    List.length (List.filter (is_for forum) (get_received notify_repo_update))
+  in
+  let asks n () = List.length !asked = n in
+  let give_up () =
+    let answered = !waiting in
+    waiting := [] ;
+    List.iter (fun answered -> Lwt.wakeup_later answered ()) answered
+  in
+  let batch_size = !Notifier.batch_size in
+  Notifier.batch_size := 3 ;
+  let time_without_turns = !Notifier.time_without_turns in
+  Notifier.time_without_turns := 0. ;
+  prove origin ;
+  let%lwt () =
+    with_limits Notifier.room
+      {all= 8; busy= 7; unproven= 6; unproven_busy= 4; sender= 3; host= 2}
+      (fun () ->
+        let running = run db in
+        let%lwt () = wait_until "they're asked" (asks 6) in
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        check int "some places are left" 6 (List.length !asked) ;
+        let%lwt () = advance 1 in
+        let%lwt () = write_as ~repo:did db lobby ~text:"a" in
+        let%lwt () =
+          wait_until "it's told" (fun () ->
+              told () = 1 && List.length Notifier.room.taken = 6 )
+        in
+        (* nobody knows how fast this one is, so it has to wait for its turn, but not
+           for everything that's older *)
+        Hashtbl.reset Room.speeds ;
+        Hashtbl.reset Notifier.room.served ;
+        let%lwt () = write_as ~repo:other_did db lobby ~text:"a" in
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        check int "not yet" 1 (told ()) ;
+        let rec go_on n =
+          if told () = 2 then Lwt.return n
+          else (
+            give_up () ;
+            let%lwt () =
+              wait_until "others are asked" (fun () ->
+                  told () = 2 || List.length !waiting = 6 )
+            in
+            go_on (n + 1) )
+        in
+        let%lwt turns = go_on 0 in
+        check bool "soon" true (turns <= 3) ;
+        let%lwt () =
+          wait_until "all were asked" (fun () -> give_up () ; asks 36 ())
+        in
+        give_up () ; running )
+  in
+  Notifier.batch_size := batch_size ;
+  Notifier.time_without_turns := time_without_turns ;
+  let first = List.take 12 (List.rev !asked) in
+  check (slist string compare) "everyone once before anyone again" accounts
+    first ;
+  let%lwt outbox = get_outbox db in
+  check int "tried again later" 36 (List.length outbox) ;
+  check bool "all of them" true
+    (List.for_all (fun ({attempts; _} : row) -> attempts = 1) outbox) ;
+  List.iter remove_store accounts ;
+  Lwt.return_unit
+
+let test_whose_turn_with_servers db origin =
+  let authority n = Printf.sprintf "did:web:%d.invalid" n in
+  let put_for did numbers =
+    Outbox.put_repo_notices ~did
+      (List.map (fun n -> parsed (uri ~authority:(authority n) "a")) numbers)
+      db
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun n ->
+        publish (authority n)
+          ~endpoint:(at_host (List.nth other_hosts n) origin) ;
+        make_known (authority n) ;
+        let repo = if n < 4 then did else other_did in
+        write_as ~repo db (uri ~authority:(authority n) "a") ~text:"a" )
+      (List.init 8 Fun.id)
+  in
+  let%lwt () = execute db "DELETE FROM space_notice" in
+  let gate = ref (Lwt.wait ()) in
+  let asked = ref [] in
+  answer_with notify_repo_update (fun {body; _} ->
+      asked := text "repo" body :: !asked ;
+      let%lwt () = fst !gate in
+      Dream.empty `OK ) ;
+  let asks n () = List.length !asked = n in
+  let%lwt () = put_for did [0; 1; 2; 3] in
+  let%lwt () = put_for other_did [4; 5; 6; 7] in
+  let%lwt notices =
+    Outbox.list_due db ~ids:[] ~limit:9
+      ~full:(Room.get_full ~in_turn:false Notifier.room)
+  in
+  let senders = List.map (fun (notice : Outbox.notice) -> notice.did) in
+  check (list string) "the oldest are first"
+    [did; did; did; did; other_did; other_did; other_did; other_did]
+    (senders notices) ;
+  check (list string) "one after the other"
+    [did; other_did; did; other_did; did; other_did; did; other_did]
+    (senders (Notifier.take_turns notices)) ;
+  let whose () =
+    List.rev_map (fun (place : Room.place) -> place.sender) Notifier.room.taken
+  in
+  let%lwt () =
+    with_limits Notifier.room
+      {(same_limits 4) with sender= 3}
+      (fun () ->
+        let running = run db in
+        let%lwt () = wait_until "as many as fit are asked" (asks 4) in
+        check (list string) "the places are shared"
+          [did; other_did; did; other_did]
+          (whose ()) ;
+        Lwt.wakeup_later (snd !gate) () ;
+        running )
+  in
+  (* whoever had a turn before gets the places that are left at once, without waiting for
+     an answer *)
+  asked := [] ;
+  gate := Lwt.wait () ;
+  Hashtbl.reset Room.speeds ;
+  Hashtbl.reset Notifier.room.served ;
+  Notifier.turns_again_at := 0. ;
+  let%lwt () = put_for did [0] in
+  let running = run db in
+  let%lwt () = wait_until "the first one is asked" (asks 1) in
+  let%lwt () =
+    with_limits Notifier.room (same_limits 0) (fun () ->
+        let%lwt () = put_for did [1; 2] in
+        put_for other_did [4] )
+  in
+  Outbox.wake () ;
+  let%lwt () = wait_until "all are asked" (asks 4) in
+  check (list string) "everyone has a turn first" [did; other_did; did; did]
+    (whose ()) ;
+  check bool "that isn't looked at again right away" true
+    (!Notifier.turns_again_at > 0.) ;
+  Lwt.wakeup_later (snd !gate) () ;
   let%lwt () = running in
-  List.iter2 ( := ) limits before ;
-  check_outbox db "all of them" []
+  let%lwt () = check_outbox db "told" [] in
+  (* and then everyone has one again, however much is from before *)
+  Hashtbl.reset Room.speeds ;
+  Notifier.turns_again_at := 0. ;
+  let waiting = Hashtbl.create 8 in
+  answer_with notify_repo_update (fun {body; _} ->
+      let answer, answered = Lwt.wait () in
+      asked := text "repo" body :: !asked ;
+      Hashtbl.replace waiting (text "space" body) answered ;
+      let%lwt () = answer in
+      Dream.empty `OK ) ;
+  let answer n =
+    Lwt.wakeup_later
+      (Hashtbl.find waiting (uri ~authority:(authority n) "a"))
+      ()
+  in
+  let batch_size = !Notifier.batch_size in
+  let time_without_turns = !Notifier.time_without_turns in
+  Notifier.batch_size := 1 ;
+  Notifier.time_without_turns := 0. ;
+  asked := [] ;
+  let%lwt () = put_for did [0; 1; 2; 3] in
+  let%lwt () = put_for other_did [4; 5] in
+  let%lwt () =
+    with_limits Notifier.room
+      {(same_limits 9) with unproven= 2; unproven_busy= 2}
+      (fun () ->
+        let running = run db in
+        let rec go_on n = function
+          | [] ->
+              Lwt.return_unit
+          | next :: rest ->
+              let%lwt () = wait_until "another one is asked" (asks (min n 6)) in
+              answer next ;
+              go_on (n + 1) rest
+        in
+        let%lwt () = go_on 2 [0; 4; 1; 5; 2; 3] in
+        running )
+  in
+  Notifier.batch_size := batch_size ;
+  Notifier.time_without_turns := time_without_turns ;
+  let at_once, then_ =
+    (List.take 2 (List.rev !asked), List.drop 2 (List.rev !asked))
+  in
+  check (slist string compare) "both at once" [did; other_did] at_once ;
+  check (list string) "one after the other again" [did; other_did; did; did]
+    then_ ;
+  (* an authority that can't be found isn't one that answers *)
+  let nowhere = "did:web:nowhere.invalid" in
+  make_unknown nowhere ;
+  let%lwt () = write_as ~repo:did db (uri ~authority:nowhere "a") ~text:"a" in
+  let%lwt () = run db in
+  check bool "slow" true (Room.get_speed nowhere = Slow) ;
+  check_outbox db "it's tried again" [("repo", uri ~authority:nowhere "a", "")]
+
+(* lots of accounts can be on the same server *)
+let test_one_silent_server db origin =
+  let silent = List.init 10 (Printf.sprintf "did:web:%d.invalid") in
+  let elsewhere = at_host "localhost" origin in
+  let released, release = Lwt.wait () in
+  let at_once = ref 0 and most = ref 0 in
+  answer_with notify_repo_update (fun _ ->
+      incr at_once ;
+      most := max !most !at_once ;
+      let%lwt () = released in
+      decr at_once ; Dream.empty `Bad_Gateway ) ;
+  let get_recipients () =
+    Util.Sqlite.use_pool db (fun (module C : Caqti_lwt.CONNECTION) ->
+        let open Caqti_request.Infix in
+        C.collect_list
+          (Caqti_type.(unit ->* string)
+             ~oneshot:true "SELECT DISTINCT recipient FROM space_notice" )
+          () )
+  in
+  let write_all text =
+    Lwt_list.iteri_s
+      (fun i authority ->
+        write_as
+          ~repo:(if i mod 2 = 0 then did else other_did)
+          db (uri ~authority "a") ~text )
+      silent
+  in
+  List.iter (publish ~endpoint:elsewhere) silent ;
+  let%lwt () = write_all "a" in
+  get_recipients ()
+  >|= check (list string) "known" ["localhost"]
+  >>= fun () ->
+  let limits : Room.limits =
+    {all= 10; busy= 10; unproven= 10; unproven_busy= 10; sender= 10; host= 2}
+  in
+  let%lwt () =
+    with_limits Notifier.room limits (fun () ->
+        let running = run db in
+        let%lwt () = wait_until "some are asked" (fun () -> !at_once = 2) in
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        Lwt.wakeup_later release () ;
+        running )
+  in
+  check int "two for the server" 2 !most ;
+  (* if it's not known where they are, that's found out by asking them *)
+  List.iter (Ttl_cache.String_cache.remove Id_resolver.Did.cache) silent ;
+  let%lwt () = write_all "b" in
+  let%lwt recipients = get_recipients () in
+  check (slist string compare) "not known" silent recipients ;
+  List.iter (publish ~endpoint:elsewhere) silent ;
+  let%lwt () = run db in
+  let%lwt recipients = get_recipients () in
+  check (list string) "known again" ["localhost"] recipients ;
+  (* accounts on this server aren't all the same one *)
+  check (option string) "here" None (Remote.known_host other_did) ;
+  Lwt.return_unit
+
+(* what there isn't a place for isn't looked at, and everything else is *)
+let test_places db _ =
+  let random = Random.State.make [|3|] in
+  let pick list = List.nth list (Random.State.int random (List.length list)) in
+  let hosts = ["a"; "b"; "c"; "d"; "e"] and token = "t" in
+  let sender did = if did = other_did then "app:" ^ did else did in
+  let limits : Room.limits =
+    {all= 9; busy= 7; unproven= 5; unproven_busy= 3; sender= 4; host= 3}
+  in
+  (* each host for each sender. what's for an app counts separately *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun host ->
+        let app : Store.registration = {endpoint= "https://" ^ host; token} in
+        let%lwt () =
+          Outbox.put_deletions (parsed (uri ~authority:other_did "a")) [app] db
+        in
+        publish ("did:web:" ^ host) ~endpoint:("https://" ^ host) ;
+        Outbox.put_repo_notices ~did
+          [parsed (uri ~authority:("did:web:" ^ host) "a")]
+          db )
+      hosts
+  in
+  let seen = Hashtbl.create 10 in
+  let rec step n =
+    if n = 0 then Lwt.return_unit
+    else (
+      Hashtbl.reset Room.speeds ;
+      List.iter
+        (fun host ->
+          if Random.State.bool random then
+            Room.note_speed host
+              ~answered:(Random.State.int random 4 > 0)
+              ~seconds:(Random.State.float random 3.) )
+        hosts ;
+      let room = Room.create limits in
+      let rec fill left =
+        if left > 0 then (
+          let sender = pick [did; "app:" ^ other_did; "x"; "y"; "z"] in
+          let host = pick ("f" :: "g" :: hosts) in
+          if Room.has_place room ~sender ~host then
+            ignore (Room.take room ~sender ~host) ;
+          fill (left - 1) )
+      in
+      fill (Random.State.int random 16) ;
+      let full = Room.get_full ~in_turn:false room in
+      let%lwt due = Outbox.list_due db ~ids:[] ~full ~limit:100 in
+      let due =
+        List.map
+          (fun (notice : Outbox.notice) -> (notice.did, notice.recipient))
+          due
+      in
+      let expected =
+        List.concat_map (fun host -> [(did, host); (other_did, host)]) hosts
+        |> List.filter (fun (did, host) ->
+            Room.has_place room ~sender:(sender did) ~host )
+      in
+      if List.length room.taken < limits.all then (
+        Hashtbl.replace seen
+          ( match full.unproven with
+          | `Senders [] ->
+              0
+          | `Senders _ ->
+              1
+          | _ ->
+              2 )
+          () ;
+        check (slist (pair string string) compare) "the same" expected due ) ;
+      step (n - 1) )
+  in
+  let%lwt () = step 400 in
+  check int "all cases" 3 (Hashtbl.length seen) ;
+  (* each limit by itself *)
+  let check_places what (limits : Room.limits) taken expected =
+    let room = Room.create limits in
+    List.iter
+      (fun (sender, host) -> ignore (Room.take room ~sender ~host))
+      taken ;
+    check (list bool) what expected
+      (List.map
+         (fun (sender, host) -> Room.has_place room ~sender ~host)
+         [("a", "fast"); ("a", "new"); ("b", "fast"); ("b", "new")] )
+  in
+  Hashtbl.reset Room.speeds ;
+  prove "https://fast" ;
+  let none : Room.limits =
+    { all= 100
+    ; busy= 100
+    ; unproven= 100
+    ; unproven_busy= 100
+    ; sender= 100
+    ; host= 100 }
+  in
+  let yes = true and no = false in
+  check_places "no limits" none
+    [("a", "fast"); ("a", "new")]
+    [yes; yes; yes; yes] ;
+  check_places "all" {none with all= 2}
+    [("a", "x"); ("a", "y")]
+    [yes; yes; no; no] ;
+  check_places "busy" {none with busy= 2}
+    [("a", "x"); ("c", "y")]
+    [no; no; yes; yes] ;
+  check_places "sender" {none with sender= 2}
+    [("a", "x"); ("a", "y")]
+    [no; no; yes; yes] ;
+  check_places "host" {none with host= 2}
+    [("c", "fast"); ("c", "fast")]
+    [no; yes; no; yes] ;
+  check_places "unproven" {none with unproven= 2}
+    [("a", "x"); ("c", "y")]
+    [yes; yes; yes; no] ;
+  check_places "unproven, busy"
+    {none with unproven_busy= 2}
+    [("a", "x"); ("c", "y")]
+    [yes; no; yes; yes] ;
+  check_places "proven ones don't count for that"
+    {none with unproven= 1; unproven_busy= 1}
+    [("a", "fast"); ("c", "fast")]
+    [yes; yes; yes; yes] ;
+  (* some are always left for those who are better *)
+  List.iter
+    (fun ({limits; _} : Room.t) ->
+      check bool "for hosts that are proven" true (limits.unproven < limits.all) ;
+      check bool "for others" true
+        ( limits.busy < limits.all
+        && limits.unproven_busy < limits.unproven
+        && limits.sender <= limits.busy
+        && limits.host <= limits.unproven_busy ) )
+    [Notifier.room; Updates.room] ;
+  (* a place is given back, whatever is known about the host by then *)
+  let room = Room.create {none with unproven= 1; host= 1} in
+  let place = Room.take room ~sender:"a" ~host:"new" in
+  let again = Room.take room ~sender:"a" ~host:"new" in
+  prove "https://new" ;
+  Room.leave room place ;
+  check bool "one of two" false (Room.has_place room ~sender:"b" ~host:"new") ;
+  Room.leave room again ;
+  check bool "none are left" true
+    (Room.has_place room ~sender:"b" ~host:"another") ;
+  ignore (Room.take room ~sender:"c" ~host:"another") ;
+  check
+    (list (pair int int))
+    "whose turn it is"
+    [(0, 0); (0, 2); (1, 3)]
+    (List.map (Room.get_turn room) ["b"; "a"; "c"]) ;
+  (* how fast they are *)
+  let speed ?(answered = true) seconds =
+    Room.note_speed "speed" ~answered ~seconds ;
+    Room.get_speed "speed"
+  in
+  check bool "quick" true (speed 0.4 = Quick) ;
+  check bool "fine" true (speed 1.9 = Fine) ;
+  check bool "that's proven too" true (Room.is_proven "speed") ;
+  check bool "slow" true (speed 2.1 = Slow) ;
+  check bool "that isn't" false (Room.is_proven "speed") ;
+  check bool "didn't answer" true (speed 0.1 ~answered:false = Slow) ;
+  check bool "unknown" true (Room.get_speed "never" = Unknown) ;
+  check (list string) "proven" ["fast"; "new"]
+    (List.sort compare (Room.list_proven ())) ;
+  let max_speeds = !Room.max_speeds in
+  Room.max_speeds := 3 ;
+  prove "https://new" ;
+  check int "all of them" 3 (Hashtbl.length Room.speeds) ;
+  prove "https://one-more" ;
+  Room.max_speeds := max_speeds ;
+  Lwt.return
+    (check (list string) "only the last one" ["one-more"] (Room.list_proven ()))
 
 (* what's sent to apps doesn't count for what the same account writes elsewhere *)
 let test_slow_app_and_others db origin =
   set_up_app () ;
   let%lwt space = create_public db in
-  let elsewhere =
-    Str.global_replace (Str.regexp "127.0.0.1") "localhost" origin
-  in
+  let elsewhere = at_host "localhost" origin in
   let%lwt () =
     Lwt_list.iter_s
       (fun endpoint ->
@@ -825,8 +1312,6 @@ let test_slow_app_and_others db origin =
       (fun token -> register db others origin ~token >|= ignore)
       ["a"; "b"]
   in
-  let max_for_one = !Notifier.max_running_for_one in
-  Notifier.max_running_for_one := 2 ;
   let released, release = Lwt.wait () in
   answer_with notify_space_update (fun _ ->
       let%lwt () = released in
@@ -834,22 +1319,28 @@ let test_slow_app_and_others db origin =
   answer_status notify_repo_update 200 ;
   let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
   let%lwt _ = succeed ~auth db "deleteSpace" [("space", `String others)] in
+  publish forum ~endpoint:(at_host "127.1" origin) ;
   let%lwt _ = put db lobby path in
-  let running = run db in
+  let sent = ref [] in
   let%lwt () =
-    wait_until "the authority is told" (fun () ->
-        count_received notify_repo_update () = 1 )
+    with_limits Notifier.room
+      {(same_limits 40) with sender= 2; host= 2}
+      (fun () ->
+        let running = run db in
+        let%lwt () =
+          wait_until "the authority is told" (fun () ->
+              count_received notify_repo_update () = 1 )
+        in
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        sent := get_received notify_space_update ;
+        Lwt.wakeup_later release () ;
+        running )
   in
-  let%lwt () = Lwt_unix.sleep 0.05 in
-  let sent = get_received notify_space_update in
   let from space =
-    List.length (List.filter (fun {body; _} -> text "space" body = space) sent)
+    List.length (List.filter (fun {body; _} -> text "space" body = space) !sent)
   in
-  check (pair int int) "two for each app and sender" (2, 1)
-    (from space, from others) ;
-  Lwt.wakeup_later release () ;
-  let%lwt () = running in
-  Notifier.max_running_for_one := max_for_one ;
+  check int "two for each sender" 2 (from space) ;
+  check bool "and for each app" true (from others <= 2) ;
   check int "everyone" 6 (count_received notify_space_update ()) ;
   check_outbox db "all of them" []
 
@@ -873,7 +1364,7 @@ let test_worker db origin =
   (* several at the same time *)
   let together, all_here = Lwt.wait () in
   answer_with notify_repo_update (fun _ ->
-      if count () = 31 + !Notifier.max_running_for_one then
+      if count () = 31 + Notifier.room.limits.sender then
         Lwt.wakeup_later all_here () ;
       let%lwt () = together in
       Dream.empty `OK ) ;
@@ -883,7 +1374,8 @@ let test_worker db origin =
         let space =
           uri ~authority:(Printf.sprintf "did:web:%d.invalid" i) "a"
         in
-        publish (parsed space).authority ~endpoint:origin ;
+        publish (parsed space).authority
+          ~endpoint:(at_host (List.nth other_hosts i) origin) ;
         put db space path >|= ignore )
       (List.init 8 Fun.id)
   in
@@ -1278,14 +1770,14 @@ let test_deactivated_authority db origin =
   publish did ~endpoint:origin ;
   let failed = (502, "UpstreamFailure") in
   let%lwt () = refuse_notice db (notice space) failed in
-  Ttl_cache.String_cache.remove Id_resolver.Did.lookups.settled did ;
+  make_unknown did ;
   let%lwt () = refuse_notice db (notice space) failed in
   let%lwt () =
     check_writers "not anymore" space [(reader_did, Some (rev_at (!time - 1)))]
   in
   (* accounts on this server tell the new one, once that's certain *)
   publish did ~endpoint:Env.host_endpoint ;
-  Ttl_cache.String_cache.remove Id_resolver.Did.lookups.settled did ;
+  make_unknown did ;
   answer_status notify_repo_update 200 ;
   let%lwt _ =
     succeed db "putRecord" ~auth:(Session other_did)
@@ -1797,6 +2289,39 @@ let test_registration_limits db origin =
   let%lwt _ = register db space origin ~token:"3" in
   answer_with confirm_registration confirm ;
   let%lwt _ = register db other origin ~token:"5" in
+  (* one that was confirmed before can try more often, if it can't be reached now *)
+  let again space token expected =
+    refuse_authorization db
+      (authorization space [notify origin ~token])
+      expected
+  in
+  Hashtbl.reset Rate_limiter.Route.limiters ;
+  let%lwt () =
+    execute store.db "DELETE FROM space_registration WHERE token IN ('4', '5')"
+  in
+  answer_status confirm_registration 503 ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun _ -> again other "5" not_confirmed)
+      (List.init 495 Fun.id)
+  in
+  let%lwt () = again other "6" limited in
+  let%lwt () = again other "5" not_confirmed in
+  (* only for that space *)
+  let%lwt () = again space "5" not_confirmed in
+  let used space =
+    Hashtbl.fold
+      (fun _ ({buckets; _} : Rate_limiter.t) used ->
+        Hashtbl.fold
+          (fun key (bucket : Rate_limiter.bucket) used ->
+            if String.ends_with ~suffix:(" " ^ space) key then
+              Api.Space_.AuthorizeSpaceSync.max_points - bucket.points
+            else used )
+          buckets used )
+      Rate_limiter.Route.limiters 0
+  in
+  check (pair int int) "points" (496, 10) (used other, used space) ;
+  answer_with confirm_registration confirm ;
   (* at the same time *)
   Hashtbl.reset Rate_limiter.Route.limiters ;
   let released, release = Lwt.wait () in
@@ -1811,6 +2336,7 @@ let test_registration_limits db origin =
   in
   let%lwt () = wait_until "all wait" (fun () -> asked () = before + 10) in
   let%lwt () = refuse_token "too many" limited in
+  check int "that's free" 100 (used space) ;
   let%lwt _ = register db space origin ~token:"3" in
   Lwt.wakeup_later release () ;
   let%lwt () = Lwt_list.iter_p (Lwt.map ignore) waiting in
@@ -1871,6 +2397,25 @@ let test_losing_access db origin =
   let%lwt () = refuse_all (400, "RepoDeactivated") in
   let%lwt () = Data_store.activate_actor did db in
   let%lwt () = check_registrations "deactivated" space ["secret"; "another"] in
+  (* nor do they hear of what they've missed. the others still do *)
+  let%lwt () = put_members db space [(reader_did, true, false)] in
+  answer_status notify_space_update 503 ;
+  let%lwt _ = put db space path in
+  let%lwt () = settle () in
+  let%lwt () =
+    update db space (full_policy ~allowed_apps:["https://app.example"] ())
+  in
+  let%lwt () = refuse_all (400, "AppNotAuthorized") in
+  let%lwt () = update db space (full_policy ()) in
+  answer_status notify_space_update 200 ;
+  forget_received () ;
+  let%lwt () = advance minute in
+  let%lwt () = settle () in
+  check (list string) "only the other one" ["another"]
+    (List.map
+       (fun {body; _} -> text "token" body)
+       (get_received notify_space_update) ) ;
+  let%lwt () = register () in
   (* the space changes while the app is asked *)
   let%lwt () = put_members db space [(reader_did, true, false)] in
   answer_with confirm_registration (fun request ->
@@ -2167,17 +2712,8 @@ let test_many_updates db origin =
 (* an app that's slow doesn't keep others waiting *)
 let test_slow_apps db origin =
   set_up_app () ;
-  let limits =
-    [ Updates.max_sending
-    ; Updates.max_sending_to_slow
-    ; Updates.max_sending_to_host ]
-  in
-  let before = List.map ( ! ) limits in
-  List.iter2 ( := ) limits [4; 2; 3] ;
   let%lwt space = create_public db in
-  let elsewhere =
-    Str.global_replace (Str.regexp "127.0.0.1") "localhost" origin
-  in
+  let elsewhere = at_host "localhost" origin in
   let slow = List.init 9 (Printf.sprintf "slow%d") in
   let%lwt () =
     Lwt_list.iter_s
@@ -2195,61 +2731,306 @@ let test_slow_apps db origin =
         let%lwt () = fst !released in
         decr at_once ;
         Dream.empty `Service_Unavailable ) ) ;
-  let%lwt _ = put db space path in
   let told token () = List.length (get_updates ~token ()) in
-  let%lwt () = wait_until "it's told" (fun () -> told "fast" () = 1) in
-  check int "for each host" 3 !most ;
   let release () =
     let _, release = !released in
     released := Lwt.wait () ;
     Lwt.wakeup_later release ()
   in
   let rec release_all () =
-    if !Updates.ready = [] && !Updates.sending = [] then Lwt.return_unit
+    if Updates.room.taken = [] && Hashtbl.length Updates.ready = 0 then
+      Lwt.return_unit
     else (
       release () ;
       let%lwt () = Lwt_unix.sleep 0.005 in
       release_all () )
   in
-  let%lwt () = release_all () in
-  most := 0 ;
-  let%lwt () = advance (10 * 1000) in
-  let%lwt () = wait_until "they're tried" (fun () -> !most > 0) in
-  let%lwt _ = put db space path ~value:(record "b") in
-  let%lwt () = wait_until "it's told" (fun () -> told "fast" () = 2) in
-  check int "fewer, now that they're known" 2 !most ;
-  let%lwt () = release_all () in
-  check int "all were told twice" 2 (told "slow8" ()) ;
-  Updates.max_sending := 1 ;
-  most := 0 ;
-  let%lwt () = advance minute in
-  let%lwt () = wait_until "they're tried" (fun () -> !most > 0) in
-  let%lwt () = release_all () in
-  check int "for all of them" 1 !most ;
-  (* the same goes for apps that do answer, but only after a while *)
-  List.iter2 ( := ) limits [4; 2; 3] ;
-  Hashtbl.reset Updates.apps ;
-  let max_time = !Updates.max_time in
-  Updates.max_time := 0.01 ;
-  at_once := 0 ;
-  answer_with notify_space_update (fun _ ->
-      incr at_once ;
-      most := max !most !at_once ;
-      let%lwt () = Lwt_unix.sleep 0.03 in
-      decr at_once ; Dream.empty `OK ) ;
+  let write text = put db space path ~value:(record text) >|= ignore in
+  let limits : Room.limits =
+    {all= 6; busy= 6; unproven= 4; unproven_busy= 4; sender= 6; host= 3}
+  in
+  let set_limits limits = Updates.room.limits <- limits in
+  let%lwt () =
+    with_limits Updates.room limits (fun () ->
+        let%lwt () = write "a" in
+        let%lwt () =
+          wait_until "it's told" (fun () -> told "fast" () = 1 && !most >= 3)
+        in
+        check int "for each host" 3 !most ;
+        let%lwt () = release_all () in
+        most := 0 ;
+        let%lwt () = advance (10 * 1000) in
+        let%lwt () = wait_until "they're tried" (fun () -> !most >= 3) in
+        let%lwt () = write "b" in
+        let%lwt () = wait_until "it's told" (fun () -> told "fast" () = 2) in
+        let%lwt () = release_all () in
+        check int "not more" 3 !most ;
+        check int "all were told twice" 2 (told "slow8" ()) ;
+        (* the ones that aren't known to be fast don't get all of the places *)
+        let try_with what ~after limits expected =
+          set_limits limits ;
+          most := 0 ;
+          let%lwt () = advance (after * 1000) in
+          let%lwt () =
+            wait_until "they're tried" (fun () -> !most >= expected)
+          in
+          let%lwt () = release_all () in
+          Lwt.return (check int what expected !most)
+        in
+        let%lwt () =
+          try_with "for slow ones" ~after:20
+            {limits with unproven= 2; unproven_busy= 2}
+            2
+        in
+        let%lwt () =
+          try_with "for one authority" ~after:40 {limits with sender= 2} 2
+        in
+        let%lwt () =
+          try_with "for all of them" ~after:80 {limits with all= 1} 1
+        in
+        set_limits limits ;
+        (* the same goes for apps that do answer, but only after a while *)
+        Hashtbl.reset Updates.apps ;
+        Hashtbl.reset Room.speeds ;
+        let max_fine = !Room.max_fine in
+        Room.max_fine := 0.01 ;
+        at_once := 0 ;
+        let wanted = ref 0 in
+        let is_proven () = Room.is_proven (Remote.host_of_endpoint origin) in
+        answer_with notify_space_update (fun _ ->
+            incr at_once ;
+            most := max !most !at_once ;
+            let%lwt () = Lwt_unix.sleep 0.03 in
+            let%lwt () =
+              wait_until "the places are taken" (fun () ->
+                  !most >= if is_proven () then !wanted else 2 )
+            in
+            decr at_once ; Dream.empty `OK ) ;
+        let write_with what limits expected =
+          set_limits limits ;
+          wanted := expected ;
+          most := 0 ;
+          let%lwt () = write what in
+          let%lwt () = settle () in
+          Lwt.return (check int what expected !most)
+        in
+        let few : Room.limits =
+          {limits with host= 6; unproven= 2; unproven_busy= 2}
+        in
+        let%lwt () = write_with "not known yet" few 2 in
+        let%lwt () = write_with "slow" few 2 in
+        Room.max_fine := max_fine ;
+        let%lwt () = write_with "fast as soon as one was" few 6 in
+        let%lwt () = write_with "still fast" few 6 in
+        Lwt.return_unit )
+  in
+  Hashtbl.reset Updates.apps ; Lwt.return_unit
+
+(* someone who has registered lots of apps in spaces of their own, each at another
+   address. they never answer, or only take a while *)
+let test_strangers_apps db origin =
+  set_up_app () ;
+  let stranger = Session other_did in
+  let%lwt space = create_public db in
+  let good = at_host "localhost" origin in
+  let%lwt _ = register db space good ~token:"good" in
+  let hosts = List.take 30 other_hosts in
+  let%lwt spaces =
+    Lwt_list.map_s
+      (fun skey ->
+        succeed ~auth:stranger db "createSpace"
+          [ ("spaceType", `String space_type)
+          ; ("skey", `String skey)
+          ; ("policy", public_policy) ]
+        >|= text "space" )
+      ["a"; "b"; "c"]
+  in
   let%lwt () =
     Lwt_list.iter_s
-      (fun (text, expected) ->
-        most := 0 ;
-        let%lwt _ = put db space path ~value:(record text) in
-        let%lwt () = settle () in
-        Lwt.return (check int text expected !most) )
-      [("not known yet", 4); ("known", 2)]
+      (fun space ->
+        Hashtbl.reset Rate_limiter.Route.limiters ;
+        Lwt_list.iter_s
+          (fun host ->
+            register db space (at_host host origin) ~token:"bad" >|= ignore )
+          hosts )
+      spaces
   in
-  Updates.max_time := max_time ;
-  List.iter2 ( := ) limits before ;
+  let released, release = Lwt.wait () in
+  let at_once = ref 0 in
+  answer_with notify_space_update (fun {body; _} ->
+      if text "token" body = "good" then Dream.empty `OK
+      else (
+        incr at_once ;
+        let%lwt () = released in
+        decr at_once ; Dream.empty `OK ) ) ;
+  let told () = List.length (get_updates ~token:"good" ()) in
+  let write_everywhere text =
+    Lwt_list.iter_s
+      (fun space -> write_as ~repo:other_did db space ~text)
+      spaces
+  in
+  let limits = Updates.room.limits in
+  let%lwt () = write_everywhere "a" in
+  let%lwt () =
+    wait_until "places are taken" (fun () -> !at_once = limits.unproven_busy)
+  in
+  (* nobody knows how fast it is, but its space has nothing else on the way *)
+  let%lwt _ = put db space path in
+  let%lwt () = wait_until "it's told" (fun () -> told () = 1) in
+  check int "not more for them" limits.unproven_busy !at_once ;
+  (* all of them are known to be fast, and then they aren't *)
+  List.iter (fun host -> prove (at_host host origin)) hosts ;
+  let%lwt () = write_everywhere "b" in
+  let%lwt () =
+    wait_until "more places are taken" (fun () -> !at_once = limits.sender)
+  in
+  let%lwt _ = put db space path ~value:(record "b") in
+  let%lwt () = wait_until "it's told again" (fun () -> told () = 2) in
+  check int "there's a limit" limits.sender !at_once ;
+  Lwt.wakeup_later release () ;
+  settle ()
+
+let test_whose_turn _ origin =
+  let asked = ref [] and waiting = Queue.create () in
+  let status = ref `OK in
+  answer_with notify_space_update (fun {body; _} ->
+      asked := text "token" body :: !asked ;
+      let answer, answered = Lwt.wait () in
+      Queue.add answered waiting ;
+      let%lwt () = answer in
+      Dream.empty !status ) ;
+  let is_asked token () = List.mem token !asked in
+  let answer () = Lwt.wakeup_later (Queue.take waiting) () in
+  let space name =
+    parsed (uri ~authority:("did:web:" ^ name ^ ".invalid") "a")
+  in
+  let app (token, host) : Store.registration =
+    {endpoint= at_host (List.nth other_hosts host) origin; token}
+  in
+  let send name apps =
+    Updates.send (space name)
+      (List.map (fun one -> (app one, !time + hour)) apps)
+      [(Mist.Tid.now (), SpaceDeleted ())]
+  in
+  let%lwt () =
+    with_limits Updates.room
+      {(same_limits 1) with sender= 1; host= 1}
+      (fun () ->
+        let turns = Updates.room.turns in
+        send "a" [("a1", 0); ("a2", 1); ("a3", 2); ("a4", 3)] ;
+        send "b" [("b1", 4); ("b2", 5)] ;
+        Updates.forget_registrations (space "a") [app ("a3", 2)] ;
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun token ->
+              let%lwt () = wait_until ("asks " ^ token) (is_asked token) in
+              answer () ; Lwt.return_unit )
+            ["a1"; "b1"; "a2"; "b2"; "a4"]
+        in
+        let%lwt () = settle () in
+        check int "one that was forgotten has no turn" 5
+          (Updates.room.turns - turns) ;
+        check (list string) "one after the other"
+          ["a1"; "b1"; "a2"; "b2"; "a4"]
+          (List.rev !asked) ;
+        Lwt.return_unit )
+  in
+  asked := [] ;
+  (* if there's no place for whoever is next, there can be one for someone else *)
+  Hashtbl.reset Updates.room.served ;
+  let%lwt () =
+    with_limits Updates.room
+      {(same_limits 9) with host= 1}
+      (fun () ->
+        send "a" [("a1", 0)] ;
+        send "b" [("b1", 0); ("b2", 0)] ;
+        send "c" [("c1", 1)] ;
+        let%lwt () = wait_until "both are asked" (is_asked "c1") in
+        check (slist string compare) "the others wait" ["a1"; "c1"] !asked ;
+        let%lwt () =
+          wait_until "all are asked" (fun () ->
+              if not (Queue.is_empty waiting) then answer () ;
+              List.length !asked = 4 && Queue.is_empty waiting )
+        in
+        settle () )
+  in
+  (* one that's forgotten while it's being told isn't told again if that fails *)
+  asked := [] ;
+  send "a" [("a1", 0)] ;
+  let%lwt () = wait_until "it's asked" (is_asked "a1") in
+  Updates.forget_registrations (space "a") [app ("a1", 0)] ;
+  status := `Service_Unavailable ;
+  answer () ;
+  let%lwt () = settle () in
+  let%lwt () = advance minute in
+  let%lwt () = settle () in
+  Lwt.return (check (list string) "once" ["a1"] !asked)
+
+(* in a space that everyone can read, a stranger's apps are registered next to others *)
+let test_strangers_in_space db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let hosts = List.take 12 other_hosts in
+  let bad = List.map (fun host -> at_host host origin) hosts in
+  let good = at_host "localhost" origin in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun endpoint -> register db space endpoint ~token:"bad" >|= ignore)
+      bad
+  in
+  let%lwt _ = register db space good ~token:"good" in
+  let order () =
+    List.map
+      (fun {body; _} -> text "token" body)
+      (get_received notify_space_update)
+  in
+  let silence () =
+    let released, release = Lwt.wait () in
+    answer_with notify_space_update (fun {body; _} ->
+        if text "token" body = "good" then Dream.empty `OK
+        else
+          let%lwt () = released in
+          Dream.empty `Gateway_Timeout ) ;
+    release
+  in
+  let told () = List.mem "good" (order ()) in
+  let write text = put db space path ~value:(record text) >|= ignore in
+  let%lwt () =
+    with_limits Updates.room
+      {(same_limits 4) with sender= 4; host= 4}
+      (fun () ->
+        prove good ;
+        let release = silence () in
+        let%lwt () = write "a" in
+        let%lwt () = wait_until "it's first" told in
+        Lwt.wakeup_later release () ;
+        let%lwt () = settle () in
+        (* one that's new is before those that didn't answer *)
+        Hashtbl.remove Room.speeds "localhost" ;
+        let%lwt () = advance (5 * minute) in
+        forget_received () ;
+        let release = silence () in
+        let%lwt () = write "b" in
+        Lwt.wakeup_later release () ;
+        let%lwt () = settle () in
+        check bool "it's told" true (told ()) ;
+        Lwt.return_unit )
+  in
+  (* the same goes for the news that the space is gone *)
   Hashtbl.reset Updates.apps ;
-  Lwt.return_unit
+  forget_received () ;
+  let release = silence () in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  let%lwt () =
+    with_limits Notifier.room (same_limits 3) (fun () ->
+        let running = run db in
+        let%lwt () = wait_until "it's told that too" told in
+        Lwt.wakeup_later release () ;
+        running )
+  in
+  check int "everyone was asked" 13 (List.length (order ())) ;
+  check_outbox db "the others are tried again"
+    (List.map (fun _ -> ("deleted", space, "bad")) bad)
 
 (* registrations that expire *)
 
@@ -2461,6 +3242,70 @@ let test_deletion db origin =
   let%lwt () = run db in
   check int "not told" 0 (count_received notify_space_update ()) ;
   check_outbox db "nothing left" []
+
+(* an app that doesn't hear that a space was deleted before it's created again. it only
+   has the list from before *)
+let test_created_again db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let%lwt store = User_store.connect did in
+  let writers = List.init 600 (Printf.sprintf "did:plc:writer%03d") in
+  let%lwt () =
+    Store.transact store (fun tx ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun did ->
+              Store.put_writer tx (parsed space) ~did ~rev:(rev_at !time)
+                ~data:(some_data "a") )
+            writers
+        in
+        Store.remove_writers tx (parsed space) ["did:plc:writer300"] )
+  in
+  let%lwt _ = put db space path in
+  let list_after ?(cursor = "") () =
+    Store.read store (fun conn ->
+        Store.list_writers conn (parsed space) ~cursor ~limit:1000 )
+  in
+  let%lwt before = list_after () in
+  let last writers : Store.writer =
+    List.nth writers (List.length writers - 1)
+  in
+  let known = (last before).space_rev in
+  let%lwt _ = register db space origin in
+  let%lwt () = settle () in
+  forget_received () ;
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  check int "nobody is told about each of them" 0
+    (count_received notify_space_update ()) ;
+  let%lwt _ = create_public db in
+  let%lwt () = run db in
+  let%lwt body = register db space origin in
+  let%lwt removed = list_after ~cursor:known () in
+  check bool "something is new" true (text "spaceRev" body > known) ;
+  check string "the space's rev" (last removed).space_rev (text "spaceRev" body) ;
+  check (slist string compare) "everyone who was there"
+    (did :: List.filter (( <> ) "did:plc:writer300") writers)
+    (List.map
+       (fun ({did; state; _} : Store.writer) ->
+         check bool "removed" true (state = Removed) ;
+         did )
+       removed ) ;
+  let revs = List.map (fun ({space_rev; _} : Store.writer) -> space_rev) in
+  check int "each with a rev of its own" 600
+    (List.length (List.sort_uniq compare (revs removed))) ;
+  (* they can come back *)
+  let%lwt () = tell db (notice space) in
+  let%lwt _ = put db space path in
+  let%lwt now = list_after ~cursor:(text "spaceRev" body) () in
+  check (list string) "new ones" [reader_did; did]
+    (List.map
+       (fun ({did; state; _} : Store.writer) ->
+         check bool "there" true (state <> Removed) ;
+         did )
+       now ) ;
+  let%lwt () = settle () in
+  check_chain ~start:(Some (text "spaceRev" body)) (get_updates ()) ;
+  Lwt.return_unit
 
 (* what's new while an app is told something else *)
 let test_deletion_while_sending db origin =
@@ -2711,9 +3556,19 @@ let test_revoking_registrations db origin =
     succeed db "putRecord" ~auth:(Session other_did)
       (at ~repo:other_did space path [("record", record "hi")])
   in
+  answer_status notify_space_update 503 ;
+  let%lwt _ = put db space path in
+  let%lwt () = settle () in
   let%lwt status, _ = revoke db space [second] ~auth:(auth ~aud:other_did ()) in
   check int "through another account" 200 status ;
-  check_registrations "none" space []
+  let%lwt () = check_registrations "none" space [] in
+  (* what it has missed isn't tried again *)
+  answer_status notify_space_update 200 ;
+  forget_received () ;
+  let%lwt () = advance hour in
+  let%lwt () = settle () in
+  check int "nothing more" 0 (count_received notify_space_update ()) ;
+  Lwt.return_unit
 
 (* whatever happens on the way, everyone knows how things are in the end *)
 let test_random_changes db origin =
@@ -2906,11 +3761,15 @@ let () =
         ; test "answers" test_answers
         ; test "changes while one is sent" test_change_while_sending
         ; test "changes that weren't saved" test_unsaved_changes
+        ; test "changes that are being saved" test_change_being_saved
         ; test "a clock that's set back" test_clock_changes
         ; test "accounts that leave" test_accounts_that_leave
         ; test "authorities that move" test_moved_authority
         ; test "slow servers" test_fairness
-        ; test "room for others" test_room_for_others
+        ; test "silent servers" test_silent_servers
+        ; test "one silent server" test_one_silent_server
+        ; test "whose turn it is" test_whose_turn_with_servers
+        ; test "places" test_places
         ; test "slow apps and others" test_slow_app_and_others
         ; test "in the background" test_worker ] )
     ; ( "from other servers"
@@ -2933,9 +3792,13 @@ let () =
         ; test "failures" test_apps_that_fail
         ; test "many updates" test_many_updates
         ; test "slow apps" test_slow_apps
+        ; test "strangers' apps" test_strangers_apps
+        ; test "whose turn it is" test_whose_turn
+        ; test "strangers' apps in a space" test_strangers_in_space
         ; test "expiry" test_expiry
         ; test "expiry, tried again" test_expiry_retries
         ; test "deletion" test_deletion
+        ; test "a space that's created again" test_created_again
         ; test "deletion while sending" test_deletion_while_sending
         ; test "deactivated authority" test_deactivated_authority_and_apps ] )
     ; ( "revoked credentials"

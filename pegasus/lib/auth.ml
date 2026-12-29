@@ -206,8 +206,9 @@ let is_for_other_appview req =
       false
 
 (* account management methods must be called directly by the user; they can't be
-   proxied or authorized using a service token. some servers ignore case in
-   method names *)
+   proxied or authorized using a service token. an account's notices about spaces are
+   only sent by its server, which doesn't need this to make a token. some servers
+   ignore case in method names *)
 let is_protected_method nsid =
   match String.lowercase_ascii nsid with
   | "com.atproto.admin.sendemail"
@@ -225,7 +226,9 @@ let is_protected_method nsid =
   | "com.atproto.server.requestemailconfirmation"
   | "com.atproto.server.requestemailupdate"
   | "com.atproto.server.revokeapppassword"
-  | "com.atproto.server.updateemail" ->
+  | "com.atproto.server.updateemail"
+  | "com.atproto.space.notifycredentialsrevoked"
+  | "com.atproto.space.notifyrepoupdate" ->
       true
   | _ ->
       false

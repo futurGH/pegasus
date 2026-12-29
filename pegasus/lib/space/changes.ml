@@ -27,7 +27,7 @@ let save ~tell_apps db store (f : Store.tx -> 'a Lwt.t) : 'a Lwt.t =
     let updates = List.map notice_of_update updates in
     let space_rev, _ = List.nth updates (List.length updates - 1) in
     let%lwt () = Outbox.put_expirations space ~space_rev expired db in
-    Lwt.return (Space_uri.space_to_string space, active, updates)
+    Lwt.return (space, active, updates)
   in
   let%lwt result, updates =
     Store.transact store (fun tx ->
@@ -56,7 +56,7 @@ let save ~tell_apps db store (f : Store.tx -> 'a Lwt.t) : 'a Lwt.t =
   in
   Outbox.wake () ;
   List.iter
-    (fun (space, active, updates) -> Updates.send ~space active updates)
+    (fun (space, active, updates) -> Updates.send space active updates)
     updates ;
   Lwt.return result
 
@@ -78,7 +78,14 @@ let delete_space (space : Space_uri.space) db : unit Lwt.t =
         (* it's fine if it was deleted before *)
         Lwt.map ignore (Store.delete_space tx space) )
   in
-  Updates.forget_space (Space_uri.space_to_string space) ;
+  Updates.forget_space space ; Lwt.return_unit
+
+(* takes registrations of apps away. [f] returns the ones that it has deleted *)
+let delete_registrations (space : Space_uri.space)
+    (f : Store.tx -> Store.registration list Lwt.t) : unit Lwt.t =
+  let%lwt store = User_store.connect space.authority in
+  let%lwt deleted = Store.transact store f in
+  Updates.forget_registrations space deleted ;
   Lwt.return_unit
 
 (* other servers' clocks can be a bit ahead of this one's. a repo can't have a rev that's

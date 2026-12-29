@@ -357,8 +357,7 @@ let test_authorize_refusals db =
   let notify =
     ( "notify"
     , `Assoc
-        [("endpoint", `String "https://app.example.com"); ("token", `String "a")]
-    )
+        [("endpoint", `String "https://app.invalid"); ("token", `String "a")] )
   in
   let%lwt () =
     refuse_authorization db

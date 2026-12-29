@@ -19,6 +19,7 @@ type notice =
   ; did: string  (** the account that it's from *)
   ; space: string
   ; recipient: string
+        (** the host that it goes to, or the authority's did if that isn't known *)
   ; kind: kind
   ; attempts: int  (** that have failed *)
   ; expires_at: int }
@@ -46,6 +47,7 @@ module Queries = struct
                 %int{expires_at}
               FROM json_each(%string{spaces}) WHERE TRUE
               ON CONFLICT (did, space, endpoint, token) DO UPDATE SET
+                recipient = excluded.recipient,
                 version = version + 1, attempts = 0,
                 next_attempt_at = excluded.next_attempt_at,
                 expires_at = excluded.expires_at
@@ -84,7 +86,15 @@ module Queries = struct
               AND CASE WHEN endpoint = '' THEN did ELSE 'app:' || did END
                 NOT IN (SELECT value FROM json_each(%string{senders}))
               AND recipient
-                NOT IN (SELECT value FROM json_each(%string{recipients}))
+                NOT IN (SELECT value FROM json_each(%string{hosts}))
+              AND (
+                recipient IN (SELECT value FROM json_each(%string{proven}))
+                OR (
+                  %int{for_unproven} = 1
+                  AND CASE WHEN endpoint = '' THEN did ELSE 'app:' || did END
+                    NOT IN (SELECT value FROM json_each(%string{to_proven}))
+                )
+              )
               ORDER BY next_attempt_at, id
               LIMIT %int{limit}
         |sql}]
@@ -99,7 +109,8 @@ module Queries = struct
   let try_later =
     [%rapper
       execute
-        {sql| UPDATE space_notice SET attempts = attempts + 1,
+        {sql| UPDATE space_notice SET recipient = %string{recipient},
+                attempts = attempts + 1,
                 next_attempt_at = %int{next_attempt_at}
               WHERE id = %int{id} AND version = %int{version}
         |sql}]
@@ -150,7 +161,11 @@ let put_repo_notices ~did (spaces : Space_uri.space list) db : unit Lwt.t =
       List.map
         (fun (space : Space_uri.space) ->
           `List
-            [`String (Space_uri.space_to_string space); `String space.authority] )
+            [ `String (Space_uri.space_to_string space)
+            ; `String
+                (Option.value
+                   (Remote.known_host space.authority)
+                   ~default:space.authority ) ] )
         spaces
     in
     Util.Sqlite.use_pool db
@@ -165,13 +180,19 @@ let put_app_notices (space : Space_uri.space) ?space_rev
   else (
     has_new := true ;
     let now = !Clock.now () in
+    let host_of ({endpoint; _} : Store.registration) =
+      Remote.host_of_endpoint endpoint
+    in
+    (* the ones that are most likely to answer are told first *)
+    let registrations =
+      List.map (fun app -> (Room.get_speed (host_of app), app)) registrations
+      |> List.stable_sort (fun (a, _) (b, _) -> compare a b)
+      |> List.map snd
+    in
     let apps =
       List.map
-        (fun ({endpoint; token} : Store.registration) ->
-          `List
-            [ `String endpoint
-            ; `String token
-            ; `String (Remote.host_of_endpoint endpoint) ] )
+        (fun ({endpoint; token} as app : Store.registration) ->
+          `List [`String endpoint; `String token; `String (host_of app)] )
         registrations
     in
     Util.Sqlite.use_pool db
@@ -190,8 +211,8 @@ let put_expirations space ~space_rev registrations db =
 (* sending them *)
 
 (* what it's time for, starting with what has waited the longest. except for [ids], and
-   for the senders and recipients that have enough notices on the way *)
-let list_due ~ids ~senders ~recipients ~limit db : notice list Lwt.t =
+   for what there's no place for now *)
+let list_due ~ids ~(full : Room.full) ~limit db : notice list Lwt.t =
   let strings values =
     Yojson.Safe.to_string (`List (List.map (fun s -> `String s) values))
   in
@@ -200,7 +221,18 @@ let list_due ~ids ~senders ~recipients ~limit db : notice list Lwt.t =
     Util.Sqlite.use_pool db
     @@ Queries.list_due ~limit ~now ~latest:(now + max_delay)
          ~ids:(Yojson.Safe.to_string (`List (List.map (fun id -> `Int id) ids)))
-         ~senders:(strings senders) ~recipients:(strings recipients)
+         ~senders:(strings full.senders) ~hosts:(strings full.hosts)
+         ~proven:
+           (strings
+              (if full.unproven = `Senders [] then [] else Room.list_proven ()) )
+         ~for_unproven:(Bool.to_int (full.unproven <> `Everyone))
+         ~to_proven:
+           (strings
+              ( match full.unproven with
+              | `Senders senders ->
+                  senders
+              | `Everyone ->
+                  [] ) )
   in
   Lwt.return
     (List.map
@@ -233,7 +265,17 @@ let list_due ~ids ~senders ~recipients ~limit db : notice list Lwt.t =
 let remove {id; version; _} db : unit Lwt.t =
   Util.Sqlite.use_pool db @@ Queries.remove ~id ~version
 
-let try_later {id; version; kind; attempts; _} db : unit Lwt.t =
+let try_later {id; version; space; recipient; kind; attempts; _} db : unit Lwt.t
+    =
   let delay = !Clock.jitter (delay kind ~attempts:(attempts + 1)) in
+  (* where it goes could be known by now, or have changed *)
+  let recipient =
+    match (kind, Space_uri.parse_space space) with
+    | Repo_changed, Some {authority; _} ->
+        Option.value (Remote.known_host authority) ~default:recipient
+    | _ ->
+        recipient
+  in
   Util.Sqlite.use_pool db
-  @@ Queries.try_later ~id ~version ~next_attempt_at:(!Clock.now () + delay)
+  @@ Queries.try_later ~id ~version ~recipient
+       ~next_attempt_at:(!Clock.now () + delay)

@@ -164,11 +164,6 @@ module Queries = struct
       execute {sql| DELETE FROM space_member WHERE space = %string{space} |sql}]
       ~space
 
-  let delete_writers space =
-    [%rapper
-      execute {sql| DELETE FROM space_writer WHERE space = %string{space} |sql}]
-      ~space
-
   let get_space_rev space =
     [%rapper
       get_one
@@ -204,6 +199,27 @@ module Queries = struct
               WHERE space = %string{space} AND space_rev > %string{after}
               ORDER BY space_rev
               LIMIT %int{limit}
+        |sql}]
+
+  let list_present_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did} FROM space_writer
+              WHERE space = %string{space} AND did > %string{after}
+              AND removed_at IS NULL
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  let remove_writers =
+    [%rapper
+      execute
+        {sql| UPDATE space_writer
+              SET space_rev = json_extract(listed.value, '$[1]'),
+                removed_at = %int{removed_at}
+              FROM json_each(%string{writers}) AS listed
+              WHERE space_writer.space = %string{space}
+              AND space_writer.did = json_extract(listed.value, '$[0]')
         |sql}]
 
   let remove_writer =
@@ -282,10 +298,11 @@ module Queries = struct
 
   let delete_registrations_by_credential =
     [%rapper
-      execute
+      get_many
         {sql| DELETE FROM space_registration
               WHERE space = %string{space}
               AND credential_id IN (SELECT value FROM json_each(%string{ids}))
+              RETURNING @string{endpoint}, @string{token}
         |sql}]
 
   let delete_expired_registrations =
@@ -657,6 +674,10 @@ let read (store : User_store.t) (f : Caqti_lwt.connection -> 'a Lwt.t) :
     'a Lwt.t =
   Util.Sqlite.transaction store.db f
 
+(* [read] that waits for changes which are about to be saved, whoever does that *)
+let read_when_saved store f =
+  User_store.with_write_lock store (fun () -> read store f)
+
 let release_blobs tx cids =
   tx.released_blobs <- List.rev_append cids tx.released_blobs
 
@@ -905,7 +926,8 @@ let assert_authority tx (space : Space_uri.space) =
   if not (Space_uri.is_space space && space.authority = tx.store.did) then
     invalid_arg "not the authority of the space"
 
-(* a deleted space can be created again, but starts from scratch *)
+(* a deleted space can be created again, but nothing comes back with it. see
+   [forget_writers] for what's left of the one before *)
 let create_space tx space ~policy : unit Lwt.t =
   assert_authority tx space ;
   match%lwt get_space tx.conn space with
@@ -932,8 +954,40 @@ let update_policy tx space ~policy : unit Lwt.t =
   | Some (Deleted _) | None ->
       space_not_found ()
 
+(* there are apps that don't hear that a space is deleted before it's created again. so
+   that they can find out who isn't a writer anymore, everyone is still listed as removed
+   then. nobody has to be told about that. they're changed a few at a time, since values
+   that are too large would hold up everything else *)
+let forget_writers tx space : unit Lwt.t =
+  let space_uri = Space_uri.space_to_string space in
+  let removed_at = Util.Time.now_ms () in
+  let rec go ~after previous =
+    let$! dids =
+      Queries.list_present_writers ~space:space_uri ~after ~limit:250 tx.conn
+    in
+    match dids with
+    | [] ->
+        Lwt.return_unit
+    | dids ->
+        let previous, writers =
+          List.fold_left_map
+            (fun previous did ->
+              let rev = Tid.next previous in
+              (Some rev, `List [`String did; `String rev]) )
+            previous dids
+        in
+        let$! () =
+          Queries.remove_writers ~space:space_uri ~removed_at
+            ~writers:(Yojson.Safe.to_string (`List writers))
+            tx.conn
+        in
+        go ~after:(List.nth dids (List.length dids - 1)) previous
+  in
+  let%lwt rev = get_space_rev tx.conn space in
+  go ~after:"" rev
+
 (* deletes everything about a space and the account's own repo in it, except that it
-   existed. returns false if it was deleted before *)
+   existed, and who has written to it. returns false if it was deleted before *)
 let delete_space tx space : bool Lwt.t =
   assert_authority tx space ;
   match%lwt get_space tx.conn space with
@@ -950,7 +1004,7 @@ let delete_space tx space : bool Lwt.t =
       release_blobs tx blobs ;
       let$! () = Queries.delete_repo uri tx.conn in
       let$! () = Queries.delete_members uri tx.conn in
-      let$! () = Queries.delete_writers uri tx.conn in
+      let%lwt () = forget_writers tx space in
       let$! () = Queries.delete_registrations uri tx.conn in
       let$! () =
         Queries.mark_space_deleted ~uri ~deleted_at:(Util.Time.now_ms ())
@@ -1182,14 +1236,14 @@ let delete_registration ?(expired_by = max_int) tx space
   in
   Lwt.return_unit
 
-(* the ones that were last renewed along with these credentials *)
-let delete_registrations_by_credential tx space ids : unit Lwt.t =
-  let$! () =
+(* the ones that were last renewed along with these credentials. returns them *)
+let delete_registrations_by_credential tx space ids : registration list Lwt.t =
+  let$! rows =
     Queries.delete_registrations_by_credential
       ~space:(Space_uri.space_to_string space)
       ~ids:(json_strings ids) tx.conn
   in
-  Lwt.return_unit
+  Lwt.return (List.map registration_of_row rows)
 
 (* writes *)
 

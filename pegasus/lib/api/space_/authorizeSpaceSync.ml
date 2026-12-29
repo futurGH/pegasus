@@ -143,6 +143,7 @@ let max_confirming = 10
 
 let confirming : (string, int) Hashtbl.t = Hashtbl.create 16
 
+(* [f] is only called if there's room for it *)
 let with_confirmation ~address f =
   let count () =
     Option.value (Hashtbl.find_opt confirming address) ~default:0
@@ -164,22 +165,37 @@ let with_confirmation ~address f =
 let not_confirmed reason =
   Errors.invalid_request ~name:"RegistrationNotConfirmed" reason
 
+(* the registrations that were confirmed before. an app that can't be reached for a while
+   has to ask again every few minutes, and shouldn't run out of points because of that *)
+let confirmed : unit Ttl_cache.String_cache.t =
+  Ttl_cache.String_cache.create
+    ~max_size:(4 * 1024 * 1024)
+    (7 * Util.Time.day) ()
+
+(* that's 50 new ones a day for each address and space *)
+let max_points = 500
+
+let points_for_new = 10
+
 (* asks the app at the endpoint whether it's the one that wants this. otherwise anyone
    could have requests sent there *)
 let confirm (ctx : Xrpc.context) ~space ({endpoint; token} : Store.registration)
     : unit Lwt.t =
   let address = Util.request_ip ctx.req in
-  let _ =
-    Xrpc.consume_route_rate_limit ~name:(nsid ^ "-registrations")
-      ~duration_ms:Util.Time.day
-      ~key:(address ^ " " ^ space)
-      ~max_points:50 ~consume_points:1
-  in
+  let key = String.concat " " [space; endpoint; token] in
+  let was_confirmed = Ttl_cache.String_cache.get confirmed key <> None in
   let challenge =
     Uuidm.v4_gen (Random.State.make_self_init ()) () |> Uuidm.to_string
   in
   let%lwt answer =
     with_confirmation ~address (fun () ->
+        let _ =
+          Xrpc.consume_route_rate_limit ~name:(nsid ^ "-registrations")
+            ~duration_ms:Util.Time.day
+            ~key:(address ^ " " ^ space)
+            ~max_points
+            ~consume_points:(if was_confirmed then 1 else points_for_new)
+        in
         Space.Remote.call ~endpoint ~nsid:Confirmation.nsid
           (Confirmation.input_to_yojson {space; token; challenge}) )
   in
@@ -198,6 +214,7 @@ let confirm (ctx : Xrpc.context) ~space ({endpoint; token} : Store.registration)
       Confirmation.output_of_yojson (Json_input.of_existing_string body)
     with
     | Ok {challenge= answered} when answered = challenge ->
+        Ttl_cache.String_cache.set confirmed key () ;
         Lwt.return_unit
     | Ok _ ->
         refuse "wrong challenge"
@@ -218,8 +235,9 @@ let authorize_app ctx space ~did ~client_id registration : found Lwt.t =
   ->
     let%lwt () =
       if%lwt is_registered space registration then
-        Common.transact ctx ~did:space.authority (fun tx ->
-            Store.delete_registration tx space registration )
+        Space.Changes.delete_registrations space (fun tx ->
+            let%lwt () = Store.delete_registration tx space registration in
+            Lwt.return [registration] )
     in
     Lwt.reraise exn
 
