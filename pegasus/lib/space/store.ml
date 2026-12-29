@@ -9,6 +9,7 @@ open Util.Syntax
 module Lex = Mist.Lex
 module Space_uri = Util.Space_uri
 module Tid = Mist.Tid
+module String_map = Lex.String_map
 
 type repo = {rev: Tid.t; hash: Lthash.t}
 
@@ -79,6 +80,63 @@ module Queries = struct
       execute
         {sql| UPDATE space SET policy = NULL, deleted_at = %int{deleted_at}
               WHERE uri = %string{uri}
+        |sql}]
+
+  let get_member =
+    [%rapper
+      get_opt
+        {sql| SELECT @bool{can_read}, @bool{can_write} FROM space_member
+              WHERE space = %string{space} AND did = %string{did}
+        |sql}]
+
+  (* these take many of something at once, as json. an account's other requests wait
+     while it's written to, so it makes a difference for a few thousand of them *)
+
+  let get_members =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @bool{can_read}, @bool{can_write}
+              FROM space_member
+              WHERE space = %string{space}
+              AND did IN (SELECT value FROM json_each(%string{dids}))
+        |sql}]
+
+  let count_members space =
+    [%rapper
+      get_one
+        {sql| SELECT count(*) AS @int{count} FROM space_member
+              WHERE space = %string{space}
+        |sql}]
+      ~space
+
+  let list_members =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @bool{can_read}, @bool{can_write}
+              FROM space_member
+              WHERE space = %string{space} AND did > %string{after}
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  let put_members =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_member (space, did, can_read, can_write)
+              SELECT %string{space}, json_extract(value, '$[0]'),
+                json_extract(value, '$[1]'), json_extract(value, '$[2]')
+              FROM json_each(%string{members}) WHERE TRUE
+              ON CONFLICT (space, did) DO UPDATE SET
+                can_read = excluded.can_read, can_write = excluded.can_write
+        |sql}]
+
+  let remove_members =
+    [%rapper
+      get_many
+        {sql| DELETE FROM space_member
+              WHERE space = %string{space}
+              AND did IN (SELECT value FROM json_each(%string{dids}))
+              RETURNING @string{did}
         |sql}]
 
   let delete_members space =
@@ -169,6 +227,14 @@ module Queries = struct
       get_opt
         {sql| SELECT @CID{cid} FROM space_record
               WHERE space = %string{space} AND path = %string{path}
+        |sql}]
+
+  let get_record_cids =
+    [%rapper
+      get_many
+        {sql| SELECT @string{path}, @CID{cid} FROM space_record
+              WHERE space = %string{space}
+              AND path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
 
   let get_record =
@@ -273,24 +339,25 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
-  let put_record =
+  (* the same record at every one of [paths] *)
+  let put_records =
     [%rapper
       execute
         {sql| INSERT INTO space_record (space, path, cid, data, rev, indexed_at)
-              VALUES (
-                %string{space}, %string{path}, %CID{cid}, %Octets{data},
+              SELECT %string{space}, value, %CID{cid}, %Octets{data},
                 %string{rev}, %int{indexed_at}
-              )
+              FROM json_each(%string{paths}) WHERE TRUE
               ON CONFLICT (space, path) DO UPDATE SET cid = excluded.cid,
                 data = excluded.data, rev = excluded.rev,
                 indexed_at = excluded.indexed_at
         |sql}]
 
-  let delete_record =
+  let delete_records_at =
     [%rapper
       execute
         {sql| DELETE FROM space_record
-              WHERE space = %string{space} AND path = %string{path}
+              WHERE space = %string{space}
+              AND path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
 
   let delete_records =
@@ -304,24 +371,30 @@ module Queries = struct
 
   (* blobs *)
 
-  let has_uploaded_blob cid =
+  let get_uploaded_blobs cids =
     [%rapper
-      get_opt {sql| SELECT @CID{cid} FROM blobs WHERE cid = %CID{cid} |sql}]
-      ~cid
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE cid IN (SELECT value FROM json_each(%string{cids}))
+        |sql}]
+      ~cids
 
-  let put_blob_ref =
+  let put_blob_refs =
     [%rapper
       execute
         {sql| INSERT INTO space_record_blob (space, path, blob_cid)
-              VALUES (%string{space}, %string{path}, %CID{blob})
+              SELECT %string{space}, json_extract(value, '$[0]'),
+                json_extract(value, '$[1]')
+              FROM json_each(%string{refs}) WHERE TRUE
               ON CONFLICT DO NOTHING
         |sql}]
 
-  let delete_blob_refs_for_path =
+  let delete_blob_refs_at =
     [%rapper
       get_many
         {sql| DELETE FROM space_record_blob
-              WHERE space = %string{space} AND path = %string{path}
+              WHERE space = %string{space}
+              AND path IN (SELECT value FROM json_each(%string{paths}))
               RETURNING @CID{blob_cid}
         |sql}]
 
@@ -354,14 +427,14 @@ module Queries = struct
 
   (* the log *)
 
-  let put_op =
+  let put_ops =
     [%rapper
       execute
         {sql| INSERT INTO space_op (space, rev, idx, path, cid, prev)
-              VALUES (
-                %string{space}, %string{rev}, %int{idx}, %string{path},
-                %CID?{cid}, %CID?{prev}
-              )
+              SELECT %string{space}, %string{rev}, json_extract(value, '$[0]'),
+                json_extract(value, '$[1]'), json_extract(value, '$[2]'),
+                json_extract(value, '$[3]')
+              FROM json_each(%string{ops})
         |sql}]
 
   let clear_ops space =
@@ -481,6 +554,18 @@ let get_record_cid conn space ~collection ~rkey : Cid.t option Lwt.t =
       conn
   in
   Lwt.return cid
+
+let json_strings strings =
+  Yojson.Safe.to_string (`List (List.map (fun s -> `String s) strings))
+
+(* the ones that exist, by their paths *)
+let get_record_cids conn space paths : Cid.t String_map.t Lwt.t =
+  let$! rows =
+    Queries.get_record_cids
+      ~space:(Space_uri.space_to_string space)
+      ~paths:(json_strings paths) conn
+  in
+  Lwt.return (String_map.of_list rows)
 
 let get_record conn space ~collection ~rkey : record option Lwt.t =
   let$! row =
@@ -733,7 +818,83 @@ let delete_space tx space : bool Lwt.t =
       in
       Lwt.return_true
 
+(* members, for the policy that has a list of them *)
+
+let get_member conn space ~did : Policy.access option Lwt.t =
+  let$! row =
+    Queries.get_member ~space:(Space_uri.space_to_string space) ~did conn
+  in
+  Lwt.return
+    (Option.map (fun (read, write) : Policy.access -> {read; write}) row)
+
+(* in the order of their dids. [cursor] is the last one on the previous page *)
+let list_members ?(cursor = "") conn space ~limit :
+    (string * Policy.access) list Lwt.t =
+  let$! rows =
+    Queries.list_members
+      ~space:(Space_uri.space_to_string space)
+      ~after:cursor ~limit conn
+  in
+  Lwt.return
+    (List.map
+       (fun (did, read, write) : (string * Policy.access) ->
+         (did, {read; write}) )
+       rows )
+
+let get_members conn space dids : Policy.access String_map.t Lwt.t =
+  let$! rows =
+    Queries.get_members
+      ~space:(Space_uri.space_to_string space)
+      ~dids:(json_strings dids) conn
+  in
+  Lwt.return
+    (String_map.of_list
+       (List.map
+          (fun (did, read, write) : (string * Policy.access) ->
+            (did, {read; write}) )
+          rows ) )
+
+let count_members conn space : int Lwt.t =
+  let$! count = Queries.count_members (Space_uri.space_to_string space) conn in
+  Lwt.return count
+
+let put_members tx space (members : (string * Policy.access) list) : unit Lwt.t
+    =
+  assert_authority tx space ;
+  let members =
+    List.map
+      (fun (did, ({read; write} : Policy.access)) ->
+        `List [`String did; `Int (Bool.to_int read); `Int (Bool.to_int write)] )
+      members
+  in
+  let$! () =
+    Queries.put_members
+      ~space:(Space_uri.space_to_string space)
+      ~members:(Yojson.Safe.to_string (`List members))
+      tx.conn
+  in
+  Lwt.return_unit
+
+(* returns the ones that were members *)
+let remove_members tx space dids : string list Lwt.t =
+  assert_authority tx space ;
+  let$! removed =
+    Queries.remove_members
+      ~space:(Space_uri.space_to_string space)
+      ~dids:(json_strings dids) tx.conn
+  in
+  Lwt.return removed
+
+let delete_members tx space : unit Lwt.t =
+  assert_authority tx space ;
+  let$! () = Queries.delete_members (Space_uri.space_to_string space) tx.conn in
+  Lwt.return_unit
+
 (* writes *)
+
+(* what's stored for a record *)
+let encode ~collection value : Cid.t * bytes =
+  Lex.to_cbor_block (`LexMap (Repository.record_with_type collection value))
 
 (* until backfill_blob_refs has run, every blob is public, including the ones that
    would be uploaded for a space. see User_store.get_public_blob *)
@@ -747,21 +908,7 @@ let assert_blobs_are_private tx : unit Lwt.t =
       () ;
   Lwt.return_unit
 
-let assert_blob_exists tx (cid : Cid.t) : unit Lwt.t =
-  let$! blob = Queries.has_uploaded_blob cid tx.conn in
-  if Option.is_none blob then
-    Errors.invalid_request ~name:"BlobNotFound"
-      ("could not find blob: " ^ Cid.to_string cid) ;
-  Lwt.return_unit
-
-let check_write write =
-  let collection, rkey =
-    match write with
-    | Create {collection; rkey; _}
-    | Update {collection; rkey; _}
-    | Delete {collection; rkey} ->
-        (collection, rkey)
-  in
+let check_write ~collection ~rkey =
   if not (Util.Syntax.is_nsid collection) then
     Errors.invalid_request "invalid collection" ;
   if not (Util.Syntax.is_record_key rkey) then
@@ -782,13 +929,217 @@ let record_own_write tx (space : Space_uri.space) ({rev; hash} : repo) :
     in
     Lwt.return_unit
 
+type encoded = {cid: Cid.t; data: bytes; blobs: Cid.t list}
+
+(* does some of the writes of a commit, whose operations are numbered from [first].
+   what's needed for them is read and written all at once *)
+let save_batch tx space ~rev ~indexed_at ~hash ~first (writes : write list) :
+    Cid.t option list Lwt.t =
+  let conn = tx.conn in
+  let uri = Space_uri.space_to_string space in
+  let%lwt writes =
+    Lwt_list.map_s
+      (fun write ->
+        let collection, rkey, value =
+          match write with
+          | Create {collection; rkey; value} | Update {collection; rkey; value}
+            ->
+              (collection, rkey, Some value)
+          | Delete {collection; rkey} ->
+              (collection, rkey, None)
+        in
+        check_write ~collection ~rkey ;
+        let encoded =
+          Option.map
+            (fun value ->
+              let cid, data = encode ~collection value in
+              let blobs =
+                Util.find_blob_refs value
+                |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
+                |> List.sort_uniq Cid.compare
+              in
+              {cid; data; blobs} )
+            value
+        in
+        let%lwt () =
+          match encoded with
+          | Some {data; _} when Bytes.length data > 16 * 1024 ->
+              Lwt.pause ()
+          | _ ->
+              Lwt.return_unit
+        in
+        Lwt.return (write, collection ^ "/" ^ rkey, encoded) )
+      writes
+  in
+  let%lwt stored =
+    get_record_cids conn space (List.map (fun (_, path, _) -> path) writes)
+  in
+  let blobs =
+    List.concat_map
+      (function _, _, Some {blobs; _} -> blobs | _, _, None -> [])
+      writes
+  in
+  let uploaded = Hashtbl.create 16 in
+  let%lwt () =
+    if List.is_empty blobs then Lwt.return_unit
+    else
+      let$! cids =
+        Queries.get_uploaded_blobs
+          (json_strings (List.map Cid.to_string blobs))
+          conn
+      in
+      List.iter
+        (fun cid -> Hashtbl.replace uploaded (Cid.to_string cid) ())
+        cids ;
+      Lwt.return_unit
+  in
+  (* what's at a path after the writes so far. there can be more than one for it *)
+  let latest : (string, encoded option) Hashtbl.t = Hashtbl.create 16 in
+  let cid_to_yojson = function
+    | Some cid ->
+        `String (Cid.to_string cid)
+    | None ->
+        `Null
+  in
+  let save idx (write, path, encoded) =
+    let before = Hashtbl.find_opt latest path in
+    let prev =
+      match before with
+      | Some before ->
+          Option.map (fun {cid; _} -> cid) before
+      | None ->
+          String_map.find_opt path stored
+    in
+    ( match (write, prev) with
+    | Create _, Some _ ->
+        Errors.invalid_request ~name:"RecordAlreadyExists"
+          ("record already exists: " ^ path)
+    | (Update _ | Delete _), None ->
+        Errors.invalid_request ~name:"RecordNotFound"
+          ("record not found: " ^ path)
+    | _ ->
+        () ) ;
+    Option.iter
+      (fun {data; blobs; _} ->
+        if Bytes.length data > Star.max_value_length then
+          Errors.invalid_request ("record is too large: " ^ path) ;
+        List.iter
+          (fun blob ->
+            let cid = Cid.to_string blob in
+            if not (Hashtbl.mem uploaded cid) then
+              Errors.invalid_request ~name:"BlobNotFound"
+                ("could not find blob: " ^ cid) )
+          blobs )
+      encoded ;
+    Option.iter (fun {blobs; _} -> release_blobs tx blobs) (Option.join before) ;
+    let cid = Option.map (fun {cid; _} -> cid) encoded in
+    let element cid = path ^ "/" ^ Cid.to_string cid in
+    Option.iter (fun cid -> Lthash.remove hash (element cid)) prev ;
+    Option.iter (fun cid -> Lthash.add hash (element cid)) cid ;
+    Hashtbl.replace latest path encoded ;
+    `List
+      [`Int (first + idx); `String path; cid_to_yojson cid; cid_to_yojson prev]
+  in
+  let ops = List.mapi save writes in
+  let%lwt () =
+    if String_map.is_empty stored then Lwt.return_unit
+    else
+      let$! old_blobs =
+        Queries.delete_blob_refs_at ~space:uri
+          ~paths:(json_strings (List.map fst (String_map.bindings stored)))
+          conn
+      in
+      release_blobs tx old_blobs ; Lwt.return_unit
+  in
+  let%lwt () =
+    match
+      List.filter
+        (fun path ->
+          match Hashtbl.find_opt latest path with
+          | Some None ->
+              true
+          | Some (Some _) | None ->
+              false )
+        (List.map fst (String_map.bindings stored))
+    with
+    | [] ->
+        Lwt.return_unit
+    | deleted ->
+        let$! () =
+          Queries.delete_records_at ~space:uri ~paths:(json_strings deleted)
+            conn
+        in
+        Lwt.return_unit
+  in
+  (* many can be the same, like the records of members *)
+  let paths_by_cid : (string, encoded * string list) Hashtbl.t =
+    Hashtbl.create 16
+  in
+  Hashtbl.iter
+    (fun path encoded ->
+      Option.iter
+        (fun ({cid; _} as encoded) ->
+          let key = Cid.to_string cid in
+          let paths =
+            Option.fold (Hashtbl.find_opt paths_by_cid key) ~none:[] ~some:snd
+          in
+          Hashtbl.replace paths_by_cid key (encoded, path :: paths) )
+        encoded )
+    latest ;
+  let%lwt () =
+    Hashtbl.to_seq_values paths_by_cid
+    |> List.of_seq
+    |> Lwt_list.iter_s (fun ({cid; data; _}, paths) ->
+        let$! () =
+          Queries.put_records ~space:uri ~paths:(json_strings paths) ~cid ~data
+            ~rev ~indexed_at conn
+        in
+        Lwt.return_unit )
+  in
+  let%lwt () =
+    if List.is_empty blobs then Lwt.return_unit
+    else
+      let refs =
+        Hashtbl.fold
+          (fun path encoded refs ->
+            match encoded with
+            | Some {blobs; _} ->
+                List.map
+                  (fun blob ->
+                    `List [`String path; `String (Cid.to_string blob)] )
+                  blobs
+                @ refs
+            | None ->
+                refs )
+          latest []
+      in
+      tx.changed_blobs <- List.rev_append blobs tx.changed_blobs ;
+      let$! () =
+        Queries.put_blob_refs ~space:uri
+          ~refs:(Yojson.Safe.to_string (`List refs))
+          conn
+      in
+      Lwt.return_unit
+  in
+  let$! () =
+    Queries.put_ops ~space:uri ~rev
+      ~ops:(Yojson.Safe.to_string (`List ops))
+      conn
+  in
+  Lwt.return
+    (List.map
+       (fun (_, _, encoded) -> Option.map (fun {cid; _} -> cid) encoded)
+       writes )
+
+(* a few milliseconds of work *)
+let writes_per_batch = ref 250
+
 (* does all of [writes] with a single new rev. the repo is created if it doesn't
    exist yet, but the space has to if it's one of the account's own. returns none if
    there's nothing to do *)
 let apply_writes tx (space : Space_uri.space) (writes : write list) :
     commit option Lwt.t =
   if not (Space_uri.is_space space) then invalid_arg "invalid space" ;
-  List.iter check_write writes ;
   if List.is_empty writes then Lwt.return_none
   else
     let conn = tx.conn in
@@ -818,68 +1169,19 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
     (* records can only be added to a repo that exists *)
     let$! () = put_repo () in
     let indexed_at = Util.Time.now_ms () in
-    let save idx write =
-      let collection, rkey, value =
-        match write with
-        | Create {collection; rkey; value} | Update {collection; rkey; value} ->
-            (collection, rkey, Some value)
-        | Delete {collection; rkey} ->
-            (collection, rkey, None)
-      in
-      let path = collection ^ "/" ^ rkey in
-      let%lwt prev = get_record_cid conn space ~collection ~rkey in
-      ( match (write, prev) with
-      | Create _, Some _ ->
-          Errors.invalid_request ~name:"RecordAlreadyExists"
-            ("record already exists: " ^ path)
-      | (Update _ | Delete _), None ->
-          Errors.invalid_request ~name:"RecordNotFound"
-            ("record not found: " ^ path)
-      | _ ->
-          () ) ;
-      let$! old_blobs =
-        Queries.delete_blob_refs_for_path ~space:uri ~path conn
-      in
-      release_blobs tx old_blobs ;
-      let%lwt cid =
-        match value with
-        | None ->
-            let$! () = Queries.delete_record ~space:uri ~path conn in
-            Lwt.return_none
-        | Some value ->
-            let cid, data =
-              Lex.to_cbor_block
-                (`LexMap (Repository.record_with_type collection value))
-            in
-            if Bytes.length data > Star.max_value_length then
-              Errors.invalid_request ("record is too large: " ^ path) ;
-            let blobs =
-              Util.find_blob_refs value
-              |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
-              |> List.sort_uniq Cid.compare
-            in
-            let%lwt () = Lwt_list.iter_s (assert_blob_exists tx) blobs in
-            let$! () =
-              Queries.put_record ~space:uri ~path ~cid ~data ~rev ~indexed_at
-                conn
-            in
-            let%lwt () =
-              Lwt_list.iter_s
-                (fun blob ->
-                  let$! () = Queries.put_blob_ref ~space:uri ~path ~blob conn in
-                  Lwt.return_unit )
-                blobs
-            in
-            tx.changed_blobs <- List.rev_append blobs tx.changed_blobs ;
-            Lwt.return_some cid
-      in
-      let element = Lthash.record_element ~collection ~rkey in
-      Option.iter (fun cid -> Lthash.remove hash (element cid)) prev ;
-      Option.iter (fun cid -> Lthash.add hash (element cid)) cid ;
-      let$! () = Queries.put_op ~space:uri ~rev ~idx ~path ~cid ~prev conn in
-      Lwt.return cid
+    let rec save saved first = function
+      | [] ->
+          Lwt.return (List.concat (List.rev saved))
+      | writes ->
+          let%lwt cids =
+            save_batch tx space ~rev ~indexed_at ~hash ~first
+              (List.take !writes_per_batch writes)
+          in
+          save (cids :: saved)
+            (first + List.length cids)
+            (List.drop !writes_per_batch writes)
     in
-    let%lwt cids = Lwt_list.mapi_s save writes in
+    let%lwt cids = save [] 0 writes in
     let$! () = put_repo () in
     let repo = {rev; hash} in
     let%lwt () = record_own_write tx space repo in

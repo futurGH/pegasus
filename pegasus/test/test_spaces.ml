@@ -74,14 +74,8 @@ let test_policies db =
   let policy ?(fields = []) name = `Assoc (("$type", `String name) :: fields) in
   let unsupported = (400, "UnsupportedPolicy") in
   let refused =
-    [ (policy "com.atproto.memberspace.policy", unsupported)
-    ; ( policy "com.atproto.memberspace.policy"
-          ~fields:[("publicRead", `Bool true)]
-      , unsupported )
-    ; ( policy "com.atproto.managedspace.policy"
-          ~fields:[("managingApp", `String "did:web:example.com#forum")]
-      , unsupported )
-    ; (policy "com.example.policy", unsupported)
+    [ (policy "com.example.policy", unsupported)
+    ; (policy "com.atproto.memberspace.member", unsupported)
     ; (policy "com.atproto.personalspace.policy#main", unsupported)
     ; (policy "", unsupported)
     ; (`Assoc [], invalid)
@@ -684,7 +678,10 @@ let test_authentication db =
   in
   let path = "com.example.post/a" in
   let requests =
-    [ ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
+    [ ("putMembers", [("space", `String space); ("members", `List [])])
+    ; ("removeMembers", [("space", `String space); ("dids", `List [])])
+    ; ("listMembers", [("space", `String space)])
+    ; ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
     ; ("updateSpace", [("space", `String space); ("policy", personal)])
     ; ("deleteSpace", [("space", `String space)])
     ; ("getSpace", [("space", `String space)])
@@ -1695,7 +1692,11 @@ let test_rate_limits db =
       [("spaceType", `String space_type); ("policy", personal)]
   in
   let%lwt () =
-    costs 2 "updateSpace" [("space", `String space); ("policy", personal)]
+    costs 2 "updateSpace"
+      [("space", `String space); ("policy", members_policy [])]
+  in
+  let%lwt () =
+    costs 0 "updateSpace" [("space", `String space); ("policy", personal)]
   in
   let%lwt () = costs 0 "listSpaces" [] in
   let%lwt () = costs 0 "listRecords" (in_repo space []) in
@@ -1718,8 +1719,9 @@ let test_rate_limits db =
       ; ("putRecord", at space path value, 200)
       ; ("deleteRecord", at space path [], 429)
       ; ("clearRecords", in_repo space [], 429)
-      ; ("deleteSpace", [("space", `String space)], 429)
-      ; ("listRecords", in_repo space [], 200) ]
+      ; ("listRecords", in_repo space [], 200)
+        (* nobody can be kept from closing a space *)
+      ; ("deleteSpace", [("space", `String space)], 200) ]
   in
   (* everyone has their own *)
   succeed db "createSpace"

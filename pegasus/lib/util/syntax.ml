@@ -20,6 +20,30 @@ let did_re = compile_re {|^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$|}
 
 let is_did s = String.length s <= 2048 && Re.execp did_re s
 
+let is_plc_did =
+  let re = compile_re {|^did:plc:[a-z2-7]{24}$|} in
+  Re.execp re
+
+(* only for testing can it have a port, and it can never have a path *)
+let is_web_did =
+  let re = compile_re {|^did:web:(?:[^:%]+|localhost(?:%3A[0-9]+)?)$|} in
+  fun s -> is_did s && Re.execp re s
+
+(* the did of a service in someone's did document, and the service's id there *)
+let parse_service_ref =
+  let fragment_re =
+    compile_re {|^(?:[a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-fA-F]{2})+$|}
+  in
+  fun s ->
+    match String.split_on_char '#' s with
+    | [did; id]
+      when (is_plc_did did || is_web_did did)
+           && String.length id <= 512
+           && Re.execp fragment_re id ->
+        Some (did, id)
+    | _ ->
+        None
+
 let nsid_label_re =
   compile_re {|^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$|}
 
@@ -43,6 +67,28 @@ let is_nsid s =
 let record_key_re = compile_re {|^[a-zA-Z0-9_~.:-]{1,512}$|}
 
 let is_record_key s = s <> "." && s <> ".." && Re.execp record_key_re s
+
+(* only what comes before the scheme's colon has a syntax that they all share *)
+let is_uri =
+  let re = compile_re {|^[a-zA-Z][a-zA-Z0-9+.-]*:(?://)?[!-.0-~][!-~]*$|} in
+  fun s -> String.length s <= 8192 && Re.execp re s
+
+(* where an app publishes something about itself, like its client id. this is also what
+   goes into the log if that can't be reached *)
+let is_public_url s =
+  String.length s <= 2048
+  && is_uri s
+  &&
+  let uri = Uri.of_string s in
+  match (Uri.scheme uri, Uri.host uri) with
+  | _, (None | Some "") ->
+      false
+  | Some "https", Some _ ->
+      true
+  | Some "http", Some _ ->
+      Env.disable_ssrf_protection
+  | _ ->
+      false
 
 let at_uri_regexp =
   Re.Pcre.re

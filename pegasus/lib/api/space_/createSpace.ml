@@ -19,11 +19,10 @@ let handler =
       in
       let space : Util.Space_uri.space = {authority= did; space_type; skey} in
       Common.assert_scope ctx space (ManageSpace Create) ;
-      let policy = Space.Policy.normalize (policy_to_yojson policy) in
+      let policy = Space.Policy.of_input (policy_to_yojson policy) in
       let%lwt () =
-        Common.transact ctx ~did (fun tx ->
-            Space.Store.create_space tx space ~policy )
+        Common.change_settings ctx space ~did (fun tx ->
+            Space.Settings.create tx space policy )
       in
-      Common.request_kem_key ctx ~did ;
       Common.respond
         (output_to_yojson {space= Util.Space_uri.space_to_string space}) )

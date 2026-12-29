@@ -310,8 +310,32 @@ let test_random_batches =
         Option.value (Hashtbl.find_opt models space) ~default:empty_model
       in
       let failures = ref 0 in
+      (* those of blobs that are stored *)
+      let stored = Hashtbl.create 4 in
+      let is_used cid =
+        Hashtbl.fold
+          (fun _ {records; _} is_used ->
+            is_used
+            || String_map.exists
+                 (fun _ (_, blobs) -> List.mem cid blobs)
+                 records )
+          models false
+      in
+      (* what was given up goes away at once, if nothing else uses it *)
+      let give_up =
+        List.iter (fun cid ->
+            if not (is_used cid) then Hashtbl.remove stored cid )
+      in
+      let blobs_at paths records =
+        List.concat_map
+          (fun path ->
+            Option.fold (String_map.find_opt path records) ~none:[] ~some:snd )
+          paths
+      in
       let step i =
         let name = Printf.sprintf "step %d" i in
+        (* it can't make a difference how many are saved at once *)
+        Store.writes_per_batch := pick [1; 2; 5; 250] ;
         let space = pick spaces in
         let before = model space in
         let%lwt () =
@@ -339,6 +363,7 @@ let test_random_batches =
                   ; rev= Some rev
                   ; ops= 0
                   ; log_start= String_map.mapi cid_of kept } ;
+                give_up (blobs_at paths before.records) ;
                 Lwt.return_unit )
           else
             let writes =
@@ -375,7 +400,10 @@ let test_random_batches =
             in
             let%lwt () =
               List.concat_map (fun (_, _, _, blobs) -> blobs) writes
-              |> Lwt_list.iter_s (fun text -> upload store text >|= ignore)
+              |> Lwt_list.iter_s (fun text ->
+                  let%lwt cid = upload store text in
+                  Hashtbl.replace stored cid () ;
+                  Lwt.return_unit )
             in
             let expected =
               List.fold_left
@@ -420,6 +448,11 @@ let test_random_batches =
                     records
                   ; rev= Some repo.rev
                   ; ops= before.ops + List.length writes } ;
+                List.iter
+                  (fun (action, path, _, blobs) ->
+                    give_up (blobs_at [path] before.records) ;
+                    if action <> `Delete then give_up (List.map blob_cid blobs) )
+                  writes ;
                 Lwt.return_unit
             | None, result -> (
                 incr failures ;
@@ -443,6 +476,12 @@ let test_random_batches =
              (SELECT cid FROM blobs)"
         in
         check (list string) (name ^ ": no blob is missing") [] missing ;
+        let%lwt rows = query store.db "SELECT cid FROM blobs" in
+        check (list string)
+          (name ^ ": blobs that are left")
+          ( Hashtbl.to_seq_keys stored |> List.of_seq |> List.map Cid.to_string
+          |> List.sort compare )
+          (List.sort compare rows) ;
         Lwt.return_unit
       in
       let%lwt () = Lwt_list.iter_s step (List.init 400 Fun.id) in
@@ -458,6 +497,7 @@ let test_random_batches =
         query store.db "SELECT \"table\" FROM pragma_foreign_key_check"
       in
       check (list string) "foreign keys" [] problems ;
+      Store.writes_per_batch := 250 ;
       Lwt.return_unit )
 
 let test_errors =

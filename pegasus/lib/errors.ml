@@ -12,6 +12,9 @@ exception PayloadTooLargeError
 
 exception NotImplementedError of string
 
+(* another server that a request depends on didn't do its part *)
+exception UpstreamFailureError of string
+
 exception Redirect of string
 
 (* HTTP 400, { error: "..." } — https://datatracker.ietf.org/doc/html/rfc9449#section-8 *)
@@ -27,7 +30,8 @@ let is_xrpc_error = function
   | ForbiddenError _
   | NotFoundError _
   | PayloadTooLargeError
-  | NotImplementedError _ ->
+  | NotImplementedError _
+  | UpstreamFailureError _ ->
       true
   | _ ->
       false
@@ -46,6 +50,8 @@ let forbidden ?(name = "Forbidden") msg = raise (ForbiddenError (name, msg))
 let not_found ?(name = "NotFound") msg = raise (NotFoundError (name, msg))
 
 let not_implemented msg = raise (NotImplementedError msg)
+
+let upstream_failure msg = raise (UpstreamFailureError msg)
 
 let dpop_auth error = raise (DpopAuthError error)
 
@@ -66,6 +72,8 @@ let printer = function
       Some "Request body too large"
   | NotImplementedError message ->
       Some (Printf.sprintf "Not implemented: %s" message)
+  | UpstreamFailureError message ->
+      Some (Printf.sprintf "Upstream failure: %s" message)
   | DpopAuthError error ->
       Some (Printf.sprintf "DPoP auth error (%s)" error)
   | DpopResourceError error ->
@@ -101,6 +109,9 @@ let exn_to_response exn =
   | NotImplementedError message ->
       Log.debug (fun log -> log "not implemented: %s" message) ;
       format_response "MethodNotImplemented" message `Not_Implemented
+  | UpstreamFailureError message ->
+      Log.debug (fun log -> log "upstream failure: %s" message) ;
+      format_response "UpstreamFailure" message `Bad_Gateway
   | DpopAuthError e ->
       Log.debug (fun log -> log "dpop auth error") ;
       Dream.json ~status:`Bad_Request

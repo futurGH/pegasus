@@ -13,10 +13,10 @@ let rate_limits points : Xrpc.rate_limit_rule list =
         {name; calc_key= Some calc_key_did; calc_points= Some (fun _ -> points)} )
     ["space-write-hour"; "space-write-day"]
 
-let consume_rate_limits ~did ~points =
+let consume_rate_limits kind ~did ~points =
   List.iter
     (fun name -> ignore (Xrpc.consume_shared_rate_limit ~name ~key:did ~points))
-    ["space-write-hour"; "space-write-day"]
+    [kind ^ "-hour"; kind ^ "-day"]
 
 (* a cache must never give one account's answer to another *)
 let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
@@ -116,6 +116,18 @@ let pauses () : bytes option -> unit Lwt.t =
 
 let record_to_yojson data =
   Mist.Lex.repo_record_to_yojson (Mist.Lex.of_cbor data)
+
+(* for methods that change who is a member *)
+let check_member_dids dids =
+  let max_length = 100 in
+  if List.length dids > max_length then
+    Errors.invalid_request
+      (Printf.sprintf "can't change more than %d members at once" max_length) ;
+  List.iter
+    (fun did ->
+      if not (Util.Syntax.is_did did) then
+        Errors.invalid_request ("invalid did: " ^ did) )
+    dids
 
 (* access *)
 
@@ -231,3 +243,15 @@ let request_kem_key (ctx : Xrpc.context) ~did =
             log "couldn't request a kem key for %s: %s" did
               (Printexc.to_string exn) ) ;
         Lwt.return_unit )
+
+(* changes the settings of a space with [f] *)
+let change_settings (ctx : Xrpc.context) space ~did
+    (f : Store.tx -> Space.Settings.change Lwt.t) : unit Lwt.t =
+  let%lwt _ =
+    transact ctx ~did (fun tx ->
+        let%lwt {writes; points; exclusions} = f tx in
+        consume_rate_limits "space-write" ~did ~points ;
+        consume_rate_limits "space-exclusion" ~did ~points:exclusions ;
+        Store.apply_writes tx space writes )
+  in
+  request_kem_key ctx ~did ; Lwt.return_unit
