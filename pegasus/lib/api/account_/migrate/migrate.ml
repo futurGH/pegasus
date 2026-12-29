@@ -3,6 +3,8 @@ open Lexicons
 
 let is_private_source_address = Remote.is_private_address
 
+let describe_failure = Remote.describe_failure
+
 let create_account = Ops.create_account
 
 (* helper to serialize session with pds_uri guaranteed to be set *)
@@ -517,8 +519,7 @@ and handle_submit_plc_token (ctx : Xrpc.context) ~csrf_token ~invite_required
                     with
                     | Error e ->
                         render_err ~step:"enter_plc_token" ~did:state.did
-                          ~handle:state.handle ~old_pds:state.old_pds
-                          ("Failed to sign PLC operation: " ^ e)
+                          ~handle:state.handle ~old_pds:state.old_pds e
                     | Ok signed_operation -> (
                       match%lwt
                         Plc.signed_operation_of_yojson signed_operation
