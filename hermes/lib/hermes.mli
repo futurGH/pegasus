@@ -147,6 +147,8 @@ module Http_backend : sig
 
   exception Response_too_large of string
 
+  exception Response_cut_off of string
+
   type exchange =
     { response: Cohttp.Response.t
     ; body: Cohttp_lwt.Body.t
@@ -169,7 +171,8 @@ module Http_backend : sig
       nothing reads the body for [unread_timeout] seconds. [max_header_size] and
       [max_size] limit the number of bytes received before the body, and in
       total. Waiting for the start of the response has no time limit; cancel the
-      promise to stop. *)
+      promise to stop. Reading the body fails with [Response_cut_off] if the
+      connection ends before the body does, or if a chunk of it isn't valid. *)
 
   module Default : S
 end

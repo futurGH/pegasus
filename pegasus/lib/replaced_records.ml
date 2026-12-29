@@ -18,6 +18,7 @@ type record =
 
 type reader =
   { did: string
+  ; mutable is_outdated: bool  (** see [replace_all] *)
   ; first: int
         (** the number of the first ones that were replaced after it started *)
   }
@@ -98,7 +99,7 @@ let tidy did repo =
    that's going to be read has to be looked up after [wait_for_writes] *)
 let start_reading did : reader =
   let repo = get_repo did in
-  let reader = {did; first= repo.next} in
+  let reader = {did; is_outdated= false; first= repo.next} in
   repo.readers <- reader :: repo.readers ;
   reader
 
@@ -168,6 +169,14 @@ let add did (records : (Cid.t * bytes) list) =
       limit_total_size ()
   | None ->
       ()
+
+(* for an import, which replaces the whole repo and doesn't keep anything. has to be
+   called before that's committed. another import can bring the commit back that
+   someone's reading, so comparing commits isn't enough to notice *)
+let replace_all did =
+  Option.iter
+    (fun repo -> List.iter (fun r -> r.is_outdated <- true) repo.readers)
+    (Hashtbl.find_opt repos did)
 
 let find reader (cid : Cid.t) : bytes option =
   Option.bind (Hashtbl.find_opt repos reader.did) (fun repo ->

@@ -203,25 +203,26 @@ let current_commit () =
   let%lwt {commit; _} = load () in
   Lwt.return (Cid.to_string (fst (Option.get commit)))
 
+(* adds the next [n] parts of a stream to [received], or all of them *)
+let rec read received n stream =
+  if n = 0 then Lwt.return stream
+  else
+    match%lwt stream () with
+    | Lwt_seq.Nil ->
+        Lwt.return Lwt_seq.empty
+    | Cons (chunk, rest) ->
+        Buffer.add_bytes received chunk ;
+        read received (n - 1) rest
+
 (* reads the beginning of the repo, and returns a function that reads the rest *)
 let start_download () =
   let%lwt repo, close = Repository.open_for_export did in
   let received = Buffer.create 100_000 in
-  let rec read n stream =
-    if n = 0 then Lwt.return stream
-    else
-      match%lwt stream () with
-      | Lwt_seq.Nil ->
-          Lwt.return Lwt_seq.empty
-      | Cons (chunk, rest) ->
-          Buffer.add_bytes received chunk ;
-          read (n - 1) rest
-  in
-  let%lwt rest = Lwt.bind (Repository.export_car repo) (read 10) in
+  let%lwt rest = Lwt.bind (Repository.export_car repo) (read received 10) in
   Lwt.return (fun () ->
       Lwt.finalize
         (fun () ->
-          let%lwt _ = read (-1) rest in
+          let%lwt _ = read received (-1) rest in
           Lwt.return (Buffer.to_bytes received) )
         close )
 
@@ -507,6 +508,53 @@ let test_import =
       Alcotest.(check bool) "waits" true is_waiting ;
       check_repo ~commit:(Cid.to_string root) car )
 
+(* an older copy, and then the one that was there at the start of the download again. the
+   commit is the same then, but not everything could be read in between *)
+let test_imported_twice =
+  with_repo (fun () ->
+      (* its place in the tree is in the root, which is read long before the record *)
+      let%lwt {db; commit; _} = load () in
+      let mst : Repository.Mst.t =
+        {blockstore= db; root= (snd (Option.get commit)).data}
+      in
+      let%lwt in_root =
+        Lwt_list.filter_s
+          (fun i ->
+            let%lwt _, nodes =
+              Repository.Mst.find_with_path mst (collection ^ "/" ^ rkey i)
+            in
+            Lwt.return (List.length nodes = 1) )
+          (List.init (count - 200) (fun i -> 200 + i))
+      in
+      let%lwt older = export () in
+      let%lwt () = write [(rkey (List.hd in_root), Some "changed")] in
+      let%lwt newest = export () in
+      let%lwt commit = current_commit () in
+      let download n =
+        let%lwt () = import newest in
+        let%lwt repo, close = Repository.open_for_export did in
+        let received = Buffer.create 100_000 in
+        Lwt.finalize
+          (fun () ->
+            let%lwt stream = Repository.export_car repo in
+            let%lwt stream = read received n stream in
+            let%lwt () = import older in
+            let%lwt stream = read received 100 stream in
+            let%lwt () = import newest in
+            match%lwt read received (-1) stream with
+            | _ ->
+                let%lwt () = check_repo ~commit (Buffer.to_bytes received) in
+                Lwt.return 0
+            | exception Repository.Commit_replaced ->
+                Lwt.return 1 )
+          close
+      in
+      let%lwt cut_off =
+        Lwt_list.map_s download (List.init 15 (fun i -> (100 * i) + 10))
+      in
+      if not (List.mem 1 cut_off) then Alcotest.fail "never cut off" ;
+      Lwt.return_unit )
+
 (* as before, only what's missing is left out of a repo that's damaged *)
 let test_damaged =
   with_repo (fun () ->
@@ -747,6 +795,7 @@ let () =
         ; test "a write that fails" test_failed_write
         ; test "the same record twice" test_replaced_twice
         ; test "a repo that's imported" test_import
+        ; test "a repo that's imported twice" test_imported_twice
         ; test "a damaged repo" test_damaged ] )
     ; ( "limits"
       , [ test "too many replaced records" test_too_much

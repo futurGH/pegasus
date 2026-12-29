@@ -20,12 +20,10 @@ let handler =
                   Lwt_seq.iter_s
                     (fun chunk -> Dream.write res_stream (Bytes.to_string chunk))
                     car_stream
-                with Repository.Commit_replaced ->
+                with Repository.Commit_replaced as exn ->
                   Log.info (fun log ->
-                      log
-                        "stopped sending the repo of %s, which was replaced \
-                         meanwhile"
-                        did ) ;
+                      log "stopped sending the repo of %s: %s" did
+                        (Printexc.to_string exn) ) ;
                   Lwt.fail Util.Http.Incomplete_response )
               close_repo
           in

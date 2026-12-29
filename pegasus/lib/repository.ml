@@ -642,6 +642,15 @@ let announce_all_pending ds : unit Lwt.t =
    can happen while it's being imported *)
 exception Commit_replaced
 
+let () =
+  Printexc.register_printer (function
+    | Commit_replaced ->
+        Some
+          "something in the repo was replaced while it was read. if this keeps \
+           happening, the repo can be damaged, and rebuild-mst can repair it"
+    | _ ->
+        None )
+
 (* the block of a commit, from which the rest of the repo can be read *)
 let get_commit_block ((cid, commit) : Cid.t * signed_commit) : bytes =
   let block = commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson in
@@ -653,8 +662,13 @@ let get_commit_block ((cid, commit) : Cid.t * signed_commit) : bytes =
    that's still the current commit, the repo is damaged. [log] is false if that's known
    already *)
 let check_missing ?(log = true) t ~commit cid : unit Lwt.t =
-  match%lwt User_store.get_commit t.db with
-  | Some (current, _) when Cid.equal current commit ->
+  let%lwt current = User_store.get_commit t.db in
+  let is_outdated =
+    Option.fold t.reader ~none:false
+      ~some:(fun (reader : Replaced_records.reader) -> reader.is_outdated )
+  in
+  match current with
+  | Some (current, _) when Cid.equal current commit && not is_outdated ->
       if log then
         Log.err (fun log ->
             log "%s is missing from the repo of %s. rebuild-mst can repair it"
@@ -1066,6 +1080,7 @@ let import_car ?(signing_keys = published_signing_keys)
                         let$! _ =
                           User_store.Queries.put_commit root commit_bytes conn
                         in
+                        Replaced_records.replace_all t.did ;
                         let$! () = User_store.Queries.clear_mst conn in
                         let$! () = User_store.Bulk.put_blocks mst_blocks conn in
                         let$! () =

@@ -2,6 +2,8 @@ exception Forbidden_destination of string
 
 exception Response_too_large = Hermes.Http_backend.Response_too_large
 
+exception Response_cut_off = Hermes.Http_backend.Response_cut_off
+
 let () =
   Printexc.register_printer (function
     | Forbidden_destination reason ->
