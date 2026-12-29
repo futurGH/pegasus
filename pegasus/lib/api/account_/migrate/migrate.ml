@@ -240,6 +240,14 @@ let validate_authenticated_session ~did (session : Hermes.session) =
   if session.did = did then Ok ()
   else Error "The authenticated account does not match the resolved identity"
 
+let sync_repo (ctx : Xrpc.context) ~old_client state =
+  let address = Xrpc.default_calc_key ctx |> Option.value ~default:"" in
+  Ops.sync_repo ~address state old_client ctx.db
+
+let import_blobs_batch ctx ~old_client ~did cids =
+  let address = Xrpc.default_calc_key ctx |> Option.value ~default:"" in
+  Ops.import_blobs_batch ~address ~did ~cids old_client
+
 (* what's wrong with the did.json of an account that's waiting for it *)
 let describe_did_web (identity : (State.identity, string) result) =
   match identity with
@@ -317,35 +325,47 @@ let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
 (* the old PDS might send more later, but how long that takes is up to the person *)
 let max_stalls = 3
 
+(* what a request has copied. [has_stopped] is whether the old PDS stopped sending
+   for some of the time *)
+type copied = {files: int; bytes: int; has_stopped: bool}
+
+let nothing_copied = {files= 0; bytes= 0; has_stopped= false}
+
+let add_batch copied ({imported; bytes; problem; _} : Ops.blob_batch) =
+  { files= copied.files + imported
+  ; bytes= copied.bytes + bytes
+  ; has_stopped= copied.has_stopped || problem <> None }
+
+(* one small file now and then isn't enough, if everything else is held up *)
+let gets_on {files; bytes; has_stopped} =
+  files > 0 && ((not has_stopped) || files >= 10 || bytes >= 1_000_000)
+
 (* copies blobs until there are none left, and then goes on with [next]. a request
    only does this for a while, because browsers don't wait forever. [on_progress] is
-   called if it copied something, but not everything *)
-let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ?imported_before
-    ?(on_progress = ignore) ctx ~old_client (state : State.t) ~next =
+   called if it got on, but isn't done *)
+let rec import_blobs ?(until = Unix.gettimeofday () +. 15.)
+    ?(copied = nothing_copied) ?(on_progress = ignore) ctx ~old_client
+    (state : State.t) ~next =
   let did = state.did in
-  let imported_before =
-    Option.value imported_before ~default:state.blobs_imported
-  in
-  let show_progress ?wait_until (state : State.t) =
-    if state.blobs_imported > imported_before then on_progress () ;
-    show_blob_progress ctx ~old_client ?wait_until state
-  in
   let open Lwt_result.Syntax in
   let%lwt result =
     let* cids =
       Ops.list_missing_blobs ~did ~limit:50 ~cursor:state.blobs_cursor
     in
-    let%lwt
-        ({imported; last_tried= blobs_cursor; problem; wait_until}
-          : Ops.blob_batch ) =
+    let%lwt batch =
       if cids = [] then
         Lwt.return
           { Ops.imported= 0
+          ; bytes= 0
           ; last_tried= state.blobs_cursor
           ; problem= None
           ; wait_until= None }
-      else Ops.import_blobs_batch old_client ~did ~cids
+      else import_blobs_batch ctx ~old_client ~did cids
     in
+    let {Ops.imported; last_tried= blobs_cursor; problem; wait_until; _} =
+      batch
+    in
+    let copied = add_batch copied batch in
     let* blobs_failed = Ops.count_missing_blobs ~did () in
     let* left = Ops.count_missing_blobs ~did ~cursor:blobs_cursor () in
     let blobs_tried = state.blobs_tried || left = 0 in
@@ -374,13 +394,17 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ?imported_before
         else
           match wait_until with
           | Some wait_until ->
-              `Wait (state, wait_until)
+              `Wait (state, copied, wait_until)
           | None when left > 0 ->
-              `More state
+              `More (state, copied)
           | None when state.blobs_refused ->
-              `More from_start
+              `More (from_start, copied)
           | None ->
               `Some_missing from_start )
+  in
+  let show_progress ?wait_until copied state =
+    if gets_on copied then on_progress () ;
+    show_blob_progress ctx ~old_client ?wait_until state
   in
   match result with
   | Error e ->
@@ -390,20 +414,19 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ?imported_before
       render_error ctx ~state ~step:"error" e
   | Ok (`Done state) ->
       next state
-  | Ok (`Wait (state, wait_until)) ->
-      show_progress ~wait_until state
+  | Ok (`Wait (state, copied, wait_until)) ->
+      show_progress ~wait_until copied state
   | Ok (`Some_missing state) ->
       show_missing_blobs ctx ~old_client state
-  | Ok (`More state) when Unix.gettimeofday () < until ->
-      import_blobs ~until ~imported_before ~on_progress ctx ~old_client state
-        ~next
-  | Ok (`More state) ->
-      show_progress state
+  | Ok (`More (state, copied)) when Unix.gettimeofday () < until ->
+      import_blobs ~until ~copied ~on_progress ctx ~old_client state ~next
+  | Ok (`More (state, copied)) ->
+      show_progress copied state
 
 (* tries each of [cids] once. gives up after a while, or when the old PDS doesn't
    send any more *)
-let import_blobs_once ~old_client (state : State.t) cids =
-  let until = Unix.gettimeofday () +. 15. in
+let import_blobs_once ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
+    (state : State.t) cids =
   let rec go (state : State.t) = function
     | [] ->
         Lwt.return (state, `Tried_all)
@@ -411,7 +434,7 @@ let import_blobs_once ~old_client (state : State.t) cids =
         Lwt.return (state, `Gave_up None)
     | cids :: rest -> (
         let%lwt {imported; problem; wait_until; _} =
-          Ops.import_blobs_batch old_client ~did:state.did ~cids
+          import_blobs_batch ctx ~old_client ~did:state.did cids
         in
         let state =
           {state with blobs_imported= state.blobs_imported + imported}
@@ -425,59 +448,72 @@ let import_blobs_once ~old_client (state : State.t) cids =
   go state (User_store.Bulk.chunk_list 50 cids)
 
 (* the ones that the person chose to go on without. they can be there by now, or
-   there wasn't enough time to try them. if more are missing than what they agreed
-   to, they're asked again *)
-let retry_accepted_blobs ~old_client (state : State.t) =
+   there wasn't enough time to try them *)
+let retry_accepted_blobs ctx ~old_client (state : State.t) =
   if state.missing_accepted then
-    let%lwt cids = Ops.list_all_missing_blobs ~did:state.did in
+    let%lwt cids =
+      Ops.list_all_missing_blobs ~did:state.did
+      |> Lwt.map (Result.value ~default:[])
+    in
     let tried, untried =
       List.partition (fun cid -> cid <= state.blobs_cursor) cids
     in
-    let%lwt state, _ = import_blobs_once ~old_client state (untried @ tried) in
-    let%lwt blobs_failed =
-      Ops.count_missing_blobs ~did:state.did ()
-      |> Lwt.map (Result.value ~default:state.blobs_failed)
+    let%lwt state, _ =
+      import_blobs_once ctx ~old_client state (untried @ tried)
     in
-    Lwt.return
-      { state with
-        blobs_failed
-      ; missing_accepted= blobs_failed <= state.blobs_failed }
+    let%lwt missing = Ops.count_missing_blobs ~did:state.did () in
+    (* if there are more now, they only agreed to the number from before *)
+    let blobs_failed =
+      min state.blobs_failed (Result.value missing ~default:state.blobs_failed)
+    in
+    Lwt.return {state with blobs_failed}
   else Lwt.return state
 
 (* like import_blobs, but in a single request if possible, because the person has
-   already entered their code. [known] are the ones they chose to go on without *)
-let import_new_blobs ctx ~old_client ~known (state : State.t) ~next =
-  let did = state.did in
+   already entered their code. [known] are the ones they chose to go on without, or
+   [accepted] is how many, if it's not clear which *)
+let import_new_blobs ~until ctx ~old_client ~known ~accepted (state : State.t)
+    ~on_error ~next =
   let known = String_set.of_list known in
   let list_new () =
-    let%lwt missing = Ops.list_all_missing_blobs ~did in
-    Lwt.return
-      ( List.length missing
-      , List.filter (fun cid -> not (String_set.mem cid known)) missing )
+    Ops.list_all_missing_blobs ~did:state.did
+    |> Lwt_result.map (fun missing ->
+        ( List.length missing
+        , List.filter (fun cid -> not (String_set.mem cid known)) missing ) )
   in
-  let%lwt blobs_failed, cids = list_new () in
-  if cids = [] then next {state with blobs_failed}
-  else
-    let%lwt state, result = import_blobs_once ~old_client state cids in
-    let%lwt blobs_failed, still_missing = list_new () in
-    let state = {state with blobs_failed} in
-    if still_missing = [] then next state
-    else
-      let state =
-        { state with
-          blobs_cursor= ""
-        ; blob_problem= None
-        ; blobs_stalled= 0
-        ; blobs_refused= false
-        ; blobs_tried= false
-        ; blobs_untried= 0
-        ; missing_accepted= false }
+  match%lwt list_new () with
+  | Error e ->
+      on_error state e
+  | Ok (blobs_failed, []) ->
+      next {state with blobs_failed}
+  | Ok (_, cids) -> (
+      let%lwt state, result =
+        import_blobs_once ~until ctx ~old_client state cids
       in
-      match result with
-      | `Gave_up wait_until ->
-          show_blob_progress ctx ~old_client ?wait_until state
-      | `Tried_all ->
-          show_missing_blobs ctx ~old_client state
+      match%lwt list_new () with
+      | Error e ->
+          on_error state e
+      | Ok (blobs_failed, []) ->
+          next {state with blobs_failed}
+      | Ok (blobs_failed, _) when blobs_failed <= accepted ->
+          next {state with blobs_failed; missing_accepted= true}
+      | Ok (blobs_failed, _) -> (
+          let state =
+            { state with
+              blobs_failed
+            ; blobs_cursor= ""
+            ; blob_problem= None
+            ; blobs_stalled= 0
+            ; blobs_refused= false
+            ; blobs_tried= false
+            ; blobs_untried= 0
+            ; missing_accepted= false }
+          in
+          match result with
+          | `Gave_up wait_until ->
+              show_blob_progress ctx ~old_client ?wait_until state
+          | `Tried_all ->
+              show_missing_blobs ctx ~old_client state ) )
 
 let choose_repo ctx ~old_client state =
   let%lwt () = save ctx ~old_client state in
@@ -492,38 +528,65 @@ let kept_copy_gone ctx ~old_client (state : State.t) =
 
 (* the old PDS stays in use while the person waits for their code or updates their
    DID document. this copies what changed there before the identity moves, because
-   nothing is copied after that *)
-let with_latest_changes ctx ~old_client ~is_here (state : State.t) ~next =
-  let%lwt known =
-    if state.missing_accepted then Ops.list_all_missing_blobs ~did:state.did
-    else Lwt.return []
+   nothing is copied after that. it looks again if that took a while, but not for
+   ever, because some accounts never stop posting *)
+let rec with_latest_changes ?(rounds = 3) ?until ctx ~old_client ~is_here
+    (state : State.t) ~next =
+  let on_error (state : State.t) e =
+    unless_finished ctx state
+    @@ fun actor ->
+    let%lwt () = save ctx ~old_client state in
+    let error =
+      if is_here then
+        "Your identity points to this PDS now, but we couldn't copy the latest \
+         changes from your old PDS. Try again in a moment. If your old PDS is \
+         gone for good, you can also sign in here and reactivate your account \
+         without them. " ^ e
+      else
+        "We couldn't copy the latest changes from your current PDS, so your \
+         account hasn't moved yet. " ^ e
+    in
+    if state.plc_requested then
+      show_step ctx ~actor ~status:`Bad_Request ~error state
+    else render_error ctx ~state ~step:"error" error
   in
-  match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
-  (* if it's unchanged, the request that copied it can have been interrupted before
-     the media was here too *)
-  | Ok (Unchanged state | Imported state) ->
-      import_new_blobs ctx ~old_client ~known state ~next
-  | Ok (Undecided state) ->
-      choose_repo ctx ~old_client state
-  | Error Kept_copy_gone ->
-      kept_copy_gone ctx ~old_client state
-  | Error (Failed e) ->
-      unless_finished ctx state
-      @@ fun actor ->
-      let%lwt () = save ctx ~old_client state in
-      let error =
-        if is_here then
-          "Your identity points to this PDS now, but we couldn't copy the \
-           latest changes from your old PDS. Try again in a moment. If your \
-           old PDS is gone for good, you can also sign in here and reactivate \
-           your account without them. " ^ e
-        else
-          "We couldn't copy the latest changes from your current PDS, so your \
-           account hasn't moved yet. " ^ e
+  match%lwt
+    if state.missing_accepted then Ops.list_all_missing_blobs ~did:state.did
+    else Lwt.return_ok []
+  with
+  | Error e ->
+      on_error state e
+  | Ok known -> (
+      (* they can only have agreed to as many as they were told about *)
+      let accepted = if state.missing_accepted then state.blobs_failed else 0 in
+      let missing_accepted =
+        state.missing_accepted && List.length known <= accepted
       in
-      if state.plc_requested then
-        show_step ctx ~actor ~status:`Bad_Request ~error state
-      else render_error ctx ~state ~step:"error" error
+      let known = if missing_accepted then known else [] in
+      let before = {state with missing_accepted} in
+      match%lwt sync_repo ctx ~old_client before with
+      (* if it's unchanged, the request that copied it can have been interrupted
+         before the media was here too *)
+      | Ok (Unchanged state | Imported state) ->
+          let until =
+            Option.value until ~default:(Unix.gettimeofday () +. 15.)
+          in
+          import_new_blobs ~until ctx ~old_client ~known ~accepted state
+            ~on_error ~next:(fun after ->
+              let is_settled =
+                after.head = before.head
+                && after.blobs_imported = before.blobs_imported
+              in
+              if is_settled || rounds <= 1 then next after
+              else
+                with_latest_changes ~rounds:(rounds - 1) ~until ctx ~old_client
+                  ~is_here after ~next )
+      | Ok (Undecided state) ->
+          choose_repo ctx ~old_client state
+      | Error Kept_copy_gone ->
+          kept_copy_gone ctx ~old_client state
+      | Error (Failed e) ->
+          on_error state e )
 
 let check_identity (state : State.t) db =
   match%lwt Data_store.get_actor_by_identifier state.did db with
@@ -544,9 +607,21 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
   let state =
     {state with blobs_failed= Result.value missing ~default:state.blobs_failed}
   in
+  let is_kept = match state.local_repo with Keep _ -> true | _ -> false in
+  (* something can still have been posted there while the identity was updated *)
+  let%lwt is_behind =
+    if is_kept then Lwt.return_false
+    else
+      Remote.get_latest_commit ~did old_client
+      |> Lwt.map (function
+        | Ok commit ->
+            Some commit <> state.head
+        | Error _ ->
+            false )
+  in
   let%lwt old_account_deactivated, old_account_deactivation_error =
-    (* the missing media can still be recovered from there *)
-    if missing <> Ok 0 then Lwt.return (false, None)
+    (* what's missing can still be recovered from there *)
+    if missing <> Ok 0 || is_behind then Lwt.return (false, None)
     else
       match%lwt Remote.deactivate_account old_client with
       | Ok () ->
@@ -560,10 +635,15 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
     Data_store.get_actor_by_identifier did ctx.db
     |> Lwt.map (Option.map (fun {Data_store.Types.email; _} -> email))
   in
-  let is_kept = match state.local_repo with Keep _ -> true | _ -> false in
   let notices =
     List.filter_map Fun.id
-      [ ( if password_updated then
+      [ ( if is_behind then
+            Some
+              "Something changed on your old PDS in the last moments of the \
+               move, for example because you posted, and it isn't here. Your \
+               account there is still active, so that you can look it up."
+          else None )
+      ; ( if password_updated then
             Some
               "From now on, sign in here with the password from your old PDS. \
                It replaces the one you had on this PDS before."
@@ -715,7 +795,7 @@ let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
         show state ~error:e )
 
 let import_data ctx ~old_client (state : State.t) ~on_error =
-  match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
+  match%lwt sync_repo ctx ~old_client state with
   | Ok (Unchanged state | Imported state) ->
       import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
   | Ok (Undecided state) ->
@@ -1007,10 +1087,11 @@ let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
       import_blobs ?on_progress ctx ~old_client state
         ~next:(finish_import ctx ~old_client)
   in
-  if is_did_web state.did then
+  (* once the identity can be updated, the page doesn't go on by itself anymore *)
+  if is_did_web state.did && state.plc_requested then
     let%lwt state =
       if without_missing then Lwt.return state
-      else retry_accepted_blobs ~old_client state
+      else retry_accepted_blobs ctx ~old_client state
     in
     let%lwt is_here = is_identity_here state ctx.db in
     with_latest_changes ctx ~old_client ~is_here state ~next
@@ -1026,7 +1107,7 @@ let handle_submit_plc_token (ctx : Xrpc.context) fields =
     render_error ctx ~step:"enter_plc_token" ~state
       "Please enter the confirmation code from your email"
   else
-    let%lwt state = retry_accepted_blobs ~old_client state in
+    let%lwt state = retry_accepted_blobs ctx ~old_client state in
     (* the identity can have been updated by an earlier attempt already *)
     let%lwt is_here = is_identity_here state ctx.db in
     with_latest_changes ctx ~old_client ~is_here state ~next:(fun state ->
@@ -1074,29 +1155,33 @@ let show_current (ctx : Xrpc.context) ?by_itself ?status ?identifier
 let get_handler = Xrpc.handler (fun ctx -> show_current ctx None)
 
 (* takes [points] from what the network has left for this action *)
-let count_request ?(points = 1) ~action ctx =
-  let limits ~per_hour ~per_day =
-    List.map
-      (fun (duration_ms, max_points) ->
-        Xrpc.Route
-          { duration_ms
-          ; points= max_points
-          ; calc_key= None
-          ; calc_points= Some (fun _ -> points) } )
-      [(Util.Time.hour, per_hour); (Util.Time.day, per_day)]
+let count_request ?(points = 1) ~action (ctx : Xrpc.context) =
+  let apply nsid ~per_hour ~per_day =
+    Xrpc.apply_rate_limits ~nsid
+      (List.map
+         (fun (duration_ms, max_points) ->
+           Xrpc.Route
+             { duration_ms
+             ; points= max_points
+             ; calc_key= None
+             ; calc_points= Some (fun _ -> points) } )
+         [(Util.Time.hour, per_hour); (Util.Time.day, per_day)] )
+      ctx
   in
-  match action with
-  | "cancel_migration" ->
-      ()
-  | "continue_without_blobs" ->
-      (* the way out if there are too many of the others *)
-      Xrpc.apply_rate_limits ~nsid:"migrate-without-blobs"
-        (limits ~per_hour:30 ~per_day:100)
-        ctx
-  | _ ->
-      Xrpc.apply_rate_limits ~nsid:"migrate"
-        (limits ~per_hour:120 ~per_day:300)
-        ctx
+  let is_last_step =
+    match (action, State.get ctx.req) with
+    | ("continue_without_blobs" | "submit_plc_token" | "resend_plc_token"), _
+    | "continue_blobs", Some {plc_requested= true; _} ->
+        true
+    | _ ->
+        false
+  in
+  if action <> "cancel_migration" then
+    try apply "migrate" ~per_hour:120 ~per_day:300
+    with Rate_limiter.Rate_limit_exceeded _ when is_last_step ->
+      (* somebody who has come this far can still finish, even if copying took all
+         of the others *)
+      apply "migrate-last-steps" ~per_hour:30 ~per_day:100
 
 (* the page sends these by itself *)
 let is_by_itself action = action = "continue_blobs"

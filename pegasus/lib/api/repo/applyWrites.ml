@@ -8,6 +8,7 @@ let calc_write_points writes =
 
 let handler =
   Xrpc.handler ~auth:Authorization (fun ctx ->
+      Xrpc.allow_large_json ctx.req ;
       let%lwt input = Xrpc.parse_body ctx.req input_of_yojson in
       let%lwt did = Xrpc.resolve_repo_did_authed ctx input.repo in
       (* apply rate limits after parsing body so we can count points accurately *)
