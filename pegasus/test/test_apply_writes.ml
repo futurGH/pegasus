@@ -738,6 +738,15 @@ let test_leftover_events =
               ; (no_file, false)
               ; (empty, false) ]
           in
+          (* it could be a new store that's just being opened *)
+          let%lwt look =
+            User_store.with_connect_lock did (fun () ->
+                let look = User_store.has_pending_events did in
+                let%lwt () = Lwt_unix.sleep 0.05 in
+                check bool "waits" true (Lwt.is_sleeping look) ;
+                Lwt.return (fun () -> look) )
+          in
+          let%lwt _ = look () in
           let%lwt () = Repository.announce_all_pending db in
           let%lwt after = commit_events db in
           check int "announced" (List.length before + 1) (List.length after) ;
@@ -854,31 +863,25 @@ let test_account_changes =
       Lwt.return_unit )
 
 let test_s3_timeout () =
-  let seconds = !Blob_store.s3_timeout in
-  Blob_store.s3_timeout := 0.05 ;
-  Fun.protect
-    ~finally:(fun () -> Blob_store.s3_timeout := seconds)
-    (fun () ->
-      Lwt_main.run
-        (let too_long () = Lwt_unix.sleep 3. in
-         let started = Unix.gettimeofday () in
-         let took () = Unix.gettimeofday () -. started in
-         let%lwt () =
-           match%lwt Blob_store.with_s3_timeout too_long with
-           | () ->
-               fail "should have given up"
-           | exception Failure _ ->
-               Lwt.return_unit
-         in
-         check bool "gives up" true (took () < 1.) ;
-         (* a large blob takes a while to send *)
-         let%lwt () =
-           Blob_store.with_s3_timeout ~size:1_000_000 (fun () ->
-               Lwt_unix.sleep 0.2 )
-         in
-         let%lwt result = Blob_store.with_s3_timeout (fun () -> Lwt.return 1) in
-         check int "answer" 1 result ;
-         Lwt.return_unit ) )
+  Lwt_main.run
+    (let started = Unix.gettimeofday () in
+     let%lwt () =
+       match%lwt
+         Blob_store.with_s3_timeout 0.05 (fun () -> Lwt_unix.sleep 3.)
+       with
+       | () ->
+           fail "should have given up"
+       | exception Failure _ ->
+           Lwt.return_unit
+     in
+     check bool "gives up" true (Unix.gettimeofday () -. started < 1.) ;
+     let%lwt result =
+       Blob_store.with_s3_timeout 3. (fun () ->
+           let%lwt () = Lwt_unix.sleep 0.05 in
+           Lwt.return 1 )
+     in
+     check int "answer" 1 result ;
+     Lwt.return_unit )
 
 (* the locks don't keep out other processes, like the rebuild-mst command *)
 let test_other_process =
