@@ -1,5 +1,6 @@
-(* a repo in a space as a STAR archive, which is how others get all of it at once. it
-   has the repo's commit, and then every record in the order of their paths *)
+(* a repo in a space as a STAR archive, which is how others get all of it at once, and
+   how it's moved to another server. it has the repo's commit, and then every record in
+   the order of their paths *)
 
 let content_type = "application/vnd.dasl.star"
 
@@ -20,6 +21,91 @@ let write ({ver; repo; space; rev; data} : Mac.commit)
     {key= path; value= Option.get data}
   in
   Star.write meta (Lwt_seq.map pair records)
+
+(* larger chunks than the ones that an archive consists of when it's written *)
+let chunks (archive : Star.stream) : bytes Lwt_seq.t =
+  let buffer = Buffer.create (2 * Spool.chunk_size) in
+  let rec next archive () =
+    match%lwt archive () with
+    | Lwt_seq.Cons (bytes, rest) ->
+        Buffer.add_bytes buffer bytes ;
+        if Buffer.length buffer < Spool.chunk_size then next rest ()
+        else take rest
+    | Nil when Buffer.length buffer = 0 ->
+        Lwt.return Lwt_seq.Nil
+    | Nil ->
+        take Lwt_seq.empty
+  and take rest =
+    let chunk = Buffer.to_bytes buffer in
+    (* it could've grown a lot *)
+    Buffer.reset buffer ;
+    Lwt.return (Lwt_seq.Cons (chunk, next rest))
+  in
+  next archive
+
+(* archives from other servers *)
+
+let commit_of_meta (meta : Star.meta) : Mac.commit =
+  let get name = Dag_cbor.String_map.find_opt name meta in
+  match
+    (get "$type", get "ver", get "repo", get "space", get "rev", get "data")
+  with
+  | Some (`String name), _, _, _, _, _ when name <> meta_type ->
+      Star.fail "it isn't a repo, but %S" name
+  | _, Some (`Integer ver), _, _, _, _ when ver <> 1L ->
+      Star.fail "version %Ld isn't supported" ver
+  | ( Some (`String _)
+    , Some (`Integer _)
+    , Some (`String repo)
+    , Some (`String space)
+    , Some (`String rev)
+    , Some (`Bytes data) )
+    when Util.Syntax.is_did repo
+         && Option.is_some (Util.Space_uri.parse_space space)
+         && Mist.Tid.is_valid rev ->
+      {ver= 1; repo; space; rev; data}
+  | _ ->
+      Star.fail "invalid commit"
+
+let parse_record path data : Store.imported_record =
+  match Dag_cbor.decode_canonical data with
+  | exception Invalid_argument reason ->
+      Star.fail "invalid record at %s: %s" path reason
+  | `Map value ->
+      let blobs =
+        Dag_cbor.String_map.map Mist.Lex.of_ipld value
+        |> Util.find_blob_refs
+        |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
+        |> List.sort_uniq Cid.compare
+      in
+      {path; cid= Cid.create Dcbor data; data; blobs}
+  | _ ->
+      Star.fail "the record at %s isn't an object" path
+
+(* the commit of a repo and its records. raises Star.Parse_error, also while the records
+   are being read. nothing can be trusted until they've run out, because it's only known
+   then whether they're the ones that the commit is about. who made the commit isn't
+   checked, there's nothing in an archive that would prove it *)
+let read (archive : Star.stream) :
+    (Mac.commit * Store.imported_record Lwt_seq.t) Lwt.t =
+  let%lwt meta, pairs = Star.read archive in
+  let commit = commit_of_meta meta in
+  let hash = Lthash.create () in
+  let rec check ~previous pairs () =
+    match%lwt pairs () with
+    | Lwt_seq.Nil ->
+        if not (Bytes.equal (Lthash.digest hash) commit.data) then
+          Star.fail "the records aren't the ones that the commit is about" ;
+        Lwt.return Lwt_seq.Nil
+    | Cons (({key= path; value} : Star.pair), rest) ->
+        if not (Store.is_path path) then Star.fail "invalid path: %S" path ;
+        if path <= previous then
+          Star.fail "%s is there twice, or in the wrong order" path ;
+        let record = parse_record path value in
+        Lthash.add hash (path ^ "/" ^ Cid.to_string record.cid) ;
+        Lwt.return (Lwt_seq.Cons (record, check ~previous:path rest))
+  in
+  Lwt.return (commit, check ~previous:"" pairs)
 
 (* records are read this many at a time, or this many bytes of them *)
 let page_length = 1000

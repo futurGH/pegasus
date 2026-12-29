@@ -79,25 +79,11 @@ let read_frame reader max_length =
     fail "length %d exceeds limit of %d" length max_length ;
   read_exact reader length
 
-let rec is_valid_meta_value : Dag_cbor.value -> bool = function
-  | `Float _ ->
-      false
-  | `String s ->
-      String.is_valid_utf_8 s
-  | `Array items ->
-      Array.for_all is_valid_meta_value items
-  | `Map map ->
-      Dag_cbor.String_map.for_all
-        (fun k v -> String.is_valid_utf_8 k && is_valid_meta_value v)
-        map
-  | `Null | `Boolean _ | `Integer _ | `Bytes _ | `Link _ ->
-      true
-
 let parse_meta bytes : meta =
   match Dag_cbor.decode bytes with
   | exception _ ->
       fail "invalid metadata"
-  | `Map meta when is_valid_meta_value (`Map meta) -> (
+  | `Map meta when Dag_cbor.is_in_data_model (`Map meta) -> (
       ( match Dag_cbor.String_map.find_opt "$type" meta with
       | Some (`String _) ->
           ()

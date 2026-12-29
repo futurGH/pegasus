@@ -152,8 +152,8 @@ let wake () = if !has_new then Lwt_condition.broadcast woken ()
 
 (* adding notices. a new one replaces one that hasn't arrived yet, and is sent at once *)
 
-let put_repo_notices ~did (spaces : Space_uri.space list) db : unit Lwt.t =
-  if List.is_empty spaces then Lwt.return_unit
+let add_repo_notices ~did (spaces : Space_uri.space list) conn =
+  if List.is_empty spaces then Lwt.return_ok ()
   else (
     has_new := true ;
     let now = !Clock.now () in
@@ -168,11 +168,15 @@ let put_repo_notices ~did (spaces : Space_uri.space list) db : unit Lwt.t =
                    ~default:space.authority ) ] )
         spaces
     in
-    Util.Sqlite.use_pool db
-    @@ Queries.put_repo_notices ~did
-         ~spaces:(Yojson.Safe.to_string (`List spaces))
-         ~now
-         ~expires_at:(now + time_for_authorities) )
+    Queries.put_repo_notices ~did
+      ~spaces:(Yojson.Safe.to_string (`List spaces))
+      ~now
+      ~expires_at:(now + time_for_authorities)
+      conn )
+
+let put_repo_notices ~did spaces db : unit Lwt.t =
+  if List.is_empty spaces then Lwt.return_unit
+  else Util.Sqlite.use_pool db (add_repo_notices ~did spaces)
 
 let put_app_notices (space : Space_uri.space) ?space_rev
     (registrations : Store.registration list) db : unit Lwt.t =

@@ -12,6 +12,9 @@ let is_email_address email =
   | Ok _ | Error _ ->
       false
 
+(* what's used if there's no other address *)
+let no_email ~did = String.lowercase_ascii (did ^ "@" ^ Env.hostname)
+
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
@@ -81,7 +84,6 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Data_store.create_migrating_actor ~did ~handle ~email
                     ~password db
                 in
-                let%lwt () = Data_store.deactivate_actor did db in
                 let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
                 let%lwt _ =
                   Sequencer.sequence_account db ~did ~active:false
@@ -478,7 +480,7 @@ let update_handle ~did ~handle db =
       (Data_store.get_actor_by_identifier handle db)
   with
   | None, _ ->
-      Lwt.return_error "Account not found"
+      Lwt.return_error State.not_here
   | Some actor, _
     when actor.handle = handle
          || (not (Record_validator.is_handle handle))
@@ -493,14 +495,106 @@ let update_handle ~did ~handle db =
       let%lwt () = Data_store.update_actor_handle ~did ~handle db in
       Lwt.return_ok handle
 
+(* the address from the old PDS, unless another account here has it, which is the second
+   one then *)
+let find_email ~did ~email db =
+  let email = String.lowercase_ascii email in
+  if not (is_email_address email) then Lwt.return (no_email ~did, None)
+  else
+    match%lwt Data_store.get_actor_by_identifier email db with
+    | Some owner when owner.did <> did ->
+        Lwt.return (no_email ~did, Some email)
+    | _ ->
+        Lwt.return (email, None)
+
+(* whether an account that's here was used here before, and is back now *)
+let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
+    (bool, string) Lwt_result.t =
+  let did = actor.did in
+  if String.starts_with ~prefix:"did:plc:" did then (
+    match%lwt Plc.get_signing_keys ?endpoint did with
+    | Ok keys ->
+        let key = Plc.did_key_of_multikey actor.signing_key in
+        Lwt.return_ok (List.exists (fun k -> "did:key:" ^ k = key) keys)
+    | Error e ->
+        Log.warn (fun log ->
+            log "migration %s: failed to look up its keys: %s" did e ) ;
+        Lwt.return_error
+          "We couldn't look up the history of your account's identity. Please \
+           try again in a moment." )
+  else Data_store.is_identity_confirmed ~did db |> Lwt.map Result.ok
+
+(* for an account that's here already, but isn't active: from before it moved away, or
+   from a move that wasn't finished. its owner has just signed in to the old PDS, so
+   whatever was signed in here before isn't anymore. returns the handle to use, and the
+   hash of the password if it's not the one that the account had here *)
+let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
+    ~did ~handle ~email ~password db :
+    (string * string option, string) Lwt_result.t =
+  let open Lwt_result.Syntax in
+  let* handle = update_handle ~did ~handle db in
+  let find_actor () =
+    match%lwt Data_store.get_actor_by_identifier did db with
+    | Some ({deactivated_at= Some _; _} as actor) ->
+        Lwt.return_ok actor
+    | Some _ ->
+        Lwt.return_error State.already_active
+    | None ->
+        Lwt.return_error State.not_here
+  in
+  match%lwt Data_store.try_login ~id:did ~password db with
+  | Some _ ->
+      let%lwt () = Data_store.end_sessions ~did db in
+      Lwt.return_ok (handle, None)
+  | None ->
+      let* actor = find_actor () in
+      let* has_lived_here = has_lived_here actor db in
+      let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
+      let%lwt email, _ = find_email ~did ~email db in
+      User_store.with_account_lock did
+      @@ fun () ->
+      (* it can have been moved from another browser in the meantime *)
+      let* latest = find_actor () in
+      let* () =
+        if
+          latest.created_at = actor.created_at
+          && latest.deactivated_at = actor.deactivated_at
+        then Lwt.return_ok ()
+        else
+          Lwt.return_error
+            "This account is being moved from another browser too. Please \
+             close all other tabs with this page, and try again."
+      in
+      let%lwt () =
+        if has_lived_here then
+          (* it has things that are only here, and its identity isn't yet. so the new
+             password has to wait for that. if the move isn't finished, the owner can
+             still get a code by email. pages that were left open have to start over *)
+          Data_store.replace_login ~did ~email db
+            ~password_hash:
+              (Bcrypt.hash (Util.random_token ()) |> Bcrypt.string_of_hash)
+            ~also:
+              (Data_store.Queries.deactivate_actor ~did
+                 ~deactivated_at:(Util.Time.now_ms ()) )
+        else
+          let%lwt () =
+            Server.DeleteAccount.delete_data ~did db ~also:(fun db ->
+                Data_store.insert_migrating_actor ~did ~handle ~email
+                  ~password_hash db
+                |> Lwt_result.map ignore )
+          in
+          Data_store.replace_login ~did ~email ~password_hash db
+      in
+      Lwt.return_ok (handle, Some password_hash)
+
 type login_update =
   { password_updated: bool
   ; email_in_use: string option
         (** the one from the old PDS, if another account here has it *) }
 
-(* accounts that move here get the login they have on their old PDS. one that was
-   here before still has its login from then. only for accounts whose identity
-   already points here, so errors are only logged *)
+(* accounts that move here get the login they have on their old PDS, and nobody stays
+   signed in from before. one that was here before can still have its login from then.
+   only for accounts whose identity already points here, so errors are only logged *)
 let update_login ~did ~email ~new_password_hash db =
   let ignore_errors what ~default f =
     try%lwt f ()
@@ -510,43 +604,34 @@ let update_login ~did ~email ~new_password_hash db =
             (Printexc.to_string exn) ) ;
       Lwt.return default
   in
-  let%lwt password_updated =
-    match new_password_hash with
-    | Some password_hash ->
-        ignore_errors "password" ~default:false (fun () ->
-            let%lwt () =
-              Data_store.update_password_hash ~did ~password_hash db
-            in
-            Lwt.return_true )
-    | None ->
-        Lwt.return_false
-  in
-  let%lwt email_in_use =
-    ignore_errors "email" ~default:None (fun () ->
-        let email = String.lowercase_ascii email in
-        let%lwt actor, owner =
-          Lwt.both
-            (Data_store.get_actor_by_identifier did db)
-            (Data_store.get_actor_by_identifier email db)
-        in
-        match (actor, owner) with
-        | Some actor, _
-          when String.lowercase_ascii actor.email = email
-               (* what's used when the old PDS doesn't tell us the address *)
-               || String.starts_with
-                    ~prefix:(String.lowercase_ascii did ^ "@")
-                    email
-               || not (is_email_address email) ->
-            Lwt.return_none
-        | Some _, Some _ ->
-            Lwt.return_some email
-        | Some _, None ->
-            let%lwt () = Data_store.update_email ~did ~email db in
-            Lwt.return_none
-        | None, _ ->
-            Lwt.return_none )
-  in
-  Lwt.return {password_updated; email_in_use}
+  match new_password_hash with
+  | Some password_hash ->
+      ignore_errors "login"
+        ~default:{password_updated= false; email_in_use= None} (fun () ->
+          let%lwt email, email_in_use = find_email ~did ~email db in
+          let%lwt () = Data_store.replace_login ~did ~email ~password_hash db in
+          Lwt.return {password_updated= true; email_in_use} )
+  | None ->
+      let%lwt email_in_use =
+        ignore_errors "email" ~default:None (fun () ->
+            match%lwt
+              Lwt.both
+                (Data_store.get_actor_by_identifier did db)
+                (find_email ~did ~email db)
+            with
+            | Some actor, (email, None)
+              when String.lowercase_ascii actor.email <> email
+                   && email <> no_email ~did ->
+                let%lwt () = Data_store.update_email ~did ~email db in
+                Lwt.return_none
+            | _, (_, email_in_use) ->
+                Lwt.return email_in_use )
+      in
+      let%lwt () =
+        ignore_errors "sessions" ~default:() (fun () ->
+            Data_store.end_sessions ~did db )
+      in
+      Lwt.return {password_updated= false; email_in_use}
 
 let submit_plc_operation ~did ~handle ~kem_key
     ~(operation : Plc.signed_operation) db =

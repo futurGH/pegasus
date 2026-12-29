@@ -367,6 +367,19 @@ let large_body req : bytes Lwt.t =
 
 let connection_closed : unit Lwt.t Dream.field = Dream.new_field ()
 
+(* reads the next chunk of a request's body each time it's called. raises [Client_gone]
+   if the client leaves before the end, which [Dream.read] never says *)
+let body_reader req : unit -> string option Lwt.t =
+  let body = Dream.body_stream req in
+  match Dream.field req connection_closed with
+  | None ->
+      fun () -> Dream.read body
+  | Some closed ->
+      let client_gone = Lwt.bind closed (fun () -> Lwt.fail Client_gone) in
+      fun () ->
+        let chunk = Dream.read body in
+        if Lwt.is_sleeping chunk then Lwt.choose [chunk; client_gone] else chunk
+
 (* like [Dream.websocket], for handlers that only send. [closed] is when the client
    closes it or leaves, which makes [send] fail. what it sends before that isn't
    kept, and its pings are answered *)

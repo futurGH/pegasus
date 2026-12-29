@@ -807,7 +807,12 @@ let import_car ?(signing_keys = published_signing_keys)
     (stream : Car.stream) : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
-    let%lwt roots, blocks_seq = Car.read_car_stream stream in
+    Util.Turns.(with_turn imports) ~owner:t.did
+    @@ fun turn ->
+    let while_waiting f = Util.Turns.while_waiting turn f in
+    let%lwt roots, blocks_seq =
+      Util.Turns.while_reading turn stream |> Car.read_car_stream
+    in
     let root =
       match roots with
       | [root] ->
@@ -853,7 +858,7 @@ let import_car ?(signing_keys = published_signing_keys)
     (* A CAR can be internally hash-consistent while still being forged. Verify
        the signed root commit against the account's current atproto key before
        any imported data is committed to local storage. *)
-    let%lwt keys = signing_keys commit.did in
+    let%lwt keys = while_waiting (fun () -> signing_keys commit.did) in
     let is_signed_with public_key commit =
       try verify_commit_signature ~public_key commit with _ -> false
     in
@@ -864,7 +869,7 @@ let import_car ?(signing_keys = published_signing_keys)
         (* moving an account changes its key, but the repo is only signed again
            by the next write. so if there hasn't been one since the last move,
            this is signed with an earlier key *)
-        keys.earlier ()
+        while_waiting keys.earlier
         |> Lwt.map (List.exists (fun key -> is_signed_with key commit))
     in
     if not is_valid then failwith "repository commit signature is invalid" ;

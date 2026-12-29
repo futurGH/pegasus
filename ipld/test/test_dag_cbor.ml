@@ -531,6 +531,37 @@ let test_yojson_floats () =
         |> Dag_cbor.decode_to_yojson |> Yojson.Safe.to_string ) )
     [nan; infinity; neg_infinity]
 
+let test_decode_canonical () =
+  let decode text = Dag_cbor.decode_canonical (Bytes.of_string text) in
+  let value =
+    `Map
+      (String_map.of_list
+         [ ("text", `String "\xc3\xa9")
+         ; ("list", `Array [|`Null; `Boolean true; `Integer (-5L)|])
+         ; ("bytes", `Bytes (Bytes.of_string "\xff"))
+         ; ("link", `Link (Cid.create Raw (Bytes.of_string "a"))) ] )
+  in
+  Alcotest.(check bool)
+    "allowed" true
+    (Dag_cbor.decode_canonical (Dag_cbor.encode value) = value) ;
+  List.iter
+    (fun (name, text) ->
+      match decode text with
+      | exception Invalid_argument _ ->
+          ()
+      | _ ->
+          Alcotest.fail (name ^ " was accepted") )
+    [ ("nothing", "")
+    ; ("a second value", "\x01\x01")
+    ; ("a long form of an integer", "\x18\x01")
+    ; ("a long form of a length", "\x78\x01a")
+    ; ("unsorted keys", "\xa2\x61b\x01\x61a\x01")
+    ; ("a key that's there twice", "\xa2\x61a\x01\x61a\x02")
+    ; ("a float", "\xfb\x3f\xf8\x00\x00\x00\x00\x00\x00")
+    ; ("a float in a list", "\x81\xfb\x3f\xf8\x00\x00\x00\x00\x00\x00")
+    ; ("text that isn't utf-8", "\x61\xff")
+    ; ("a key that isn't utf-8", "\xa1\x61\xff\x01") ]
+
 let () =
   Alcotest.run "dag-cbor"
     [ ( "dag-cbor encoding"
@@ -543,4 +574,5 @@ let () =
         ; ("yojson_roundtrip", `Quick, test_yojson_roundtrip)
         ; ("yojson_bytes", `Quick, test_yojson_bytes)
         ; ("yojson unrepresentable values", `Quick, test_yojson_unrepresentable)
-        ; ("yojson floats", `Quick, test_yojson_floats) ] ) ]
+        ; ("yojson floats", `Quick, test_yojson_floats)
+        ; ("canonical", `Quick, test_decode_canonical) ] ) ]

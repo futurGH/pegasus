@@ -10,6 +10,7 @@ module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
 module Keyed_lock = Keyed_lock
+module Turns = Turns
 module S3_client = S3_client
 
 (* returns all blob refs in a record. also includes blobs that are malformed, but

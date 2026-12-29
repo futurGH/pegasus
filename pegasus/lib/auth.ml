@@ -58,13 +58,33 @@ let find_account ?iat ~did db : Data_store.Types.actor option Lwt.t =
   | Some {created_at; _} as account ->
       (* tokens only have whole seconds *)
       let created_at = created_at / 1000 in
-      (* if the clock was set back since, new tokens look older than the account *)
-      let is_clock_right = created_at <= Util.Time.now_s () in
+      (* if the clock was set back since, new tokens look older than the account. it can
+         be slightly newer than now, see Data_store.end_sessions *)
+      let is_clock_right = created_at <= Util.Time.now_s () + 2 in
       let is_earlier = Option.fold iat ~none:false ~some:(( > ) created_at) in
       if is_earlier && is_clock_right then Lwt.return_none
       else Lwt.return account
   | None ->
       Lwt.return_none
+
+(* the account that sent a request, when it was created, and the database it's in *)
+let sender : (string * int * Data_store.t) Dream.field = Dream.new_field ()
+
+let set_sender req db ({did; created_at; _} : Data_store.Types.actor) =
+  Dream.set_field req sender (did, created_at, db)
+
+(* for after the request's body has arrived, which can take a long time. the account can
+   have been deleted by then, and even be back *)
+let assert_sender_unchanged req =
+  match Dream.field req sender with
+  | None ->
+      Lwt.return_unit
+  | Some (did, created_at, db) -> (
+    match%lwt Data_store.get_creations [did] db with
+    | (_, (latest, _)) :: _ when latest = created_at ->
+        Lwt.return_unit
+    | _ ->
+        Errors.invalid_request ~name:"ExpiredToken" "token has been revoked" )
 
 let verify_auth ?(refresh = false) credentials did =
   match credentials with
@@ -349,6 +369,19 @@ module Verifiers = struct
 
   let unauthenticated : verifier = fun _ -> Lwt.return_ok Unauthenticated
 
+  (* [credentials] if the account can use them. with [allow_deactivated], that's also one
+     that isn't active: it's about to move away, or has just moved here. that's only for
+     what's needed to move it *)
+  let check_deactivated ~allow_deactivated {req; db}
+      (actor : Data_store.Types.actor) credentials :
+      (credentials, exn) Lwt_result.t =
+    if allow_deactivated || actor.deactivated_at = None then (
+      set_sender req db actor ; Lwt.return_ok credentials )
+    else
+      Lwt.return_error
+      @@ Errors.invalid_request ~name:"AccountDeactivated"
+           "account is deactivated"
+
   let admin : verifier =
    fun {req; _} ->
     match parse_basic req with
@@ -361,19 +394,15 @@ module Verifiers = struct
     | Error _ ->
         Lwt.return_error @@ Errors.auth_required "invalid authorization header"
 
-  let bearer : verifier =
-   fun {req; db} ->
+  let bearer ~allow_deactivated : verifier =
+   fun ({req; db} as ctx) ->
     match parse_bearer req with
     | Ok jwt -> (
       match%lwt verify_bearer_jwt db jwt "com.atproto.access" with
       | Ok {sub= did; iat; _} -> (
         match%lwt find_account ~did ~iat db with
-        | Some {deactivated_at= None; _} ->
-            Lwt.return_ok (Access {did})
-        | Some {deactivated_at= Some _; _} ->
-            Lwt.return_error
-            @@ Errors.invalid_request ~name:"AccountDeactivated"
-                 "account is deactivated"
+        | Some actor ->
+            check_deactivated ~allow_deactivated ctx actor (Access {did})
         | None ->
             Lwt.return_error
             @@ Errors.invalid_request ~name:"ExpiredToken"
@@ -424,8 +453,8 @@ module Verifiers = struct
     | _ ->
         Lwt.return_error (Errors.DpopResourceError "invalid_token")
 
-  let oauth : verifier =
-   fun {req; db} ->
+  let oauth ~allow_deactivated : verifier =
+   fun ({req; db} as ctx) ->
     match parse_dpop req with
     | Error e ->
         Log.debug (fun log -> log "dpop error: %s" e) ;
@@ -482,12 +511,9 @@ module Verifiers = struct
                         if member "sid" claims = `Null then Some iat else None
                       in
                       match%lwt find_account ~did ?iat db with
-                      | Some {deactivated_at= None; _} ->
-                          Lwt.return_ok (OAuth {did; proof; scopes})
-                      | Some {deactivated_at= Some _; _} ->
-                          Lwt.return_error
-                          @@ Errors.invalid_request ~name:"AccountDeactivated"
-                               "account is deactivated"
+                      | Some actor ->
+                          check_deactivated ~allow_deactivated ctx actor
+                            (OAuth {did; proof; scopes})
                       | None ->
                           Lwt.return_error
                           @@ Errors.dpop_resource "invalid_token" )
@@ -500,7 +526,8 @@ module Verifiers = struct
     match%lwt Session.Raw.get_current_did req with
     | Some did -> (
       match%lwt Data_store.get_actor_by_identifier did db with
-      | Some {deactivated_at= None; _} ->
+      | Some ({deactivated_at= None; _} as actor) ->
+          set_sender req db actor ;
           Lwt.return_ok (Access {did})
       | Some {deactivated_at= Some _; _} when Dream.target req = "/account" ->
           Lwt.return_ok (Access {did})
@@ -516,19 +543,15 @@ module Verifiers = struct
     | None ->
         Lwt.return_error @@ Errors.auth_required "no active session"
 
-  let refresh : verifier =
-   fun {req; db} ->
+  let refresh ~allow_deactivated : verifier =
+   fun ({req; db} as ctx) ->
     match parse_bearer req with
     | Ok jwt -> (
       match%lwt verify_bearer_jwt db jwt "com.atproto.refresh" with
       | Ok {sub= did; jti; iat; _} -> (
         match%lwt find_account ~did ~iat db with
-        | Some {deactivated_at= None; _} ->
-            Lwt.return_ok (Refresh {did; jti})
-        | Some {deactivated_at= Some _; _} ->
-            Lwt.return_error
-            @@ Errors.invalid_request ~name:"AccountDeactivated"
-                 "account is deactivated"
+        | Some actor ->
+            check_deactivated ~allow_deactivated ctx actor (Refresh {did; jti})
         | None ->
             Lwt.return_error
             @@ Errors.invalid_request ~name:"ExpiredToken"
@@ -588,7 +611,7 @@ module Verifiers = struct
           | Error (InternalError e) ->
               Lwt.return_error @@ Errors.internal_error ~msg:e () )
 
-  let authorization : verifier =
+  let authorization ~allow_deactivated : verifier =
    fun ctx ->
     match
       Dream.header ctx.req "Authorization"
@@ -597,9 +620,9 @@ module Verifiers = struct
     | Some ("Basic" :: _) ->
         admin ctx
     | Some ("Bearer" :: _) ->
-        bearer ctx
+        bearer ~allow_deactivated ctx
     | Some ("DPoP" :: _) ->
-        oauth ctx
+        oauth ~allow_deactivated ctx
     | _ ->
         Lwt.return_error
         @@ Errors.auth_required ~name:"InvalidToken"
@@ -607,7 +630,7 @@ module Verifiers = struct
 
   (* for methods that the account page calls too. it's signed in with a cookie, so
      there's no token that it could send *)
-  let authorization_or_session : verifier =
+  let authorization_or_session ~allow_deactivated : verifier =
    fun ctx ->
     match Dream.header ctx.req "Authorization" with
     | None when not (Util.Http.is_from_another_site ctx.req) -> (
@@ -615,9 +638,9 @@ module Verifiers = struct
       | Ok creds ->
           Lwt.return_ok creds
       | Error _ ->
-          authorization ctx )
+          authorization ~allow_deactivated ctx )
     | _ ->
-        authorization ctx
+        authorization ~allow_deactivated ctx
 
   (* with the names that the reference pds gives these *)
   let refuse_space_credential (error : Space.Token.error) =
@@ -698,7 +721,7 @@ module Verifiers = struct
 
   (* for reading a repo in a space. the caller has to check that the credentials are
      for that repo *)
-  let space_read : verifier =
+  let space_read ~allow_deactivated : verifier =
    fun ctx ->
     match
       Dream.header ctx.req "Authorization"
@@ -709,18 +732,19 @@ module Verifiers = struct
            = String.lowercase_ascii Space.Token.scheme ->
         space_credential ctx
     | _ ->
-        authorization ctx
+        authorization ~allow_deactivated ctx
 
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)
-  let authorization_or_service_auth : verifier =
+  let authorization_or_service_auth ~allow_deactivated : verifier =
    fun ctx ->
     if is_service_auth_token ctx.req then user_service_auth ctx
-    else authorization ctx
+    else authorization ~allow_deactivated ctx
 
   let any : verifier =
    fun ctx ->
-    try%lwt Lwt_result.map_error raise @@ authorization ctx
+    try%lwt
+      Lwt_result.map_error raise @@ authorization ~allow_deactivated:false ctx
     with _ -> unauthenticated ctx
 
   type t =
@@ -738,31 +762,32 @@ module Verifiers = struct
     | AuthorizationOrServiceAuth
     | Any
 
-  let of_t = function
+  (* [allow_deactivated] is only about the tokens that an account gets when it signs in *)
+  let of_t ?(allow_deactivated = false) = function
     | Unauthenticated ->
         unauthenticated
     | Admin ->
         admin
     | Bearer ->
-        bearer
+        bearer ~allow_deactivated
     | DPoP ->
         dpop
     | OAuth ->
-        oauth
+        oauth ~allow_deactivated
     | Refresh ->
-        refresh
+        refresh ~allow_deactivated
     | Session ->
         session
     | SpaceCredential ->
         space_credential
     | SpaceRead ->
-        space_read
+        space_read ~allow_deactivated
     | Authorization ->
-        authorization
+        authorization ~allow_deactivated
     | AuthorizationOrSession ->
-        authorization_or_session
+        authorization_or_session ~allow_deactivated
     | AuthorizationOrServiceAuth ->
-        authorization_or_service_auth
+        authorization_or_service_auth ~allow_deactivated
     | Any ->
         any
 end

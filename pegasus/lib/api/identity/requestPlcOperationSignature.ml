@@ -1,5 +1,5 @@
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {auth; db; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true (fun {auth; db; _} ->
       Auth.assert_identity_scope auth ~attr:Oauth.Scopes.Any ;
       let did = Auth.get_authed_did_exn auth in
       let%lwt code =

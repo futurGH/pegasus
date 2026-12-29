@@ -680,7 +680,11 @@ let test_authentication db =
       [ ( "Authorization"
         , "Basic " ^ Base64.encode_string ("admin:" ^ Env.admin_password) ) ]
   in
-  let path = "com.example.post/a" in
+  let path = "com.example.post/a" and written = "com.example.post/written" in
+  let%lwt () =
+    succeed db "createRecord" (at space written [("record", record "hi")])
+    >|= ignore
+  in
   let requests =
     [ ("putMembers", [("space", `String space); ("members", `List [])])
     ; ("removeMembers", [("space", `String space); ("dids", `List [])])
@@ -692,10 +696,10 @@ let test_authentication db =
     ; ("listSpaces", [])
     ; ("createRecord", at space path [("record", record "a")])
     ; ("putRecord", at space path [("record", record "a")])
-    ; ("deleteRecord", at space path [])
+    ; ("deleteRecord", at space written [])
     ; ("applyWrites", in_repo space (apply [create_ path]))
     ; ("clearRecords", in_repo space [])
-    ; ("getRecord", at space path [])
+    ; ("getRecord", at space written [])
     ; ("listRecords", in_repo space [])
     ; ( "getBlob"
       , in_repo space
@@ -706,9 +710,13 @@ let test_authentication db =
     ; ("getLatestCommit", in_repo space [])
     ; ("listRepoOps", in_repo space [])
     ; ("getRepo", in_repo space [])
+    ; ("exportSpaceMeta", [("space", `String space)])
     ; ("getDelegationToken", [("space", `String space)])
     ; ("removeWriter", in_repo space []) ]
   in
+  (* it's only known what they're about once there's an archive, see
+     test_space_moves.ml *)
+  let imports = ["importRepo"; "importSpaceMeta"] in
   let for_others =
     [ "authorizeSpaceSync"
     ; "listWriters"
@@ -717,15 +725,21 @@ let test_authentication db =
   in
   check (list string) "every method"
     (List.filter
-       (fun name -> not (List.mem name for_others))
+       (fun name -> not (List.mem name (for_others @ imports)))
        (List.map fst handlers) )
     (List.map fst requests) ;
+  let check_status what auth (name, fields) expected =
+    let%lwt response = send ~auth db name fields in
+    check int
+      (name ^ " with " ^ what)
+      expected
+      (Dream.status_to_int (Dream.status response)) ;
+    (* archives have to be read to the end *)
+    Lwt.map ignore (Dream.body response)
+  in
   let refuse_all what auth expected_status =
     Lwt_list.iter_s
-      (fun (name, fields) ->
-        let%lwt status, _ = call ~auth db name fields in
-        check int (name ^ " with " ^ what) expected_status status ;
-        Lwt.return_unit )
+      (fun request -> check_status what auth request expected_status)
       requests
   in
   let%lwt () = refuse_all "nothing" Anonymous 401 in
@@ -739,9 +753,33 @@ let test_authentication db =
       (App "transition:generic transition:chat.bsky repo:* blob:*/*") 401
   in
   let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = refuse_all "a deactivated account" (bearer access) 400 in
+  (* it can still read what it has, to take that somewhere else *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((name, _) as request) ->
+        check_status "a deactivated account" (bearer access) request
+          ( match name with
+          | "getSpace"
+          | "listSpaces"
+          | "getRecord"
+          | "listRecords"
+          | "listBlobs"
+          | "listRepoOps"
+          | "getLatestCommit"
+          | "getRepo"
+          | "exportSpaceMeta" ->
+              200
+          | _ ->
+              400 ) )
+      requests
+  in
+  let%lwt () =
+    refuse db "createSpace"
+      (List.assoc "createSpace" requests)
+      (400, "AccountDeactivated")
+  in
   let%lwt () = Data_store.activate_actor did db in
-  let%lwt () = check_paths db space [] in
+  let%lwt () = check_paths db space [written] in
   succeed db "getSpace" [("space", `String space)] >|= ignore
 
 (* whether an app may do each thing. records are written to com.example.post *)

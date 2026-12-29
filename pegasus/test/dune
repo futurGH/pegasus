@@ -31,9 +31,11 @@
   test_ttl_cache
   test_closable
   test_open_databases
+  test_turns
   test_page_requests
   test_account_sessions
-  test_access_control)
+  test_access_control
+  test_outside_moves)
  (modules
   :standard
   \
@@ -44,6 +46,7 @@
   test_space_policies
   test_space_apps
   test_space_notices
+  test_space_moves
   space_requests)
  (package pegasus)
  (libraries
@@ -102,8 +105,8 @@
   (pps lwt_ppx)))
 
 (tests
- (names test_spaces test_space_sync test_space_policies)
- (modules test_spaces test_space_sync test_space_policies)
+ (names test_spaces test_space_sync test_space_policies test_space_moves)
+ (modules test_spaces test_space_sync test_space_policies test_space_moves)
  (package pegasus)
  (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
  (preprocess
