@@ -246,6 +246,35 @@ let max_repo_duration = 1800.
 (* bytes per second *)
 let min_repo_speed = 20_000.
 
+(* what's in the body of a large response. fails with [too_large] or [too_slow], because
+   one that never ends would keep others waiting for their turn. only the time that it
+   takes the old PDS counts *)
+let read_limited ~max_size ~too_large ~too_slow body : bytes Lwt_seq.t =
+  let stream = Cohttp_lwt.Body.to_stream body in
+  let waited = ref 0. and total = ref 0 in
+  let rec read () =
+    let started = Unix.gettimeofday () in
+    match%lwt
+      Lwt_unix.with_timeout !max_silence (fun () -> Lwt_stream.get stream)
+    with
+    | exception Lwt_unix.Timeout ->
+        Lwt.fail too_slow
+    | None ->
+        Lwt.return Lwt_seq.Nil
+    | Some chunk ->
+        waited := !waited +. (Unix.gettimeofday () -. started) ;
+        if String.length chunk > max_size - !total then Lwt.fail too_large
+        else (
+          total := !total + String.length chunk ;
+          if
+            !waited > max_repo_duration
+            || !waited > !max_silence
+               && float_of_int !total < min_repo_speed *. !waited
+          then Lwt.fail too_slow
+          else Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, read)) )
+  in
+  read
+
 let fetch_repo ~did client =
   try%lwt
     let%lwt body, content_type =
@@ -263,40 +292,14 @@ let fetch_repo ~did client =
       Lwt.return_error
         ("Failed to fetch repo: unexpected content type " ^ content_type)
     else
-      let body_stream = Cohttp_lwt.Body.to_stream body in
-      let started = Unix.gettimeofday () in
-      let total = ref 0 in
-      let max_repo_bytes = 1024 * 1024 * 1024 in
-      let too_slow () =
-        Lwt.fail_with
-          "your current PDS is sending it too slowly. Please try again later."
-      in
-      let rec stream () =
-        match%lwt
-          Lwt_unix.with_timeout !max_silence (fun () ->
-              Lwt_stream.get body_stream )
-        with
-        | exception Lwt_unix.Timeout ->
-            too_slow ()
-        | None ->
-            Lwt.return Lwt_seq.Nil
-        | Some chunk ->
-            if String.length chunk > max_repo_bytes - !total then
-              Lwt.fail_with "repository export exceeds 1 GiB safety limit"
-            else (
-              total := !total + String.length chunk ;
-              let elapsed = Unix.gettimeofday () -. started in
-              (* one that never ends would keep others waiting for their turn *)
-              if
-                elapsed > max_repo_duration
-                || elapsed > !max_silence
-                   && float_of_int !total < min_repo_speed *. elapsed
-              then too_slow ()
-              else
-                Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, stream))
-              )
-      in
-      Lwt.return_ok stream
+      read_limited body
+        ~max_size:(1024 * 1024 * 1024)
+        ~too_large:(Failure "repository export exceeds 1 GiB safety limit")
+        ~too_slow:
+          (Failure
+             "your current PDS is sending it too slowly. Please try again \
+              later." )
+      |> Lwt.return_ok
   with exn ->
     Lwt.return_error (describe_failure "Downloading your repository failed" exn)
 
@@ -318,9 +321,10 @@ let get_wait_until client =
   in
   now +. Float.min 3600. (Float.max 30. seconds)
 
-(* the mimetype is none if the file came from somewhere other than the old PDS, like
-   its cdn, which might not know what it is *)
-let fetch_blob ~did ~cid client :
+(* [space] is where the account uses the blob, if that isn't in its public repo. the
+   mimetype is none if the file came from somewhere other than the old PDS, like its cdn,
+   which might not know what it is *)
+let fetch_blob ?space ~did ~cid client :
     (bytes * string option, blob_error) Lwt_result.t =
   let is_redirected = ref false in
   let get_redirected ~headers uri =
@@ -330,12 +334,21 @@ let fetch_blob ~did ~cid client :
     in
     Lwt.return (response, body)
   in
+  let query () =
+    match space with
+    | None ->
+        Hermes.query_stream ~get_redirected client "com.atproto.sync.getBlob"
+          (`Assoc [("did", `String did); ("cid", `String cid)])
+    | Some space ->
+        (* nobody else should have these, so they don't come from anywhere else *)
+        Hermes.query_stream client "com.atproto.space.getBlob"
+          (`Assoc
+             [ ("space", `String space)
+             ; ("repo", `String did)
+             ; ("cid", `String cid) ] )
+  in
   try%lwt
-    let%lwt body, content_type =
-      Lwt_unix.with_timeout 30.0 (fun () ->
-          Hermes.query_stream ~get_redirected client "com.atproto.sync.getBlob"
-            (`Assoc [("did", `String did); ("cid", `String cid)]) )
-    in
+    let%lwt body, content_type = Lwt_unix.with_timeout 30.0 query in
     let stream = Cohttp_lwt.Body.to_stream body in
     let max_blob_bytes = 250 * 1024 * 1024 in
     let buffer = Buffer.create 65_536 in

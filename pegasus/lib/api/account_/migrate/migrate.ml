@@ -11,6 +11,8 @@ let create_account = Ops.create_account
 module Ops = Ops
 module Remote = Remote
 module State = State
+module Remote_spaces = Remote_spaces
+module Spaces = Spaces
 
 (* helper to serialize session with pds_uri guaranteed to be set *)
 let session_to_yojson_with_pds ~old_pds session =
@@ -29,7 +31,8 @@ let is_did_web did = String.starts_with ~prefix:"did:web:" did
 let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
     ?handle ?identifier ?old_pds ?invite_code ?blobs_failed
     ?(old_account_deactivated = false) ?old_account_deactivation_error
-    ?(notices = []) ?error ?message step =
+    ?(old_account_kept = false) ?(notices = []) ?older_spaces ?space_problems
+    ?error ?message step =
   let get f = Option.map f state in
   let get_or value f = if value = None then get f else value in
   let records_here, records_there =
@@ -55,9 +58,11 @@ let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
     ; blobs_failed=
         get_or blobs_failed (fun {blobs_failed; _} -> blobs_failed)
         |> Option.value ~default:0
-    ; blobs_wait=
-        get (fun {blobs_wait_until; _} ->
-            max 0 (blobs_wait_until - int_of_float (Unix.gettimeofday ())) )
+    ; wait=
+        get (fun {blobs_wait_until; spaces; _} ->
+            max blobs_wait_until spaces.wait_until
+            - int_of_float (Unix.gettimeofday ())
+            |> max 0 )
         |> Option.value ~default:0
     ; blobs_untried=
         get (fun {blobs_untried; _} -> blobs_untried) |> Option.value ~default:0
@@ -70,17 +75,33 @@ let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
                 | No_answer ->
                     "no_answer" )
               blob_problem )
+    ; space_progress=
+        Option.bind state (fun {spaces= {step; copied; total; _}; _} ->
+            match step with
+            | To_list | Copying _ ->
+                Some {Frontend.MigratePage.copied; total}
+            | Blocked | Copied ->
+                None )
+    ; older_spaces
+    ; space_problems
     ; did_document=
         Option.map
-          (fun ({did; signing_key; _} : Data_store.Types.actor) ->
-            let key = Plc.did_key_of_multikey signing_key in
+          (fun ({did; signing_key; kem_key; _} : Data_store.Types.actor) ->
+            let public_key privkey =
+              let key = Plc.did_key_of_multikey privkey in
+              String.sub key 8 (String.length key - 8)
+            in
             { Frontend.MigratePage.domain=
                 String.sub did 8 (String.length did - 8)
             ; endpoint= Env.host_endpoint
-            ; signing_key= String.sub key 8 (String.length key - 8) } )
+            ; signing_key= public_key signing_key
+            ; kem_key=
+                ( if Env.spaces_enabled then Option.map public_key kem_key
+                  else None ) } )
           actor
     ; old_account_deactivated
     ; old_account_deactivation_error
+    ; old_account_kept
     ; notices
     ; records_here
     ; records_there
@@ -117,6 +138,16 @@ let resume_from_state (state : State.t) =
       let%lwt client = Hermes.resume manager ~session () in
       Lwt.return_ok client
 
+(* what keeps the spaces from being copied *)
+let show_space_problems (ctx : Xrpc.context) ?status ?error ?message
+    (state : State.t) =
+  match%lwt Spaces.describe_older_copies state ctx.db with
+  | Some older_spaces ->
+      render ctx ?status ~state ~older_spaces ?error ?message "choose_spaces"
+  | None ->
+      let%lwt space_problems = Spaces.describe_problems state ctx.db in
+      render ctx ?status ~state ~space_problems ?error ?message "space_failures"
+
 (* where an unfinished move is. [by_itself] is whether the page sent the request
    without the person doing anything *)
 let show_step ctx ~(actor : Data_store.Types.actor) ?(by_itself = true) ?status
@@ -128,6 +159,8 @@ let show_step ctx ~(actor : Data_store.Types.actor) ?(by_itself = true) ?status
       render ctx ?status ~state ~actor ?error ?message "update_did"
   | {plc_requested= true; _} ->
       render ctx ?status ~state ?error ?message "enter_plc_token"
+  | {spaces= {step= Blocked; _}; _} ->
+      show_space_problems ctx ?status ?error ?message state
   | {blob_failures_blocked= true; _} ->
       render ctx ?status ~state ?error ?message "blob_failures"
   | _ ->
@@ -147,14 +180,20 @@ let get_moved_account did db =
       Lwt.return_none
 
 (* [is_theirs] is whether this browser is known to belong to the account's owner *)
-let show_finished ctx ~is_theirs ({did; handle; _} : Data_store.Types.actor) =
+let show_finished (ctx : Xrpc.context) ~is_theirs
+    ({did; handle; _} : Data_store.Types.actor) =
   let%lwt blobs_failed =
     if is_theirs then
       Ops.count_missing_blobs ~did () |> Lwt.map (Result.value ~default:0)
     else Lwt.return 0
   in
-  render ctx ~did ~handle ~blobs_failed
-    ~notices:["If you're asked to sign in, use the password from your old PDS."]
+  let%lwt spaces_left =
+    if is_theirs then Spaces.describe_left ~did ctx.db else Lwt.return_none
+  in
+  render ctx ~did ~handle ~blobs_failed ~old_account_kept:(spaces_left <> None)
+    ~notices:
+      ( "If you're asked to sign in, use the password from your old PDS."
+      :: Option.to_list spaces_left )
     "complete"
 
 (* the move can have been finished in the meantime, from another browser or by the
@@ -214,6 +253,7 @@ let with_state (ctx : Xrpc.context) fields f =
         match state with
         | {local_repo= Ask _; _}
         | {plc_requested= true; _}
+        | {spaces= {step= Blocked; _}; _}
         | {blob_failures_blocked= true; _} ->
             show_step ctx ~actor ~status:`Bad_Request ~error state
         | _ ->
@@ -240,13 +280,13 @@ let validate_authenticated_session ~did (session : Hermes.session) =
   if session.did = did then Ok ()
   else Error "The authenticated account does not match the resolved identity"
 
+let get_address ctx = Xrpc.default_calc_key ctx |> Option.value ~default:""
+
 let sync_repo (ctx : Xrpc.context) ~old_client state =
-  let address = Xrpc.default_calc_key ctx |> Option.value ~default:"" in
-  Ops.sync_repo ~address state old_client ctx.db
+  Ops.sync_repo ~address:(get_address ctx) state old_client ctx.db
 
 let import_blobs_batch ctx ~old_client ~did cids =
-  let address = Xrpc.default_calc_key ctx |> Option.value ~default:"" in
-  Ops.import_blobs_batch ~address ~did ~cids old_client
+  Ops.import_blobs_batch ~address:(get_address ctx) ~did ~cids old_client
 
 (* what's wrong with the did.json of an account that's waiting for it *)
 let describe_did_web (identity : (State.identity, string) result) =
@@ -309,7 +349,7 @@ let show_missing_blobs ctx ~old_client (state : State.t) =
   render ctx ~state "blob_failures"
 
 (* the page goes on by itself, once the old PDS sends more *)
-let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
+let show_progress ctx ~old_client ?wait_until (state : State.t) =
   let blobs_wait_until =
     Option.fold ~none:0 ~some:(fun t -> int_of_float (ceil t)) wait_until
   in
@@ -321,6 +361,45 @@ let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
   in
   let%lwt () = save ctx ~old_client state in
   render ctx ~state "importing_data"
+
+(* copies some of the account's spaces, and goes on with [next] once all of them are here,
+   or the person has chosen to go on without the rest. [is_last] is for what changed since
+   the first time, right before the identity moves *)
+let copy_spaces (ctx : Xrpc.context) ~old_client ?(is_last = false)
+    ?(on_progress = ignore) (state : State.t) ~on_error ~next =
+  match%lwt
+    Spaces.copy ~address:(get_address ctx) ~is_last state old_client ctx.db
+  with
+  | exception Remote_spaces.Not_unfinished ->
+      unless_finished ctx state (fun _ -> on_error State.already_active)
+  | exception exn ->
+      Log.err (fun log ->
+          log "migration %s: failed to copy spaces: %s" state.did
+            (Printexc.to_string exn) ) ;
+      on_error "Something went wrong on this PDS while copying your spaces."
+  | {outcome; spaces; has_changed; gets_on} -> (
+      let state = {state with spaces} in
+      match outcome with
+      | All_copied ->
+          next ~has_changed state
+      | Unfinished ->
+          if gets_on then on_progress () ;
+          show_progress ctx ~old_client state
+      | Some_failed | Not_listed ->
+          let state =
+            {state with plc_requested= false; blob_failures_blocked= false}
+          in
+          let%lwt () = save ctx ~old_client state in
+          show_space_problems ctx state )
+
+let import_spaces ctx ~old_client ?on_progress (state : State.t) ~next =
+  if state.spaces.step = Copied then next state
+  else
+    copy_spaces ctx ~old_client ?on_progress state
+      ~next:(fun ~has_changed:_ state -> next state)
+      ~on_error:(fun e ->
+        let%lwt () = save ctx ~old_client state in
+        render_error ctx ~state ~step:"error" e )
 
 (* the old PDS might send more later, but how long that takes is up to the person *)
 let max_stalls = 3
@@ -404,7 +483,7 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.)
   in
   let show_progress ?wait_until copied state =
     if gets_on copied then on_progress () ;
-    show_blob_progress ctx ~old_client ?wait_until state
+    show_progress ctx ~old_client ?wait_until state
   in
   match result with
   | Error e ->
@@ -511,7 +590,7 @@ let import_new_blobs ~until ctx ~old_client ~known ~accepted (state : State.t)
           in
           match result with
           | `Gave_up wait_until ->
-              show_blob_progress ctx ~old_client ?wait_until state
+              show_progress ctx ~old_client ?wait_until state
           | `Tried_all ->
               show_missing_blobs ctx ~old_client state ) )
 
@@ -568,19 +647,22 @@ let rec with_latest_changes ?(rounds = 3) ctx ~old_client ~is_here
       (* if it's unchanged, the request that copied it can have been interrupted
          before the media was here too *)
       | Ok (Unchanged state | Imported state) ->
-          (* not shared with the other rounds, because copying the repo again can
+          copy_spaces ctx ~old_client ~is_last:true state
+            ~on_error:(on_error state) ~next:(fun ~has_changed state ->
+              (* not shared with the other rounds, because copying the repo again can
              take longer than all of it *)
-          let until = Unix.gettimeofday () +. 15. in
-          import_new_blobs ~until ctx ~old_client ~known ~accepted state
-            ~on_error ~next:(fun after ->
-              let is_settled =
-                after.head = before.head
-                && after.blobs_imported = before.blobs_imported
-              in
-              if is_settled || rounds <= 1 then next after
-              else
-                with_latest_changes ~rounds:(rounds - 1) ctx ~old_client
-                  ~is_here after ~next )
+              let until = Unix.gettimeofday () +. 15. in
+              import_new_blobs ~until ctx ~old_client ~known ~accepted state
+                ~on_error ~next:(fun after ->
+                  let is_settled =
+                    after.head = before.head
+                    && after.blobs_imported = before.blobs_imported
+                    && not has_changed
+                  in
+                  if is_settled || rounds <= 1 then next after
+                  else
+                    with_latest_changes ~rounds:(rounds - 1) ctx ~old_client
+                      ~is_here after ~next ) )
       | Ok (Undecided state) ->
           choose_repo ctx ~old_client state
       | Error Kept_copy_gone ->
@@ -597,6 +679,16 @@ let check_identity (state : State.t) db =
 
 let is_identity_here state db =
   check_identity state db |> Lwt.map (( = ) (Ok State.Here))
+
+(* whether apps can find the key that this PDS has for what the account writes in
+   spaces *)
+let has_published_kem_key did =
+  match%lwt Id_resolver.Did.resolve did with
+  | Ok doc ->
+      Id_resolver.Did.Document.get_verification_key doc ("#" ^ Plc.kem_method)
+      |> Option.is_some |> Lwt.return
+  | Error _ ->
+      Lwt.return_true
 
 let complete (ctx : Xrpc.context) ~old_client (state : State.t)
     ({password_updated; email_in_use} : Ops.login_update) =
@@ -619,9 +711,13 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
         | Error _ ->
             false )
   in
+  let%lwt spaces = Spaces.summarize state old_client ctx.db in
+  (* what's missing can still be recovered from there *)
+  let old_account_kept =
+    missing <> Ok 0 || is_behind || not spaces.is_complete
+  in
   let%lwt old_account_deactivated, old_account_deactivation_error =
-    (* what's missing can still be recovered from there *)
-    if missing <> Ok 0 || is_behind then Lwt.return (false, None)
+    if old_account_kept then Lwt.return (false, None)
     else
       match%lwt Remote.deactivate_account old_client with
       | Ok () ->
@@ -631,61 +727,76 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
               log "migration %s: failed to deactivate old account: %s" did e ) ;
           Lwt.return (false, Some e)
   in
+  (* after that, others are told that the account isn't there anymore *)
+  let%lwt () = Spaces.catch_up state old_client ctx.db in
+  let%lwt () = Spaces.forget_finished ~did in
   let%lwt email =
     Data_store.get_actor_by_identifier did ctx.db
     |> Lwt.map (Option.map (fun {Data_store.Types.email; _} -> email))
   in
+  let%lwt has_kem_key =
+    if is_did_web did && Env.spaces_enabled then has_published_kem_key did
+    else Lwt.return_true
+  in
   let notices =
-    List.filter_map Fun.id
-      [ ( if is_behind then
-            Some
-              "Something changed on your old PDS in the last moments of the \
-               move, for example because you posted, and it isn't here. Your \
-               account there is still active, so that you can look it up."
-          else None )
-      ; ( if password_updated then
-            Some
-              "From now on, sign in here with the password from your old PDS. \
-               It replaces the one this account had here before."
-          else None )
-      ; ( if password_updated then
-            Some
-              "All apps and browsers that were signed in to this account here \
-               before have been signed out, and passkeys and two-factor \
-               authentication from before have been removed. You can set them \
-               up again on your account's security page."
-          else None )
-      ; ( match (email_in_use, email) with
-        | Some in_use, Some email when email = Ops.no_email ~did ->
-            Some
-              (Printf.sprintf
-                 "This account has no email address here yet, because another \
-                  account on this PDS uses %s. You can add one on your account \
-                  page."
-                 in_use )
-        | None, Some email
-          when email = Ops.no_email ~did
-               && Option.is_none (Identity_util.validate_email state.email) ->
-            Some
-              "This account has no email address here yet, because your old \
-               PDS didn't tell us yours. You can add it on your account page."
-        | Some in_use, Some email ->
-            Some
-              (Printf.sprintf
-                 "Your email address here is still %s, because another account \
-                  on this PDS uses %s."
-                 email in_use )
-        | _ ->
-            None )
-      ; ( if state.preferences_copied || is_kept then None
-          else
-            Some
-              "We couldn't copy your app preferences, like muted words and \
-               saved feeds, from your old PDS. Please check them in the apps \
-               you use." ) ]
+    spaces.notices
+    @ List.filter_map Fun.id
+        [ ( if is_behind then
+              Some
+                "Something changed on your old PDS in the last moments of the \
+                 move, for example because you posted, and it isn't here."
+            else None )
+        ; ( if password_updated then
+              Some
+                "From now on, sign in here with the password from your old \
+                 PDS. It replaces the one this account had here before."
+            else None )
+        ; ( if password_updated then
+              Some
+                "All apps and browsers that were signed in to this account \
+                 here before have been signed out, and passkeys and two-factor \
+                 authentication from before have been removed. You can set \
+                 them up again on your account's security page."
+            else None )
+        ; ( match (email_in_use, email) with
+          | Some in_use, Some email when email = Ops.no_email ~did ->
+              Some
+                (Printf.sprintf
+                   "This account has no email address here yet, because \
+                    another account on this PDS uses %s. You can add one on \
+                    your account page."
+                   in_use )
+          | None, Some email
+            when email = Ops.no_email ~did
+                 && Option.is_none (Identity_util.validate_email state.email) ->
+              Some
+                "This account has no email address here yet, because your old \
+                 PDS didn't tell us yours. You can add it on your account \
+                 page."
+          | Some in_use, Some email ->
+              Some
+                (Printf.sprintf
+                   "Your email address here is still %s, because another \
+                    account on this PDS uses %s."
+                   email in_use )
+          | _ ->
+              None )
+        ; ( if state.preferences_copied || is_kept then None
+            else
+              Some
+                "We couldn't copy your app preferences, like muted words and \
+                 saved feeds, from your old PDS. Please check them in the apps \
+                 you use." )
+        ; ( if has_kem_key then None
+            else
+              Some
+                "Your did.json doesn't have the key of this PDS for spaces \
+                 yet. Until it does, apps can't be sure that what you write in \
+                 spaces is from you. Your account's identity page shows what \
+                 to add." ) ]
   in
   render ctx ~state ~old_account_deactivated ?old_account_deactivation_error
-    ~notices "complete"
+    ~old_account_kept ~notices "complete"
 
 type refusal =
   | Already_finished
@@ -771,6 +882,11 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
       | Error _ ->
           maybe_published () )
 
+(* accounts that lived here before might not have one yet *)
+let add_kem_key (ctx : Xrpc.context) ~did =
+  Data_store.add_kem_key ctx.db ~did
+    ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+
 (* once everything has been copied, what's left is to update the identity. [rounds]
    is for with_latest_changes *)
 let finish_import ?rounds (ctx : Xrpc.context) ~old_client (state : State.t) =
@@ -779,7 +895,7 @@ let finish_import ?rounds (ctx : Xrpc.context) ~old_client (state : State.t) =
   let state = {state with blob_failures_blocked= false; plc_requested= true} in
   unless_finished ctx state
   @@ fun actor ->
-  let show ?error ?message state =
+  let show ?(actor = actor) ?error ?message state =
     let%lwt () = save ctx ~old_client state in
     show_step ctx ~actor ?error ?message state
   in
@@ -803,11 +919,20 @@ let finish_import ?rounds (ctx : Xrpc.context) ~old_client (state : State.t) =
         {state with handle} ~next:(fun state ->
           finish ctx ~old_client state ~on_error:(fun error ->
               show ~error state ) )
-  | identity when is_did_web state.did ->
+  | identity when is_did_web state.did -> (
       let error =
         if has_tried then Some (describe_did_web identity) else None
       in
-      show ?error state
+      let%lwt () =
+        if Env.spaces_enabled then add_kem_key ctx ~did:state.did
+        else Lwt.return_unit
+      in
+      (* with that key *)
+      match%lwt Data_store.get_actor_by_identifier state.did ctx.db with
+      | Some actor ->
+          show ~actor ?error state
+      | None ->
+          show ?error state )
   | _ -> (
     match%lwt Remote.request_plc_signature old_client with
     | Ok () ->
@@ -820,7 +945,9 @@ let finish_import ?rounds (ctx : Xrpc.context) ~old_client (state : State.t) =
 let import_data ctx ~old_client (state : State.t) ~on_error =
   match%lwt sync_repo ctx ~old_client state with
   | Ok (Unchanged state | Imported state) ->
-      import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
+      import_spaces ctx ~old_client state ~next:(fun state ->
+          import_blobs ctx ~old_client state
+            ~next:(finish_import ctx ~old_client) )
   | Ok (Undecided state) ->
       choose_repo ctx ~old_client state
   | Error Kept_copy_gone ->
@@ -864,12 +991,7 @@ let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t
         let keys_to_preserve =
           List.filter (fun k -> not (List.mem k old_pds_keys)) rotation_keys
         in
-        (* accounts that lived here before might not have one yet *)
-        let%lwt () =
-          Data_store.add_kem_key ctx.db ~did
-            ~kem_key:
-              Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-        in
+        let%lwt () = add_kem_key ctx ~did in
         unless_finished ctx state
         @@ fun actor ->
         let credentials =
@@ -966,7 +1088,8 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
                   ; head= None
                   ; missing_accepted= false
                   ; preferences_copied= false
-                  ; new_password_hash }
+                  ; new_password_hash
+                  ; spaces= State.no_spaces }
           in
           match%lwt
             Ops.create_account ~email ~handle ~password ~did ~service_auth_token
@@ -981,6 +1104,7 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
             | Error e ->
                 render_error ctx e
             | Ok (handle, new_password_hash) ->
+                let%lwt () = Spaces.start_over ~did in
                 import ~handle ~new_password_hash )
           | Error e ->
               render_error ctx e ) ) )
@@ -1082,24 +1206,24 @@ let handle_choose_repo (ctx : Xrpc.context) fields choice =
   | `Here, (Replace | Undecided) ->
       kept_copy_gone ctx ~old_client state
 
-let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
-    ~without_missing =
-  with_chosen_repo ctx fields
-  @@ fun ~old_client state ->
+let continue_import ?on_progress ?(without_missing = false) (ctx : Xrpc.context)
+    ~old_client (state : State.t) =
   let state =
     if without_missing then {state with missing_accepted= true} else state
   in
   let next ?rounds (state : State.t) =
-    if state.missing_accepted then finish_import ?rounds ctx ~old_client state
-    else
-      let state =
-        (* the person wants to try again *)
-        if state.blob_failures_blocked then
-          {state with blob_problem= None; blobs_stalled= 0}
-        else state
-      in
-      import_blobs ?on_progress ctx ~old_client state
-        ~next:(finish_import ?rounds ctx ~old_client)
+    import_spaces ctx ~old_client ?on_progress state ~next:(fun state ->
+        if state.missing_accepted then
+          finish_import ?rounds ctx ~old_client state
+        else
+          let state =
+            (* the person wants to try again *)
+            if state.blob_failures_blocked then
+              {state with blob_problem= None; blobs_stalled= 0}
+            else state
+          in
+          import_blobs ?on_progress ctx ~old_client state
+            ~next:(finish_import ?rounds ctx ~old_client) )
   in
   (* once the identity can be updated, the page doesn't go on by itself anymore *)
   if is_did_web state.did && state.plc_requested then
@@ -1110,6 +1234,71 @@ let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
     let%lwt is_here = is_identity_here state ctx.db in
     with_latest_changes ctx ~old_client ~is_here state ~next:(next ~rounds:1)
   else next state
+
+(* the person wants to try again if something couldn't be copied *)
+let retry_spaces ({spaces; _} as state : State.t) =
+  if spaces.step = Blocked then
+    {state with spaces= {spaces with step= To_list; stalled= 0; unlisted= None}}
+  else state
+
+let handle_continue_blobs ?on_progress ctx fields ~without_missing =
+  with_chosen_repo ctx fields
+  @@ fun ~old_client state ->
+  continue_import ?on_progress ctx ~old_client ~without_missing
+    (retry_spaces state)
+
+(* there's a field for each space, with its address and which copy to use *)
+let copy_field = "copy:"
+
+let handle_choose_spaces ?on_progress ctx fields =
+  with_chosen_repo ctx fields
+  @@ fun ~old_client state ->
+  let choices =
+    List.filter_map
+      (fun (name, value) ->
+        if String.starts_with ~prefix:copy_field name then
+          let start = String.length copy_field in
+          let uri = String.sub name start (String.length name - start) in
+          match value with
+          | "here" ->
+              Some (uri, `Here)
+          | "there" ->
+              Some (uri, `There)
+          | _ ->
+              None
+        else None )
+      fields
+  in
+  match%lwt Spaces.choose_copies state old_client ctx.db choices with
+  | exception Remote_spaces.Not_unfinished ->
+      unless_finished ctx state (fun _ ->
+          render_error ctx ~state ~step:"error" State.already_active )
+  | true ->
+      continue_import ?on_progress ctx ~old_client (retry_spaces state)
+  | false ->
+      let status, error =
+        if choices = [] then
+          (Some `Bad_Request, Some "Please choose a copy of each space.")
+        else (None, None)
+      in
+      show_space_problems ctx state ?status ?error
+
+let handle_continue_without_spaces ?on_progress ctx fields =
+  with_chosen_repo ctx fields
+  @@ fun ~old_client state ->
+  let go_on = continue_import ?on_progress ctx ~old_client in
+  (* the form can have been sent twice *)
+  if state.spaces.step = Copied then go_on state
+  else
+    match%lwt Spaces.accept_problems state with
+    | Some spaces ->
+        go_on {state with spaces}
+    | None ->
+        let%lwt () = save ctx ~old_client state in
+        show_space_problems ctx state ~status:`Bad_Request
+          ~error:
+            "Something has changed since you opened that page, so nothing was \
+             done yet. Please have another look."
 
 let handle_submit_plc_token (ctx : Xrpc.context) fields =
   with_chosen_repo ctx fields
@@ -1184,7 +1373,12 @@ let count_request ?(points = 1) ~action (ctx : Xrpc.context) =
   in
   let is_last_step =
     match (action, State.get ctx.req) with
-    | ("continue_without_blobs" | "submit_plc_token" | "resend_plc_token"), _
+    | ( ( "choose_spaces"
+        | "continue_without_spaces"
+        | "continue_without_blobs"
+        | "submit_plc_token"
+        | "resend_plc_token" )
+      , _ )
     | "continue_blobs", Some {plc_requested= true; _} ->
         true
     | _ ->
@@ -1223,6 +1417,12 @@ let handle_action (ctx : Xrpc.context) fields = function
          get anywhere *)
       let on_progress () = count_request ~points:(-1) ~action ctx in
       handle_continue_blobs ctx fields ~on_progress ~without_missing:false
+  | "choose_spaces" as action ->
+      let on_progress () = count_request ~points:(-1) ~action ctx in
+      handle_choose_spaces ctx fields ~on_progress
+  | "continue_without_spaces" as action ->
+      let on_progress () = count_request ~points:(-1) ~action ctx in
+      handle_continue_without_spaces ctx fields ~on_progress
   | "continue_without_blobs" ->
       handle_continue_blobs ctx fields ~without_missing:true
   | "use_old_pds_repo" ->

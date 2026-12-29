@@ -42,7 +42,8 @@ module type S = sig
   val query_bytes : t -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
   val query_stream :
-       ?get_redirected:
+       ?get:(headers:Cohttp.Header.t -> Uri.t -> Http_backend.response Lwt.t)
+    -> ?get_redirected:
          (headers:Cohttp.Header.t -> Uri.t -> Http_backend.response Lwt.t)
     -> t
     -> string
@@ -349,7 +350,7 @@ module Make (Http : Http_backend.S) : S = struct
     | _ ->
         None
 
-  let query_stream ?get_redirected (t : t) (nsid : string)
+  let query_stream ?(get = Http.get) ?get_redirected (t : t) (nsid : string)
       (params : Yojson.Safe.t) : (Cohttp_lwt.Body.t * string) Lwt.t =
     let* () =
       match t.on_request with Some f -> f t | None -> Lwt.return_unit
@@ -360,8 +361,8 @@ module Make (Http : Http_backend.S) : S = struct
       |> fun u -> Uri.with_query u query
     in
     let headers = make_headers ~accept:"*/*" t in
-    let get () =
-      let* resp, body = Http.get ~headers uri in
+    let send () =
+      let* resp, body = get ~headers uri in
       match (get_redirected, redirect_target uri resp) with
       | Some get_redirected, Some target ->
           (* the connection stays open until all of it is read *)
@@ -374,7 +375,7 @@ module Make (Http : Http_backend.S) : S = struct
     in
     let* resp, body =
       Lwt.catch
-        (fun () -> Lwt_unix.with_timeout 120.0 get)
+        (fun () -> Lwt_unix.with_timeout 120.0 send)
         (fun exn ->
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )

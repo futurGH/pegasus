@@ -86,7 +86,11 @@ val procedure_blob :
 val query_bytes : client -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
 val query_stream :
-     ?get_redirected:
+     ?get:
+       (   headers:Cohttp.Header.t
+        -> Uri.t
+        -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+  -> ?get_redirected:
        (   headers:Cohttp.Header.t
         -> Uri.t
         -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
@@ -94,8 +98,9 @@ val query_stream :
   -> string
   -> Yojson.Safe.t
   -> (Cohttp_lwt.Body.t * string) Lwt.t
-(** [get_redirected] is used if the service redirects to somewhere else, and gets
-    the request's headers without the session. without it, a redirect is an error *)
+(** [get] sends the request, for example to be able to close the connection before the end of
+    the response. [get_redirected] is used if the service redirects to somewhere else, and
+    gets the request's headers without the session. without it, a redirect is an error *)
 
 val procedure_bytes :
      client
@@ -211,7 +216,11 @@ module Client : sig
     val query_bytes : t -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
     val query_stream :
-         ?get_redirected:
+         ?get:
+           (   headers:Cohttp.Header.t
+            -> Uri.t
+            -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+      -> ?get_redirected:
            (   headers:Cohttp.Header.t
             -> Uri.t
             -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )

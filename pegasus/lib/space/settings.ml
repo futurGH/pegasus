@@ -179,9 +179,10 @@ let create tx space policy : change Lwt.t =
   Lwt.return {writes; points= 0; exclusions= 0}
 
 (* what a space was like on the server that it's moving from takes the place of whatever
-   is here. [writers] are sorted by their dids *)
-let import (tx : Store.tx) space policy ~members ~writers ~latest_rev :
-    change Lwt.t =
+   is here. [writers] are sorted by their dids. see [Store.import_writers] for
+   [keep_after] *)
+let import ?keep_after (tx : Store.tx) space policy ~members ~writers
+    ~latest_rev : change Lwt.t =
   let%lwt () = Store.import_space tx space ~policy:(Policy.to_yojson policy) in
   let%lwt () = Store.delete_members tx space in
   let%lwt () =
@@ -202,7 +203,9 @@ let import (tx : Store.tx) space policy ~members ~writers ~latest_rev :
         else Some writer )
       writers
   in
-  let%lwt () = Store.import_writers tx space writers ~latest:latest_rev in
+  let%lwt () =
+    Store.import_writers ?keep_after tx space writers ~latest:latest_rev
+  in
   let%lwt policy_writes = publish_policy tx space policy in
   let%lwt member_writes = publish_members tx space policy in
   Lwt.return {writes= policy_writes @ member_writes; points= 0; exclusions= 0}

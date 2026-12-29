@@ -271,6 +271,7 @@ let new_state db : State.t Lwt.t =
     ; head= None
     ; missing_accepted= false
     ; preferences_copied= false
+    ; spaces= State.no_spaces
     ; new_password_hash= None }
 
 let show_local_repo local_repo =
@@ -1055,6 +1056,107 @@ let test_has_lived_here db =
   check_answer "isn't here" (Ok false) found ;
   Lwt.return_unit
 
+(* an account that another tool made and activated here, before its identity points here *)
+let test_activated_early db =
+  let did = "did:plc:activatedearlytest" in
+  let handle = "early.invalid" and email = "early@example.invalid" in
+  let key, public_key = Kleidos.K256.generate_keypair () in
+  let old_key : Kleidos.key = (key, (module Kleidos.K256)) in
+  let multikey =
+    let did_key = Kleidos.K256.pubkey_to_did_key public_key in
+    String.sub did_key 8 (String.length did_key - 8)
+  in
+  `Assoc
+    [ ("id", `String did)
+    ; ( "verificationMethod"
+      , `List
+          [ `Assoc
+              [ ("id", `String (did ^ "#atproto"))
+              ; ("type", `String "Multikey")
+              ; ("controller", `String did)
+              ; ("publicKeyMultibase", `String multikey) ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache did ;
+  let start ?(signing_key = old_key) ?(has_lived_here = unneeded) () =
+    let service_auth_token =
+      Jwt.generate_service_jwt ~did ~aud:Env.did
+        ~lxm:"com.atproto.server.createAccount" ~signing_key
+    in
+    let%lwt result =
+      Ops.create_account
+        ~has_lived_here:(fun _ _ -> has_lived_here ())
+        ~email ~handle ~password:"from the old PDS" ~did ~service_auth_token db
+    in
+    let%lwt actor = Data_store.get_actor_by_identifier did db in
+    let is_active =
+      Option.map
+        (fun (actor : Data_store.Types.actor) -> actor.deactivated_at = None)
+        actor
+    in
+    let result =
+      match result with
+      | Ok _ ->
+          "created"
+      | Error e when String.starts_with ~prefix:"RESUMABLE" e ->
+          "goes on"
+      | Error e ->
+          e
+    in
+    Lwt.return (result, is_active)
+  in
+  let check name expected found =
+    check (pair string (option bool)) name expected found
+  in
+  Lwt.finalize
+    (fun () ->
+      let%lwt _ =
+        Data_store.create_migrating_actor ~did ~handle ~email
+          ~password:"somebody's" db
+      in
+      let%lwt found = start () in
+      check "isn't active yet" ("goes on", Some false) found ;
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt found =
+        start ~has_lived_here:(fun () -> Lwt.return_error "no answer") ()
+      in
+      check "nobody knows" ("no answer", Some true) found ;
+      let%lwt found = start ~has_lived_here:yes () in
+      check "is in use"
+        ( "This account is still active on this PDS from before. Sign in here, \
+           deactivate it on your account page, and then start again."
+        , Some true )
+        found ;
+      let other, _ = Kleidos.K256.generate_keypair () in
+      let%lwt found =
+        start ~signing_key:(other, (module Kleidos.K256)) ~has_lived_here:no ()
+      in
+      check "somebody else"
+        ( "We couldn't confirm with your current PDS that this account is \
+           yours. Please try again in a moment."
+        , Some true )
+        found ;
+      let%lwt found = start ~has_lived_here:no () in
+      check "never was here" ("goes on", Some false) found ;
+      Lwt.return_unit )
+    (fun () ->
+      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+      Lwt.return_unit )
+
+(* the directory only has something about a did:plc. others can have pointed here since *)
+let test_activated_early_web db =
+  let%lwt () = create_account db in
+  let%lwt actor = actor db in
+  let ask ?(did = did) has_lived_here =
+    Ops.was_activated_early
+      ~has_lived_here:(fun _ _ -> has_lived_here ())
+      {actor with did} db
+  in
+  let%lwt found = ask unneeded in
+  check (result bool string) "isn't looked up" (Ok false) found ;
+  let%lwt found = ask ~did:"did:plc:someone" no in
+  check (result bool string) "is looked up" (Ok true) found ;
+  Lwt.return_unit
+
 (* tokens only know the second that they're from *)
 let test_end_sessions db =
   let%lwt () = create_actor db in
@@ -1753,6 +1855,10 @@ let () =
         ; ("several times at once", `Quick, with_db test_continue_at_once)
         ; ("with other addresses", `Quick, with_db test_continue_email)
         ; ("knows who was here", `Quick, with_db test_has_lived_here)
+        ; ("activated too early", `Quick, with_db test_activated_early)
+        ; ( "activated too early, on the web"
+          , `Quick
+          , with_db test_activated_early_web )
         ; ("signs everyone out", `Quick, with_db test_end_sessions) ] )
     ; ( "arriving"
       , [ ("without a repo", `Quick, with_db test_activate_empty)

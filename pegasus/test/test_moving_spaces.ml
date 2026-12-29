@@ -1,0 +1,1684 @@
+(* the part of the migration page that copies spaces. the PDS that the account is moving
+   from is a server on this machine, which can be wrong in many ways *)
+
+open Alcotest
+open Pegasus
+open Lwt.Infix
+open Space_requests
+open Archives
+module Json = Yojson.Safe
+module Store = Space.Store
+module Moving = Space.Moving
+module Migrate = Api.Account_.Migrate
+module State = Migrate.State
+module Spaces = Migrate.Spaces
+module Remote_spaces = Migrate.Remote_spaces
+module Page = Frontend.MigratePage
+
+(* the old PDS *)
+
+type content =
+  { policy: Json.t option  (** none in someone else's space *)
+  ; members: (string * bool * bool) list
+  ; writers: (string * string * string) list
+  ; records: (string * bytes) list option  (** none without a repo *)
+  ; rev: string
+  ; space_rev: string }
+
+let there : (string, content) Hashtbl.t = Hashtbl.create 10
+
+(* the ones that were deleted there *)
+let deleted : string list ref = ref []
+
+(* what it answers instead, by the name of the method and the space *)
+let instead :
+    (string -> string -> (Dream.request -> Dream.response Lwt.t) option) ref =
+  ref (fun _ _ -> None)
+
+let page_size = ref 100
+
+let xrpc_error ?(status = `Bad_Request) ?(message = "no") error =
+  respond ~status
+    (Json.to_string
+       (`Assoc [("error", `String error); ("message", `String message)]) )
+
+let query name req = Option.value (Dream.query req name) ~default:""
+
+let view uri {policy; records; rev; space_rev; _} : Json.t =
+  let data records =
+    `Assoc
+      [ ( "$bytes"
+        , `String
+            (Base64.encode_string ~pad:false (Bytes.to_string (digest records)))
+        ) ]
+  in
+  `Assoc
+    ( ("space", `String uri)
+      :: Option.fold records ~none:[] ~some:(fun records ->
+          [("repoRev", `String rev); ("data", data records)] )
+    @ if policy = None then [] else [("spaceRev", `String space_rev)] )
+
+let list_there req =
+  let cursor = query "cursor" req in
+  let left =
+    Hashtbl.fold (fun uri content acc -> (uri, content) :: acc) there []
+    |> List.sort compare
+    |> List.filter (fun (uri, _) -> uri > cursor)
+  in
+  let page = List.take !page_size left in
+  let next =
+    if List.length left > !page_size then
+      [("cursor", `String (fst (Option.get (Mist.Util.last page))))]
+    else []
+  in
+  respond_json
+    (`Assoc
+       (("spaces", `List (List.map (fun (uri, c) -> view uri c) page)) :: next)
+    )
+    req
+
+let archive_there name uri =
+  match (name, Hashtbl.find_opt there uri) with
+  | "getRepo", Some {records= Some records; rev; _} ->
+      repo_archive ~space:uri ~rev records >|= Option.some
+  | "exportSpaceMeta", Some {policy= Some policy; members; writers; _} ->
+      meta_archive uri
+        ( policy_pair policy
+          :: List.map (fun member -> member_pair member) members
+        @ List.map (fun writer -> writer_pair writer) writers )
+      >|= Option.some
+  | _ ->
+      Lwt.return_none
+
+let send_archive archive =
+  respond ~content_type:Space.Archive.content_type archive
+
+let answer_all () =
+  let method_ name answer =
+    Hashtbl.replace answers ("/xrpc/com.atproto.space." ^ name) (fun req ->
+        match !instead name (query "space" req) with
+        | Some answer ->
+            answer req
+        | None ->
+            answer req )
+  in
+  let archive name =
+    method_ name (fun req ->
+        match%lwt archive_there name (query "space" req) with
+        | Some archive ->
+            send_archive archive req
+        | None ->
+            xrpc_error "SpaceNotFound" req )
+  in
+  method_ "listSpaces" list_there ;
+  archive "getRepo" ;
+  archive "exportSpaceMeta" ;
+  method_ "authorizeSpaceSync" (fun req ->
+      let%lwt body = Dream.body req in
+      let space = text "space" (Json.from_string body) in
+      xrpc_error
+        (if List.mem space !deleted then "SpaceDeleted" else "SpaceNotFound")
+        req )
+
+(* what it was asked for since the last time, apart from the list *)
+let asked () =
+  let list =
+    List.rev_map
+      (fun req ->
+        let name =
+          List.hd (List.rev (String.split_on_char '.' (path_of req)))
+        in
+        (name, query "space" req) )
+      !requests
+    |> List.filter (fun (name, _) ->
+        List.mem name ["getRepo"; "exportSpaceMeta"] )
+    |> List.sort compare
+  in
+  requests := [] ;
+  list
+
+let check_asked what expected =
+  check (list (pair string string)) what (List.sort compare expected) (asked ())
+
+(* revs from before now, in order *)
+let start = (Util.Time.now_ms () - Util.Time.hour) * 1000
+
+let rev n = Mist.Tid.of_timestamp_us ~clockid:3 (Int64.of_int (start + n))
+
+let post n = (Printf.sprintf "com.example.post/%04d" n, note (string_of_int n))
+
+let posts count = List.init count post
+
+let own = uri "own"
+
+let diary = uri "diary"
+
+let lounge = uri ~authority:other_did "lounge"
+
+let content ?policy ?(members = []) ?(writers = []) ?records ?(at = 1) () =
+  {policy; members; writers; records; rev= rev at; space_rev= rev at}
+
+let mine ?(policy = list_policy) ?members ?writers ?(records = posts 3) ?at () =
+  content ~policy ?members ?writers ~records ?at ()
+
+let theirs ?(records = posts 3) ?at () = content ~records ?at ()
+
+let put_there uri content = Hashtbl.replace there uri content
+
+(* this server *)
+
+let new_state db : State.t Lwt.t =
+  let%lwt actor = Data_store.get_actor_by_identifier did db >|= Option.get in
+  Lwt.return
+    { State.did
+    ; handle= actor.handle
+    ; old_pds= "https://old.invalid"
+    ; session= `Null
+    ; email= actor.email
+    ; blobs_imported= 0
+    ; blobs_failed= 0
+    ; blobs_cursor= ""
+    ; blobs_wait_until= 0
+    ; blob_problem= None
+    ; blobs_stalled= 0
+    ; blobs_refused= false
+    ; blobs_tried= false
+    ; blobs_untried= 0
+    ; plc_requested= false
+    ; blob_failures_blocked= false
+    ; deactivated_at= actor.deactivated_at
+    ; old_signing_key= None
+    ; local_repo= Undecided
+    ; imported_rev= None
+    ; head= None
+    ; missing_accepted= false
+    ; preferences_copied= false
+    ; new_password_hash= None
+    ; spaces= State.no_spaces }
+
+let with_move f =
+  with_db (fun db ->
+      Hashtbl.reset there ;
+      deleted := [] ;
+      (instead := fun _ _ -> None) ;
+      page_size := 100 ;
+      let%lwt () = Data_store.deactivate_actor did db in
+      let%lwt origin = serve () in
+      answer_all () ;
+      requests := [] ;
+      let%lwt state = new_state db in
+      f db state (Hermes.make_client ~service:origin ()) )
+
+let show_outcome : Spaces.outcome -> string = function
+  | All_copied ->
+      "all copied"
+  | Unfinished ->
+      "unfinished"
+  | Some_failed ->
+      "some failed"
+  | Not_listed ->
+      "not listed"
+
+(* copies for one request, and returns what the state is after it *)
+let copy ?(why = "copy") ?(is_last = false) ?has_changed db (state : State.t)
+    client expected =
+  let%lwt (result : Spaces.result) =
+    Spaces.copy ~address:"" ~is_last state client db
+  in
+  let%lwt problems =
+    read_store (fun conn -> Moving.list conn ~move:(Spaces.move_id state))
+    >|= List.filter_map (fun ({listed; problem; _} : Moving.t) ->
+        Option.map (fun problem -> listed.uri ^ ": " ^ problem) problem )
+  in
+  let outcome = show_outcome result.outcome in
+  if outcome <> expected then List.iter prerr_endline problems ;
+  check string why expected outcome ;
+  Option.iter
+    (fun expected -> check bool (why ^ ": is new") expected result.has_changed)
+    has_changed ;
+  Lwt.return {state with spaces= result.spaces}
+
+(* the person tries again *)
+let retry (state : State.t) =
+  {state with spaces= {state.spaces with step= To_list}}
+
+let list_known (state : State.t) =
+  read_store (fun conn -> Moving.list conn ~move:(Spaces.move_id state))
+
+let find_known state uri =
+  list_known state
+  >|= List.find_opt (fun ({listed; _} : Moving.t) -> listed.uri = uri)
+
+let problem_of state uri =
+  find_known state uri
+  >|= fun known -> Option.bind known (fun ({problem; _} : Moving.t) -> problem)
+
+let check_problem ?(why = "") state uri expected =
+  let%lwt problem = problem_of state uri in
+  check (option string) (why ^ " problem of " ^ uri) expected problem ;
+  Lwt.return_unit
+
+let check_records ?(why = "") space expected =
+  let%lwt stored =
+    read_store (fun conn ->
+        Store.list_records conn (parsed space) ~limit:100_000 )
+  in
+  let show =
+    List.map (fun (path, data) -> path ^ " " ^ Digest.(bytes data |> to_hex))
+  in
+  check (list string)
+    (why ^ " records in " ^ space)
+    (show expected)
+    (show
+       (List.map
+          (fun ({path; data; _} : Store.record) -> (path, Option.get data))
+          stored ) ) ;
+  let%lwt state = get_state space in
+  if expected <> [] then
+    check (option string)
+      (why ^ " hash of " ^ space)
+      (Some Digest.(bytes (digest expected) |> to_hex))
+      (Option.map
+         (fun ({hash; _} : Store.repo) ->
+           Digest.(bytes (Lthash.digest hash) |> to_hex) )
+         state ) ;
+  Lwt.return_unit
+
+let has_space space =
+  read_store (fun conn -> Store.get_space conn (parsed space))
+  >|= function Some (Active _) -> true | _ -> false
+
+let check_space ?(why = "") space expected =
+  let%lwt found = has_space space in
+  check bool (why ^ " has " ^ space) expected found ;
+  Lwt.return_unit
+
+let count_members space =
+  read_store (fun conn -> Store.count_members conn (parsed space))
+
+let execute sql =
+  let%lwt store = User_store.connect did in
+  Util.Sqlite.use_pool store.db (fun conn -> Migrations.execute_raw conn sql)
+
+let get_rev space =
+  get_state space >|= fun state -> Option.get (rev_of_state state)
+
+let some_members = [(other_did, true, true); ("did:web:a.invalid", true, false)]
+
+(* the usual *)
+
+let test_copy db state client =
+  put_there own
+    (mine ~members:some_members ~writers:[(other_did, rev 0, rev 1)] ()) ;
+  put_there diary (mine ~policy:personal ~records:[] ()) ;
+  put_there (uri "empty") (content ~policy:public_policy ()) ;
+  put_there lobby (theirs ~records:(posts 2) ()) ;
+  put_there lounge (theirs ~records:(posts 250) ()) ;
+  page_size := 2 ;
+  let%lwt state = copy db state client "all copied" ~has_changed:true in
+  check (pair int int) "progress" (5, 5)
+    (state.spaces.copied, state.spaces.total) ;
+  check bool "step" true (state.spaces.step = Copied) ;
+  check_asked "each once"
+    [ ("exportSpaceMeta", own)
+    ; ("exportSpaceMeta", diary)
+    ; ("exportSpaceMeta", uri "empty")
+    ; ("getRepo", own)
+    ; ("getRepo", diary)
+    ; ("getRepo", uri "empty")
+    ; ("getRepo", lobby)
+    ; ("getRepo", lounge) ] ;
+  let%lwt () = check_records own (posts 3) in
+  let%lwt () = check_records diary [] in
+  let%lwt () = check_records lobby (posts 2) in
+  let%lwt () = check_records lounge (posts 250) in
+  let%lwt () = check_space (uri "empty") true in
+  let%lwt members = count_members own in
+  check int "members" 2 members ;
+  let%lwt writers =
+    read_store (fun conn -> Store.list_writers conn (parsed own) ~limit:10)
+  in
+  check bool "the other writer" true
+    (List.exists (fun ({did; _} : Store.writer) -> did = other_did) writers) ;
+  (* nothing is downloaded twice *)
+  let%lwt state =
+    copy db state client "all copied" ~is_last:true ~has_changed:false
+  in
+  (* the list doesn't say when only the members or rules of a space have changed *)
+  let own_ones =
+    [ ("exportSpaceMeta", own)
+    ; ("exportSpaceMeta", diary)
+    ; ("exportSpaceMeta", uri "empty") ]
+  in
+  check_asked "nothing else" own_ones ;
+  (* what changed in the meantime *)
+  put_there own
+    (mine ~members:(List.tl some_members) ~records:(posts 4) ~at:5 ()) ;
+  put_there lounge (theirs ~records:(posts 251) ~at:5 ()) ;
+  Hashtbl.remove there diary ;
+  Hashtbl.remove there lobby ;
+  put_there (uri "new") (mine ()) ;
+  let%lwt _ =
+    copy db state client "all copied" ~is_last:true ~has_changed:true
+  in
+  check_asked "only those"
+    ( [ ("getRepo", own)
+      ; ("getRepo", lounge)
+      ; ("exportSpaceMeta", uri "new")
+      ; ("getRepo", uri "new")
+      ; ("getRepo", lobby) ]
+    @ own_ones ) ;
+  let%lwt () = check_records own (posts 4) in
+  let%lwt members = count_members own in
+  check int "members" 1 members ;
+  let%lwt () = check_records lounge (posts 251) in
+  let%lwt () = check_space diary false in
+  let%lwt repo = get_state lobby in
+  check bool "left the lobby" true (repo = None) ;
+  check_records (uri "new") (posts 3)
+
+(* apps ask for what's newer than the revs that they know *)
+let test_revs db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let check_newer =
+    Lwt_list.iter_s (fun space ->
+        let%lwt here = get_rev space in
+        let {rev; _} = Hashtbl.find there space in
+        check bool "goes on from the one there" true (here >= rev) ;
+        Lwt.return_unit )
+  in
+  let%lwt () = check_newer [own; lobby] in
+  put_there own (mine ~records:(posts 1) ~at:9 ()) ;
+  put_there lobby (theirs ~records:(posts 1) ~at:9 ()) ;
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  let%lwt () = check_newer [own; lobby] in
+  (* apps would have to start over if it changed each time that it's looked at *)
+  let%lwt before = get_rev lobby in
+  (instead :=
+     fun name _ ->
+       if name = "listSpaces" then
+         Some
+           (respond_json
+              (`Assoc
+                 [ ( "spaces"
+                   , `List
+                       (List.map
+                          (fun uri -> `Assoc [("space", `String uri)])
+                          [own; lobby] ) ) ] ) )
+       else None ) ;
+  let%lwt _ = copy db state client "all copied" ~has_changed:false in
+  let%lwt after = get_rev lobby in
+  check string "stays the same" before after ;
+  Lwt.return_unit
+
+(* what the old PDS can answer *)
+
+let truncate archive = String.sub archive 0 (String.length archive * 2 / 3)
+
+let flip archive =
+  let bytes = Bytes.of_string archive in
+  let i = Bytes.length bytes - 3 in
+  Bytes.set_uint8 bytes i (Bytes.get_uint8 bytes i lxor 1) ;
+  Bytes.to_string bytes
+
+let incomplete =
+  "Your current PDS didn't send a complete copy that this PDS understands."
+
+(* returns what's wrong with each of these answers, and whether it's worth it to ask for
+   the same again right away *)
+let bad_repos () =
+  let archive ?repo ?space ?at records =
+    repo_archive ?repo ?space ?rev:(Option.map rev at) records >|= send_archive
+  in
+  let%lwt other_account = archive ~repo:other_did ~at:1 (posts 3) in
+  let%lwt other_space = archive ~space:lounge ~at:1 (posts 3) in
+  let%lwt older = archive ~at:0 (posts 3) in
+  let%lwt whole = repo_archive ~rev:(rev 1) (posts 3) in
+  Lwt.return
+    [ ( "an error"
+      , xrpc_error ~status:`Internal_Server_Error "InternalServerError"
+      , 3
+      , "Your current PDS answered with an error (500)." )
+    ; ( "a message"
+      , xrpc_error ~message:"ask  the \u{202e}admin\n" "InvalidRequest"
+      , 1
+      , "Your current PDS says: \"ask the admin\"" )
+    ; ( "a page"
+      , respond ~status:`Bad_Request ~content_type:"text/html" "<h1>no</h1>"
+      , 1
+      , "Your current PDS answered with an error (400)." )
+    ; ( "a page that looks fine"
+      , respond ~content_type:"text/html" "<h1>hello</h1>"
+      , 3
+      , incomplete )
+    ; ("nothing", send_archive "", 3, incomplete)
+    ; ("a part", send_archive (truncate whole), 3, incomplete)
+    ; ("a changed record", send_archive (flip whole), 3, incomplete)
+    ; ("more than all", send_archive (whole ^ whole), 3, incomplete)
+    ; ( "another account's"
+      , other_account
+      , 1
+      , "Your current PDS sent a different repo." )
+    ; ( "from another space"
+      , other_space
+      , 1
+      , "Your current PDS sent a different repo." )
+    ; ( "from before"
+      , older
+      , 1
+      , "Your current PDS sent an older copy than the one it has." )
+    ; ( "a redirect"
+      , redirect_to "http://127.0.0.1:1/"
+      , 1
+      , "Your current PDS answered with an error (302)." )
+    ; ( "it's not there"
+      , xrpc_error "RepoNotFound"
+      , 2
+      , "Your current PDS lists it, but says that it isn't there." )
+    ; ( "signed out"
+      , xrpc_error ~status:`Unauthorized "AuthMissing"
+      , 1
+      , Remote_spaces.signed_out ) ]
+
+let test_bad_repos db state client =
+  put_there lobby (theirs ()) ;
+  let%lwt bad = bad_repos () in
+  let%lwt state =
+    Lwt_list.fold_left_s
+      (fun state (why, answer, attempts, reason) ->
+        (instead := fun name _ -> if name = "getRepo" then Some answer else None) ;
+        requests := [] ;
+        let%lwt state = copy ~why db (retry state) client "some failed" in
+        check (pair int int) why (0, 1)
+          (state.State.spaces.copied, state.spaces.total) ;
+        check bool why true (state.spaces.step = Blocked) ;
+        check int (why ^ ": attempts") attempts (List.length (asked ())) ;
+        let%lwt () = check_problem ~why state lobby (Some reason) in
+        let%lwt repo = get_state lobby in
+        check bool (why ^ ": nothing is saved") true (repo = None) ;
+        Lwt.return state )
+      state bad
+  in
+  (instead := fun _ _ -> None) ;
+  let%lwt state = copy db (retry state) client "all copied" in
+  let%lwt () = check_problem state lobby None in
+  check_records lobby (posts 3)
+
+let test_bad_meta db state client =
+  put_there own (mine ()) ;
+  let%lwt other = meta_archive diary [policy_pair list_policy] in
+  let%lwt strange =
+    meta_archive own [policy_pair (policy "newspace" [("a", `Int 1)])]
+  in
+  let%lwt whole =
+    meta_archive own
+      (policy_pair list_policy :: List.map (fun m -> member_pair m) some_members)
+  in
+  let%lwt state =
+    Lwt_list.fold_left_s
+      (fun state (why, archive, reason) ->
+        (instead :=
+           fun name _ ->
+             if name = "exportSpaceMeta" then Some (send_archive archive)
+             else None ) ;
+        let%lwt state = copy ~why db (retry state) client "some failed" in
+        let%lwt () = check_problem ~why state own (Some reason) in
+        let%lwt () = check_space ~why own false in
+        Lwt.return state )
+      state
+      [ ("another space", other, "Your current PDS sent a different space.")
+      ; ( "new rules"
+        , strange
+        , "This PDS doesn't support its rules for who can use it." )
+      ; ("a part", truncate whole, incomplete) ]
+  in
+  (instead := fun _ _ -> None) ;
+  let%lwt _ = copy db (retry state) client "all copied" in
+  check_space own true
+
+(* one that's too large doesn't keep the others from being copied *)
+let test_too_large db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ~records:(posts 400) ()) ;
+  let limit = Api.Space_.Common.max_archive_size in
+  let before = !limit in
+  limit := 10_000 ;
+  let%lwt state =
+    Lwt.finalize
+      (fun () -> copy db state client "some failed")
+      (fun () ->
+        limit := before ;
+        Lwt.return_unit )
+  in
+  let%lwt () =
+    check_problem state lobby (Some "It's too large for this PDS.")
+  in
+  check_records own (posts 3)
+
+(* something here goes wrong while a space is saved *)
+let test_not_saved db state client =
+  put_there own (mine ()) ;
+  let fail_on table =
+    execute
+      (Printf.sprintf
+         "CREATE TRIGGER full_disk BEFORE UPDATE OF %s BEGIN SELECT \
+          RAISE(ABORT, 'disk full'); END"
+         table )
+  in
+  let%lwt () = fail_on "copied_repo ON moving_space" in
+  let%lwt state = copy db state client "some failed" in
+  let%lwt () =
+    check_problem state own
+      (Some "Something went wrong on this PDS while saving it.")
+  in
+  (* what's written down about it is always the same as what's there *)
+  let%lwt () = check_records own [] in
+  let%lwt () = execute "DROP TRIGGER full_disk" in
+  requests := [] ;
+  let%lwt _ = copy db (retry state) client "all copied" in
+  check_asked "it isn't needed twice"
+    [("exportSpaceMeta", own); ("getRepo", own)] ;
+  check_records own (posts 3)
+
+(* the list *)
+
+let show_listing = function
+  | Ok Remote_spaces.No_spaces ->
+      "no spaces"
+  | Ok (Spaces spaces) ->
+      List.map
+        (fun ({uri; repo; space_rev} : Moving.listed) ->
+          Printf.sprintf "%s %s %s" uri
+            ( match repo with
+            | No_repo ->
+                "-"
+            | Repo {rev; data} ->
+                rev ^ "+" ^ Option.value data ~default:"" )
+            (Option.value space_rev ~default:"-") )
+        spaces
+      |> List.sort compare |> String.concat ", "
+  | Error (Remote_spaces.Failed {reason; _}) ->
+      reason
+  | Error Gone ->
+      "gone"
+  | Error (Wait_until _) ->
+      "wait"
+
+let list_there_as why answer client expected =
+  (instead := fun name _ -> if name = "listSpaces" then Some answer else None) ;
+  let%lwt listing =
+    Remote_spaces.list_spaces ~is_late:(fun () -> true) client
+  in
+  check string why expected (show_listing listing) ;
+  Lwt.return_unit
+
+let not_understood = "Your current PDS sent something that we don't understand."
+
+let test_list _db _state client =
+  let page ?cursor spaces =
+    `Assoc
+      ( ("spaces", `List spaces)
+      :: Option.fold cursor ~none:[] ~some:(fun c -> [("cursor", `String c)]) )
+  in
+  let space ?(fields = []) uri = `Assoc (("space", `String uri) :: fields) in
+  let check why answer expected = list_there_as why answer client expected in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (status, error) ->
+        check
+          (Printf.sprintf "no spaces: %s" error)
+          (xrpc_error ~status error) "no spaces" )
+      [ (`Not_Found, "XRPCNotSupported")
+      ; (`Not_Implemented, "MethodNotImplemented")
+      ; (`Bad_Request, "InvalidRequest")
+      ; (`Bad_Request, "MethodNotImplemented") ]
+  in
+  let%lwt () =
+    check "not found at all" (fun _ -> Dream.empty `Not_Found) "no spaces"
+  in
+  let%lwt () = check "none" (respond_json (page [])) "" in
+  let%lwt () = check "an empty cursor" (respond_json (page ~cursor:"" [])) "" in
+  let%lwt () =
+    check "it's down"
+      (fun _ -> Dream.empty `Service_Unavailable)
+      "Your current PDS answered with an error (503)."
+  in
+  let%lwt () =
+    check "signed out"
+      (xrpc_error ~status:`Unauthorized "AuthMissing")
+      Remote_spaces.signed_out
+  in
+  let%lwt () =
+    check "too many requests"
+      (xrpc_error ~status:`Too_Many_Requests "RateLimitExceeded")
+      "wait"
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun body -> check body (respond body) not_understood)
+      [ "{}"
+      ; "[]"
+      ; "nothing"
+      ; {|{"spaces":[1]}|}
+      ; {|{"spaces":[{"space":1}]}|}
+      ; {|{"spaces":[],"cursor":1}|} ]
+  in
+  (* the same page again and again, or always a new one with nothing in it *)
+  let count = ref 0 in
+  let endless f _ =
+    incr count ;
+    respond_json (f !count) ()
+  in
+  let%lwt () =
+    check "the same cursor"
+      (endless (fun _ -> page ~cursor:"a" [space lobby]))
+      not_understood
+  in
+  let%lwt () =
+    check "always another cursor"
+      (endless (fun n -> page ~cursor:(string_of_int n) [space lobby]))
+      not_understood
+  in
+  Alcotest.check bool "gives up soon" true (!count < 20) ;
+  (* one page can fail *)
+  let%lwt () =
+    check "not the first page"
+      (fun req ->
+        if query "cursor" req = "" then
+          respond_json (page ~cursor:"a" [space lobby]) req
+        else xrpc_error "InvalidRequest" req )
+      "Your current PDS says: \"no\""
+  in
+  let before = !Remote_spaces.max_spaces in
+  Remote_spaces.max_spaces := 5 ;
+  let%lwt () =
+    Lwt.finalize
+      (fun () ->
+        check "too many"
+          (endless (fun n ->
+               page ~cursor:(string_of_int n) [space (uri (string_of_int n))] )
+          )
+          "It would be more than 5, which is more than we can move." )
+      (fun () ->
+        Remote_spaces.max_spaces := before ;
+        Lwt.return_unit )
+  in
+  let%lwt () =
+    check "one that's changing"
+      (fun req ->
+        if query "cursor" req = "" then
+          respond_json
+            (page ~cursor:"a"
+               [space lobby ~fields:[("repoRev", `String (rev 1))]] )
+            req
+        else
+          respond_json
+            (page [space lobby ~fields:[("repoRev", `String (rev 2))]])
+            req )
+      (lobby ^ " " ^ rev 2 ^ "+ -")
+  in
+  check "strange ones"
+    (respond_json
+       (page
+          [ space "x"
+          ; space "b" ~fields:[("repoRev", `String "? - 1")]
+          ; space "a b"
+          ; space "" ] ) )
+    (String.concat ", "
+       [ " - -"
+       ; "?" ^ Digestif.SHA256.(digest_string "a b" |> to_hex) ^ " - -"
+       ; "b ?+ -"
+       ; "x - -" ] )
+
+(* it isn't known what there is, so it's the person who has to say how to go on *)
+let test_unlisted db state client =
+  put_there own (mine ()) ;
+  (instead :=
+     fun name _ ->
+       if name = "listSpaces" then Some (xrpc_error ~message:"full" "Oops")
+       else None ) ;
+  let%lwt state = copy db state client "not listed" in
+  check (option string) "reason" (Some "Your current PDS says: \"full\"")
+    state.spaces.unlisted ;
+  let%lwt problems = Spaces.describe_problems state db in
+  check (option string) "on the page" state.spaces.unlisted problems.unlisted ;
+  let%lwt accepted = Spaces.accept_problems state >|= Option.get in
+  check bool "is written down" true accepted.unlisted_accepted ;
+  let%lwt after =
+    copy db {state with spaces= accepted} client "all copied" ~is_last:true
+  in
+  let%lwt {is_complete; notices} = Spaces.summarize after client db in
+  check bool "something can be missing" false is_complete ;
+  check (list string) "notices"
+    [ "We couldn't find out if your account has spaces on your old PDS. If it \
+       does, they aren't here." ]
+    notices ;
+  (* it works later *)
+  (instead := fun _ _ -> None ) ;
+  let%lwt state = copy db after client "all copied" ~is_last:true in
+  check bool "known now" false state.spaces.unlisted_accepted ;
+  check_records own (posts 3)
+
+(* a server that says it doesn't have spaces, after it had some *)
+let test_not_there_anymore db state client =
+  put_there own (mine ()) ;
+  let%lwt state = copy db state client "all copied" in
+  (instead := fun _ _ -> Some (fun _ -> Dream.empty `Not_Found)) ;
+  let%lwt state = copy db state client "not listed" ~is_last:true in
+  check (option string) "reason"
+    (Some "Your current PDS says now that it doesn't have spaces.")
+    state.spaces.unlisted ;
+  check_records own (posts 3)
+
+(* accounts on other servers that aren't there *)
+let describe_owner = Printf.sprintf "an account we couldn't verify (%s)"
+
+(* going on without some *)
+
+let test_accept db state client =
+  let bad = ref [lobby] in
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  put_there lounge (theirs ()) ;
+  (instead :=
+     fun name space ->
+       if name = "getRepo" && List.mem space !bad then
+         Some (xrpc_error "InvalidRequest")
+       else None ) ;
+  let%lwt state = copy db state client "some failed" in
+  check (pair int int) "progress" (2, 3)
+    (state.spaces.copied, state.spaces.total) ;
+  let reason = "Your current PDS says: \"no\"" in
+  let%lwt problems = Spaces.describe_problems state db in
+  check (pair int int) "on the page" (1, 3) (problems.failed, problems.total) ;
+  check
+    (list (pair string (list string)))
+    "groups"
+    [ ( reason
+      , ["com.example.forum/lobby, which belongs to " ^ describe_owner forum] )
+    ]
+    (List.map
+       (fun ({reason; names; _} : Page.space_group) -> (reason, names))
+       problems.groups ) ;
+  (* another browser has found out that there's one more, which this person wasn't told *)
+  bad := [lobby; lounge] ;
+  put_there lounge (theirs ~at:3 ()) ;
+  let%lwt other = copy db (retry state) client "some failed" in
+  let%lwt accepted = Spaces.accept_problems state in
+  check bool "has to look again" true (accepted = None) ;
+  let%lwt accepted = Spaces.accept_problems other >|= Option.get in
+  let state = {state with spaces= accepted} in
+  check bool "goes on" true (accepted.step = Copied) ;
+  (* it's still tried once more in the end *)
+  bad := [lobby] ;
+  requests := [] ;
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  check_asked "both"
+    [("exportSpaceMeta", own); ("getRepo", lobby); ("getRepo", lounge)] ;
+  let%lwt () = check_problem state lobby (Some reason) in
+  let%lwt () = check_problem state lounge None in
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "isn't complete" false is_complete ;
+  let left =
+    "1 space couldn't be copied completely from your old PDS: \
+     com.example.forum/lobby, which belongs to " ^ describe_owner forum ^ "."
+  in
+  check (list string) "notices"
+    [ "Your space has moved here too, and so has what you wrote in 1 space \
+       that belongs to someone else."
+    ; left ]
+    notices ;
+  (* for whoever comes back to the page later *)
+  let%lwt () = Spaces.forget_finished ~did in
+  let%lwt described = Spaces.describe_left ~did db in
+  check (option string) "still known" (Some left) described ;
+  let%lwt known = list_known state in
+  check int "only that one" 1 (List.length known) ;
+  (* another move starts from the beginning *)
+  let%lwt () = Spaces.start_over ~did in
+  let%lwt described = Spaces.describe_left ~did db in
+  check (option string) "forgotten" None described ;
+  let%lwt _ =
+    copy db {state with spaces= State.no_spaces} client "some failed"
+  in
+  Lwt.return_unit
+
+(* the old PDS stops sending *)
+let test_too_many_requests db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  (instead :=
+     fun name space ->
+       if name = "getRepo" && space = lobby then
+         Some
+           (fun _ ->
+             Dream.respond ~status:`Too_Many_Requests
+               ~headers:[("Retry-After", "100")]
+               "" )
+       else None ) ;
+  let now = Util.Time.now_s () in
+  let%lwt state = copy db state client "unfinished" in
+  check bool "waits" true
+    (state.spaces.wait_until >= now + 99 && state.spaces.wait_until < now + 110) ;
+  let%lwt () = check_problem state lobby None in
+  (* some of it can still have got somewhere, but not after that *)
+  let%lwt state = copy db state client "unfinished" in
+  let%lwt state =
+    if state.spaces.stalled = 2 then Lwt.return state
+    else copy db state client "unfinished"
+  in
+  check int "stalled" 2 state.spaces.stalled ;
+  let%lwt state = copy db state client "some failed" in
+  let%lwt () = check_problem state lobby (Some Spaces.too_many_requests) in
+  check int "doesn't wait anymore" 0 state.spaces.wait_until ;
+  (* once the person has gone on without it, nobody waits for it *)
+  let%lwt spaces = Spaces.accept_problems state >|= Option.get in
+  let%lwt _ = copy db {state with spaces} client "all copied" ~is_last:true in
+  Lwt.return_unit
+
+(* going on without waiting *)
+let test_no_patience db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  let refuse_all _ = Dream.empty `Too_Many_Requests in
+  (instead := fun name _ -> if name = "getRepo" then Some refuse_all else None) ;
+  let%lwt state = copy db state client "unfinished" in
+  let%lwt spaces = Spaces.accept_problems state >|= Option.get in
+  let state = {state with spaces} in
+  let%lwt () = check_problem state lobby (Some Spaces.too_many_requests) in
+  let%lwt () = check_problem state own (Some Spaces.too_many_requests) in
+  let%lwt _ = copy db state client "all copied" ~is_last:true in
+  Lwt.return_unit
+
+(* this server's clock is set back in the middle of a move *)
+let test_clock db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () =
+    execute "UPDATE moving_space SET checked_at = checked_at + 3600000"
+  in
+  put_there lobby (theirs ~records:(posts 4) ~at:3 ()) ;
+  let%lwt _ = copy db state client "all copied" ~is_last:true in
+  check_records lobby (posts 4)
+
+let test_no_time db state client =
+  List.iter
+    (fun n -> put_there (uri (string_of_int n)) (mine ()))
+    (List.init 10 Fun.id) ;
+  let limits = [Spaces.max_duration; Spaces.max_last_duration] in
+  let before = List.map ( ! ) limits in
+  let set values = List.iter2 ( := ) limits values in
+  Lwt.finalize
+    (fun () ->
+      set [0.; 0.] ;
+      let%lwt state = copy db state client "unfinished" ~has_changed:false in
+      check (pair int int) "progress" (0, 10)
+        (state.spaces.copied, state.spaces.total) ;
+      let%lwt state = copy db state client "unfinished" in
+      let%lwt state = copy db state client "some failed" in
+      let%lwt problem = problem_of state (uri "7") in
+      check (option string) "reason"
+        (Some "Your current PDS takes too long to answer.") problem ;
+      set before ;
+      let%lwt state = copy db (retry state) client "all copied" in
+      (* those that are the same as shortly before can be left out if there's no time *)
+      set [0.; 0.] ;
+      let%lwt state =
+        copy db state client "all copied" ~is_last:true ~has_changed:false
+      in
+      let check_needed (n, content) =
+        let before = Hashtbl.find there (uri n) in
+        put_there (uri n) content ;
+        let%lwt _ = copy db state client "unfinished" ~is_last:true in
+        put_there (uri n) before ;
+        Lwt.return_unit
+      in
+      let later = {(mine ()) with space_rev= rev 7} in
+      let%lwt () =
+        Lwt_list.iter_s check_needed
+          [("3", mine ~records:(posts 5) ~at:7 ()); ("5", later)]
+      in
+      (* unless that was here already, because it's from after the list *)
+      put_there (uri "5") later ;
+      set before ;
+      let%lwt state = copy db state client "all copied" ~has_changed:false in
+      set [0.; 0.] ;
+      let%lwt _ = copy db state client "all copied" ~is_last:true in
+      Lwt.return_unit )
+    (fun () -> set before ; Lwt.return_unit)
+
+(* the account can be used here in the meantime, or its move finished from another browser *)
+
+let activate db =
+  Api.Server.ActivateAccount.activate_if ~is_confirmed:true ~did db
+    ~prepare:Lwt.return_ok
+  >|= Result.get_ok
+
+let expect_not_unfinished f =
+  match%lwt f () with
+  | _ ->
+      fail "went on"
+  | exception Remote_spaces.Not_unfinished ->
+      Lwt.return_unit
+
+let test_finished_meanwhile db state client =
+  put_there lobby (theirs ()) ;
+  let during f =
+    instead :=
+      fun name uri ->
+        if name = "getRepo" then
+          Some
+            (fun req ->
+              let%lwt () = f () in
+              let%lwt archive = archive_there name uri in
+              send_archive (Option.get archive) req )
+        else None
+  in
+  during (fun () -> activate db) ;
+  let run ?(is_last = false) state () =
+    Spaces.copy ~address:"" ~is_last state client db
+  in
+  let%lwt () = expect_not_unfinished (run state) in
+  let%lwt repo = get_state lobby in
+  check bool "nothing is saved" true (repo = None) ;
+  (instead := fun _ _ -> None) ;
+  requests := [] ;
+  let%lwt () = expect_not_unfinished (run state ~is_last:true) in
+  check int "nothing is asked" 0 (List.length !requests) ;
+  let%lwt () =
+    expect_not_unfinished (fun () ->
+        Spaces.choose_copies state client db [(lobby, `Here)] )
+  in
+  (* it was used here, and then deactivated again *)
+  let%lwt () = Lwt_unix.sleep 0.002 in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = expect_not_unfinished (run state) in
+  let%lwt state = new_state db in
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () = check_records lobby (posts 3) in
+  (* it's finished while this waits until it can save something *)
+  put_there lobby (theirs ~records:(posts 4) ~at:4 ()) ;
+  let%lwt store = User_store.connect did in
+  during (fun () ->
+      let is_held, hold = Lwt.wait () in
+      Lwt.async (fun () ->
+          Store.transact store (fun _ ->
+              Lwt.wakeup_later hold () ;
+              let%lwt () = Lwt_unix.sleep 0.5 in
+              Data_store.activate_actor did db ) ) ;
+      is_held ) ;
+  let%lwt () = expect_not_unfinished (run state ~is_last:true) in
+  check_records lobby (posts 3)
+
+(* two browsers that continue the same move *)
+let test_at_once db state client =
+  put_there own (mine ()) ;
+  put_there lobby (theirs ()) ;
+  let run () = copy db state client "all copied" in
+  let%lwt _ = Lwt.both (run ()) (run ()) in
+  check_asked "each repo once"
+    [ ("exportSpaceMeta", own)
+    ; ("exportSpaceMeta", own)
+    ; ("getRepo", own)
+    ; ("getRepo", lobby) ] ;
+  (* signing in here again changes the account, but not the move *)
+  let%lwt () = Data_store.end_sessions ~did db in
+  put_there own (mine ~records:(posts 4) ~at:4 ()) ;
+  let%lwt _ = copy db state client "all copied" in
+  check_records own (posts 4)
+
+(* somebody else can write to a space whose owner is moving. the old PDS doesn't have to
+   hear of that if the identity points here already *)
+let test_new_writer db state client =
+  put_there own (mine ~policy:public_policy ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () = Lwt_unix.sleep 0.002 in
+  let receive repo =
+    let%lwt store = User_store.connect did in
+    Store.transact store (fun tx ->
+        Store.put_writer tx (parsed own) ~did:repo ~rev:(rev 9) ~data:some_data )
+  in
+  let%lwt _ = receive "did:web:new.invalid" in
+  let%lwt state = copy db state client "all copied" ~has_changed:false in
+  put_there own
+    (mine ~policy:public_policy
+       ~writers:[(other_did, rev 8, rev 8)]
+       ~records:(posts 4) ~at:10 () ) ;
+  let%lwt _ = copy db state client "all copied" ~is_last:true in
+  let%lwt writers =
+    read_store (fun conn -> Store.list_writers conn (parsed own) ~limit:10)
+    >|= List.filter_map (fun ({did= writer; state; _} : Store.writer) ->
+        if writer = did || state = Removed then None else Some writer )
+  in
+  check (list string) "both are known"
+    (List.sort compare ["did:web:new.invalid"; other_did])
+    (List.sort compare writers) ;
+  Lwt.return_unit
+
+(* copies from an earlier stay *)
+
+let import_here db ?(records = posts 10) ?members ?policy space =
+  let%lwt () =
+    match policy with
+    | None ->
+        Lwt.return_unit
+    | Some policy ->
+        let%lwt archive =
+          meta_archive space
+            ( policy_pair policy
+            :: List.map
+                 (fun member -> member_pair member)
+                 (Option.value members ~default:[]) )
+        in
+        let%lwt status, body =
+          let%lwt response =
+            request ~auth:me ~content_type:Space.Archive.content_type
+              ~body:archive db "importSpaceMeta"
+          in
+          let%lwt body = Dream.body response in
+          Lwt.return (Dream.status_to_int (Dream.status response), body)
+        in
+        check (pair int string) "import" (200, "") (status, body) ;
+        Lwt.return_unit
+  in
+  let%lwt archive = repo_archive ~space ~rev:(rev 0) records in
+  let%lwt response =
+    request ~auth:me ~content_type:Space.Archive.content_type ~body:archive db
+      "importRepo"
+  in
+  check int "import" 200 (Dream.status_to_int (Dream.status response)) ;
+  Lwt.return_unit
+
+let undecided state =
+  list_known state
+  >|= List.filter_map (fun ({listed; older_copy; _} : Moving.t) ->
+      match older_copy with
+      | Some {here; there; choice= None} ->
+          Some
+            ( listed.uri
+            , Printf.sprintf "%d+%d/%d+%d" here.records here.members
+                there.records there.members )
+      | _ ->
+          None )
+
+let check_undecided why state expected =
+  let%lwt found = undecided state in
+  check
+    (list (pair string string))
+    why
+    (List.sort compare expected)
+    (List.sort compare found) ;
+  Lwt.return_unit
+
+let people n =
+  List.init n (fun i -> (Printf.sprintf "did:web:%04d.invalid" i, true, false))
+
+(* when the person is asked *)
+let test_when_to_ask db state client =
+  let name n = uri (string_of_int n) in
+  let foreign n = uri ~authority:other_did (string_of_int n) in
+  let writer = Printf.sprintf "did:web:writer%d.invalid" in
+  let cases =
+    [ (* records and members here, the same there, and whether to ask *)
+      (0, (10, 0), (5, 0), false)
+    ; (1, (10, 0), (4, 0), true)
+    ; (2, (1, 0), (0, 0), true)
+    ; (3, (0, 0), (0, 0), false)
+    ; (4, (0, 0), (9, 9), false)
+    ; (5, (3, 9), (3, 4), true)
+    ; (6, (3, 8), (3, 4), false)
+    ; (7, (9, 0), (3, 90), true)
+    ; (8, (0, 3), (90, 1), true) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (n, (records, members), (records_there, members_there), _) ->
+        put_there (name n)
+          (mine ~members:(people members_there)
+             ~writers:(List.init 9 (fun i -> (writer i, rev 0, rev i)))
+             ~records:(posts records_there) () ) ;
+        put_there (foreign n) (theirs ~records:(posts records_there) ()) ;
+        let%lwt () =
+          import_here db (name n) ~policy:list_policy ~members:(people members)
+            ~records:(posts records)
+        in
+        import_here db (foreign n) ~records:(posts records) )
+      cases
+  in
+  (* the same records as here, but it doesn't say so *)
+  let hidden = uri "hidden" in
+  let%lwt () = import_here db hidden ~policy:list_policy in
+  put_there hidden (mine ~records:(posts 10) ()) ;
+  (* what a server puts there itself doesn't count *)
+  let public = uri "public" in
+  let%lwt () = import_here db public ~policy:public_policy in
+  put_there public
+    (mine ~policy:public_policy
+       ~records:
+         ( List.init 9 (fun i ->
+               ( Printf.sprintf "%s/%d" Space.Policy.member_collection i
+               , note (string_of_int i) ) )
+         @ posts 4 )
+       () ) ;
+  (* a space that the account has nothing in anymore *)
+  let%lwt () = import_here db lobby in
+  put_there lobby (content ()) ;
+  let%lwt () = import_here db diary ~policy:personal in
+  put_there diary (content ~policy:personal ()) ;
+  let before = !instead in
+  let%lwt state = copy db state client "some failed" in
+  instead := before ;
+  let expected =
+    List.concat_map
+      (fun (n, (r, m), (r', m'), asks) ->
+        (if asks then [(name n, Printf.sprintf "%d+%d/%d+%d" r m r' m')] else [])
+        @
+        if r' * 2 < r then [(foreign n, Printf.sprintf "%d+0/%d+0" r r')]
+        else [] )
+      cases
+    @ [(diary, "10+0/0+0"); (public, "10+0/4+0")]
+  in
+  let%lwt () = check_undecided "these" state expected in
+  check int "progress"
+    ((List.length cases * 2) + 4 - List.length expected)
+    state.spaces.copied ;
+  (* nothing of those has changed *)
+  let%lwt () = check_records (name 1) (posts 10) in
+  let%lwt members = count_members (name 5) in
+  check int "members" 9 members ;
+  let%lwt () = check_records lobby (posts 10) in
+  (* and those can't be left out *)
+  let%lwt accepted = Spaces.accept_problems state in
+  check bool "has to choose" true (accepted = None) ;
+  let%lwt described = Spaces.describe_older_copies state db >|= Option.get in
+  check (pair int int) "on the page"
+    (min 10 (List.length expected), max 0 (List.length expected - 10))
+    (List.length described.copies, described.more) ;
+  Lwt.return_unit
+
+(* a rev that's newer than any from here. clocks can differ a little *)
+let soon = (Util.Time.hour + Util.Time.minute) * 1000
+
+let test_choose db state client =
+  let%lwt () = import_here db own ~policy:public_policy ~members:(people 5) in
+  let%lwt () = import_here db diary ~policy:personal in
+  let%lwt () = import_here db lobby in
+  let%lwt () = import_here db lounge in
+  let without_repo = uri "empty" in
+  let%lwt () = import_here db without_repo ~policy:list_policy in
+  (* something was written here since *)
+  let list_ops space =
+    read_store (fun conn -> Store.list_ops conn (parsed space) ~limit:10)
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun space ->
+        let write change =
+          let%lwt store = User_store.connect did in
+          Store.transact store (fun tx ->
+              Store.apply_writes tx (parsed space) [change] )
+        in
+        let collection = "com.example.post" and rkey = "new" in
+        let value = String_map.of_list [("$type", `String collection)] in
+        let%lwt _ = write (Create {collection; rkey; value}) in
+        let%lwt _ = write (Delete {collection; rkey}) in
+        let%lwt ops = list_ops space in
+        check bool "there are changes" true (ops <> []) ;
+        Lwt.return_unit )
+      [own; lobby]
+  in
+  let writers = List.map (fun (did, _, _) -> did) (people 600) in
+  let%lwt () =
+    let%lwt store = User_store.connect did in
+    Store.transact store (fun tx ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun did ->
+              Store.put_writer tx (parsed own) ~did ~rev:(rev 1) ~data:some_data )
+            writers
+        in
+        Store.remove_writers tx (parsed own) [List.hd writers] )
+  in
+  put_there own (mine ~records:(posts 1) ~at:soon ()) ;
+  put_there diary (mine ~policy:personal ~records:(posts 1) ()) ;
+  put_there lobby (theirs ~records:(posts 1) ~at:soon ()) ;
+  put_there lounge (theirs ~records:(posts 1) ()) ;
+  put_there without_repo (content ~policy:list_policy ()) ;
+  let%lwt state = copy db state client "some failed" in
+  check bool "blocked" true (state.spaces.step = Blocked) ;
+  let%lwt found = undecided state in
+  check int "all of them" 5 (List.length found) ;
+  let choose choices = Spaces.choose_copies state client db choices in
+  let%lwt () = Lwt_unix.sleep 0.002 in
+  let%lwt is_done = choose [(own, `Here); (lobby, `Here); ("x", `Here)] in
+  check bool "some are left" false is_done ;
+  let%lwt () =
+    check_undecided "these" state
+      [(diary, "10+0/1+0"); (lounge, "10+0/1+0"); (without_repo, "10+0/0+0")]
+  in
+  (* what was chosen can't be changed by an old form *)
+  let%lwt is_done =
+    choose
+      (List.map
+         (fun uri -> (uri, `There))
+         [own; lobby; diary; lounge; without_repo] )
+  in
+  check bool "none is left" true is_done ;
+  let%lwt is_done = choose [] in
+  check bool "still none" true is_done ;
+  (* as long as they aren't here, that's a problem, whatever happens now *)
+  let%lwt () = check_problem state diary (Some "It hasn't been copied yet.") in
+  let%lwt () = check_problem state own None in
+  let%lwt () = check_records diary (posts 10) in
+  requests := [] ;
+  let%lwt state = copy db (retry state) client "all copied" in
+  check_asked "only the others"
+    [ ("exportSpaceMeta", diary)
+    ; ("getRepo", diary)
+    ; ("getRepo", lounge)
+    ; ("exportSpaceMeta", without_repo)
+    ; ("getRepo", without_repo) ] ;
+  let check_all why =
+    let%lwt () = check_records ~why own (posts 10) in
+    let%lwt members = count_members own in
+    check int (why ^ " members") 5 members ;
+    let%lwt () = check_records ~why lobby (posts 10) in
+    let%lwt () = check_records ~why diary (posts 1) in
+    let%lwt () = check_records ~why without_repo [] in
+    check_records ~why lounge (posts 1)
+  in
+  let%lwt () = check_all "after choosing" in
+  (* someone who knows the copies on the old PDS has to notice *)
+  let check_newer space =
+    let%lwt here = get_rev space in
+    check bool "newer than there" true (here > (Hashtbl.find there space).rev) ;
+    let%lwt ops = list_ops space in
+    check int "they can't go on from what they know" 0 (List.length ops) ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_newer own in
+  let%lwt () = check_newer lobby in
+  let check_writers () =
+    let%lwt newer =
+      read_store (fun conn ->
+          Store.list_writers conn (parsed own) ~limit:1000
+            ~cursor:(Hashtbl.find there own).space_rev )
+    in
+    check (list string) "apps ask for all of the writers again"
+      (List.sort compare (did :: writers))
+      (List.sort compare
+         (List.map (fun ({did; _} : Store.writer) -> did) newer) ) ;
+    check int "one of them was removed" 1
+      (List.length
+         (List.filter
+            (fun ({state; _} : Store.writer) -> state = Removed)
+            newer ) ) ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_writers () in
+  (* it's still like that when something changes there *)
+  let%lwt () = Lwt_unix.sleep 0.002 in
+  put_there own (mine ~records:(posts 2) ~at:(soon + 20) ()) ;
+  put_there lobby (theirs ~records:[] ~at:(soon + 20) ()) ;
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  let%lwt () = check_all "in the end" in
+  let%lwt () = check_writers () in
+  (* also if only something else than the repo has changed *)
+  put_there own {(Hashtbl.find there own) with space_rev= rev (soon + 1_000_000)} ;
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  let%lwt () = check_writers () in
+  let%lwt before = get_rev own in
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  let%lwt after = get_rev own in
+  check string "only once" before after ;
+  let%lwt () = check_newer own in
+  let%lwt () = check_newer lobby in
+  (* or when it's deleted there *)
+  Hashtbl.remove there own ;
+  Hashtbl.remove there lobby ;
+  deleted := [own] ;
+  let%lwt state = copy db state client "all copied" ~is_last:true in
+  let%lwt () = check_all "deleted there" in
+  let%lwt {notices; _} = Spaces.summarize state client db in
+  check (list string) "notices"
+    [ "Your 2 spaces have moved here too, and so has what you wrote in 1 space \
+       that belongs to someone else." ]
+    notices ;
+  (* another move asks again *)
+  put_there own (mine ~records:(posts 1) ~at:21 ()) ;
+  let%lwt () = Spaces.start_over ~did in
+  let%lwt state =
+    copy db {state with spaces= State.no_spaces} client "some failed"
+  in
+  check_undecided "that one" state [(own, "10+5/1+0")]
+
+(* the old PDS has changed before the person has answered *)
+let test_question_gone db state client =
+  let%lwt () = import_here db lobby in
+  let%lwt () = import_here db lounge in
+  put_there lobby (theirs ~records:(posts 1) ()) ;
+  put_there lounge (theirs ~records:(posts 1) ()) ;
+  let%lwt state = copy db state client "some failed" in
+  let%lwt () =
+    check_undecided "both" state [(lobby, "10+0/1+0"); (lounge, "10+0/1+0")]
+  in
+  put_there lobby (theirs ~records:(posts 9) ~at:4 ()) ;
+  (instead :=
+     fun name space ->
+       if name = "getRepo" && space = lounge then
+         Some (xrpc_error "InvalidRequest")
+       else None ) ;
+  let%lwt state = copy db (retry state) client "some failed" in
+  let%lwt () = check_undecided "none" state [] in
+  let%lwt () = check_records lobby (posts 9) in
+  let%lwt () =
+    check_problem state lounge (Some "Your current PDS says: \"no\"")
+  in
+  let%lwt spaces = Spaces.accept_problems state >|= Option.get in
+  let%lwt _ = copy db {state with spaces} client "all copied" ~is_last:true in
+  check_records lounge (posts 10)
+
+(* another tool imports something else in the middle of the move *)
+let test_imported_meanwhile db state client =
+  put_there own (mine ~members:(people 5) ()) ;
+  put_there lobby (theirs ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () =
+    import_here db own ~policy:list_policy ~members:(people 6)
+      ~records:(posts 4)
+  in
+  let%lwt () = import_here db lobby ~records:(posts 5) in
+  let%lwt _ = copy db state client "all copied" ~is_last:true in
+  let%lwt members = count_members own in
+  check int "members" 5 members ;
+  let%lwt () = check_records own (posts 3) in
+  check_records lobby (posts 3)
+
+(* the copy that the person wants doesn't arrive. nobody may think that it did *)
+let test_chosen_but_missing db state client =
+  let%lwt () = import_here db lobby in
+  let%lwt () = import_here db lounge in
+  let%lwt () = import_here db own ~policy:public_policy in
+  let old_writer = "did:web:old.invalid" in
+  let%lwt () =
+    let%lwt store = User_store.connect did in
+    Store.transact store (fun tx ->
+        Store.put_writer tx (parsed own) ~did:old_writer ~rev:(rev 1)
+          ~data:some_data )
+  in
+  let list_writers ?cursor () =
+    read_store (fun conn ->
+        Store.list_writers ?cursor conn (parsed own) ~limit:10 )
+    >|= List.filter_map (fun ({did; state; _} : Store.writer) ->
+        if state = Removed then None else Some did )
+    >|= List.sort compare
+  in
+  put_there lobby (theirs ~records:(posts 1) ~at:soon ()) ;
+  put_there lounge (theirs ~records:(posts 1) ~at:soon ()) ;
+  put_there own
+    { (mine ~policy:public_policy ~records:(posts 1)
+         ~writers:[(other_did, rev 1, rev soon)]
+         () )
+      with
+      space_rev= rev soon } ;
+  let%lwt state = copy db state client "some failed" in
+  let%lwt _ =
+    Spaces.choose_copies state client db
+      [(lobby, `There); (lounge, `There); (own, `There)]
+  in
+  (instead :=
+     fun name space ->
+       if name = "listSpaces" then Some (fun _ -> Dream.empty `Too_Many_Requests)
+       else if space <> lobby then Some (xrpc_error "InvalidRequest")
+       else None ) ;
+  let%lwt state = copy db (retry state) client "unfinished" in
+  let%lwt spaces = Spaces.accept_problems state >|= Option.get in
+  let%lwt state =
+    copy db {state with spaces} client "all copied" ~is_last:true
+  in
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "isn't complete" false is_complete ;
+  check bool "says so" true
+    (List.exists (String.starts_with ~prefix:"3 spaces couldn't") notices) ;
+  (* what's here is newer for everyone than what they know from there *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun space ->
+        let%lwt here = get_rev space in
+        check bool "newer" true (here > (Hashtbl.find there space).rev) ;
+        check_records space (posts 10) )
+      [lobby; lounge; own]
+  in
+  let%lwt writers = list_writers ~cursor:(rev soon) () in
+  check (list string) "the writers too"
+    (List.sort compare [did; old_writer])
+    writers ;
+  let get_revs () = Lwt_list.map_s get_rev [lobby; own] in
+  let%lwt before = get_revs () in
+  let%lwt _ = copy db state client "all copied" ~is_last:true in
+  let%lwt after = get_revs () in
+  check (list string) "only once" before after ;
+  (* the other one can be copied now *)
+  (instead :=
+     fun name space ->
+       if name <> "listSpaces" && space = lounge then
+         Some (xrpc_error "InvalidRequest")
+       else None ) ;
+  let%lwt state = copy db (retry state) client "all copied" in
+  let%lwt () = check_problem state lobby None in
+  let%lwt () = check_records lobby (posts 1) in
+  let%lwt () = check_records own (posts 1) in
+  let%lwt writers = list_writers () in
+  check (list string) "the writers from there"
+    (List.sort compare [did; other_did])
+    writers ;
+  check_records lounge (posts 10)
+
+(* spaces that are only here *)
+let test_kept db state client =
+  let%lwt () = import_here db own ~policy:list_policy in
+  let%lwt () = import_here db diary ~policy:personal in
+  let%lwt () = import_here db lobby in
+  deleted := [diary] ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () = check_space ~why:"deleted there" diary false in
+  let%lwt () = check_space ~why:"never was there" own true in
+  let%lwt () = check_records lobby (posts 10) in
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "complete" true is_complete ;
+  check (list string) "notices"
+    [ "2 spaces from when this account was here before weren't on your old \
+       PDS, and are still here: com.example.forum/own; \
+       com.example.forum/lobby, which belongs to " ^ describe_owner forum ^ "."
+    ]
+    (List.map
+       (fun notice ->
+         (* in any order *)
+         match String.split_on_char ':' notice with
+         | _ when Util.str_contains ~affix:"own; com" notice ->
+             notice
+         | _ ->
+             Str.global_replace
+               (Str.regexp "here: \\(.*\\); \\(.*\\)\\.$")
+               "here: \\2; \\1." notice )
+       notices ) ;
+  Lwt.return_unit
+
+(* the end *)
+
+let test_changed_too_late db state client =
+  put_there own (mine ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "complete" true is_complete ;
+  check (list string) "notices" ["Your space has moved here too."] notices ;
+  put_there own (mine ~at:8 ()) ;
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "not anymore" false is_complete ;
+  check (list string) "notices"
+    [ "Your space has moved here too."
+    ; "Something changed in your spaces on your old PDS in the last moments of \
+       the move, and it isn't here." ]
+    notices ;
+  (* it doesn't matter if the old PDS doesn't answer *)
+  (instead := fun _ _ -> Some (xrpc_error ~status:`Bad_Gateway "Oops") ) ;
+  let%lwt {is_complete; _} = Spaces.summarize state client db in
+  check bool "nothing is known to be missing" true is_complete ;
+  let%lwt () = Spaces.catch_up state client db in
+  (* it does if this server can't tell *)
+  let%lwt () = execute "DROP TABLE moving_space" in
+  let%lwt {is_complete; notices} = Spaces.summarize state client db in
+  check bool "the old account stays active" false is_complete ;
+  check int "says so" 1 (List.length notices) ;
+  Lwt.return_unit
+
+(* what the old PDS was told about writers in the last moments *)
+let test_catch_up db state client =
+  put_there own (mine ~policy:public_policy ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt () = activate db in
+  put_there own
+    (mine ~policy:public_policy ~writers:[(other_did, rev 6, rev 7)] ~at:7 ()) ;
+  let%lwt () = Spaces.catch_up state client db in
+  let%lwt writers =
+    read_store (fun conn -> Store.list_writers conn (parsed own) ~limit:10)
+  in
+  check bool "is known" true
+    (List.exists
+       (fun ({did; state; _} : Store.writer) ->
+         did = other_did
+         && match state with Written w -> w.rev = rev 6 | Removed -> false )
+       writers ) ;
+  Lwt.return_unit
+
+let describe = Spaces.describe_moved
+
+let test_wording () =
+  let check own others expected =
+    check (option string)
+      (Printf.sprintf "%d and %d" own others)
+      expected (describe ~own ~others)
+  in
+  check 0 0 None ;
+  check 1 0 (Some "Your space has moved here too.") ;
+  check 2 0 (Some "Your 2 spaces have moved here too.") ;
+  check 0 1
+    (Some
+       "What you wrote in 1 space that belongs to someone else has moved here \
+        too." ) ;
+  check 0 3
+    (Some "What you wrote in 3 spaces that belong to others has moved here too.") ;
+  check 1 2
+    (Some
+       "Your space has moved here too, and so has what you wrote in 2 spaces \
+        that belong to others." )
+
+(* cookies from before this was there *)
+let test_old_cookie db state _client =
+  let without_spaces =
+    match State.to_yojson state with
+    | `Assoc fields ->
+        `Assoc (List.remove_assoc "spaces" fields)
+    | _ ->
+        fail "not an object"
+  in
+  ignore db ;
+  check bool "starts with the list" true
+    (State.of_yojson without_spaces = Ok {state with spaces= State.no_spaces}) ;
+  Lwt.return_unit
+
+(* files *)
+
+let test_blobs db state client =
+  let file text = Bytes.of_string text in
+  let link data =
+    `Map
+      (String_map.of_list
+         [ ("$type", `String "blob")
+         ; ("ref", `Link (Cid.create Raw data))
+         ; ("mimeType", `String "text/plain")
+         ; ("size", `Integer (Int64.of_int (Bytes.length data))) ] )
+  in
+  let one = file "one" and two = file "two" in
+  let cid data = Cid.to_string (Cid.create Raw data) in
+  put_there own
+    (mine
+       ~records:
+         [ ("com.example.post/a", encode [("file", link one)])
+         ; ("com.example.post/b", encode [("file", link two)]) ]
+       () ) ;
+  put_there lobby
+    (theirs ~records:[("com.example.post/a", encode [("file", link one)])] ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let%lwt repo = Repository.load ~create:true did in
+  let%lwt _ = Repository.put_initial_commit repo in
+  let module Ops = Migrate.Ops in
+  let%lwt missing =
+    Ops.list_all_missing_blobs ~did:state.did >|= Result.get_ok
+  in
+  check (list string) "missing"
+    (List.sort compare [cid one; cid two])
+    (List.sort compare missing) ;
+  let asked = ref [] in
+  Hashtbl.replace answers "/xrpc/com.atproto.space.getBlob" (fun req ->
+      let space = query "space" req in
+      asked := (space, query "repo" req) :: !asked ;
+      (* one place doesn't have it *)
+      if space = own && query "cid" req = cid one then
+        xrpc_error "BlobNotFound" req
+      else
+        respond ~content_type:"text/plain"
+          (if query "cid" req = cid one then "one" else "two")
+          req ) ;
+  let%lwt batch =
+    Ops.import_blobs_batch ~address:"" ~did ~cids:missing client
+  in
+  check int "imported" 2 batch.imported ;
+  check bool "asks for the account's own" true
+    (List.for_all (fun (_, repo) -> repo = did) !asked) ;
+  check bool "asks the other space" true
+    (List.exists (fun (space, _) -> space = lobby) !asked) ;
+  let%lwt left = Ops.count_missing_blobs ~did () in
+  check bool "none is missing" true (left = Ok 0) ;
+  Lwt.return_unit
+
+let () =
+  let test name f = test_case name `Quick (with_move f) in
+  run "moving spaces"
+    [ ( "copying"
+      , [ test "everything, and then what changed" test_copy
+        ; test "revs" test_revs
+        ; test "writers" test_new_writer
+        ; test "files" test_blobs
+        ; test "cookies from before" test_old_cookie ] )
+    ; ( "problems"
+      , [ test "repos" test_bad_repos
+        ; test "other archives" test_bad_meta
+        ; test "too large" test_too_large
+        ; test "not saved" test_not_saved
+        ; test "too many requests" test_too_many_requests
+        ; test "going on without waiting" test_no_patience
+        ; test "no time" test_no_time
+        ; test "the clock is set back" test_clock
+        ; test "going on without some" test_accept ] )
+    ; ( "the list"
+      , [ test "answers" test_list
+        ; test "going on without it" test_unlisted
+        ; test "no spaces anymore" test_not_there_anymore ] )
+    ; ( "other browsers"
+      , [ test "at once" test_at_once
+        ; test "finished meanwhile" test_finished_meanwhile ] )
+    ; ( "older copies"
+      , [ test "when to ask" test_when_to_ask
+        ; test "choosing" test_choose
+        ; test "the question goes away" test_question_gone
+        ; test "imported meanwhile" test_imported_meanwhile
+        ; test "chosen, but missing" test_chosen_but_missing
+        ; test "only here" test_kept ] )
+    ; ( "the end"
+      , [ test "changed too late" test_changed_too_late
+        ; test "writers in the last moments" test_catch_up
+        ; test_case "wording" `Quick test_wording ] ) ]

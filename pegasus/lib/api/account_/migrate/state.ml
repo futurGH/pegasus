@@ -16,6 +16,37 @@ type local_repo =
 (* why the old PDS stopped sending blobs *)
 type blob_problem = Too_many_requests | No_answer [@@deriving yojson]
 
+type spaces_step =
+  | To_list  (** the old PDS has to say which ones there are *)
+  | Copying of {since: int}
+      (** all that were last checked before that are left, in milliseconds *)
+  | Blocked  (** some can't be copied, so the person has to say what to do *)
+  | Copied
+[@@deriving yojson]
+
+(* how far copying the account's spaces has got. what's known about each of them is in the
+   account's database, see Space.Moving *)
+type spaces =
+  { step: spaces_step
+  ; copied: int  (** out of [total] *)
+  ; total: int
+  ; wait_until: int [@default 0]  (** like [blobs_wait_until] *)
+  ; stalled: int [@default 0]  (** like [blobs_stalled] *)
+  ; unlisted: string option [@default None]
+        (** why the old PDS didn't say which ones there are *)
+  ; unlisted_accepted: bool [@default false]
+        (** the person chose to go on without knowing that *) }
+[@@deriving yojson]
+
+let no_spaces =
+  { step= To_list
+  ; copied= 0
+  ; total= 0
+  ; wait_until= 0
+  ; stalled= 0
+  ; unlisted= None
+  ; unlisted_accepted= false }
+
 type t =
   { did: string
   ; handle: string
@@ -55,7 +86,8 @@ type t =
         (** the person chose to go on without the blobs that are missing *)
   ; preferences_copied: bool [@default false]
   ; new_password_hash: string option [@default None]
-        (** for an account that's already here with another password *) }
+        (** for an account that's already here with another password *)
+  ; spaces: spaces [@default no_spaces] }
 [@@deriving yojson]
 
 let state_key = "pegasus.migration_state"

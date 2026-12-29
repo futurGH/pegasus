@@ -135,6 +135,52 @@ let test_query_stream () =
   Test_utils.assert_request_has_header "accept" "*/*" req ;
   Lwt.return_unit
 
+(* the caller sends the request, with everything that belongs to it *)
+let test_query_stream_with () =
+  let sent = ref [] in
+  let query status =
+    run_lwt
+    @@ fun () ->
+    let get ~headers uri =
+      sent := (Uri.path_and_query uri, headers) :: !sent ;
+      Mock_http.bytes_response ~status ~content_type:"image/png" "file"
+      |> Mock_http.make_cohttp_response |> Lwt.return
+    in
+    let* result, requests =
+      Test_utils.with_mock_responses [] (fun (module C) client ->
+          C.set_session client (Test_utils.make_test_session ()) ;
+          Lwt.catch
+            (fun () ->
+              let* body, _ =
+                C.query_stream ~get client "some.endpoint"
+                  (`Assoc [("a", `String "b c")])
+              in
+              let* body = Cohttp_lwt.Body.to_string body in
+              Lwt.return_ok body )
+            (function
+              | Hermes.Xrpc_error {status; _} ->
+                  Lwt.return_error status
+              | e ->
+                  Lwt.reraise e ) )
+    in
+    Alcotest.(check int) "isn't sent twice" 0 (List.length requests) ;
+    Lwt.return result
+  in
+  let check = Alcotest.(check (result string int)) in
+  check "the body" (Ok "file") (query `OK) ;
+  check "an error" (Error 404) (query `Not_found) ;
+  match !sent with
+  | [_; (target, headers)] ->
+      Alcotest.(check string) "target" "/xrpc/some.endpoint?a=b%20c" target ;
+      Alcotest.(check bool)
+        "with the session" true
+        (Cohttp.Header.mem headers "authorization") ;
+      Alcotest.(check (option string))
+        "accept" (Some "*/*")
+        (Cohttp.Header.get headers "accept")
+  | _ ->
+      fail "expected two requests"
+
 (* the body is somewhere else, which the session isn't for *)
 let test_query_stream_redirected () =
   let query ?get_redirected ?(headers = [("Location", "/files/abc?a=b")]) () =
@@ -465,7 +511,8 @@ let query_tests =
   ; ("query empty response", `Quick, test_query_empty_response)
   ; ("query bytes", `Quick, test_query_bytes)
   ; ("query stream", `Quick, test_query_stream)
-  ; ("query stream redirected", `Quick, test_query_stream_redirected) ]
+  ; ("query stream redirected", `Quick, test_query_stream_redirected)
+  ; ("query stream with another client", `Quick, test_query_stream_with) ]
 
 let procedure_tests =
   [ ("procedure success", `Quick, test_procedure_success)

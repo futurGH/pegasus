@@ -8,6 +8,8 @@ type migration_step =
   | Enter2FA
   | ChooseRepo
   | ImportingData
+  | ChooseSpaces
+  | SpaceFailures
   | BlobFailures
   | EnterPlcToken
   | UpdateDid
@@ -23,6 +25,10 @@ let step_of_string = function
       ChooseRepo
   | "importing_data" ->
       ImportingData
+  | "choose_spaces" ->
+      ChooseSpaces
+  | "space_failures" ->
+      SpaceFailures
   | "blob_failures" ->
       BlobFailures
   | "enter_plc_token" ->
@@ -41,10 +47,12 @@ let step_to_label = function
       "enter credentials"
   | Enter2FA ->
       "two-factor authentication"
-  | ChooseRepo ->
+  | ChooseRepo | ChooseSpaces ->
       "choose a copy"
   | ImportingData ->
       "importing data"
+  | SpaceFailures ->
+      "spaces need attention"
   | BlobFailures ->
       "media needs attention"
   | EnterPlcToken ->
@@ -57,7 +65,13 @@ let step_to_label = function
       "error"
 
 let step_to_number = function
-  | EnterCredentials | Enter2FA | ChooseRepo | ImportingData | BlobFailures ->
+  | EnterCredentials
+  | Enter2FA
+  | ChooseRepo
+  | ImportingData
+  | ChooseSpaces
+  | SpaceFailures
+  | BlobFailures ->
       1
   | EnterPlcToken | UpdateDid ->
       2
@@ -319,15 +333,22 @@ let describe_wait seconds =
 
 let it_or_them n = if n = 1 then "it" else "them"
 
-module BlobProgress = struct
-  let[@react.component] make ~csrf_token ~did ~blobs_imported ~blobs_failed
-      ~blobs_wait () =
+type space_progress = {copied: int; total: int} [@@deriving json]
+
+let describe_spaces {copied; total} =
+  if total = 0 then ""
+  else
+    Printf.sprintf "%d of %d %s copied" copied total
+      (if total = 1 then "space" else "spaces")
+
+(* copies spaces first, and then files *)
+module ImportProgress = struct
+  let[@react.component] make ~csrf_token ~did ~space_progress ~blobs_imported
+      ~blobs_failed ~wait () =
     let form_ref : Dom.htmlFormElement Js.nullable React.ref =
       useRef Js.Nullable.null
     in
-    let seconds_left, set_seconds_left =
-      React.useState (fun () -> blobs_wait)
-    in
+    let seconds_left, set_seconds_left = React.useState (fun () -> wait) in
     (* goes on by itself, after a brief delay or once the wait is over *)
     React.useEffect0 (fun () ->
         let submit () =
@@ -338,12 +359,12 @@ module BlobProgress = struct
           | None ->
               ()
         in
-        if blobs_wait <= 0 then
+        if wait <= 0 then
           let timer_id = Js.Global.setTimeout ~f:submit 100 in
           Some (fun () -> Js.Global.clearTimeout timer_id)
         else
           (* timers can be late, for example while a laptop sleeps *)
-          let until = Js.Date.now () +. (float_of_int blobs_wait *. 1000.) in
+          let until = Js.Date.now () +. (float_of_int wait *. 1000.) in
           let is_submitted = ref false in
           let tick () =
             let left =
@@ -357,12 +378,26 @@ module BlobProgress = struct
           in
           let timer_id = Js.Global.setInterval ~f:tick 1000 in
           Some (fun () -> Js.Global.clearInterval timer_id) ) ;
-    let is_long_wait = blobs_wait > 10 * 60 && seconds_left > 0 in
-    let progress =
-      if blobs_failed > 0 then
-        Printf.sprintf "%d files copied, %d to go" blobs_imported blobs_failed
-      else Printf.sprintf "%d files copied" blobs_imported
+    let is_long_wait = wait > 10 * 60 && seconds_left > 0 in
+    let title, progress, things, left, skip_action =
+      match space_progress with
+      | Some ({copied; total} as spaces) ->
+          ( (if total = 0 then "Looking for spaces..." else "Copying spaces...")
+          , describe_spaces spaces
+          , "spaces"
+          , (if total = 0 then 2 else total - copied)
+          , "continue_without_spaces" )
+      | None ->
+          ( "Importing media..."
+          , ( if blobs_failed > 0 then
+                Printf.sprintf "%d files copied, %d to go" blobs_imported
+                  blobs_failed
+              else Printf.sprintf "%d files copied" blobs_imported )
+          , "files"
+          , blobs_failed
+          , "continue_without_blobs" )
     in
+    let without = "continue without " ^ it_or_them left in
     <div>
       ( if seconds_left > 0 then
           <div role="status" className="py-4">
@@ -370,19 +405,19 @@ module BlobProgress = struct
             <p className="text-sm text-mist-100">
               (string
                  (Printf.sprintf
-                    "Only so many files can be copied at a time. This \
-                     continues by itself in %s, so please keep this page open."
+                    "Only so many %s can be copied at a time. This continues \
+                     by itself in %s, so please keep this page open."
+                    things
                     (describe_wait seconds_left) ) )
             </p>
             ( if is_long_wait then
                 <p className="text-sm text-mist-100 mt-2">
                   (string
                      (Printf.sprintf
-                        "If you don't want to wait, you can continue without \
-                         %s. Nothing is lost on your current PDS, and your \
-                         account there stays active, so that you can still get \
-                         %s."
-                        (it_or_them blobs_failed) (it_or_them blobs_failed) ) )
+                        "If you don't want to wait, you can %s. Nothing is \
+                         lost on your current PDS, and your account there \
+                         stays active, so that you can still get %s."
+                        without (it_or_them left) ) )
                 </p>
               else null )
           </div>
@@ -392,9 +427,7 @@ module BlobProgress = struct
               className="animate-spin w-8 h-8 border-2 border-mana-100 \
                          border-t-transparent rounded-full mb-4"
             />
-            <p className="text-mist-100 text-center mb-1">
-              (string "Importing media...")
-            </p>
+            <p className="text-mist-100 text-center mb-1">(string title)</p>
             <p className="text-sm text-mist-80 text-center">
               (string progress)
             </p>
@@ -404,19 +437,249 @@ module BlobProgress = struct
       </form>
       ( if is_long_wait then
           <form className="w-full mt-2">
-            <FormFields csrf_token action="continue_without_blobs" ?did />
+            <FormFields csrf_token action=skip_action ?did />
             <Button
               type_="submit"
               formMethod="post"
               kind=`Secondary
               className="w-full">
-              (string ("continue without " ^ it_or_them blobs_failed))
+              (string without)
             </Button>
           </form>
         else null )
       ( if seconds_left > 0 then
           <CancelMigration csrf_token ?did label="Cancel migration" />
         else null )
+    </div>
+end
+
+(** some that can't be copied for the same reason *)
+type space_group = {reason: string; names: string list; more: int}
+[@@deriving json]
+
+type space_problems =
+  { failed: int  (** out of [total] *)
+  ; total: int
+  ; unlisted: string option [@default None]
+        (** why it isn't known which spaces there are *)
+  ; is_off: bool  (** this PDS doesn't have spaces *)
+  ; groups: space_group list
+  ; has_more_groups: bool }
+[@@deriving json]
+
+module SpaceFailuresView = struct
+  let paragraph i text =
+    <p
+      key=(string_of_int i) className="text-sm text-mist-100 mb-2 wrap-anywhere">
+      (string text)
+    </p>
+
+  let show_group ~with_reason i {reason; names; more} =
+    <div key=(string_of_int i) className="mb-2">
+      ( if with_reason then
+          <p className="text-sm text-mist-100 wrap-anywhere">(string reason)</p>
+        else null )
+      <ul className="list-disc pl-5 text-sm text-mana-100">
+        ( List.mapi
+            (fun i name ->
+              <li key=(string_of_int i) className="wrap-anywhere">
+                (string name)
+              </li> )
+            names
+        |> Array.of_list |> array )
+        ( if more > 0 then
+            <li className="text-mist-100">
+              (string (Printf.sprintf "and %d more" more))
+            </li>
+          else null )
+      </ul>
+    </div>
+
+  let[@react.component] make ~csrf_token ~did ~problems () =
+    let is_submitting, set_is_submitting = React.useState (fun () -> false) in
+    let handle_submit _ = set_is_submitting (fun _ -> true) in
+    let {failed; total; unlisted; is_off; groups; has_more_groups} = problems in
+    let title, explanations, left =
+      match unlisted with
+      | Some reason ->
+          ( "We couldn't find out if your account has spaces"
+          , [ "Spaces are where some apps keep what you share with certain \
+               people instead of everyone. " ^ reason ]
+          , 2 )
+      | None when is_off ->
+          ( "Your spaces can't move here"
+          , [ Printf.sprintf
+                "Spaces are where some apps keep what you share with certain \
+                 people instead of everyone. Your account has %s on your \
+                 current PDS, but this PDS doesn't have them turned on. Its \
+                 administrator can change that."
+                (if total = 1 then "one" else string_of_int total) ]
+          , failed )
+      | None ->
+          ( ( if failed = 1 then "One of your spaces could not be copied"
+              else "Some of your spaces could not be copied" )
+          , ( if failed < total then
+                [ Printf.sprintf "%d of your %d spaces are here."
+                    (total - failed) total ]
+              else [] )
+          , failed )
+    in
+    let explanations =
+      if has_more_groups then
+        explanations @ ["These are only some of the reasons."]
+      else explanations
+    in
+    <div>
+      ( if is_submitting then
+          <LoadingSpinner messages=[|"Copying your spaces..."|] />
+        else null )
+      <div className=(if is_submitting then "hidden" else "")>
+        <div
+          className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg \
+                     p-4 mb-4">
+          <h2 className="font-medium text-phoenix-100 mb-2">(string title)</h2>
+          (List.mapi paragraph explanations |> Array.of_list |> array)
+          ( match unlisted with
+          | Some _ ->
+              null
+          | None ->
+              List.mapi (show_group ~with_reason:(not is_off)) groups
+              |> Array.of_list |> array )
+          <p className="text-sm text-mist-100">
+            (string
+               (Printf.sprintf
+                  "Nothing is lost on your current PDS. You can try again now \
+                   or later, or continue without %s. Your account there then \
+                   stays active, so that you can still get what's in %s, but \
+                   apps will only look for %s here."
+                  (it_or_them left) (it_or_them left) (it_or_them left) ) )
+          </p>
+        </div>
+        <form className="w-full mb-3" onSubmit=handle_submit>
+          <FormFields csrf_token action="continue_blobs" ?did />
+          <Button type_="submit" formMethod="post" className="w-full">
+            (string "try again")
+          </Button>
+        </form>
+        <form className="w-full" onSubmit=handle_submit>
+          <FormFields csrf_token action="continue_without_spaces" ?did />
+          <Button
+            type_="submit" formMethod="post" kind=`Secondary className="w-full">
+            (string ("continue without " ^ it_or_them left))
+          </Button>
+        </form>
+        <CancelMigration csrf_token ?did label="Cancel migration" />
+      </div>
+    </div>
+end
+
+(** how much there is in a copy of a space *)
+type space_size = {records: int; members: int} [@@deriving json]
+
+type older_space =
+  {uri: string; name: string; here: space_size; there: space_size}
+[@@deriving json]
+
+(** spaces that are here from an earlier stay, with much more in them than now *)
+type older_spaces = {copies: older_space list; more: int} [@@deriving json]
+
+let count_records n =
+  if n = 1 then "1 record" else Printf.sprintf "%d records" n
+
+let count_members n =
+  if n = 1 then "1 member" else Printf.sprintf "%d members" n
+
+module ChooseSpacesForm = struct
+  let describe ~with_members {records; members} =
+    if with_members then count_records records ^ " and " ^ count_members members
+    else count_records records
+
+  let show_option ~uri ~value ~label ~size =
+    <label className="flex items-start gap-2 text-sm text-mist-100 mb-1">
+      <input
+        type_="radio"
+        name=("copy:" ^ uri)
+        value
+        required=true
+        className="mt-1 flex-shrink-0 accent-mana-100"
+      />
+      <span>
+        (string (label ^ ", with "))
+        <span className="text-mana-100">(string size)</span>
+      </span>
+    </label>
+
+  let show_space {uri; name; here; there} =
+    let with_members = here.members > 0 || there.members > 0 in
+    let describe = describe ~with_members in
+    <fieldset key=uri className="mb-4">
+      <legend className="text-sm font-medium text-mana-100 mb-1 wrap-anywhere">
+        (string name)
+      </legend>
+      (show_option ~uri ~value:"there" ~label:"the copy on your current PDS"
+         ~size:(describe there) )
+      (show_option ~uri ~value:"here" ~label:"the older copy on this PDS"
+         ~size:(describe here) )
+    </fieldset>
+
+  let[@react.component] make ~csrf_token ~did ~spaces () =
+    let is_submitting, set_is_submitting = React.useState (fun () -> false) in
+    let handle_submit _ = set_is_submitting (fun _ -> true) in
+    let {copies; more} = spaces in
+    let count = List.length copies + more in
+    <div>
+      ( if is_submitting then
+          <LoadingSpinner messages=[|"Copying your spaces..."|] />
+        else null )
+      <div className=(if is_submitting then "hidden" else "")>
+        <div
+          className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg \
+                     p-4 mb-4">
+          <h2 className="font-medium text-phoenix-100 mb-2">
+            (string
+               (Printf.sprintf
+                  "Most of what was in %s isn't on your current PDS"
+                  ( if count = 1 then "one of your spaces"
+                    else Printf.sprintf "%d of your spaces" count ) ) )
+          </h2>
+          <p className="text-sm text-mist-100">
+            (string
+               (Printf.sprintf
+                  "Spaces are where some apps keep what you share with certain \
+                   people instead of everyone. This PDS still has %s from when \
+                   your account was here before."
+                  ( if count = 1 then "an older copy of this one"
+                    else "older copies of these" ) ) )
+          </p>
+        </div>
+        <form className="w-full" onSubmit=handle_submit>
+          <FormFields csrf_token action="choose_spaces" ?did />
+          (List.map show_space copies |> Array.of_list |> array)
+          ( if more > 0 then
+              <p className="text-sm text-mist-100 mb-4">
+                (string
+                   (Printf.sprintf "You'll be asked about %d more after this."
+                      more ) )
+              </p>
+            else null )
+          <p className="text-xs text-mist-80 mb-2">
+            (string
+               "Use the copy on your current PDS if you deleted the rest \
+                yourself. The one here will be replaced for good." )
+          </p>
+          <p className="text-xs text-mist-80 mb-3">
+            (string
+               "Use the older copy if things went missing. Everything in it is \
+                then as it was when you left this PDS. Anything newer stays on \
+                your current one, where your account is deactivated after the \
+                move." )
+          </p>
+          <Button type_="submit" formMethod="post" className="w-full">
+            (string "continue")
+          </Button>
+        </form>
+        <CancelMigration csrf_token ?did label="Cancel migration" />
+      </div>
     </div>
 end
 
@@ -489,8 +752,6 @@ module BlobFailuresView = struct
 end
 
 module ChooseRepoForm = struct
-  let count n = if n = 1 then "1 record" else Printf.sprintf "%d records" n
-
   let[@react.component] make ~csrf_token ~did ~records_here ~records_there () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
@@ -511,7 +772,8 @@ module ChooseRepoForm = struct
                   "This PDS already has an older copy of your account, with \
                    %s. Your current PDS has %s. Records are your posts, likes, \
                    follows and so on."
-                  (count records_here) (count records_there) ) )
+                  (count_records records_here)
+                  (count_records records_there) ) )
           </p>
         </div>
         <form className="w-full mb-4" onSubmit=handle_submit>
@@ -598,7 +860,11 @@ module PlcTokenForm = struct
     </div>
 end
 
-type did_document = {domain: string; endpoint: string; signing_key: string}
+type did_document =
+  { domain: string
+  ; endpoint: string
+  ; signing_key: string
+  ; kem_key: string option [@default None]  (** for spaces *) }
 [@@deriving json]
 
 module UpdateDidView = struct
@@ -608,7 +874,7 @@ module UpdateDidView = struct
     let messages =
       [|"Copying your latest changes..."; "Checking your did.json..."|]
     in
-    let {domain; endpoint; signing_key} = document in
+    let {domain; endpoint; signing_key; kem_key} = document in
     let value label text =
       <div className="mb-3">
         <p className="text-sm text-mist-100">(string label)</p>
@@ -624,12 +890,26 @@ module UpdateDidView = struct
           (string
              (Printf.sprintf
                 "Your data is on this PDS now. To complete the migration, \
-                 change these two values in https://%s/.well-known/did.json. \
+                 change these %s values in https://%s/.well-known/did.json. \
                  Anything that changed in the meantime is copied too."
+                (if kem_key = None then "two" else "three")
                 domain ) )
         </p>
         (value "serviceEndpoint of #atproto_pds" endpoint)
         (value "publicKeyMultibase of #atproto" signing_key)
+        ( match kem_key with
+        | Some key ->
+            <div>
+              (value "publicKeyMultibase of #atproto_kem" key)
+              <p className="text-xs text-mist-80 -mt-2 mb-3">
+                (string
+                   "This one is for spaces. If it isn't in your did.json yet, \
+                    add it next to #atproto, with the same type and \
+                    controller." )
+              </p>
+            </div>
+        | None ->
+            null )
         <form className="mt-4" onSubmit=handle_submit>
           <FormFields csrf_token action="continue_blobs" ?did />
           <Button type_="submit" formMethod="post">
@@ -648,7 +928,7 @@ let display_name name =
 
 module CompleteView = struct
   let[@react.component] make ~handle ~blobs_failed ~old_account_deactivated
-      ~old_account_deactivation_error ~notices () =
+      ~old_account_deactivation_error ~old_account_kept ~notices () =
     <div className="py-4">
       <div className="flex items-center gap-3 mb-4">
         <div
@@ -713,6 +993,10 @@ module CompleteView = struct
                           is still active, so that you can get %s from there. \
                           After that, sign in there to deactivate it."
                          (count_files blobs_failed) (it_or_them blobs_failed)
+                     else if old_account_kept then
+                       "Your account on your old PDS is still active, so that \
+                        you can get what isn't here. After that, sign in there \
+                        to deactivate it."
                      else
                        "If your account on your old PDS is still active, sign \
                         in there to deactivate it." ) )
@@ -779,12 +1063,16 @@ type props =
   ; invite_code: string option [@default None]
   ; blobs_imported: int [@default 0]
   ; blobs_failed: int [@default 0]
-  ; blobs_wait: int [@default 0]
+  ; wait: int [@default 0]
   ; blobs_untried: int [@default 0]
   ; blob_problem: string option [@default None]
+  ; space_progress: space_progress option [@default None]
+  ; older_spaces: older_spaces option [@default None]
+  ; space_problems: space_problems option [@default None]
   ; did_document: did_document option [@default None]
   ; old_account_deactivated: bool [@default false]
   ; old_account_deactivation_error: string option [@default None]
+  ; old_account_kept: bool [@default false]  (** for what couldn't be copied *)
   ; notices: string list [@default []]
   ; records_here: int option [@default None]
   ; records_there: int option [@default None]
@@ -805,12 +1093,16 @@ let[@react.component] make
        ; invite_code
        ; blobs_imported
        ; blobs_failed
-       ; blobs_wait
+       ; wait
        ; blobs_untried
        ; blob_problem
+       ; space_progress
+       ; older_spaces
+       ; space_problems
        ; did_document
        ; old_account_deactivated
        ; old_account_deactivation_error
+       ; old_account_kept
        ; notices
        ; records_here
        ; records_there
@@ -891,7 +1183,21 @@ let[@react.component] make
           records_there=(Option.value ~default:0 records_there)
         />
     | ImportingData ->
-        <BlobProgress csrf_token did blobs_imported blobs_failed blobs_wait />
+        <ImportProgress
+          csrf_token did space_progress blobs_imported blobs_failed wait
+        />
+    | ChooseSpaces -> (
+      match older_spaces with
+      | Some spaces ->
+          <ChooseSpacesForm csrf_token did spaces />
+      | None ->
+          <ErrorView csrf_token did /> )
+    | SpaceFailures -> (
+      match space_problems with
+      | Some problems ->
+          <SpaceFailuresView csrf_token did problems />
+      | None ->
+          <ErrorView csrf_token did /> )
     | BlobFailures ->
         <BlobFailuresView csrf_token did blobs_failed blobs_untried blob_problem
         />
@@ -909,6 +1215,7 @@ let[@react.component] make
           blobs_failed
           old_account_deactivated
           old_account_deactivation_error
+          old_account_kept
           notices
         />
     | Error ->

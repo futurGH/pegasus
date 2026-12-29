@@ -46,6 +46,7 @@
   test_space_apps
   test_space_notices
   test_space_moves
+  test_moving_spaces
   space_requests)
  (package pegasus)
  (libraries
@@ -124,10 +125,10 @@
 ; the same, with other services on this machine
 
 (tests
- (names test_space_apps test_space_notices)
- (modules test_space_apps test_space_notices)
+ (names test_space_apps test_space_notices test_moving_spaces)
+ (modules test_space_apps test_space_notices test_moving_spaces)
  (package pegasus)
- (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
+ (libraries ipld pegasus space_requests str lwt lwt.unix lwt_ppx alcotest)
  (preprocess
   (pps lwt_ppx))
  (action
