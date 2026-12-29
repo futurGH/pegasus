@@ -184,6 +184,7 @@ let new_state db : State.t Lwt.t =
     ; blobs_refused= false
     ; blobs_tried= false
     ; blobs_untried= 0
+    ; blobs_too_large= 0
     ; plc_requested= false
     ; blob_failures_blocked= false
     ; deactivated_at= actor.deactivated_at
@@ -542,6 +543,23 @@ let test_bad_meta db state client =
 let test_too_large db state client =
   put_there own (mine ()) ;
   put_there lobby (theirs ~records:(posts 400) ()) ;
+  put_there lounge (theirs ~records:(posts 400) ()) ;
+  (* it doesn't always say how large it is *)
+  (instead :=
+     fun name uri ->
+       if name = "getRepo" && uri = lounge then
+         Some
+           (fun _ ->
+             let%lwt archive = archive_there name uri >|= Option.get in
+             Dream.stream
+               ~headers:[("Content-Type", Space.Archive.content_type)]
+               (fun stream ->
+                 let half = String.length archive / 2 in
+                 let%lwt () = Dream.write stream (String.sub archive 0 half) in
+                 let%lwt () = Dream.flush stream in
+                 Dream.write stream
+                   (String.sub archive half (String.length archive - half)) ) )
+       else None ) ;
   let limit = Api.Space_.Common.max_archive_size in
   let before = !limit in
   limit := 10_000 ;
@@ -553,9 +571,17 @@ let test_too_large db state client =
         Lwt.return_unit )
   in
   let%lwt () =
-    check_problem state lobby (Some "It's too large for this PDS.")
+    Lwt_list.iter_s
+      (fun space ->
+        check_problem state space
+          (Some
+             "It's larger than this PDS allows. Its admin can raise the limit."
+          ) )
+      [lobby; lounge]
   in
-  check_records own (posts 3)
+  let%lwt () = check_records own (posts 3) in
+  let%lwt _ = copy db (retry state) client "all copied" in
+  check_records lounge (posts 400)
 
 (* something here goes wrong while a space is saved *)
 let test_not_saved db state client =

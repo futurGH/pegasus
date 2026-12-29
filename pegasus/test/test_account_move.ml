@@ -262,6 +262,7 @@ let new_state db : State.t Lwt.t =
     ; blobs_refused= false
     ; blobs_tried= false
     ; blobs_untried= 0
+    ; blobs_too_large= 0
     ; plc_requested= false
     ; blob_failures_blocked= false
     ; deactivated_at

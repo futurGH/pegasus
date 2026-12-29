@@ -275,9 +275,22 @@ let read_limited ~max_size ~too_large ~too_slow body : bytes Lwt_seq.t =
   in
   read
 
+(* whether that's clear before any of it has arrived *)
+let is_larger_than max_size response =
+  match Cohttp.Response.encoding response with
+  | Fixed size ->
+      Int64.compare size (Int64.of_int max_size) > 0
+  | Chunked | Unknown ->
+      false
+
+let repo_too_large =
+  "it's larger than this PDS allows. Its admin can raise the limit."
+
+(* also returns how to stop downloading it, which has to be done whenever the rest of it
+   isn't needed *)
 let fetch_repo ~did client =
   try%lwt
-    let%lwt body, content_type =
+    let%lwt {response; body; close}, content_type =
       Hermes.query_stream client "com.atproto.sync.getRepo"
         (`Assoc [("did", `String did)])
     in
@@ -289,22 +302,30 @@ let fetch_repo ~did client =
       media_type <> "application/vnd.ipld.car"
       && media_type <> "application/octet-stream"
     then
+      let%lwt () = close () in
       Lwt.return_error
         ("Failed to fetch repo: unexpected content type " ^ content_type)
+    else if is_larger_than Env.max_repo_import_size response then
+      let%lwt () = close () in
+      Lwt.return_error ("Failed to import repository: " ^ repo_too_large)
     else
-      read_limited body
-        ~max_size:(1024 * 1024 * 1024)
-        ~too_large:(Failure "repository export exceeds 1 GiB safety limit")
-        ~too_slow:
-          (Failure
-             "your current PDS is sending it too slowly. Please try again \
-              later." )
-      |> Lwt.return_ok
+      let stream =
+        read_limited body ~max_size:Env.max_repo_import_size
+          ~too_large:(Failure repo_too_large)
+          ~too_slow:
+            (Failure
+               "your current PDS is sending it too slowly. Please try again \
+                later." )
+      in
+      Lwt.return_ok (stream, close)
   with exn ->
     Lwt.return_error (describe_failure "Downloading your repository failed" exn)
 
+exception Blob_too_large
+
 type blob_error =
   | Unavailable of string
+  | Too_large  (** for this server *)
   | Wait_until of float
       (** the old PDS has a limit on requests, and doesn't send more before that *)
 
@@ -329,10 +350,7 @@ let fetch_blob ?space ~did ~cid client :
   let is_redirected = ref false in
   let get_redirected ~headers uri =
     is_redirected := true ;
-    let%lwt {response; body; _} =
-      Util.Http.get ~public_only:true ~headers uri
-    in
-    Lwt.return (response, body)
+    Util.Http.get ~public_only:true ~headers uri
   in
   let query () =
     match space with
@@ -348,27 +366,37 @@ let fetch_blob ?space ~did ~cid client :
              ; ("cid", `String cid) ] )
   in
   try%lwt
-    let%lwt body, content_type = Lwt_unix.with_timeout 30.0 query in
+    let%lwt {response; body; close}, content_type =
+      Lwt_unix.with_timeout 30.0 query
+    in
     let stream = Cohttp_lwt.Body.to_stream body in
-    let max_blob_bytes = 250 * 1024 * 1024 in
     let buffer = Buffer.create 65_536 in
     let rec read () =
       match%lwt Lwt_stream.get stream with
       | None ->
           Lwt.return_unit
       | Some chunk ->
-          if String.length chunk > max_blob_bytes - Buffer.length buffer then
-            Lwt.fail_with "blob exceeds 250 MiB safety limit"
+          if String.length chunk > Env.blob_upload_limit - Buffer.length buffer
+          then Lwt.fail Blob_too_large
           else (
             Buffer.add_string buffer chunk ;
             read () )
     in
-    let%lwt () = Lwt_unix.with_timeout 120.0 read in
+    let%lwt () =
+      Lwt.finalize
+        (fun () ->
+          if is_larger_than Env.blob_upload_limit response then
+            Lwt.fail Blob_too_large
+          else Lwt_unix.with_timeout 120.0 read )
+        close
+    in
     let mimetype = if !is_redirected then None else Some content_type in
     Lwt.return_ok (Buffer.to_bytes buffer, mimetype)
   with
   | Hermes.Xrpc_error {status= 429; _} ->
       Lwt.return_error (Wait_until (get_wait_until client))
+  | Blob_too_large ->
+      Lwt.return_error Too_large
   | exn ->
       Lwt.return_error
         (Unavailable (describe_failure ("Failed to fetch blob " ^ cid) exn))

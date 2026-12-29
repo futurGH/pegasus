@@ -208,13 +208,10 @@ let max_delay = ref 30.
 let fetch_archive client ~nsid ~params (f : Star.stream -> 'a Lwt.t) :
     ('a, error) Lwt_result.t =
   let close = ref (fun () -> Lwt.return_unit) in
-  let get ~headers uri =
-    let%lwt exchange = Util.Http.start ~public_only:true ~headers `GET uri in
-    close := exchange.close ;
-    Lwt.return (exchange.response, exchange.body)
-  in
   let max_size = !Space_.Common.max_archive_size in
-  let too_large = Refused "It's too large for this PDS." in
+  let too_large =
+    Refused "It's larger than this PDS allows. Its admin can raise the limit."
+  in
   let rec without_interruption (archive : Star.stream) : Star.stream =
    fun () ->
     match%lwt archive () with
@@ -230,15 +227,18 @@ let fetch_archive client ~nsid ~params (f : Star.stream -> 'a Lwt.t) :
   Lwt.finalize
     (fun () ->
       try%lwt
-        let%lwt body, _ =
+        let%lwt exchange, _ =
           Lwt_unix.with_timeout !max_delay (fun () ->
-              Hermes.query_stream ~get client nsid
+              Hermes.query_stream client nsid
                 (`Assoc
                    (List.map
                       (fun (name, value) -> (name, `String value))
                       params ) ) )
         in
-        Remote.read_limited ~max_size ~too_large ~too_slow:Too_slow body
+        close := exchange.close ;
+        if Remote.is_larger_than max_size exchange.response then raise too_large ;
+        Remote.read_limited ~max_size ~too_large ~too_slow:Too_slow
+          exchange.body
         |> without_interruption |> f |> Lwt.map Result.ok
       with
       | Not_unfinished ->

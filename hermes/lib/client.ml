@@ -42,13 +42,13 @@ module type S = sig
   val query_bytes : t -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
   val query_stream :
-       ?get:(headers:Cohttp.Header.t -> Uri.t -> Http_backend.response Lwt.t)
-    -> ?get_redirected:
-         (headers:Cohttp.Header.t -> Uri.t -> Http_backend.response Lwt.t)
+       ?get_redirected:
+         (headers:Cohttp.Header.t -> Uri.t -> Http_backend.exchange Lwt.t)
     -> t
     -> string
     -> Yojson.Safe.t
-    -> (Cohttp_lwt.Body.t * string) Lwt.t
+    -> (Http_backend.exchange * string) Lwt.t
+  (** the caller has to close the exchange if it doesn't read all of the body *)
 
   val procedure_bytes :
        t
@@ -169,7 +169,8 @@ module Make (Http : Http_backend.S) : S = struct
       ([("User-Agent", "hermes/1.0"); ("Accept", accept)] @ t.headers @ extra)
 
   (* for json responses *)
-  let read_body ?(max_size = 10 * 1024 * 1024) body =
+  let read_body ?(max_size = 10 * 1024 * 1024)
+      ({body; close; _} : Http_backend.exchange) =
     let buffer = Buffer.create 4096 in
     let add chunk =
       if String.length chunk > max_size - Buffer.length buffer then
@@ -180,8 +181,11 @@ module Make (Http : Http_backend.S) : S = struct
     in
     Lwt.catch
       (fun () ->
-        Lwt_unix.with_timeout 120.0 (fun () ->
-            Lwt_stream.iter_s add (Cohttp_lwt.Body.to_stream body) ) )
+        Lwt.finalize
+          (fun () ->
+            Lwt_unix.with_timeout 120.0 (fun () ->
+                Lwt_stream.iter_s add (Cohttp_lwt.Body.to_stream body) ) )
+          close )
       (fun exn ->
         Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
           ~message:(Printexc.to_string exn) () )
@@ -199,15 +203,15 @@ module Make (Http : Http_backend.S) : S = struct
       |> fun u -> Uri.with_query u query
     in
     let headers = make_headers t in
-    let* resp, body =
+    let* exchange =
       Lwt.catch
         (fun () -> Lwt_unix.with_timeout 30.0 (fun () -> Http.get ~headers uri))
         (fun exn ->
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = read_status t resp in
-    let* body_str = read_body body in
+    let status = read_status t exchange.response in
+    let* body_str = read_body exchange in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
         (* empty response, try parsing empty object *)
@@ -257,7 +261,7 @@ module Make (Http : Http_backend.S) : S = struct
           (Cohttp_lwt.Body.empty, "application/json")
     in
     let headers = make_headers ~extra:[("Content-Type", content_type)] t in
-    let* resp, resp_body =
+    let* exchange =
       Lwt.catch
         (fun () ->
           Lwt_unix.with_timeout 30.0 (fun () -> Http.post ~headers ~body uri) )
@@ -265,8 +269,8 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = read_status t resp in
-    let* body_str = read_body resp_body in
+    let status = read_status t exchange.response in
+    let* body_str = read_body exchange in
     if status >= 200 && status < 300 then
       if String.length body_str = 0 then
         match of_yojson (`Assoc []) with
@@ -306,7 +310,7 @@ module Make (Http : Http_backend.S) : S = struct
       |> fun u -> Uri.with_query u query
     in
     let headers = make_headers ~accept:"*/*" t in
-    let* resp, body =
+    let* {response= resp; body; _} =
       Lwt.catch
         (fun () -> Lwt_unix.with_timeout 120.0 (fun () -> Http.get ~headers uri))
         (fun exn ->
@@ -350,8 +354,8 @@ module Make (Http : Http_backend.S) : S = struct
     | _ ->
         None
 
-  let query_stream ?(get = Http.get) ?get_redirected (t : t) (nsid : string)
-      (params : Yojson.Safe.t) : (Cohttp_lwt.Body.t * string) Lwt.t =
+  let query_stream ?get_redirected (t : t) (nsid : string)
+      (params : Yojson.Safe.t) : (Http_backend.exchange * string) Lwt.t =
     let* () =
       match t.on_request with Some f -> f t | None -> Lwt.return_unit
     in
@@ -361,36 +365,37 @@ module Make (Http : Http_backend.S) : S = struct
       |> fun u -> Uri.with_query u query
     in
     let headers = make_headers ~accept:"*/*" t in
-    let send () =
-      let* resp, body = get ~headers uri in
-      match (get_redirected, redirect_target uri resp) with
+    let get () =
+      let* ({response; close; _} as exchange : Http_backend.exchange) =
+        Http.get ~headers uri
+      in
+      match (get_redirected, redirect_target uri response) with
       | Some get_redirected, Some target ->
-          (* the connection stays open until all of it is read *)
-          let* _ = read_body body in
+          let* () = close () in
           (* the session is only for the service itself *)
           let headers = Cohttp.Header.remove headers "Authorization" in
           get_redirected ~headers target
       | _ ->
-          Lwt.return (resp, body)
+          Lwt.return exchange
     in
-    let* resp, body =
+    let* exchange =
       Lwt.catch
-        (fun () -> Lwt_unix.with_timeout 120.0 send)
+        (fun () -> Lwt_unix.with_timeout 120.0 get)
         (fun exn ->
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = read_status t resp in
+    let status = read_status t exchange.response in
     if status >= 200 && status < 300 then
       let content_type =
-        Cohttp.Response.headers resp
+        Cohttp.Response.headers exchange.response
         |> fun h ->
         Cohttp.Header.get h "content-type"
         |> Option.value ~default:"application/octet-stream"
       in
-      Lwt.return (body, content_type)
+      Lwt.return (exchange, content_type)
     else
-      let* body_str = read_body body in
+      let* body_str = read_body exchange in
       let payload =
         try
           let json = Json_input.of_existing_string body_str in
@@ -426,7 +431,7 @@ module Make (Http : Http_backend.S) : S = struct
     let headers =
       make_headers ~extra:[("Content-Type", content_type)] ~accept:"*/*" t
     in
-    let* resp, resp_body =
+    let* {response= resp; body= resp_body; _} =
       Lwt.catch
         (fun () ->
           Lwt_unix.with_timeout 120.0 (fun () -> Http.post ~headers ~body uri) )
@@ -474,7 +479,7 @@ module Make (Http : Http_backend.S) : S = struct
     in
     let body = Cohttp_lwt.Body.of_string (Bytes.to_string blob_data) in
     let headers = make_headers ~extra:[("Content-Type", content_type)] t in
-    let* resp, resp_body =
+    let* exchange =
       Lwt.catch
         (fun () ->
           Lwt_unix.with_timeout 120.0 (fun () -> Http.post ~headers ~body uri) )
@@ -482,8 +487,8 @@ module Make (Http : Http_backend.S) : S = struct
           Types.raise_xrpc_error_raw ~status:0 ~error:"NetworkError"
             ~message:(Printexc.to_string exn) () )
     in
-    let status = read_status t resp in
-    let* body_str = read_body resp_body in
+    let status = read_status t exchange.response in
+    let* body_str = read_body exchange in
     if status >= 200 && status < 300 then
       let json = Json_input.of_existing_string body_str in
       match of_yojson json with
