@@ -17,6 +17,9 @@ exception UpstreamFailureError of string
 
 exception Redirect of string
 
+(* HTTP 400, for /oauth. the error is one of the codes that oauth has for this *)
+exception OauthError of (string * string)
+
 (* HTTP 400, { error: "..." } — https://datatracker.ietf.org/doc/html/rfc9449#section-8 *)
 exception DpopAuthError of string
 
@@ -31,7 +34,8 @@ let is_xrpc_error = function
   | NotFoundError _
   | PayloadTooLargeError
   | NotImplementedError _
-  | UpstreamFailureError _ ->
+  | UpstreamFailureError _
+  | OauthError _ ->
       true
   | _ ->
       false
@@ -52,6 +56,8 @@ let not_found ?(name = "NotFound") msg = raise (NotFoundError (name, msg))
 let not_implemented msg = raise (NotImplementedError msg)
 
 let upstream_failure msg = raise (UpstreamFailureError msg)
+
+let oauth error description = raise (OauthError (error, description))
 
 let dpop_auth error = raise (DpopAuthError error)
 
@@ -74,6 +80,8 @@ let printer = function
       Some (Printf.sprintf "Not implemented: %s" message)
   | UpstreamFailureError message ->
       Some (Printf.sprintf "Upstream failure: %s" message)
+  | OauthError (error, description) ->
+      Some (Printf.sprintf "OAuth error (%s): %s" error description)
   | DpopAuthError error ->
       Some (Printf.sprintf "DPoP auth error (%s)" error)
   | DpopResourceError error ->
@@ -112,6 +120,14 @@ let exn_to_response exn =
   | UpstreamFailureError message ->
       Log.debug (fun log -> log "upstream failure: %s" message) ;
       format_response "UpstreamFailure" message `Bad_Gateway
+  | OauthError (error, description) ->
+      Log.debug (fun log -> log "oauth error: %s - %s" error description) ;
+      Dream.json ~status:`Bad_Request ~headers:[("Cache-Control", "no-store")]
+      @@ Yojson.Safe.to_string
+      @@ `Assoc
+           [ ("error", `String error)
+           ; ("error_description", `String description)
+           ; ("message", `String description) ]
   | DpopAuthError e ->
       Log.debug (fun log -> log "dpop auth error") ;
       Dream.json ~status:`Bad_Request

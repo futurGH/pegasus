@@ -11,25 +11,6 @@ let max_size = 64 * 1024
 
 let max_keys = 100
 
-let fetch_json url : Yojson.Safe.t Lwt.t =
-  if not (Util.Syntax.is_public_url url) then
-    failwith "the keys aren't at an https address" ;
-  let%lwt response, body =
-    (* the app is who controls this address, not where it leads to *)
-    Util.Http.fetch_response ~public_only:true ~max_redirects:0 ~max_size
-      ~headers:(Http.Header.of_list [("Accept", "application/json")])
-      (Uri.of_string url)
-  in
-  if Http.Response.status response <> `OK then
-    failwith
-      ( "got http "
-      ^ Http.Status.to_string (Http.Response.status response)
-      ^ " from " ^ url )
-  else if not (Util.Http.is_json response) then
-    (* others could have uploaded it to the same server *)
-    failwith ("not served as json: " ^ url)
-  else Lwt.return (Json_input.of_existing_string body)
-
 (* every member that a private key can have *)
 let private_members = ["d"; "p"; "q"; "dp"; "dq"; "qi"; "oth"; "k"; "priv"]
 
@@ -106,13 +87,15 @@ let keys_of_jwks jwks : key list =
 
 let fetch client_id : key list Lwt.t =
   let member = Yojson.Safe.Util.member in
-  let%lwt metadata = fetch_json client_id in
+  let%lwt metadata = Client.fetch_json ~max_size client_id in
   if member "client_id" metadata <> `String client_id then
     failwith "client_id mismatch"
   else
     match (member "jwks" metadata, member "jwks_uri" metadata) with
     | `Null, `String uri ->
-        Lwt.map keys_of_jwks (fetch_json uri)
+        (* some servers don't say what type it is *)
+        Client.fetch_json ~max_size ~needs_type:false uri
+        |> Lwt.map keys_of_jwks
     | `Null, _ ->
         failwith "the client doesn't have any keys"
     | jwks, _ ->
@@ -122,7 +105,10 @@ let fetch client_id : key list Lwt.t =
 let cache : key list Ttl_cache.String_cache.t =
   Ttl_cache.String_cache.create
     ~max_size:(8 * 1024 * 1024)
-    ~max_entry_size:(2 * max_size) Util.Time.hour ()
+    ~max_entry_size:(2 * max_size)
+    (* an app that removes a key wants it to stop working *)
+    (10 * Util.Time.minute)
+    ()
 
 let lookups = Lookups.create cache
 
@@ -132,7 +118,11 @@ let timeout = ref 10.
 let look_up client_id : (key list, string) result Lwt.t =
   try%lwt
     Lwt_unix.with_timeout !timeout (fun () -> fetch client_id) |> Lwt_result.ok
-  with exn -> Lwt.return_error (Printexc.to_string exn)
+  with e -> Lwt.return_error (Client.describe_error e)
+
+type error =
+  | Unavailable of string  (** the app's keys aren't known *)
+  | Not_found of string
 
 let multikey_of_key {alg; point; _} =
   let (module Curve : Kleidos.CURVE) =
@@ -140,21 +130,28 @@ let multikey_of_key {alg; point; _} =
   in
   Curve.pubkey_to_multikey (Bytes.of_string ("\x04" ^ point))
 
-(* the app's key for [alg] with this kid as a multikey. without a kid, the only one for
-   [alg] *)
-let find ?skip_cache ~kid ~alg client_id : (string, string) result Lwt.t =
+(* the app's key for [alg] with this kid. without a kid, the only one for [alg] *)
+let find_key ?skip_cache ~kid ~alg client_id : (key, error) result Lwt.t =
   match%lwt Lookups.find lookups ?skip_cache ~look_up client_id with
   | Error e ->
-      Lwt.return_error e
+      Lwt.return_error (Unavailable e)
   | Ok keys -> (
       let fits (key : key) =
         key.alg = alg && (Option.is_none kid || key.kid = kid)
       in
       match List.filter fits keys with
       | [key] ->
-          Lwt.return_ok (multikey_of_key key)
+          Lwt.return_ok key
       | [] ->
-          Lwt.return_error "the client doesn't have this key"
+          Lwt.return_error (Not_found "the client doesn't have this key")
       | _ ->
-          Lwt.return_error "the client has more than one key that this could be"
-      )
+          Lwt.return_error
+            (Not_found "the client has more than one key that this could be") )
+
+(* the same as a multikey *)
+let find ?skip_cache ~kid ~alg client_id : (string, string) result Lwt.t =
+  match%lwt find_key ?skip_cache ~kid ~alg client_id with
+  | Ok key ->
+      Lwt.return_ok (multikey_of_key key)
+  | Error (Unavailable e | Not_found e) ->
+      Lwt.return_error e

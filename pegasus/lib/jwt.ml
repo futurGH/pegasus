@@ -86,16 +86,21 @@ let decode_jwt jwt =
 (* this doesn't look at the token's typ, which callers that can be given more
    than one kind of token need to check.
    signatures come in two forms that are both valid, and atproto uses the one with
-   a low s. the other is never accepted from a K-256 key, but is from a P-256 one
-   unless require_low_s is set, since many libraries make either *)
-let verify_jwt ?(require_low_s = false) jwt ~pubkey =
+   a low s. many libraries make either. the other is accepted from a P-256 key unless
+   require_low_s is set, but from a K-256 one only if any_s is, which is for what apps
+   sign with their own keys *)
+let verify_jwt ?(require_low_s = false) ?(any_s = false) jwt ~pubkey =
   let verify_signature ~signing_input signature_b64 =
     let _, (module Curve : Kleidos.CURVE) = pubkey in
     let signature = Bytes.of_string (b64_decode signature_b64) in
     Bytes.length signature = 64
     && ( (not require_low_s)
        || Bytes.equal signature (Curve.low_s_normalize_signature signature) )
-    && Kleidos.verify ~pubkey ~msg:(Bytes.of_string signing_input) ~signature
+    && Kleidos.verify ~pubkey
+         ~msg:(Bytes.of_string signing_input)
+         ~signature:
+           ( if any_s then Curve.low_s_normalize_signature signature
+             else signature )
   in
   match (String.split_on_char '.' jwt, decode_jwt jwt) with
   | [header_b64; payload_b64; signature_b64], Ok (`Assoc header, payload) ->
