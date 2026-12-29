@@ -20,6 +20,7 @@ type t =
   ; socket: Lwt_unix.file_descr
   ; request: Httpun.Reqd.t option ref  (** the latest one *)
   ; mutable in_body: bool  (** whether the rest of its body is still to come *)
+  ; mutable is_cut: bool  (** whether httpun stopped reading it before that *)
   ; mutable headers_size: int  (** of the next one, so far *)
   ; mutable messages: int  (** how many can be in the queue *)
   ; mutable reads_left: int  (** in this turn *)
@@ -77,7 +78,7 @@ let read t buffer ~off ~len =
   else
     let previous = !(t.request) in
     let size = Server.read t.connection buffer ~off ~len in
-    t.in_body <- has_open_body t ;
+    t.in_body <- t.is_cut || has_open_body t ;
     if is_websocket t then
       (* a message has at least two bytes *)
       t.messages <- t.messages + (size / 2)
@@ -95,8 +96,15 @@ let read_eof t buffer ~off ~len =
   else Server.read_eof t.connection buffer ~off ~len
 
 let next_write_operation t =
-  match Server.next_write_operation t.connection with
-  | `Close _ as operation ->
+  let is_open = has_open_body t and reads_left = t.reads_left in
+  let operation = Server.next_write_operation t.connection in
+  (* httpun also closes the body when the connection should be closed after the
+     response. that's before it's sent, and could be during a read *)
+  if is_open && (not (has_open_body t)) && t.reads_left = reads_left then (
+    t.is_cut <- true ;
+    t.in_body <- true ) ;
+  match operation with
+  | `Close _ ->
       t.is_sent <- true ;
       if Option.is_none t.finishing then
         if is_websocket t then (
@@ -105,7 +113,7 @@ let next_write_operation t =
           Server.shutdown t.connection )
         else if t.in_body then finish t ;
       operation
-  | operation ->
+  | _ ->
       operation
 
 let report_write_result t = Server.report_write_result t.connection
@@ -135,6 +143,7 @@ let handle ~request_handler ~error_handler address socket =
     ; socket
     ; request
     ; in_body= false
+    ; is_cut= false
     ; headers_size= 0
     ; messages= 0
     ; reads_left= reads_per_turn

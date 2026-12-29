@@ -56,7 +56,8 @@ let stay_busy port what =
     Thread.create
       (fun () ->
         let buffer = Bytes.create 65536 in
-        while Unix.read socket buffer 0 65536 > 0 do () done )
+        let rec skip () = if Unix.read socket buffer 0 65536 > 0 then skip () in
+        skip () )
       ()
   in
   ignore (Unix.write_substring socket first 0 (String.length first)) ;
@@ -96,6 +97,7 @@ let routes =
   Dream.router
     [ Dream.get "/ok" (fun _ -> Dream.respond "ok")
     ; Dream.post "/unread" (fun _ -> Dream.respond "ok")
+    ; Dream.post "/empty" (fun _ -> Dream.empty `OK)
     ; Dream.post "/body" (body_or_error Dream.body)
     ; Dream.post "/large" (fun req ->
           Util.Http.allow_body req ~max_size:raised_limit ;
@@ -216,16 +218,37 @@ let test_early () =
 (* a client that only reads the response after sending everything gets it, even if
    the connection is closed after that *)
 let test_last () =
-  repeat 10 (fun () ->
-      with_client (fun ((input, _) as client) ->
-          let headers = ["Connection: close"] in
-          let%lwt () = send client (post "/body" ~headers 20_000_000) in
-          let%lwt () = repeat 20 (fun () -> send client megabyte) in
-          let%lwt got = receive client in
-          Alcotest.check response "response" refused got ;
-          let%lwt rest = Lwt_io.read input in
-          Alcotest.(check string) "nothing else" "" rest ;
-          Lwt.return_unit ) )
+  let check (path, expected) ~start ~is_first =
+    with_client (fun ((input, _) as client) ->
+        let%lwt () =
+          if is_first then Lwt.return_unit
+          else
+            let%lwt () = send client (request "/ok") in
+            Lwt.map ignore (receive client)
+        in
+        let headers = ["Connection: close"] in
+        let%lwt () =
+          send client
+            (post path ~headers 20_000_000 ^ String.sub megabyte 0 start)
+        in
+        (* the response can come while the server reads the start of the body *)
+        let%lwt () = Lwt_unix.sleep 0.01 in
+        let rest = String.length megabyte - start in
+        let%lwt () = send client (String.sub megabyte 0 rest) in
+        let%lwt () = repeat 19 (fun () -> send client megabyte) in
+        let%lwt got = receive client in
+        Alcotest.check response path expected got ;
+        let%lwt rest = Lwt_io.read input in
+        Alcotest.(check string) "nothing else" "" rest ;
+        Lwt.return_unit )
+  in
+  Lwt_list.iter_s
+    (fun route ->
+      Lwt_list.iter_s
+        (fun (start, is_first) ->
+          repeat 3 (fun () -> check route ~start ~is_first) )
+        [(0, true); (0, false); (1000, true); (1000, false)] )
+    [("/body", refused); ("/unread", (200, "ok")); ("/empty", (200, ""))]
 
 let test_xrpc () =
   with_client (fun client ->
