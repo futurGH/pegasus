@@ -367,7 +367,7 @@ let service_proxy ?lxm ?aud (ctx : context) =
         Log.err (fun log ->
             log "error when proxying to %s: %s" (Uri.to_string uri)
               (Http.Status.to_string res.status) ) ;
-      Dream.stream
+      Util.Http.stream
         ~status:(Dream.int_to_status (Http.Status.to_int res.status))
         ~headers:(forwarded_headers res)
         (fun stream ->

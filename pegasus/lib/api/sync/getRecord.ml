@@ -35,7 +35,7 @@ let handler =
         Lwt_seq.cons (commit_cid, commit_block) record_blocks
         |> Car.blocks_to_stream commit_cid
       in
-      Dream.stream
+      Util.Http.stream
         ~headers:[("Content-Type", "application/vnd.ipld.car")]
         (fun res_stream ->
           Lwt_seq.iter_s

@@ -205,3 +205,29 @@ let make_headers headers =
       | None ->
           headers )
     (Http.Header.init ()) headers
+
+exception Client_gone
+
+(* like [Dream.stream], for responses that can take a while to send. dream
+   doesn't tell the handler when the client disconnects, it would wait for its
+   next write forever and never clean up. here that write fails instead *)
+let stream ?status ?headers handler =
+  let open Dream_pure in
+  let%lwt res =
+    Dream.stream ?status ?headers (fun stream ->
+        try%lwt handler stream with Client_gone -> Lwt.return_unit )
+  in
+  let body = Message.client_stream res in
+  let read ~data ~flush ~ping ~pong ~close ~exn =
+    Stream.read body ~flush ~ping ~pong ~close ~exn
+      ~data:(fun buffer offset length binary fin ->
+        (* raises if the connection has been closed *)
+        try data buffer offset length binary fin
+        with _ -> Stream.abort body Client_gone )
+  in
+  Message.set_client_stream res
+    (Stream.stream
+       (Stream.reader ~read ~close:(Stream.close body)
+          ~abort:(Stream.abort body) )
+       Stream.no_writer ) ;
+  Lwt.return res

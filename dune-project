@@ -34,10 +34,13 @@
  (url "git+https://github.com/futurGH/ppx_rapper#1b10e5a85424f7d0bad115f6fb086e44002e3822")
  (package (name ppx_rapper_lwt)))
 
-(pin ; applied fix from anmonteiro/gluten#85
- (url "git+https://github.com/futurGH/gluten#956e753dc0ee81dbe53f0979fe89d57d960e7856")
+(pin ; applied fix from anmonteiro/gluten#85, and futurGH/gluten#1
+ (url "git+https://github.com/futurGH/gluten#6c676dbb01e5f0377c0a8fb4de36942567de5296")
  (package
   (name gluten-lwt)
+  (version 0.5.2))
+ (package
+  (name gluten-lwt-unix)
   (version 0.5.2)))
 
 (pin ; version on opam requires too high a melange version
