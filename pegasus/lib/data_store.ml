@@ -175,6 +175,14 @@ module Queries = struct
         |sql}
         record_out]
 
+  (* reads the table itself, because a damaged index can be missing some of them *)
+  let list_dids =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did} FROM actors NOT INDEXED ORDER BY did |sql}
+        syntax_off]
+      ()
+
   let list_all_actors =
     [%rapper
       get_many
@@ -326,17 +334,6 @@ module Queries = struct
         |sql}
         record_out]
 
-  let firehose_earliest_after =
-    [%rapper
-      get_opt
-        {sql| SELECT @int{seq}, @int{time}, @string{t}, @Blob{data}
-              FROM firehose
-              WHERE time >= %int{time}
-              ORDER BY time ASC
-              LIMIT 1
-        |sql}
-        record_out]
-
   let firehose_latest_seq =
     [%rapper get_one {sql| SELECT MAX(seq) AS @int?{seq} FROM firehose |sql}] ()
 
@@ -484,6 +481,9 @@ let try_login ~id ~password conn =
 let list_actors ?(cursor = "") ?(limit = 100) conn =
   Util.Sqlite.use_pool conn @@ Queries.list_actors ~cursor ~limit
 
+(* of every account, also deactivated ones *)
+let list_dids conn = Util.Sqlite.use_pool conn Queries.list_dids
+
 let put_preferences ~did ~prefs conn =
   Util.Sqlite.use_pool conn @@ Queries.put_preferences ~did ~preferences:prefs
 
@@ -605,9 +605,6 @@ let list_firehose_since conn ~since ~limit : firehose_event list Lwt.t =
 
 let next_firehose_event conn ~cursor : firehose_event option Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_next ~cursor
-
-let earliest_firehose_after_time conn ~time : firehose_event option Lwt.t =
-  Util.Sqlite.use_pool conn @@ Queries.firehose_earliest_after ~time
 
 let latest_firehose_seq conn : int option Lwt.t =
   Util.Sqlite.use_pool conn @@ Queries.firehose_latest_seq

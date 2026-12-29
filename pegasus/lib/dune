@@ -41,6 +41,9 @@
   lwt_ppx
   ppx_deriving_yojson.runtime
   ppx_rapper_lwt)
+ (foreign_stubs
+  (language c)
+  (names free_space))
  (preprocess
   (pps hermes_ppx html_of_jsx.ppx lwt_ppx ppx_deriving_yojson ppx_rapper)))
 

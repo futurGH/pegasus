@@ -70,15 +70,120 @@ let with_connection db_uri f =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+(* the file that a database is in. caqti decodes the path like this too *)
+let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
+
+let uri_of_file file =
+  Uri.make ~scheme:"sqlite3" ~path:(Uri.pct_encode ~component:`Path file) ()
+
+(* gives [f] an sqlite handle, and closes it afterwards. nothing is changed about the
+   database's settings.
+
+   caqti closes the handle because Sqlite3.db_close can crash the whole process: if the
+   handle isn't used after it, the garbage collector can close it a second time *)
+let with_handle ~create db_uri (f : Sqlite3.db -> 'a Lwt.t) : 'a Lwt.t =
+  let uri =
+    Uri.add_query_params' db_uri
+      [("create", string_of_bool create); ("write", "true")]
+  in
+  match%lwt
+    Caqti_lwt_unix.with_connection uri (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        match C.driver_connection with
+        | Some (Caqti_driver_sqlite3.Driver_connection db) ->
+            Lwt.map Result.ok (f db)
+        | _ ->
+            failwith "not an sqlite database" )
+  with
+  | Ok result ->
+      Lwt.return result
+  | Error e ->
+      raise (Caqti_error.Exn e)
+
+(* the first problem that sqlite finds in a database, if it's damaged *)
+let find_damage db : string option =
+  let answer = ref "no answer" in
+  match
+    Sqlite3.exec_not_null_no_headers db "PRAGMA integrity_check(1)"
+      ~cb:(fun row -> answer := row.(0) )
+  with
+  | OK when !answer = "ok" ->
+      None
+  | OK ->
+      (* the first line can be a heading *)
+      Some
+        ( String.split_on_char '\n' !answer
+        |> List.filter (fun line -> not (String.starts_with ~prefix:"***" line))
+        |> String.concat ", " )
+  | CORRUPT | NOTADB ->
+      Some (Sqlite3.errmsg db)
+  | _ ->
+      (* something else is wrong, like a full disk *)
+      failwith (Sqlite3.errmsg db)
+
+(* writes a complete copy of a database to [file], as it was at one point in time.
+   the database can be in use while this runs. returns the first problem that sqlite
+   finds in the copy, if it's damaged.
+
+   nothing else should read a database's files. the .db file doesn't have the
+   changes that are still in the -wal file, and closing it drops the locks that
+   sqlite has on it. another process can then delete the -wal file while it's
+   still being written to *)
+let copy db_uri ~file : string option Lwt.t =
+  with_handle ~create:false db_uri (fun source ->
+      with_handle ~create:true (uri_of_file file) (fun target ->
+          Lwt_preemptive.detach
+            (fun () ->
+              Sqlite3.busy_timeout source 5000 ;
+              (* or it doesn't read files that are shorter than they should be. this
+                 has no effect if sqlite is in defensive mode, like the one in macos *)
+              ( match Sqlite3.exec source "PRAGMA writable_schema=ON" with
+              | OK ->
+                  ()
+              | _ ->
+                  failwith (Sqlite3.errmsg source) ) ;
+              (* copies page by page, so damage in a few of them doesn't stop it like
+                 VACUUM INTO *)
+              let backup =
+                Sqlite3.Backup.init ~dst:target ~dst_name:"main" ~src:source
+                  ~src_name:"main"
+              in
+              let result = Sqlite3.Backup.step backup (-1) in
+              (* finish reads the handle while the garbage collector can be running in
+                 another thread. it would crash if that moves or frees the handle, but
+                 handles don't move after a minor collection *)
+              Gc.minor () ;
+              ignore (Sqlite3.Backup.finish backup) ;
+              ignore (Sys.opaque_identity backup) ;
+              if result <> DONE then failwith (Sqlite3.errmsg target) ;
+              find_damage target )
+            () ) )
+
+(* stays above 0, which closing a pool waits with. closing doesn't wake anyone who
+   still waits, so it has to come last *)
+let next_priority = ref 1e15
+
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
+  (* those who wait get their turn in the order they came in. with the same
+     priority they'd have no order *)
+  let priority = !next_priority in
+  next_priority := priority -. 1. ;
+  (* the pool doesn't support cancellation, so a caller that gives up still waits
+     for its turn, but then does nothing with it *)
+  let gave_up = ref false in
+  let f conn = if !gave_up then Lwt.fail Lwt.Canceled else f conn in
   match%lwt
-    Lwt_unix.with_timeout timeout (fun () -> Caqti_lwt_unix.Pool.use f pool)
+    Lwt_unix.with_timeout timeout (fun () ->
+        Lwt.no_cancel (Caqti_lwt_unix.Pool.use ~priority f pool) )
   with
   | Ok res ->
       Lwt.return res
   | Error e ->
       raise (Caqti_error.Exn e)
+  | exception exn ->
+      gave_up := true ;
+      Lwt.reraise exn
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)

@@ -24,16 +24,17 @@
   test_access_control)
  (modules :standard \ test_proxy)
  (package pegasus)
- (libraries ipld pegasus lwt lwt.unix lwt_ppx alcotest str)
+ (libraries aws-s3 ipld pegasus lwt lwt.unix lwt_ppx alcotest sqlite3 str)
  (preprocess
   (pps lwt_ppx))
  (action
   (setenv PDS_HOSTNAME oauth-test.invalid
-   (setenv PDS_ADMIN_PASSWORD test-only
-    (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-     (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-      (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-       (run %{test}))))))))
+   (setenv PDS_DATA_DIR data-%{test}
+    (setenv PDS_ADMIN_PASSWORD test-only
+     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        (run %{test})))))))))
 
 ; allows requests to private addresses
 
@@ -47,8 +48,9 @@
  (action
   (setenv PDS_DISABLE_SSRF_PROTECTION true
    (setenv PDS_HOSTNAME oauth-test.invalid
-    (setenv PDS_ADMIN_PASSWORD test-only
-     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-        (run %{test})))))))))
+    (setenv PDS_DATA_DIR data-%{test}
+     (setenv PDS_ADMIN_PASSWORD test-only
+      (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+        (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+         (run %{test}))))))))))

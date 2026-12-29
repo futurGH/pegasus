@@ -265,7 +265,7 @@ let with_repo f () =
 let test_repo =
   with_repo (fun () ->
       let download = request ("/repo?did=" ^ did) in
-      let whole _ =
+      let whole () =
         let%lwt socket = connect () in
         let%lwt () =
           write socket
@@ -275,17 +275,25 @@ let test_repo =
         let%lwt () = close socket in
         Lwt.return (String.length response)
       in
-      (* all at once, because the shared databases keep some connections open *)
-      let%lwt lengths = Lwt_list.map_p whole (List.init clients Fun.id) in
-      let length = List.hd lengths in
+      (* sqlite keeps a file that it has closed for the next connection while
+         others use the same database. so this opens as many as are needed *)
+      let%lwt () =
+        let%lwt stores =
+          Lwt_list.map_p
+            (fun _ -> User_store.connect_readonly did)
+            (List.init (3 * clients) Fun.id)
+        in
+        let%lwt _ = Lwt_list.map_p User_store.get_commit stores in
+        Lwt_list.iter_p
+          (fun (store : User_store.t) -> Caqti_lwt_unix.Pool.drain store.db)
+          stores
+      in
+      let%lwt length = whole () in
       Alcotest.(check bool) "large" true (length > 5_000_000) ;
       let%lwt () = leaves ~read:false download () in
       let%lwt () = leaves download () in
       let%lwt again = whole () in
-      Alcotest.(check (list int))
-        "same length"
-        (List.map (fun _ -> again) lengths)
-        lengths ;
+      Alcotest.(check int) "same length" length again ;
       Lwt.return_unit )
 
 let test_other_errors () =
