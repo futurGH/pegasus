@@ -681,6 +681,162 @@ let test_late_events =
       check int "deleted: not announced" count after ;
       Sequencer.Bus.unsubscribe sub )
 
+let delete_file path = try Sys.remove path with Sys_error _ -> ()
+
+(* a server that stopped before it could announce a commit does so when it's
+   started again, without waiting for the account's next write *)
+let test_leftover_events =
+  with_repo (fun db store ->
+      let path = Util.Constants.user_db_filepath in
+      (* these come before it, and shouldn't be in the way *)
+      let others = List.map (( ^ ) "did:plc:a") ["a"; "b"; "c"; "d"] in
+      let leave_event did (store : User_store.t) =
+        delete_file (path did) ;
+        execute store.db (Printf.sprintf "VACUUM INTO '%s'" (path did))
+      in
+      Util.mkfile_p (path did) ~perm:0o644 ;
+      Lwt.finalize
+        (fun () ->
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun did ->
+                Data_store.create_actor db ~did ~handle:(did ^ ".invalid")
+                  ~email:(did ^ "@example.invalid") ~password:"test-only"
+                  ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+                  ~kem_key:"" )
+              others
+          in
+          let no_file, empty, junk, deactivated =
+            match others with [a; b; c; d] -> (a, b, c, d) | _ -> assert false
+          in
+          let%lwt () = write_ [create "one"] in
+          let%lwt () = execute db (failing_trigger "firehose" "INSERT") in
+          let%lwt () = write_ [create "two"] in
+          let%lwt () = execute db "DROP TRIGGER fail" in
+          Util.mkfile_p (path empty) ~perm:0o644 ;
+          Out_channel.with_open_bin (path junk) (fun oc ->
+              Out_channel.output_string oc (String.make 8192 'x') ) ;
+          let%lwt () = leave_event deactivated store in
+          let%lwt () = Data_store.deactivate_actor deactivated db in
+          let%lwt () = leave_event did store in
+          (* as if it was just started *)
+          Hashtbl.remove User_store.pool_cache did ;
+          let%lwt before = commit_events db in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun (did, expected) ->
+                let%lwt found = User_store.has_pending_events did in
+                check bool ("has events: " ^ did) expected found ;
+                check bool ("isn't opened: " ^ did) false
+                  (Hashtbl.mem User_store.pool_cache did) ;
+                Lwt.return_unit )
+              [ (did, true)
+              ; (deactivated, true)
+              ; (no_file, false)
+              ; (empty, false) ]
+          in
+          let%lwt () = Repository.announce_all_pending db in
+          let%lwt after = commit_events db in
+          check int "announced" (List.length before + 1) (List.length after) ;
+          let%lwt reopened = User_store.connect did in
+          let%lwt () = check_events "announced" db reopened in
+          let%lwt found = User_store.has_pending_events did in
+          check bool "not pending anymore" false found ;
+          let%lwt found = User_store.has_pending_events deactivated in
+          check bool "pending until it's activated" true found ;
+          let%lwt () = Repository.announce_all_pending db in
+          let%lwt again = commit_events db in
+          check int "only once" (List.length after) (List.length again) ;
+          let%lwt () = Caqti_lwt_unix.Pool.drain reopened.db in
+          Hashtbl.replace User_store.pool_cache did store ;
+          (* the original still has it *)
+          let%lwt () = execute db (failing_trigger "firehose" "INSERT") in
+          let%lwt () = Repository.announce_all_pending db in
+          let%lwt () = execute db "DROP TRIGGER fail" in
+          let%lwt events = User_store.list_pending_events store in
+          check int "stays pending if it fails" 1 (List.length events) ;
+          (* and is tried again after a second *)
+          Lwt_unix.sleep 1.2 )
+        (fun () ->
+          List.iter
+            (fun did ->
+              Hashtbl.remove User_store.pool_cache did ;
+              List.iter
+                (fun suffix -> delete_file (path did ^ suffix))
+                [""; "-wal"; "-shm"] )
+            others ;
+          List.iter
+            (fun suffix -> delete_file (path did ^ suffix))
+            [""; "-wal"; "-shm"] ;
+          Hashtbl.replace User_store.pool_cache did store ;
+          Lwt.return_unit ) )
+
+(* the account can change while a write waits for its turn *)
+let test_account_changes =
+  with_repo (fun db store ->
+      let account_events () = query db "SELECT t FROM firehose ORDER BY seq" in
+      let blobs_dir = Util.Constants.user_blobs_location did in
+      let waiting f =
+        let turn, end_turn = Lwt.wait () in
+        let holder = User_store.with_write_lock store (fun () -> turn) in
+        let change = f () in
+        let writer =
+          let%lwt result = Lwt_result.catch (fun () -> write [create "late"]) in
+          Lwt.return result
+        in
+        let uploader =
+          Lwt_result.catch (fun () -> upload store "late upload")
+        in
+        let%lwt () = Lwt_unix.sleep 0.1 in
+        let waits = Lwt.is_sleeping in
+        let all_wait = waits change && waits writer && waits uploader in
+        Lwt.wakeup_later end_turn () ;
+        let%lwt () = holder in
+        check bool "all of them wait" true all_wait ;
+        let%lwt () = change in
+        let%lwt writer = writer in
+        let%lwt uploader = uploader in
+        Lwt.return (writer, uploader)
+      in
+      let refused name error = function
+        | Error (Errors.InvalidRequestError (actual, _)) ->
+            check string name error actual
+        | Error exn ->
+            raise exn
+        | Ok _ ->
+            failf "%s: should have been refused" name
+      in
+      let%lwt () = write_ [create "one"] in
+      let%lwt before = commit_events db |> Lwt.map List.length in
+      let%lwt writer, uploader =
+        waiting (fun () ->
+            Api.Server.DeactivateAccount.deactivate_account ~did db
+            |> Lwt.map ignore )
+      in
+      refused "deactivated: write" "RepoDeactivated" writer ;
+      (* an account that's moving here isn't active yet *)
+      check bool "deactivated: upload" true (Result.is_ok uploader) ;
+      let%lwt after = commit_events db |> Lwt.map List.length in
+      check int "deactivated: no commits" before after ;
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt () = write_ [create "two"] in
+      let%lwt () = check_in_step "activated" store in
+      let%lwt () = check_events "activated" db store in
+      let%lwt writer, uploader =
+        waiting (fun () ->
+            Api.Server.DeleteAccount.delete_account ~did db |> Lwt.map ignore )
+      in
+      refused "deleted: write" "RepoNotFound" writer ;
+      refused "deleted: upload" "RepoNotFound" uploader ;
+      check bool "deleted: no blobs" false (Sys.file_exists blobs_dir) ;
+      let%lwt uploader = Lwt_result.catch (fun () -> upload store "later") in
+      refused "deleted before: upload" "RepoNotFound" uploader ;
+      check bool "deleted before: no blobs" false (Sys.file_exists blobs_dir) ;
+      let%lwt events = account_events () in
+      check string "nothing comes after its last event" "#account"
+        (List.nth events (List.length events - 1)) ;
+      Lwt.return_unit )
+
 (* the locks don't keep out other processes, like the rebuild-mst command *)
 let test_other_process =
   with_repo (fun db store ->
@@ -872,6 +1028,7 @@ let () =
         ; test_case "unknown refs" `Quick test_unknown_refs
         ; test_case "failure while saving" `Quick test_failure_while_saving
         ; test_case "late events" `Quick test_late_events
+        ; test_case "leftover events" `Quick test_leftover_events
         ; test_case "already out of step" `Quick test_already_out_of_step ] )
     ; ( "simultaneous"
       , [ test_case "writes" `Quick test_simultaneous_writes
@@ -880,6 +1037,7 @@ let () =
         ; test_case "turns" `Quick test_turns
         ; test_case "uploading a deleted blob again" `Quick
             test_blob_uploaded_again
+        ; test_case "account changes" `Quick test_account_changes
         ; test_case "another process" `Quick test_other_process
         ; test_case "whole repo" `Quick test_whole_repo ] )
     ; ( "locks"

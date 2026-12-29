@@ -82,7 +82,7 @@ let use_pool ?(timeout = 60.0) pool
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)
-let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
+let transact ?(immediate = false) conn fn : ('a, 'e) Lwt_result.t =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
   let start () =
     if immediate then
@@ -102,10 +102,10 @@ let transact ?(immediate = false) conn fn : (unit, 'e) Lwt_result.t =
   | Ok () -> (
     try%lwt
       match%lwt fn () with
-      | Ok _ -> (
+      | Ok result -> (
         match%lwt C.commit () with
         | Ok () ->
-            Lwt.return_ok ()
+            Lwt.return_ok result
         | Error e ->
             rollback e )
       | Error e ->

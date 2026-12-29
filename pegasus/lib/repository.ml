@@ -434,19 +434,37 @@ let announce_commits t ds : unit Lwt.t =
 (* the next write does this too, but that could take a while *)
 let rec retry_announcing ?(delay = 1.) t ds : unit Lwt.t =
   let%lwt () = Lwt_unix.sleep delay in
-  match%lwt
+  try%lwt
     User_store.with_write_lock t.db (fun () ->
         match%lwt Data_store.get_actor_by_identifier t.did ds with
-        | Some _ ->
+        | Some {deactivated_at= None; _} ->
             announce_commits t ds
-        | None ->
-            (* the account was deleted *)
+        | _ ->
+            (* consumers were told to forget about the account. if it's activated
+               again, this is up to the next write *)
             Lwt.return_unit )
-  with
-  | () ->
+  with _ -> retry_announcing ~delay:(Float.min 600. (delay *. 2.)) t ds
+
+let announce_or_retry t ds : unit Lwt.t =
+  try%lwt announce_commits t ds
+  with exn ->
+    Log.err (fun log ->
+        log "commits of %s aren't in the firehose yet: %s" t.did
+          (Printexc.to_string exn) ) ;
+    Lwt.async (fun () -> retry_announcing t ds) ;
+    Lwt.return_unit
+
+(* the account could have been deleted or deactivated since the repo was loaded.
+   needs the write lock *)
+let check_active t ds : unit Lwt.t =
+  match%lwt Data_store.get_actor_by_identifier t.did ds with
+  | Some {deactivated_at= None; _} ->
       Lwt.return_unit
-  | exception _ ->
-      retry_announcing ~delay:(Float.min 600. (delay *. 2.)) t ds
+  | Some _ ->
+      Errors.invalid_request ~name:"RepoDeactivated"
+        ("repository " ^ t.did ^ " is deactivated")
+  | None ->
+      Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
 
 (* like apply_writes, but [plan] decides what to write once nothing else can
    change the repo. it gets the cid of the current commit, and can run more than
@@ -456,6 +474,7 @@ let apply_planned_writes (t : t)
     (swap_commit : Cid.t option) : (write_result, 'e) Lwt_result.t =
   let%lwt ds = Data_store.connect () in
   with_write_lock t (fun () ->
+      let%lwt () = check_active t ds in
       (* events have to be in the same order as their commits *)
       let%lwt () = announce_commits t ds in
       let%lwt previous_cid, previous =
@@ -502,15 +521,7 @@ let apply_planned_writes (t : t)
           if not committed then Lwt.return_none
           else (
             t.commit <- Some (commit_cid, commit) ;
-            let%lwt () =
-              try%lwt announce_commits t ds
-              with exn ->
-                Log.err (fun log ->
-                    log "commit %s of %s isn't in the firehose yet: %s"
-                      commit.rev t.did (Printexc.to_string exn) ) ;
-                Lwt.async (fun () -> retry_announcing t ds) ;
-                Lwt.return_unit
-            in
+            let%lwt () = announce_or_retry t ds in
             Lwt.return_some (Ok {commit= (commit_cid, commit); results}) ) )
 
 type nothing = |
@@ -553,6 +564,43 @@ let load ?create ?(ensure_active = false) ?user_db did : t Lwt.t =
   let key = Kleidos.parse_multikey_str actor.signing_key in
   let%lwt commit = User_store.get_commit user_db in
   Lwt.return {key; did; actor; db= user_db; commit}
+
+(* if the process stops right after a commit was saved, the firehose doesn't know
+   of it yet, and it could be a long time until the account's next write *)
+let announce_all_pending ds : unit Lwt.t =
+  let announce did =
+    if%lwt User_store.has_pending_events did then
+      let%lwt t = load did in
+      User_store.with_write_lock t.db (fun () ->
+          let%lwt () = check_active t ds in
+          announce_or_retry t ds )
+  in
+  let rec go cursor =
+    match%lwt Data_store.list_actors_filtered ~cursor ~filter:"" ds with
+    | [] ->
+        Lwt.return_unit
+    | actors ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun ({did; deactivated_at; _} : Data_store.Types.actor) ->
+              if deactivated_at <> None then Lwt.return_unit
+              else
+                try%lwt announce did
+                with exn ->
+                  Log.err (fun log ->
+                      log "failed to look for unannounced commits of %s: %s" did
+                        (Printexc.to_string exn) ) ;
+                  Lwt.return_unit )
+            actors
+        in
+        go (List.nth actors (List.length actors - 1)).did
+  in
+  try%lwt go ""
+  with exn ->
+    Log.err (fun log ->
+        log "failed to look for unannounced commits: %s"
+          (Printexc.to_string exn) ) ;
+    Lwt.return_unit
 
 let export_car t : Car.stream Lwt.t =
   let%lwt root, commit =

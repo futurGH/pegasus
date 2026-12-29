@@ -539,6 +539,16 @@ module Queries = struct
       get_many
         {sql| SELECT @string{rev}, @Blob{data} FROM pending_events ORDER BY rev |sql}]
 
+  let has_pending_events_table =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_events') AS @bool{found} |sql}]
+
+  let has_pending_events =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (SELECT 1 FROM pending_events) AS @bool{found} |sql}]
+
   let delete_pending_event =
     [%rapper
       execute {sql| DELETE FROM pending_events WHERE rev = %string{rev} |sql}]
@@ -736,7 +746,9 @@ let blob_locks = Util.Keyed_lock.create ()
    is based on can't change before it's saved. waiting for sqlite's own lock would
    also block one of the few threads that all queries run on, which whoever has the
    lock needs to finish. can't be nested *)
-let with_write_lock t f = Util.Keyed_lock.with_lock write_locks t.did f
+let with_account_lock did f = Util.Keyed_lock.with_lock write_locks did f
+
+let with_write_lock t f = with_account_lock t.did f
 
 (* for changes to a blob's file, which have to agree with its row. the write lock
    can be taken inside of this one, but not the other way around *)
@@ -949,49 +961,78 @@ let write_file t cid storage data : (unit, write_error) Lwt_result.t =
     Blob_store.put ~did:t.did ~cid ~storage data
     |> Lwt_result.map_error (fun e -> `Failed e)
 
+let account_exists t : bool Lwt.t =
+  let%lwt ds = Data_store.connect () in
+  Data_store.get_actor_by_identifier t.did ds >|= Option.is_some
+
 (* makes a blob's row point to a file that was just written, with the mimetype that
    [decide] returns. if that's none, the file isn't needed anymore. needs the
    blob's lock *)
 let start_using_file t cid storage (decide : blob_usage -> string option) :
-    [`Saved | `Not_needed | `Lost] Lwt.t =
+    [`Saved | `Not_needed | `Lost | `Account_deleted] Lwt.t =
   let storage_column, s3_key = file_columns storage in
-  write_transaction t (fun conn ->
-      let%lwt usage = blob_usage cid conn in
-      match decide usage with
-      | None ->
-          let$! () =
-            Queries.abandon_file ~cid ~storage:storage_column ~s3_key
-              ~now:(Util.Time.now_ms ()) conn
-          in
-          Lwt.return `Not_needed
-      | Some mimetype -> (
-          let$! file =
-            Queries.use_file ~cid ~storage:storage_column ~s3_key conn
-          in
-          let is_used = function
-            | Some (blob : blob) ->
-                blob.storage = storage
-            | None ->
-                false
-          in
-          match file with
-          (* unless another process has written the same file, and already uses it *)
-          | None when not (is_used usage.blob) ->
-              Lwt.return `Lost
-          | _ ->
-              let%lwt () =
-                match usage.blob with
-                | Some old when old.storage <> storage ->
-                    discard_file cid old.storage conn
-                | _ ->
-                    Lwt.return_unit
-              in
-              let$! _ =
-                Queries.put_blob cid mimetype
-                  (Blob_store.storage_to_row storage)
-                  conn
-              in
-              Lwt.return `Saved ) )
+  let save conn =
+    let%lwt usage = blob_usage cid conn in
+    match decide usage with
+    | None ->
+        let$! () =
+          Queries.abandon_file ~cid ~storage:storage_column ~s3_key
+            ~now:(Util.Time.now_ms ()) conn
+        in
+        Lwt.return `Not_needed
+    | Some mimetype -> (
+        let$! file =
+          Queries.use_file ~cid ~storage:storage_column ~s3_key conn
+        in
+        let is_used = function
+          | Some (blob : blob) ->
+              blob.storage = storage
+          | None ->
+              false
+        in
+        match file with
+        (* unless another process has written the same file, and already uses it *)
+        | None when not (is_used usage.blob) ->
+            Lwt.return `Lost
+        | _ ->
+            let%lwt () =
+              match usage.blob with
+              | Some old when old.storage <> storage ->
+                  discard_file cid old.storage conn
+              | _ ->
+                  Lwt.return_unit
+            in
+            let$! _ =
+              Queries.put_blob cid mimetype
+                (Blob_store.storage_to_row storage)
+                conn
+            in
+            Lwt.return `Saved )
+  in
+  match%lwt
+    with_write_lock t (fun () ->
+        if%lwt account_exists t then
+          Util.Sqlite.transaction ~immediate:true t.db save
+        else Lwt.return `Account_deleted )
+  with
+  | `Account_deleted ->
+      (* unused_file is gone too *)
+      let%lwt () =
+        match%lwt Blob_store.delete ~did:t.did ~cid ~storage with
+        | Ok () ->
+            Lwt.return_unit
+        | Error e ->
+            Log.warn (fun log ->
+                log "failed to delete blob %s of deleted account %s: %s"
+                  (Cid.to_string cid) t.did e ) ;
+            Lwt.return_unit
+      in
+      (* writing the file created this again. it's only deleted if it's empty *)
+      ( try Sys.rmdir (Util.Constants.user_blobs_location t.did)
+        with Sys_error _ -> () ) ;
+      Lwt.return `Account_deleted
+  | result ->
+      Lwt.return result
 
 (* hashes a bit at a time, so that a large blob doesn't hold up everything else *)
 let matches_cid (cid : Cid.t) data : bool Lwt.t =
@@ -1054,7 +1095,9 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
               Lwt.return `Moved
           (* something changed in the meantime *)
           | `Not_needed | `Lost ->
-              Lwt.return `Try_again ) ) ) )
+              Lwt.return `Try_again
+          | `Account_deleted ->
+              Lwt.return `Not_moved ) ) ) )
 
 let move_blob_to_s3 t cid =
   move_blob t cid (function
@@ -1590,6 +1633,8 @@ let put_blob t cid mimetype data : Cid.t Lwt.t =
           go (attempts - 1)
       | `Lost | `Not_needed ->
           failwith "failed to store blob: its file was deleted"
+      | `Account_deleted ->
+          Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
       | `Saved ->
           Lwt.return cid )
   in
@@ -1652,6 +1697,25 @@ let list_pending_events t : (string * bytes) list Lwt.t =
 
 let delete_pending_event t rev : unit Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.delete_pending_event ~rev
+
+(* only looks into the file if the store isn't open yet, so that it's cheap enough
+   to do for every account *)
+let has_pending_events did : bool Lwt.t =
+  match Hashtbl.find_opt pool_cache did with
+  | Some t ->
+      let%lwt events = list_pending_events t in
+      Lwt.return (not (List.is_empty events))
+  | None ->
+      let location = db_location did in
+      if not (Sys.file_exists (Util.Constants.user_db_filepath did)) then
+        Lwt.return_false
+      else
+        Util.Sqlite.with_connection
+          (Uri.add_query_param' location ("create", "false"))
+          (fun conn ->
+            let$! is_migrated = Queries.has_pending_events_table () conn in
+            if is_migrated then Queries.has_pending_events () conn
+            else Lwt.return_ok false )
 
 type record_change =
   | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}

@@ -953,6 +953,68 @@ let test_changes_while_moving =
       check bool "wasn't public in between" false !public_file_was_used ;
       check_files "in a space" store )
 
+(* an account can be deleted while a file of it is being written *)
+let test_deleted_account =
+  let delete_during request db f =
+    let deleted = ref false in
+    (delay :=
+       fun name ->
+         if name = request && not !deleted then (
+           deleted := true ;
+           Api.Server.DeleteAccount.delete_account ~did db >|= ignore )
+         else Lwt.return_unit ) ;
+    let%lwt result = Lwt_result.catch f in
+    (delay := fun _ -> Lwt.return_unit) ;
+    check bool "was deleted" true !deleted ;
+    Lwt.return result
+  in
+  let refused = function
+    | Error (Errors.InvalidRequestError ("RepoNotFound", _)) ->
+        ()
+    | Error exn ->
+        raise exn
+    | Ok _ ->
+        fail "should have been refused"
+  in
+  fun () ->
+    List.iter
+      (fun cdn ->
+        with_store
+          (fun db store _ ->
+            use_s3 ~cdn () ;
+            let%lwt result =
+              delete_during "put" db (fun () -> upload store "new")
+            in
+            refused result ;
+            check int "nothing is left in s3" 0 (Hashtbl.length objects) ;
+            let%lwt result = Lwt_result.catch (fun () -> upload store "x") in
+            refused result ;
+            check int "nor is a later one" 0 (Hashtbl.length objects) ;
+            (* if it can't be deleted, the answer is still the same *)
+            (problem :=
+               fun name _ ->
+                 if name = "delete" then Some (Fails Before) else None ) ;
+            let%lwt result = Lwt_result.catch (fun () -> upload store "y") in
+            refused result ;
+            check int "if deleting it fails" 1 (Hashtbl.length objects) ;
+            Lwt.return_unit )
+          () )
+      [true; false] ;
+    with_store
+      (fun db store _ ->
+        let%lwt cid = upload store "moves" in
+        check int "local file" 1 (List.length (local_files ())) ;
+        use_s3 () ;
+        let%lwt result =
+          delete_during "put" db (fun () ->
+              User_store.move_blob_to_s3 store cid )
+        in
+        check bool "wasn't moved" true (result = Ok `Not_moved) ;
+        check int "nothing is left in s3" 0 (Hashtbl.length objects) ;
+        check bool "or here" false (Sys.file_exists blobs_dir) ;
+        Lwt.return_unit )
+      ()
+
 (* everything at once, with a slow and unreliable s3 and a server that stops *)
 let test_random =
   with_store (fun _ store restart ->
@@ -1095,5 +1157,6 @@ let () =
           ; ("uploaded elsewhere", test_same_upload_elsewhere)
           ; ("always readable", test_always_readable)
           ; ("changes while moving", test_changes_while_moving)
+          ; ("account is deleted meanwhile", test_deleted_account)
           ; ("random", test_random)
           ; ("move to s3", test_move_to_s3) ] ) ]

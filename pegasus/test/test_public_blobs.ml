@@ -725,6 +725,51 @@ let test_read_only_after_update =
       in
       Caqti_lwt_unix.Pool.drain store.db )
 
+(* each download has its own connection, which it shouldn't leave open *)
+let test_getrepo_closes_its_connection =
+  with_repo (fun db store ->
+      let file = Util.Constants.user_db_filepath did in
+      let remove () =
+        List.iter
+          (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+          [""; "-wal"; "-shm"]
+      in
+      let open_files () = Array.length (Sys.readdir "/dev/fd") in
+      let get_repo () =
+        call db ("com.atproto.sync.getRepo?did=" ^ did) Api.Sync.GetRepo.handler
+      in
+      let%lwt blob = upload store "blob" in
+      let%lwt () = create "one" [blob] in
+      Util.mkfile_p file ~perm:0o644 ;
+      remove () ;
+      Lwt.finalize
+        (fun () ->
+          let%lwt () = execute store (Printf.sprintf "VACUUM INTO '%s'" file) in
+          (* it's in wal mode once it was opened normally *)
+          let%lwt copy =
+            Util.Sqlite.connect (Util.Constants.user_db_location did)
+          in
+          let%lwt () = execute {store with db= copy} "SELECT 1" in
+          let%lwt () = Caqti_lwt_unix.Pool.drain copy in
+          let%lwt status, first = get_repo () in
+          check int "status" 200 status ;
+          let before = open_files () in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun _ ->
+                let%lwt _, body = get_repo () in
+                check bool "same repo" true (body = first) ;
+                Lwt.return_unit )
+              (List.init 10 Fun.id)
+          in
+          check int "open files" before (open_files ()) ;
+          let%lwt () = Data_store.deactivate_actor did db in
+          let%lwt status, _ = get_repo () in
+          check int "deactivated" 400 status ;
+          check int "open files afterwards" before (open_files ()) ;
+          Lwt.return_unit )
+        (fun () -> remove () ; Lwt.return_unit) )
+
 (* another process, like a backup, can be writing when the server starts *)
 let test_backfill_waits_for_lock =
   with_file (fun did ->
@@ -992,6 +1037,8 @@ let () =
         ; test_case "editing linked blobs" `Quick test_editing_linked_blobs
         ; test_case "opening read-only after an update" `Quick
             test_read_only_after_update
+        ; test_case "a download closes its connection" `Quick
+            test_getrepo_closes_its_connection
         ; test_case "waits for a lock" `Quick test_backfill_waits_for_lock
         ; test_case "is retried" `Quick test_backfill_is_retried
         ; test_case "is retried after connecting" `Quick

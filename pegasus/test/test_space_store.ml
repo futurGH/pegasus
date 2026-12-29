@@ -17,40 +17,59 @@ let other : Space_uri.space =
 
 let policy = `Assoc [("$type", `String "com.atproto.personalspace.policy")]
 
+let with_db store f =
+  let path = Filename.temp_file "pegasus-space-store-test" ".db" in
+  let%lwt db =
+    Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+  in
+  Lwt.finalize
+    (fun () ->
+      let%lwt () = Migrations.run_migrations store db in
+      f db )
+    (fun () ->
+      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      List.iter
+        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+        [""; "-wal"; "-shm"] ;
+      Lwt.return_unit )
+
 let with_store ?(backfilled = true) f () =
   Lwt_main.run
-    (let path = Filename.temp_file "pegasus-space-store-test" ".db" in
-     let%lwt db =
-       Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
-     in
-     let store = User_store.{did; db} in
-     Lwt.finalize
-       (fun () ->
-         let%lwt () = Migrations.run_migrations User_store db in
-         let%lwt () =
-           if backfilled then User_store.backfill_blob_refs db >|= ignore
-           else Lwt.return_unit
-         in
-         Hashtbl.replace User_store.pool_cache did store ;
-         let%lwt () = f store in
-         let%lwt () = User_store.wait_for_tidying store in
-         check int "no locks are left" 0
-           ( Hashtbl.length User_store.write_locks
-           + Hashtbl.length User_store.blob_locks ) ;
-         Lwt.return_unit )
-       (fun () ->
-         Hashtbl.remove User_store.pool_cache did ;
-         let blobs = Util.Constants.user_blobs_location did in
-         if Sys.file_exists blobs then
-           Array.iter
-             (fun name -> Sys.remove (Filename.concat blobs name))
-             (Sys.readdir blobs) ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
-         List.iter
-           (fun suffix ->
-             try Sys.remove (path ^ suffix) with Sys_error _ -> () )
-           [""; "-wal"; "-shm"] ;
-         Lwt.return_unit ) )
+    ( with_db Data_store
+    @@ fun data_store ->
+    with_db User_store
+    @@ fun db ->
+    let store = User_store.{did; db} in
+    Lwt.finalize
+      (fun () ->
+        Data_store.pool := Some data_store ;
+        let%lwt () =
+          Data_store.create_actor data_store ~did
+            ~handle:"space-store-test.invalid" ~email:"test@example.invalid"
+            ~password:"test-only"
+            ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+            ~kem_key:""
+        in
+        let%lwt () =
+          if backfilled then User_store.backfill_blob_refs db >|= ignore
+          else Lwt.return_unit
+        in
+        Hashtbl.replace User_store.pool_cache did store ;
+        let%lwt () = f store in
+        let%lwt () = User_store.wait_for_tidying store in
+        check int "no locks are left" 0
+          ( Hashtbl.length User_store.write_locks
+          + Hashtbl.length User_store.blob_locks ) ;
+        Lwt.return_unit )
+      (fun () ->
+        Data_store.pool := None ;
+        Hashtbl.remove User_store.pool_cache did ;
+        let blobs = Util.Constants.user_blobs_location did in
+        if Sys.file_exists blobs then
+          Array.iter
+            (fun name -> Sys.remove (Filename.concat blobs name))
+            (Sys.readdir blobs) ;
+        Lwt.return_unit ) )
 
 let execute db sql =
   Util.Sqlite.use_pool db (fun conn ->
