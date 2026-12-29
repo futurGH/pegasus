@@ -530,7 +530,7 @@ let kept_copy_gone ctx ~old_client (state : State.t) =
    DID document. this copies what changed there before the identity moves, because
    nothing is copied after that. it looks again if that took a while, but not for
    ever, because some accounts never stop posting *)
-let rec with_latest_changes ?(rounds = 3) ?until ctx ~old_client ~is_here
+let rec with_latest_changes ?(rounds = 3) ctx ~old_client ~is_here
     (state : State.t) ~next =
   let on_error (state : State.t) e =
     unless_finished ctx state
@@ -568,9 +568,9 @@ let rec with_latest_changes ?(rounds = 3) ?until ctx ~old_client ~is_here
       (* if it's unchanged, the request that copied it can have been interrupted
          before the media was here too *)
       | Ok (Unchanged state | Imported state) ->
-          let until =
-            Option.value until ~default:(Unix.gettimeofday () +. 15.)
-          in
+          (* not shared with the other rounds, because copying the repo again can
+             take longer than all of it *)
+          let until = Unix.gettimeofday () +. 15. in
           import_new_blobs ~until ctx ~old_client ~known ~accepted state
             ~on_error ~next:(fun after ->
               let is_settled =
@@ -579,7 +579,7 @@ let rec with_latest_changes ?(rounds = 3) ?until ctx ~old_client ~is_here
               in
               if is_settled || rounds <= 1 then next after
               else
-                with_latest_changes ~rounds:(rounds - 1) ~until ctx ~old_client
+                with_latest_changes ~rounds:(rounds - 1) ctx ~old_client
                   ~is_here after ~next )
       | Ok (Undecided state) ->
           choose_repo ctx ~old_client state
@@ -749,8 +749,9 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
       | Error _ ->
           maybe_published () )
 
-(* once everything has been copied, what's left is to update the identity *)
-let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
+(* once everything has been copied, what's left is to update the identity. [rounds]
+   is for with_latest_changes *)
+let finish_import ?rounds (ctx : Xrpc.context) ~old_client (state : State.t) =
   let%lwt state = copy_preferences ctx ~old_client state in
   let has_tried = state.plc_requested in
   let state = {state with blob_failures_blocked= false; plc_requested= true} in
@@ -776,8 +777,8 @@ let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
       in
       (* it can have been a while since the repo was copied, and nothing else has
          made sure yet that it's still the latest *)
-      with_latest_changes ctx ~old_client ~is_here:true {state with handle}
-        ~next:(fun state ->
+      with_latest_changes ?rounds ctx ~old_client ~is_here:true
+        {state with handle} ~next:(fun state ->
           finish ctx ~old_client state ~on_error:(fun error ->
               show ~error state ) )
   | identity when is_did_web state.did ->
@@ -1075,8 +1076,8 @@ let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
   let state =
     if without_missing then {state with missing_accepted= true} else state
   in
-  let next (state : State.t) =
-    if state.missing_accepted then finish_import ctx ~old_client state
+  let next ?rounds (state : State.t) =
+    if state.missing_accepted then finish_import ?rounds ctx ~old_client state
     else
       let state =
         (* the person wants to try again *)
@@ -1085,7 +1086,7 @@ let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
         else state
       in
       import_blobs ?on_progress ctx ~old_client state
-        ~next:(finish_import ctx ~old_client)
+        ~next:(finish_import ?rounds ctx ~old_client)
   in
   (* once the identity can be updated, the page doesn't go on by itself anymore *)
   if is_did_web state.did && state.plc_requested then
@@ -1094,7 +1095,7 @@ let handle_continue_blobs ?on_progress (ctx : Xrpc.context) fields
       else retry_accepted_blobs ctx ~old_client state
     in
     let%lwt is_here = is_identity_here state ctx.db in
-    with_latest_changes ctx ~old_client ~is_here state ~next
+    with_latest_changes ctx ~old_client ~is_here state ~next:(next ~rounds:1)
   else next state
 
 let handle_submit_plc_token (ctx : Xrpc.context) fields =
