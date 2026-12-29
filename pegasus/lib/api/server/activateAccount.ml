@@ -86,7 +86,7 @@ let activate_account ~did db =
       if%lwt has_repo did then Lwt.return_ok () else Lwt.return_error NoRepo )
 
 let handler =
-  Xrpc.handler ~auth:Bearer (fun ctx ->
+  Xrpc.handler ~auth:BearerOrDeactivated (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
       match%lwt activate_account ~did ctx.db with
       | Ok () ->

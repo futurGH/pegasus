@@ -1,28 +1,25 @@
 open Lexicons.Com.Atproto.Sync.ListRepos
 open Main
 
+(* opening all of them at once can take more files than the server can have open *)
+let turns = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
+
 (* none if the account has no repo that can be read *)
 let get_repo (a : Data_store.Types.actor) : repo option Lwt.t =
-  try%lwt
-    let%lwt user_db = User_store.connect a.did in
-    match%lwt User_store.get_commit user_db with
-    | Some (head, {rev; _}) ->
-        let active, status =
-          match a.deactivated_at with
-          | Some _ ->
-              (Some false, Some "deactivated")
-          | None ->
-              (Some true, None)
-        in
-        Lwt.return_some
-          {did= a.did; head= Cid.to_string head; rev; active; status}
-    | None ->
-        Log.warn (fun log -> log "%s has no commit" a.did) ;
-        Lwt.return_none
-  with exn ->
-    Log.warn (fun log ->
-        log "failed to read the repo of %s: %s" a.did (Printexc.to_string exn) ) ;
-    Lwt.return_none
+  Lwt_pool.use turns
+  @@ fun () ->
+  match%lwt User_store.peek_commit a.did with
+  | Some (head, {rev; _}) ->
+      let active, status =
+        match a.deactivated_at with
+        | Some _ ->
+            (Some false, Some "deactivated")
+        | None ->
+            (Some true, None)
+      in
+      Lwt.return_some {did= a.did; head= Cid.to_string head; rev; active; status}
+  | None ->
+      Lwt.return_none
 
 let handler =
   Xrpc.handler (fun ctx ->

@@ -83,6 +83,9 @@ let test_lookups db =
   let%lwt () = login (Some alice) get_actor_by_login "alice.invalid" in
   let%lwt () = login (Some alice) get_actor_by_login "alice@example.invalid" in
   let%lwt () = login (Some alice) get_actor_by_login "ALICE@example.invalid" in
+  let%lwt () =
+    login (Some alice) get_actor_by_login (String.uppercase_ascii alice)
+  in
   let%lwt () = login None get_actor_by_login "carol@example.invalid" in
   let%lwt () = expect "email" None get_actor_by_email "alice.invalid" in
   let%lwt () = expect "handle" None get_actor_by_handle alice in
@@ -91,6 +94,36 @@ let test_lookups db =
   let%lwt () = public (Some upper) get_actor_by_identifier "BOB.invalid" in
   let%lwt () = public (Some bob) get_actor_by_identifier "bob.invalid" in
   public (Some bob) get_actor_by_identifier "Bob.invalid"
+
+(* two accounts whose email addresses differ only by case, from before that was
+   refused *)
+let test_login db =
+  let%lwt lower = add_actor db ~name:"lower" ~email:"twin@example.invalid" in
+  let%lwt upper = add_actor db ~name:"upper" ~email:"Twin@example.invalid" in
+  let expect identifier did =
+    let body =
+      Yojson.Safe.to_string
+        (`Assoc
+           [ ("identifier", `String identifier)
+           ; ("password", `String "test-only") ] )
+    in
+    let req =
+      Dream.request ~method_:`POST
+        ~target:"/xrpc/com.atproto.server.createSession"
+        ~headers:[("Content-Type", "application/json")]
+        body
+    in
+    Dream.set_client req "10.1.1.1:5000" ;
+    let%lwt status, body = call db Api.Server.CreateSession.handler req in
+    check int body 200 status ;
+    check string identifier did
+      Yojson.Safe.(from_string body |> Util.member "did" |> Util.to_string) ;
+    Lwt.return_unit
+  in
+  let%lwt () = expect "twin@example.invalid" lower in
+  let%lwt () = expect "Twin@example.invalid" upper in
+  let%lwt () = expect "TWIN@example.invalid" lower in
+  expect "LOWER.invalid" lower
 
 let test_public_endpoints db =
   let%lwt did = add_actor db ~name:"alice" in
@@ -110,6 +143,26 @@ let test_public_endpoints db =
       check int (handle ^ ": " ^ body) 400 status ;
       Lwt.return_unit )
     [""; "alice"; "https://alice.invalid"]
+
+let test_check_handle db =
+  let expect handle expected =
+    let%lwt _, body =
+      call db Api.Account_.Signup.check_handle_handler
+        (request
+           ( "/account/signup/check-handle?handle="
+           ^ Uri.pct_encode ~component:`Query_value handle ) )
+    in
+    check bool
+      (handle ^ ": " ^ body)
+      expected
+      Yojson.Safe.(from_string body |> Util.member "available" |> Util.to_bool) ;
+    Lwt.return_unit
+  in
+  let%lwt () = expect "someone" true in
+  let%lwt () = expect " someone " true in
+  let%lwt () = expect " example.com\t" true in
+  let%lwt () = expect "some one" false in
+  expect " " false
 
 let test_handle_migration db =
   let%lwt _ = add_actor db ~name:"a" ~handle:"Alice.invalid" in
@@ -196,8 +249,9 @@ let test_email_format () =
     ; "Some.One+tag@Example.COM"
     ; " someone@example.com\t"
     ; "o'brien_1-x@mail.example.co.uk"
-    ; "someone@localhost"
-    ; "s\xc3\xb6meone@example.com" ] ;
+    ; "someone@1password.com"
+    ; "someone@xn--bcher-kva.example"
+    ; "s\xc3\xb6meone@b\xc3\xbccher.example" ] ;
   check_all
     (fun _ -> None)
     [ ""
@@ -220,6 +274,19 @@ let test_email_format () =
     ; "someone@example.com\r\nBcc: other@example.com"
     ; "someone\x00@example.com"
     ; "someone@[127.0.0.1]"
+    ; "someone@127.0.0.1"
+    ; "someone@localhost"
+    ; "someone@example..com"
+    ; "someone@.example.com"
+    ; "someone@example.com."
+    ; "someone@example.com/"
+    ; "someone@example.com:25"
+    ; "someone@example.com,b"
+    ; "someone@example.com;b"
+    ; "someone@-example.com"
+    ; "someone@example-.com"
+    ; "someone@exa_mple.com"
+    ; "someone@" ^ String.make 64 'a' ^ ".com"
     ; String.make 250 'a' ^ "@example.com" ]
 
 (* creating accounts *)
@@ -364,6 +431,77 @@ let test_taken db =
   check (option int) "the invite wasn't used" (Some 1) remaining_uses ;
   Lwt.return_unit
 
+(* everyone but one is told what's taken *)
+let race name db ~remaining:uses create =
+  let%lwt invite_code = invite db in
+  let%lwt () =
+    Data_store.update_invite ~code:invite_code ~did:"admin" ~remaining:uses db
+  in
+  let%lwt results = Lwt.all (List.init 8 (create ~invite_code)) in
+  let created, refused = List.partition Result.is_ok results in
+  check int (name ^ ": one is created") 1 (List.length created) ;
+  let%lwt remaining_uses = remaining db invite_code in
+  check (option int)
+    (name ^ ": the invite is used once")
+    (Some (uses - 1))
+    remaining_uses ;
+  Lwt.return (List.map Result.get_error refused)
+
+let test_simultaneous_names db =
+  let expect name expected errors =
+    check bool name true (List.for_all (fun e -> List.mem e expected) errors)
+  in
+  let open Api.Server.CreateAccount in
+  let%lwt errors =
+    race "handle" db ~remaining:10 (fun ~invite_code i ->
+        create db ~did:(next_did ()) ~invite_code ~name:"same"
+          ~email:(Printf.sprintf "same%d@example.invalid" i) )
+  in
+  expect "the handle is taken" [HandleAlreadyExists] errors ;
+  let%lwt errors =
+    race "email address" db ~remaining:10 (fun ~invite_code i ->
+        create db ~did:(next_did ()) ~invite_code
+          ~name:(Printf.sprintf "email%d" i)
+          ~email:"one@example.invalid" )
+  in
+  expect "the email address is taken" [EmailAlreadyExists] errors ;
+  let did = next_did () in
+  let%lwt errors =
+    race "did" db ~remaining:10 (fun ~invite_code i ->
+        create db ~did ~invite_code ~name:(Printf.sprintf "did%d" i) )
+  in
+  expect "the did is taken" [DidAlreadyExists] errors ;
+  let%lwt errors =
+    race "invite" db ~remaining:1 (fun ~invite_code i ->
+        create db ~did:(next_did ()) ~invite_code
+          ~name:(Printf.sprintf "invite%d" i) )
+  in
+  expect "the invite is used up" [InviteUseFailure; InvalidInviteCode] errors ;
+  Lwt.return_unit
+
+(* the server can stop right after any commit *)
+let test_invite_is_used_with_account db =
+  let did = next_did () in
+  let%lwt invite_code = invite db in
+  let%lwt () =
+    exec db
+      "CREATE TRIGGER full_disk BEFORE INSERT ON actors BEGIN SELECT \
+       RAISE(ABORT, 'disk full'); END"
+  in
+  let%lwt () =
+    match%lwt
+      Data_store.create_migrating_actor ~invite_code ~did ~handle:"a.invalid"
+        ~email:"a@example.invalid" ~password:"test-only" db
+    with
+    | _ ->
+        fail "expected an error"
+    | exception _ ->
+        Lwt.return_unit
+  in
+  let%lwt remaining_uses = remaining db invite_code in
+  check (option int) "not without the account" (Some 1) remaining_uses ;
+  exec db "DROP TRIGGER full_disk"
+
 let test_simultaneous_creation db =
   let did = next_did () in
   let%lwt invite_code = invite db in
@@ -428,6 +566,16 @@ let test_list_repos db =
   let%lwt inactive = add_actor db ~name:"inactive" ~deactivated_at:1 in
   let%lwt all = list_repos db in
   check page "the others are listed" (dids, None) all ;
+  (* the same when their databases aren't open, and they stay closed *)
+  let close did = User_store.with_closed did Lwt.return in
+  let%lwt () = Lwt_list.iter_s close (no_commit :: dids) in
+  let%lwt all = list_repos db in
+  check page "from closed databases" (dids, None) all ;
+  let is_open did =
+    Hashtbl.mem User_store.pool_cache did
+    || Sys.file_exists (user_db_path did ^ "-wal")
+  in
+  check bool "they're closed again" false (List.exists is_open dids) ;
   let rec collect cursor acc pages =
     let query =
       "?limit=2" ^ Option.fold ~none:"" ~some:(( ^ ) "&cursor=") cursor
@@ -451,6 +599,95 @@ let test_list_repos db =
     (List.length
        (List.sort_uniq compare
           (List.map (fun (a : Data_store.Types.actor) -> a.did) (first @ rest)) ) ) ;
+  Lwt.return_unit
+
+let write_file path content =
+  let channel = open_out_bin path in
+  output_string channel content ;
+  close_out channel
+
+let test_unreadable db =
+  let create name =
+    let did = next_did () in
+    let%lwt () = create_ok ~did ~name db in
+    let%lwt () = User_store.with_closed did Lwt.return in
+    Lwt.return did
+  in
+  let%lwt fine = create "fine" in
+  let%lwt damaged = create "damaged" in
+  let%lwt odd = create "odd" in
+  write_file (user_db_path damaged) (String.make 8192 'x') ;
+  let%lwt odd_db = User_store.connect odd in
+  let%lwt () = exec odd_db.db "UPDATE repo_commit SET data = x'ff'" in
+  let%lwt odd_text = create "oddtext" in
+  let%lwt odd_db = User_store.connect odd_text in
+  let%lwt () = exec odd_db.db "UPDATE repo_commit SET data = 'text'" in
+  let%lwt unfinished = add_actor db ~name:"unfinished" in
+  Util.mkfile_p (user_db_path unfinished) ~perm:0o644 ;
+  let%lwt repos = list_repos db in
+  check page "damaged ones are left out" ([fine], None) repos ;
+  (* something that can pass, like when too many files are open *)
+  let path = user_db_path fine in
+  let away = path ^ "-away" in
+  Sys.rename path away ;
+  Sys.mkdir path 0o755 ;
+  let%lwt status, _ =
+    call db Api.Sync.ListRepos.handler
+      (request "/xrpc/com.atproto.sync.listRepos")
+  in
+  Sys.rmdir path ;
+  Sys.rename away path ;
+  check int "fails rather than leaving it out" 500 status ;
+  let%lwt repos = list_repos db in
+  check page "it's listed the next time" ([fine], None) repos ;
+  List.iter
+    (fun did -> remove_db_files (user_db_path did))
+    [damaged; odd; odd_text] ;
+  Lwt.return_unit
+
+(* deactivated accounts are the ones that this is for *)
+let test_activate_request db =
+  let did = next_did () in
+  let%lwt () = create_ok ~did db in
+  let access, refresh = Jwt.generate_jwt did in
+  let call handler token =
+    call db handler
+      (request "/xrpc/test" ~headers:[("Authorization", "Bearer " ^ token)])
+  in
+  let activate = call Api.Server.ActivateAccount.handler in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt status, _ = activate refresh in
+  check int "not with a refresh token" 400 status ;
+  let%lwt status, _ = call Api.Server.GetSession.handler access in
+  check int "nothing else" 400 status ;
+  let%lwt status, body = activate access in
+  check int body 200 status ;
+  let%lwt status, body = call Api.Server.GetSession.handler access in
+  check int body 200 status ;
+  let%lwt status, body = activate access in
+  check int ("again " ^ body) 200 status ;
+  Lwt.return_unit
+
+let test_reserved_keys_are_forgotten db =
+  let did = next_did () in
+  let%lwt key = Data_store.reserve_key ~purpose:Signing ~did db in
+  let%lwt signing_key =
+    Data_store.create_migrating_actor ~did ~handle:"moving.invalid"
+      ~email:"moving@example.invalid" ~password:"test-only" db
+  in
+  check (option string) "it's the account's key" key (Some signing_key) ;
+  let reserved () =
+    Util.Sqlite.use_pool db
+      (Data_store.get_reserved_key_by_did ~purpose:Signing ~did)
+    |> Lwt.map Option.is_some
+  in
+  let%lwt _ = Api.Server.CreateAccount.create_repo did in
+  let%lwt is_reserved = reserved () in
+  check bool "reserved until it's active" true is_reserved ;
+  let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+  check bool "activated" true (Result.is_ok result) ;
+  let%lwt is_reserved = reserved () in
+  check bool "only the account has it now" false is_reserved ;
   Lwt.return_unit
 
 let test_activation db =
@@ -571,6 +808,9 @@ let test_trusted_proxies () =
   check bool "ranges" true (mem "loopback, 1.2.0.0/16,2600::/32" "2600::5") ;
   check bool "preset" true (mem "loopback, 1.2.0.0/16,2600::/32" "127.0.0.1") ;
   check bool "takes the place of the default" false (mem "1.2.3.4" "10.0.0.1") ;
+  check bool "ipv4 range in ipv6" true (mem "::ffff:10.0.0.0/104" "10.200.0.1") ;
+  check bool "only that range" false (mem "::ffff:10.0.0.0/104" "11.0.0.1") ;
+  check bool "ipv4 address in ipv6" true (mem "::ffff:1.2.3.4" "1.2.3.4") ;
   check int "nothing" 0 (List.length (parse " , ")) ;
   check int "none" 0 (List.length (parse "none")) ;
   List.iter
@@ -652,7 +892,9 @@ let () =
   run "accounts"
     [ ( "find"
       , [ ("by did, handle or email", `Quick, with_db test_lookups)
+        ; ("by exactly what was typed", `Quick, with_db test_login)
         ; ("in public endpoints", `Quick, with_db test_public_endpoints)
+        ; ("with spaces around the handle", `Quick, with_db test_check_handle)
         ; ("with handles from before", `Quick, with_db test_handle_migration) ]
       )
     ; ( "format"
@@ -666,10 +908,18 @@ let () =
           , with_db test_failed_after_activation )
         ; ("with something that's taken", `Quick, with_db test_taken)
         ; ("at the same time", `Quick, with_db test_simultaneous_creation)
+        ; ("with the same names", `Quick, with_db test_simultaneous_names)
+        ; ("using the invite", `Quick, with_db test_invite_is_used_with_account)
         ; ("with the longest did", `Quick, with_db test_longest_did) ] )
     ; ( "list"
-      , [("all accounts that have a repo", `Quick, with_db test_list_repos)] )
-    ; ("activate", [("needs a repo", `Quick, with_db test_activation)])
+      , [ ("all accounts that have a repo", `Quick, with_db test_list_repos)
+        ; ("some can't be read", `Quick, with_db test_unreadable) ] )
+    ; ( "activate"
+      , [ ("needs a repo", `Quick, with_db test_activation)
+        ; ("when deactivated", `Quick, with_db test_activate_request)
+        ; ( "forgets reserved keys"
+          , `Quick
+          , with_db test_reserved_keys_are_forgotten ) ] )
     ; ( "rate limits"
       , [ ("find the address", `Quick, test_request_ip)
         ; ("know their proxies", `Quick, test_trusted_proxies)

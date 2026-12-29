@@ -74,6 +74,8 @@ then run the update helper:
 ./tools/update
 ```
 
+If there's a CDN or another proxy with a public address in front of the server, add its ranges to `PDS_TRUSTED_PROXIES`, which is described in [`.env.example`](.env.example). Otherwise everyone who comes through it shares the same rate limits. `docker-compose.yaml` only opens port 8008 on the machine itself, so change that if your proxy is on another machine.
+
 ## environment
 
 Documentation for most environment variables can be found in [`.env.example`](.env.example). There are two optional categories of environment variables that add functionality:

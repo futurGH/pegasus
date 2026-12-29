@@ -70,7 +70,7 @@ let post_handler =
           | _ ->
               let email =
                 List.assoc_opt "email" fields
-                |> Option.value ~default:"" |> String.lowercase_ascii
+                |> Option.value ~default:"" |> String.trim
               in
               if String.length email = 0 then
                 Util.Html.render_page ~status:`Bad_Request

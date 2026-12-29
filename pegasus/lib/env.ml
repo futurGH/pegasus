@@ -41,7 +41,8 @@ let parse_proxies list =
     | "linklocal" ->
         ["169.254.0.0/16"; "fe80::/10"]
     | "uniquelocal" ->
-        (* 100.64.0.0/10 is what some hosting providers use *)
+        (* the reference pds doesn't include 100.64.0.0/10, which some hosting
+           providers and vpns use *)
         [ "10.0.0.0/8"
         ; "172.16.0.0/12"
         ; "192.168.0.0/16"
@@ -50,12 +51,23 @@ let parse_proxies list =
     | address ->
         [address]
   in
+  (* addresses are compared as ipv4 ones if they're in ::ffff:0:0/96 *)
+  let to_v4 : Ipaddr.Prefix.t -> Ipaddr.Prefix.t = function
+    | V6 range as prefix -> (
+      match Ipaddr.v4_of_v6 (Ipaddr.V6.Prefix.address range) with
+      | Some ip when Ipaddr.V6.Prefix.bits range >= 96 ->
+          V4 (Ipaddr.V4.Prefix.make (Ipaddr.V6.Prefix.bits range - 96) ip)
+      | _ ->
+          prefix )
+    | V4 _ as prefix ->
+        prefix
+  in
   let parse address =
     match (Ipaddr.Prefix.of_string address, Ipaddr.of_string address) with
     | Ok range, _ ->
-        range
+        to_v4 range
     | _, Ok ip ->
-        Ipaddr.Prefix.of_addr ip
+        to_v4 (Ipaddr.Prefix.of_addr ip)
     | _ ->
         failwith
           ( "PDS_TRUSTED_PROXIES must be a comma-separated list of ip \

@@ -16,14 +16,11 @@ type props =
   ; deactivated: bool [@default false]
   ; email_confirmed: bool [@default true]
   ; email_confirmation_pending: bool [@default false]
-  ; email_confirmation_error: string option [@default None]
   ; email_change_pending: bool [@default false]
   ; pending_email: string option [@default None]
-  ; email_error: string option [@default None]
   ; delete_pending: bool [@default false]
   ; error: string option [@default None]
-  ; success: string option [@default None]
-  ; delete_error: string option [@default None] }
+  ; success: string option [@default None] }
 [@@deriving json]
 
 let[@react.component] make
@@ -36,14 +33,11 @@ let[@react.component] make
        ; deactivated
        ; email_confirmed
        ; email_confirmation_pending
-       ; email_confirmation_error
        ; email_change_pending
        ; pending_email
-       ; email_error
        ; delete_pending
        ; error
-       ; success
-       ; delete_error } :
+       ; success } :
         props ) () =
   let emailModalOpen, setEmailModalOpen =
     useState (fun () -> email_change_pending)
@@ -57,24 +51,20 @@ let[@react.component] make
   let emailPendingAddress, setEmailPendingAddress =
     useState (fun () -> pending_email)
   in
-  let emailErrorState, setEmailErrorState = useState (fun () -> email_error) in
+  let emailErrorState, setEmailErrorState = useState (fun () -> None) in
   let emailLoading, setEmailLoading = useState (fun () -> false) in
   let newEmailInput, setNewEmailInput = useState (fun () -> "") in
   let emailTokenInput, setEmailTokenInput = useState (fun () -> "") in
   let deletePendingState, setDeletePendingState =
     useState (fun () -> delete_pending)
   in
-  let deleteErrorState, setDeleteErrorState =
-    useState (fun () -> delete_error)
-  in
+  let deleteErrorState, setDeleteErrorState = useState (fun () -> None) in
   let deleteLoading, setDeleteLoading = useState (fun () -> false) in
   let deleteTokenInput, setDeleteTokenInput = useState (fun () -> "") in
   let confirmEmailPending, setConfirmEmailPending =
     useState (fun () -> email_confirmation_pending)
   in
-  let confirmEmailError, setConfirmEmailError =
-    useState (fun () -> email_confirmation_error)
-  in
+  let confirmEmailError, setConfirmEmailError = useState (fun () -> None) in
   let confirmEmailLoading, setConfirmEmailLoading =
     useState (fun () -> false)
   in
@@ -85,6 +75,21 @@ let[@react.component] make
   let importLoading, setImportLoading = useState (fun () -> false) in
   let importError, setImportError = useState (fun () -> None) in
   let importSuccess, setImportSuccess = useState (fun () -> false) in
+  (* the server says why with a 400 *)
+  let%browser_only showRefusal response setError =
+    ( if Fetch.Response.status response = 400 then Fetch.Response.json response
+      else Js.Promise.resolve Js.Json.null )
+    |> Js.Promise.then_ (fun json ->
+        let reason =
+          Option.bind (Js.Json.decodeObject json) (fun answer ->
+              Option.bind (Js.Dict.get answer "message") Js.Json.decodeString )
+        in
+        setError (fun _ ->
+            Some
+              (Option.value reason
+                 ~default:"An error occurred. Please try again." ) ) ;
+        Js.Promise.resolve () )
+  in
   let fileInputRef : Dom.element Js.nullable React.ref =
     useRef Js.Nullable.null
   in
@@ -108,7 +113,8 @@ let[@react.component] make
                 <span
                   className="inline-flex items-center text-phoenix-100 text-sm \
                              mb-4">
-                  <CircleAlertIcon className="w-4 h-4 mr-2" /> (string error)
+                  <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
+                  (string error)
                 </span>
             | None ->
                 null )
@@ -198,10 +204,7 @@ let[@react.component] make
                                   Js.Promise.resolve ()
                               | _ ->
                                   Js.Promise.resolve ()
-                            else (
-                              setEmailErrorState (fun _ ->
-                                  Some "An error occurred. Please try again." ) ;
-                              Js.Promise.resolve () ) )
+                            else showRefusal response setEmailErrorState )
                         |> Js.Promise.catch (fun e ->
                             Js.Console.error (Obj.magic e) ;
                             setEmailLoading (fun _ -> false) ;
@@ -280,7 +283,7 @@ let[@react.component] make
                                         className="inline-flex items-center \
                                                    text-phoenix-100 text-sm">
                                         <CircleAlertIcon
-                                          className="w-4 h-4 mr-2"
+                                          className="w-4 h-4 mr-2 shrink-0"
                                         />
                                         (string err)
                                       </span>
@@ -329,7 +332,7 @@ let[@react.component] make
                                         className="inline-flex items-center \
                                                    text-phoenix-100 text-sm">
                                         <CircleAlertIcon
-                                          className="w-4 h-4 mr-2"
+                                          className="w-4 h-4 mr-2 shrink-0"
                                         />
                                         (string err)
                                       </span>
@@ -363,7 +366,9 @@ let[@react.component] make
                     fallback=(<span
                                 className="-mt-1.5 inline-flex items-center \
                                            text-mist-80 text-sm">
-                                <CircleAlertIcon className="w-4 h-4 mr-2" />
+                                <CircleAlertIcon
+                                  className="w-4 h-4 mr-2 shrink-0"
+                                />
                                 (string
                                    ( "Your email address isn't confirmed "
                                    ^ {js|·|js} ) )
@@ -417,11 +422,7 @@ let[@react.component] make
                                       Js.Promise.resolve ()
                                   | _ ->
                                       Js.Promise.resolve ()
-                                else (
-                                  setConfirmEmailError (fun _ ->
-                                      Some
-                                        "An error occurred. Please try again." ) ;
-                                  Js.Promise.resolve () ) )
+                                else showRefusal response setConfirmEmailError )
                             |> Js.Promise.catch (fun e ->
                                 Js.Console.error (Obj.magic e) ;
                                 setConfirmEmailLoading (fun _ -> false) ;
@@ -435,7 +436,9 @@ let[@react.component] make
                           <span
                             className="-mt-1.5 inline-flex items-center \
                                        text-mist-80 text-sm">
-                            <CircleAlertIcon className="w-4 h-4 mr-2" />
+                            <CircleAlertIcon
+                              className="w-4 h-4 mr-2 shrink-0"
+                            />
                             (string
                                ( "Your email address isn't confirmed "
                                ^ {js|·|js} ) )
@@ -473,7 +476,8 @@ let[@react.component] make
                                     <span
                                       className="inline-flex items-center \
                                                  text-phoenix-100 text-sm">
-                                      <CircleAlertIcon className="w-4 h-4 mr-2"
+                                      <CircleAlertIcon
+                                        className="w-4 h-4 mr-2 shrink-0"
                                       />
                                       (string err)
                                     </span>
@@ -727,10 +731,7 @@ let[@react.component] make
                                     Js.Promise.resolve ()
                                 | _ ->
                                     Js.Promise.resolve ()
-                              else (
-                                setDeleteErrorState (fun _ ->
-                                    Some "An error occurred. Please try again." ) ;
-                                Js.Promise.resolve () ) )
+                              else showRefusal response setDeleteErrorState )
                           |> Js.Promise.catch (fun e ->
                               Js.Console.error (Obj.magic e) ;
                               setDeleteLoading (fun _ -> false) ;
@@ -795,7 +796,7 @@ let[@react.component] make
                                           className="inline-flex items-center \
                                                      text-phoenix-100 text-sm">
                                           <CircleAlertIcon
-                                            className="w-4 h-4 mr-2"
+                                            className="w-4 h-4 mr-2 shrink-0"
                                           />
                                           (string err)
                                         </span>

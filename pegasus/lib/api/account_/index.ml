@@ -48,14 +48,11 @@ let get_handler =
                   ; deactivated
                   ; email_confirmed
                   ; email_confirmation_pending
-                  ; email_confirmation_error= None
                   ; email_change_pending
                   ; pending_email
-                  ; email_error= None
                   ; delete_pending
                   ; error= None
-                  ; success= None
-                  ; delete_error= None } ) )
+                  ; success= None } ) )
 
 let post_handler =
   Xrpc.handler (fun ctx ->
@@ -77,8 +74,9 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              let render_page ?error ?success ?email_error
-                  ?email_confirmation_error ?delete_error () =
+              (* the page's dialogs show this as their error *)
+              let refuse reason = Errors.invalid_request reason in
+              let render_page ?error ?success () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
                 in
@@ -106,14 +104,11 @@ let post_handler =
                     ; deactivated
                     ; email_confirmed
                     ; email_confirmation_pending
-                    ; email_confirmation_error
                     ; email_change_pending
                     ; pending_email
-                    ; email_error
                     ; delete_pending
                     ; error
-                    ; success
-                    ; delete_error }
+                    ; success }
               in
               match%lwt Dream.form ctx.req with
               | `Ok fields -> (
@@ -189,10 +184,7 @@ let post_handler =
                           let%lwt () = Session.Raw.clear_session ctx.req in
                           Dream.redirect ctx.req "/account/login"
                       | Error _ ->
-                          render_page
-                            ~delete_error:
-                              "Invalid or expired confirmation code."
-                            () )
+                          refuse "Invalid or expired confirmation code." )
                   | Some "cancel_delete" ->
                       let%lwt () =
                         Auth_code.clear ~purpose:Delete_account ~did ctx.db
@@ -205,22 +197,17 @@ let post_handler =
                       in
                       match Identity_util.validate_email new_email with
                       | None when String.trim new_email = "" ->
-                          render_page
-                            ~email_error:"Please enter a new email address." ()
+                          refuse "Please enter a new email address."
                       | None ->
-                          render_page
-                            ~email_error:"Please enter a valid email address."
-                            ()
+                          refuse "Please enter a valid email address."
                       | Some new_email when new_email = actor.email ->
-                          render_page
-                            ~email_error:"That's already your email address." ()
+                          refuse "That's already your email address."
                       | Some new_email -> (
                         match%lwt
                           Data_store.get_actor_by_email new_email ctx.db
                         with
                         | Some _ ->
-                            render_page ~email_error:"Email is already in use."
-                              ()
+                            refuse "Email is already in use."
                         | None ->
                             let%lwt _token_required =
                               Server.RequestEmailUpdate.request_email_update
@@ -248,16 +235,11 @@ let post_handler =
                       | Error Server.UpdateEmail.ExpiredToken
                       | Error Server.UpdateEmail.InvalidToken
                       | Error Server.UpdateEmail.NoEmailProvided ->
-                          render_page
-                            ~email_error:"Invalid or expired verification code."
-                            ()
+                          refuse "Invalid or expired verification code."
                       | Error Server.UpdateEmail.TokenRequired ->
-                          render_page ~email_error:"Verification code required."
-                            ()
+                          refuse "Verification code required."
                       | Error Server.UpdateEmail.InvalidEmail ->
-                          render_page
-                            ~email_error:"Please enter a valid email address."
-                            () )
+                          refuse "Please enter a valid email address." )
                   | Some "cancel_email_change" ->
                       let%lwt () =
                         Data_store.set_pending_email ~did ~pending_email:None
@@ -275,10 +257,7 @@ let post_handler =
                     | Ok () ->
                         render_page ()
                     | Error Server.RequestEmailConfirmation.AlreadyConfirmed ->
-                        render_page
-                          ~email_confirmation_error:
-                            "Email is already confirmed."
-                          () )
+                        refuse "Email is already confirmed." )
                   | Some "confirm_email_confirmation" -> (
                       let token =
                         List.assoc_opt "token" fields
@@ -292,13 +271,9 @@ let post_handler =
                           render_page ~success:"Email confirmed." ()
                       | Error Server.ConfirmEmail.ExpiredToken
                       | Error Server.ConfirmEmail.InvalidToken ->
-                          render_page
-                            ~email_confirmation_error:
-                              "Invalid or expired confirmation code."
-                            ()
+                          refuse "Invalid or expired confirmation code."
                       | Error Server.ConfirmEmail.EmailMismatch ->
-                          render_page
-                            ~email_confirmation_error:"Email mismatch." () )
+                          refuse "Email mismatch." )
                   | Some "cancel_email_confirmation" ->
                       let%lwt () =
                         Auth_code.clear ~purpose:Confirm_email ~did ctx.db

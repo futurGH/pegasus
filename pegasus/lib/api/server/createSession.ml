@@ -30,9 +30,12 @@ let handler =
       let%lwt {identifier; password; auth_factor_token; _} =
         Xrpc.parse_body req input_of_yojson
       in
-      let id = String.lowercase_ascii identifier in
       (* apply rate limits after parsing body so we can create key from identifier *)
-      let key = id ^ "-" ^ Util.network_of_ip (Util.request_ip req) in
+      let key =
+        String.lowercase_ascii identifier
+        ^ "-"
+        ^ Util.network_of_ip (Util.request_ip req)
+      in
       let _ =
         Xrpc.consume_route_rate_limit ~name:"repo-write-hour"
           ~duration_ms:Util.Time.day ~max_points:300 ~key ~consume_points
@@ -43,7 +46,8 @@ let handler =
           ~consume_points
       in
       match%lwt
-        Lwt_result.catch @@ fun () -> Data_store.try_login ~id ~password db
+        Lwt_result.catch
+        @@ fun () -> Data_store.try_login ~id:identifier ~password db
       with
       | Ok (Some actor) -> (
           let%lwt is_2fa_enabled =

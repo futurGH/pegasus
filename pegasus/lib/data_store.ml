@@ -413,23 +413,46 @@ let get_reserved_key_by_did ~purpose ~did db =
    moment, unless the server stops right then *)
 let being_created = 0
 
-let create_actor ?deactivated_at ~did ~handle ~email ~password ~signing_key
-    ~kem_key conn =
+(* someone else used it up in the meantime *)
+exception Invite_unavailable
+
+(* in the same step as adding the account, so that the code isn't lost if the server
+   stops *)
+let use_invite_for_actor invite_code db =
+  match invite_code with
+  | None ->
+      Lwt.return_ok ()
+  | Some code -> (
+    match%lwt Queries.use_invite ~code db with
+    | Ok (Some _) ->
+        Lwt.return_ok ()
+    | Ok None ->
+        Lwt.fail Invite_unavailable
+    | Error e ->
+        Lwt.return_error e )
+
+let create_actor ?deactivated_at ?invite_code ~did ~handle ~email ~password
+    ~signing_key ~kem_key conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let now = Util.Time.now_ms () in
   (* the keys are published right after this *)
-  Util.Sqlite.use_pool conn
-  @@ fun db ->
-  Util.Sqlite.commit_to_disk db
-    (Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-       ~kem_key ~created_at:now ~deactivated_at
-       ~preferences:(Yojson.Safe.from_string "[]") )
+  Util.Sqlite.transaction ~immediate:true ~to_disk:true conn (fun db ->
+      let open Util.Syntax in
+      let$! () = use_invite_for_actor invite_code db in
+      let$! () =
+        Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
+          ~kem_key ~created_at:now ~deactivated_at
+          ~preferences:(Yojson.Safe.from_string "[]")
+          db
+      in
+      Lwt.return_unit )
 
 (* for a did that already exists, and is moving here. uses the keys reserved for
    it, which its owner may be about to publish. returns the signing key. the
    account isn't active yet, and its keys stay reserved until it is, so that it
    gets the same ones if it has to be created again *)
-let create_migrating_actor ?deactivated_at ~did ~handle ~email ~password conn =
+let create_migrating_actor ?deactivated_at ?invite_code ~did ~handle ~email
+    ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let created_at = Util.Time.now_ms () in
   let find_or_generate_key purpose db =
@@ -440,15 +463,12 @@ let create_migrating_actor ?deactivated_at ~did ~handle ~email ~password conn =
       | None ->
           fst (generate_key purpose) )
   in
-  Util.Sqlite.use_pool conn
-  @@ fun db ->
-  Util.Sqlite.commit_to_disk db
-  @@ fun db ->
-  Util.Sqlite.transact ~immediate:true db (fun () ->
-      let open Lwt_result.Syntax in
-      let* signing_key = find_or_generate_key Signing db in
-      let* kem_key = find_or_generate_key Kem db in
-      let* () =
+  Util.Sqlite.transaction ~immediate:true ~to_disk:true conn (fun db ->
+      let open Util.Syntax in
+      let$! () = use_invite_for_actor invite_code db in
+      let$! signing_key = find_or_generate_key Signing db in
+      let$! kem_key = find_or_generate_key Kem db in
+      let$! () =
         Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
           ~kem_key ~created_at
           ~deactivated_at:
@@ -456,7 +476,7 @@ let create_migrating_actor ?deactivated_at ~did ~handle ~email ~password conn =
           ~preferences:(Yojson.Safe.from_string "[]")
           db
       in
-      Lwt.return_ok signing_key )
+      Lwt.return signing_key )
 
 (* handles and email addresses are in lower case, except for a few that already
    differed from another one only by case *)
@@ -489,15 +509,25 @@ let get_actor_by_identifier id conn =
 
 (* people can log in with their did, handle or email address *)
 let get_actor_by_login id conn =
-  let first, second =
-    if String.contains id '@' then (get_actor_by_email, get_actor_by_identifier)
-    else (get_actor_by_identifier, get_actor_by_email)
+  let find id =
+    let first, second =
+      if String.contains id '@' then
+        (get_actor_by_email, get_actor_by_identifier)
+      else (get_actor_by_identifier, get_actor_by_email)
+    in
+    match%lwt first id conn with
+    | Some actor ->
+        Lwt.return_some actor
+    | None ->
+        second id conn
   in
-  match%lwt first id conn with
-  | Some actor ->
-      Lwt.return_some actor
-  | None ->
-      second id conn
+  or_in_lowercase find id
+
+(* the keys that were reserved for the account are its own from then on *)
+let mark_as_active ~did db =
+  let open Lwt_result.Syntax in
+  let* () = Queries.activate_actor ~did db in
+  Queries.delete_reserved_keys_by_did ~did db
 
 (* saves [events] for the firehose in the same step, and returns their numbers *)
 let activate_actor_with_events ~events did conn : int list Lwt.t =
@@ -505,7 +535,7 @@ let activate_actor_with_events ~events did conn : int list Lwt.t =
   @@ fun db ->
   Util.Sqlite.transact ~immediate:true db (fun () ->
       let open Util.Syntax in
-      let$! () = Queries.activate_actor ~did db in
+      let$! () = mark_as_active ~did db in
       let rec save seqs = function
         | [] ->
             Lwt.return_ok (List.rev seqs)
@@ -517,10 +547,7 @@ let activate_actor_with_events ~events did conn : int list Lwt.t =
 
 let activate_actor did conn =
   Util.Sqlite.use_pool conn (fun conn ->
-      Util.Sqlite.transact conn (fun () ->
-          let open Lwt_result.Syntax in
-          let* () = Queries.activate_actor ~did conn in
-          Queries.delete_reserved_keys_by_did ~did conn ) )
+      Util.Sqlite.transact conn (fun () -> mark_as_active ~did conn) )
 
 let deactivate_actor did conn =
   let deactivated_at = Util.Time.now_ms () in
@@ -559,9 +586,6 @@ let create_invite ~code ~did ~remaining conn =
 
 let get_invite ~code conn =
   Util.Sqlite.use_pool conn @@ Queries.get_invite ~code
-
-let use_invite ~code conn =
-  Util.Sqlite.use_pool conn @@ Queries.use_invite ~code
 
 let return_invite ~code conn =
   Util.Sqlite.use_pool conn @@ Queries.return_invite ~code

@@ -291,16 +291,17 @@ module Verifiers = struct
     | Error _ ->
         Lwt.return_error @@ Errors.auth_required "invalid authorization header"
 
-  let bearer : verifier =
+  let verify_bearer ~allow_deactivated : verifier =
    fun {req; db} ->
     match parse_bearer req with
     | Ok jwt -> (
       match%lwt verify_bearer_jwt db jwt "com.atproto.access" with
       | Ok {sub= did; _} -> (
         match%lwt Data_store.get_actor_by_identifier did db with
-        | Some {deactivated_at= None; _} ->
+        | Some {deactivated_at; _}
+          when allow_deactivated || deactivated_at = None ->
             Lwt.return_ok (Access {did})
-        | Some {deactivated_at= Some _; _} ->
+        | Some _ ->
             Lwt.return_error
             @@ Errors.invalid_request ~name:"AccountDeactivated"
                  "account is deactivated"
@@ -315,6 +316,11 @@ module Verifiers = struct
           @@ Errors.invalid_request ~name:"InvalidToken" "invalid credentials" )
     | Error _ ->
         Lwt.return_error @@ Errors.auth_required "invalid authorization header"
+
+  let bearer = verify_bearer ~allow_deactivated:false
+
+  (* for what a deactivated account can still do *)
+  let bearer_or_deactivated = verify_bearer ~allow_deactivated:true
 
   let dpop : verifier =
    fun {req; _} ->
@@ -561,6 +567,7 @@ module Verifiers = struct
     | Unauthenticated
     | Admin
     | Bearer
+    | BearerOrDeactivated
     | DPoP
     | OAuth
     | Refresh
@@ -576,6 +583,8 @@ module Verifiers = struct
         admin
     | Bearer ->
         bearer
+    | BearerOrDeactivated ->
+        bearer_or_deactivated
     | DPoP ->
         dpop
     | OAuth ->

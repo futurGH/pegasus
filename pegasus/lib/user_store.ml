@@ -111,6 +111,13 @@ module Queries = struct
     [%rapper get_one {sql| SELECT @int{COUNT(*)} FROM mst |sql}]
 
   (* repo commit *)
+  let count_tables =
+    [%rapper
+      get_one
+        {sql| SELECT @int{COUNT(*)} FROM sqlite_master
+              WHERE type = 'table' AND name = %string{name}
+        |sql}]
+
   let get_commit =
     [%rapper
       get_opt
@@ -1849,15 +1856,72 @@ let count_blocks t : int Lwt.t =
 
 (* repo commit *)
 
+let decode_commit (cid, data) : Cid.t * signed_commit =
+  ( cid
+  , data |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
+    |> Result.get_ok )
+
 let get_commit t : (Cid.t * signed_commit) option Lwt.t =
   let%lwt commit = Util.Sqlite.use_pool t.db Queries.get_commit in
-  Lwt.return
-  @@ Option.map
-       (fun (cid, data) ->
-         ( cid
-         , data |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
-           |> Result.get_ok ) )
-       commit
+  Lwt.return @@ Option.map decode_commit commit
+
+(* the latest commit, for looking at many accounts. [connect] keeps a database open,
+   and there can be more accounts than files that can be open at once.
+
+   none if there's no repo, or if it's damaged. it fails if there's another problem,
+   which might be gone the next time *)
+let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
+  let has_file () =
+    is_supported_did did
+    && Sys.file_exists (Util.Constants.user_db_filepath did)
+  in
+  let read_file () =
+    if not (has_file ()) then Lwt.return_none
+    else
+      let uri =
+        Uri.add_query_params' (db_location did)
+          [("create", "false"); ("write", "true")]
+      in
+      Util.Sqlite.with_connection uri (fun conn ->
+          let open Lwt_result.Syntax in
+          (* the server might have stopped before it was set up *)
+          let* tables = Queries.count_tables ~name:"repo_commit" conn in
+          if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
+  in
+  let read () =
+    (* so that the account isn't deleted and created again until it's closed.
+       closing deletes the -wal file, which would be the one of the new database *)
+    match%lwt
+      with_connect_lock did (fun () ->
+          match Hashtbl.find_opt pool_cache did with
+          | Some t ->
+              Lwt.return_error t
+          | None ->
+              Lwt.map Result.ok (read_file ()) )
+    with
+    | Ok commit ->
+        Lwt.return commit
+    | Error t ->
+        Util.Sqlite.use_pool t.db Queries.get_commit
+  in
+  let warn reason =
+    Log.warn (fun log -> log "%s has %s" did reason) ;
+    Lwt.return_none
+  in
+  match%lwt read () with
+  | None ->
+      warn "no repo"
+  | Some commit -> (
+    match decode_commit commit with
+    | commit ->
+        Lwt.return_some commit
+    | exception _ ->
+        warn "a damaged commit" )
+  | exception exn when Util.Sqlite.is_damage exn ->
+      warn "a damaged database"
+  (* it was just deleted *)
+  | exception _ when not (has_file ()) ->
+      warn "no repo"
 
 (* like get_blocks, but also finds the current signed commit, which lives in
    repo_commit rather than the mst block table; used to serve sync.getBlocks *)

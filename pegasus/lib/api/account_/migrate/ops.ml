@@ -62,40 +62,40 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                   Lwt.return_error "An invite code is required"
               | true, Some code, _ -> (
                 match%lwt Data_store.get_invite ~code db with
-                | Some i when i.remaining > 0 -> (
-                  match%lwt Data_store.use_invite ~code db with
-                  | Some _ ->
-                      Lwt.return_ok ()
-                  | None ->
-                      Lwt.return_error "Failed to use invite code" )
+                | Some i when i.remaining > 0 ->
+                    Lwt.return_ok (Some code)
                 | _ ->
                     Lwt.return_error "Invalid invite code" )
               | false, _, _ ->
-                  Lwt.return_ok () )
+                  Lwt.return_ok None )
             >>= function
             | Error e ->
                 Lwt.return_error e
-            | Ok () ->
-                let%lwt signing_key =
-                  Server.CreateAccount.returning_invite
-                    ?invite_code:
-                      (if Env.invite_required then invite_code else None)
-                    db
-                    (fun () ->
-                      Data_store.create_migrating_actor ~did ~handle ~email
-                        ~password db )
-                in
-                let () =
-                  Util.mkfile_p
-                    (Util.Constants.user_db_filepath did)
-                    ~perm:0o644
-                in
-                let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-                let%lwt _ =
-                  Sequencer.sequence_account db ~did ~active:false
-                    ~status:`Deactivated ()
-                in
-                Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) )
+            | Ok invite_code -> (
+              match%lwt
+                Server.CreateAccount.adding_actor ~did ~handle ~email db
+                  (fun () ->
+                    Data_store.create_migrating_actor ?invite_code ~did ~handle
+                      ~email ~password db )
+              with
+              | Error InviteUseFailure ->
+                  Lwt.return_error "Failed to use invite code"
+              | Error _ ->
+                  Lwt.return_error
+                    "Another account with this handle or email address was \
+                     just created. Please try again."
+              | Ok signing_key ->
+                  let () =
+                    Util.mkfile_p
+                      (Util.Constants.user_db_filepath did)
+                      ~perm:0o644
+                  in
+                  let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
+                  let%lwt _ =
+                    Sequencer.sequence_account db ~did ~active:false
+                      ~status:`Deactivated ()
+                  in
+                  Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) ) )
 
 let friendly_exception = function
   | Failure message

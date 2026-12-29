@@ -86,6 +86,29 @@ let sequence_new_account ~did ~handle repo db =
   in
   Sequencer.sequence_sync db ~did ~rev:commit.rev ~blocks () |> Lwt.map ignore
 
+(* [add] fails if another request has added an account with the same handle, email
+   address or did since they were checked *)
+let adding_actor ~did ~handle ~email db add =
+  try%lwt Lwt.map Result.ok (add ()) with
+  | Data_store.Invite_unavailable ->
+      Lwt.return_error InviteUseFailure
+  | exn -> (
+      let backtrace = Printexc.get_raw_backtrace () in
+      match%lwt
+        Lwt.all
+          [ Data_store.get_actor_by_email email db
+          ; Data_store.get_actor_by_handle handle db
+          ; Data_store.get_actor_by_identifier did db ]
+      with
+      | [Some _; _; _] ->
+          Lwt.return_error EmailAlreadyExists
+      | [_; Some _; _] ->
+          Lwt.return_error HandleAlreadyExists
+      | [_; _; Some _] ->
+          Lwt.return_error DidAlreadyExists
+      | _ ->
+          Printexc.raise_with_backtrace exn backtrace )
+
 let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
   (* validate invite code if required *)
   let%lwt invite_valid =
@@ -158,37 +181,24 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
             | Error e ->
                 Lwt.return_error e
             | Ok (did, published_keys) -> (
-                (* use invite code *)
-                let%lwt invite_used =
-                  match invite_code with
-                  | Some code -> (
-                    match%lwt Data_store.use_invite ~code db with
-                    | Some _ ->
-                        Lwt.return_ok ()
-                    | None ->
-                        Lwt.return_error InviteUseFailure )
+                let add_actor () =
+                  match published_keys with
+                  | Some (signing_key, kem_key) ->
+                      Data_store.create_actor
+                        ~deactivated_at:Data_store.being_created ?invite_code
+                        ~did ~handle ~email ~password ~signing_key ~kem_key db
                   | None ->
-                      Lwt.return_ok ()
+                      Data_store.create_migrating_actor
+                        ~deactivated_at:Data_store.being_created ?invite_code
+                        ~did ~handle ~email ~password db
+                      |> Lwt.map ignore
                 in
-                match invite_used with
+                match%lwt adding_actor ~did ~handle ~email db add_actor with
                 | Error e ->
                     Lwt.return_error e
                 | Ok () ->
                     let%lwt repo =
                       returning_invite ?invite_code db (fun () ->
-                          let%lwt () =
-                            match published_keys with
-                            | Some (signing_key, kem_key) ->
-                                Data_store.create_actor
-                                  ~deactivated_at:Data_store.being_created ~did
-                                  ~handle ~email ~password ~signing_key ~kem_key
-                                  db
-                            | None ->
-                                Data_store.create_migrating_actor
-                                  ~deactivated_at:Data_store.being_created ~did
-                                  ~handle ~email ~password db
-                                |> Lwt.map ignore
-                          in
                           set_up_new_account ~did db )
                     in
                     let%lwt () = sequence_new_account ~did ~handle repo db in

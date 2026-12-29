@@ -121,7 +121,8 @@ let post_handler =
                     |> Option.value ~default:"" |> String.lowercase_ascii
                   in
                   let handle_input =
-                    List.assoc_opt "handle" fields |> Option.value ~default:""
+                    List.assoc_opt "handle" fields
+                    |> Option.value ~default:"" |> String.trim
                   in
                   let password =
                     List.assoc_opt "password" fields |> Option.value ~default:""
@@ -177,11 +178,14 @@ let post_handler =
                                 render_page
                                   ~error:("Failed to create DID: " ^ e)
                                   ()
-                            | Ok new_did ->
+                            | Ok new_did -> (
                                 let sk_priv_mk =
                                   Kleidos.K256.privkey_to_multikey signing_key
                                 in
-                                let%lwt () =
+                                match%lwt
+                                  Server.CreateAccount.adding_actor ~did:new_did
+                                    ~handle ~email ctx.db
+                                  @@ fun () ->
                                   Data_store.create_actor
                                     ~deactivated_at:Data_store.being_created
                                     ~did:new_did ~handle ~email ~password
@@ -189,18 +193,23 @@ let post_handler =
                                     ~kem_key:
                                       (Kleidos.P256.privkey_to_multikey kem_key)
                                     ctx.db
-                                in
-                                let%lwt repo =
-                                  Server.CreateAccount.set_up_new_account
-                                    ~did:new_did ctx.db
-                                in
-                                let%lwt () =
-                                  Server.CreateAccount.sequence_new_account
-                                    ~did:new_did ~handle repo ctx.db
-                                in
-                                render_page
-                                  ~success:("Account created: " ^ handle)
-                                  () ) ) ) )
+                                with
+                                | Error _ ->
+                                    render_page
+                                      ~error:"Handle or email already in use."
+                                      ()
+                                | Ok () ->
+                                    let%lwt repo =
+                                      Server.CreateAccount.set_up_new_account
+                                        ~did:new_did ctx.db
+                                    in
+                                    let%lwt () =
+                                      Server.CreateAccount.sequence_new_account
+                                        ~did:new_did ~handle repo ctx.db
+                                    in
+                                    render_page
+                                      ~success:("Account created: " ^ handle)
+                                      () ) ) ) ) )
               | Some "change_handle" -> (
                   let handle =
                     List.assoc_opt "handle" fields |> Option.value ~default:""

@@ -34,6 +34,31 @@ let validate_handle handle =
       | _ ->
           Ok handle
 
+(* a domain that email can be sent to. unlike in a handle, letters can be from any
+   script *)
+let is_email_domain domain =
+  let is_label label =
+    let len = String.length label in
+    len > 0 && len <= 63
+    && label.[0] <> '-'
+    && label.[len - 1] <> '-'
+    && String.for_all
+         (function
+           | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '\128' .. '\255' ->
+               true
+           | _ ->
+               false )
+         label
+  in
+  let labels = String.split_on_char '.' domain in
+  List.length labels > 1
+  && List.for_all is_label labels
+  (* or it's an ip address *)
+  && not
+       (String.for_all
+          (function '0' .. '9' | '.' -> true | _ -> false)
+          domain )
+
 (* returns the address the way it's saved, or none if email can't be sent to it *)
 let validate_email email =
   let email = String.trim email |> String.lowercase_ascii in
@@ -43,11 +68,11 @@ let validate_email email =
     | _ ->
         true
   in
-  match Emile.of_string email with
-  | Ok {name= None; domain= `Domain _, []; _}
+  match (Emile.of_string email, String.split_on_char '@' email) with
+  | Ok {name= None; domain= `Domain _, []; _}, [_; domain]
     when String.length email <= 254
          && String.for_all is_plain email
-         && List.length (String.split_on_char '@' email) = 2 ->
+         && is_email_domain domain ->
       Some email
   | _ ->
       None

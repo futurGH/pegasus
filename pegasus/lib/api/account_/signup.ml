@@ -5,7 +5,7 @@ type check_handle_response =
 let check_handle_handler =
   Xrpc.handler (fun ctx ->
       let handle_input =
-        Dream.query ctx.req "handle" |> Option.value ~default:""
+        Dream.query ctx.req "handle" |> Option.value ~default:"" |> String.trim
       in
       let hostname_suffix = "." ^ Env.hostname in
       if String.length handle_input = 0 then
@@ -64,7 +64,8 @@ let post_handler =
                 if String.length s = 0 then None else Some s )
           in
           let handle_input =
-            List.assoc_opt "handle" fields |> Option.value ~default:""
+            List.assoc_opt "handle" fields
+            |> Option.value ~default:"" |> String.trim
           in
           let hostname_suffix = "." ^ Env.hostname in
           let handle =
