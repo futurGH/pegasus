@@ -1,6 +1,7 @@
 (* parse lexicon json files into lexicon_types *)
 
 open Lexicon_types
+module String_map = Map.Make (String)
 
 let get_string_opt key json =
   match json with
@@ -158,38 +159,41 @@ let rec parse_type_def json : type_def =
   | t ->
       failwith ("unknown type: " ^ t)
 
+(* there's one property for each name. if a name is repeated, the last one counts, the
+   same as in other json parsers *)
+and parse_properties json : (string * property) list =
+  match get_assoc "properties" json with
+  | Some (`Assoc pairs) ->
+      let by_name =
+        List.fold_left
+          (fun map (name, prop_json) -> String_map.add name prop_json map)
+          String_map.empty pairs
+      in
+      let _, properties =
+        List.fold_left
+          (fun (left, properties) (name, _) ->
+            match String_map.find_opt name left with
+            | None ->
+                (left, properties)
+            | Some prop_json ->
+                let type_def = parse_type_def prop_json in
+                let description = get_string_opt "description" prop_json in
+                ( String_map.remove name left
+                , (name, {type_def; description}) :: properties ) )
+          (by_name, []) pairs
+      in
+      List.rev properties
+  | _ ->
+      []
+
 and parse_object_spec json : object_spec =
-  let properties =
-    match get_assoc "properties" json with
-    | Some (`Assoc pairs) ->
-        List.map
-          (fun (name, prop_json) ->
-            let type_def = parse_type_def prop_json in
-            let description = get_string_opt "description" prop_json in
-            (name, {type_def; description}) )
-          pairs
-    | _ ->
-        []
-  in
-  { properties
+  { properties= parse_properties json
   ; required= get_string_list_opt "required" json
   ; nullable= get_string_list_opt "nullable" json
   ; description= get_string_opt "description" json }
 
 and parse_params_spec json : params_spec =
-  let properties =
-    match get_assoc "properties" json with
-    | Some (`Assoc pairs) ->
-        List.map
-          (fun (name, prop_json) ->
-            let type_def = parse_type_def prop_json in
-            let description = get_string_opt "description" prop_json in
-            (name, {type_def; description}) )
-          pairs
-    | _ ->
-        []
-  in
-  { properties
+  { properties= parse_properties json
   ; required= get_string_list_opt "required" json
   ; description= get_string_opt "description" json }
 

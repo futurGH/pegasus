@@ -124,7 +124,7 @@ let api =
     , "app.example.anything"
     , fun {req; db} -> Xrpc.service_proxy_handler db req ) ]
 
-(* being signed in to the website isn't enough for these, wherever they come from *)
+(* these take a token *)
 let test_api_needs_a_token db =
   Lwt_list.iter_s
     (fun (method_, nsid, handler) ->
@@ -179,6 +179,28 @@ let test_import db =
     ; ("hidden origin", [("Origin", "null")])
     ; ("another kind of token", ("Authorization", "x") :: own_page) ]
 
+(* what's wrong with it is in the response *)
+let test_invalid_import db =
+  let import car =
+    call db `POST "/xrpc/com.atproto.repo.importRepo" ~body:car
+      ~headers:own_page Api.Repo.ImportRepo.handler
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (commit, expected) ->
+        let block = Bytes.of_string commit in
+        let cid = Cid.create Dcbor block in
+        let%lwt car = Car.blocks_to_car cid (Lwt_seq.return (cid, block)) in
+        let%lwt status, body = import (Bytes.to_string car) in
+        check int body 400 status ;
+        check bool body true (Util.str_contains ~affix:expected body) ;
+        Lwt.return_unit )
+      [ ("\xa0", "invalid commit")
+      ; (String.make 5_001 '\x81' ^ "\x01", "nested more than 5000 levels")
+      ; ("\x81", "no more bytes") ]
+  in
+  Lwt.return_unit
+
 (* the session isn't used if there's a token too *)
 let test_import_with_token db =
   let import token =
@@ -194,6 +216,47 @@ let test_import_with_token db =
   check int body 400 status ;
   check bool body true (Util.str_contains ~affix:"car stream" body) ;
   Lwt.return_unit
+
+(* these come with everything except for what apps use *)
+let test_page_headers () =
+  let headers ?(headers = []) ?(status = `OK) ?(method_ = `GET) ?(from = [])
+      target =
+    Lwt_main.run
+      (let%lwt response =
+         Dream.pipeline
+           [Xrpc.page_headers_middleware; Xrpc.own_pages_middleware]
+           (fun _ -> Dream.respond ~status ~headers "")
+           (Dream.request ~method_ ~target ~headers:from "")
+       in
+       Lwt.return
+         ( Dream.headers response "X-Frame-Options"
+         , Dream.headers response "Content-Security-Policy" ) )
+  in
+  let result = pair (list string) (list string) in
+  let expected = (["DENY"], ["frame-ancestors 'none'"]) in
+  List.iter
+    (fun target -> check result target expected (headers target))
+    [ "/"
+    ; "/account"
+    ; "/account/security?x=/xrpc/"
+    ; "/oauth/authorize?client_id=x"
+    ; "/admin/users"
+    ; "//xrpc/"
+    ; "/xrpc"
+    ; "/missing" ] ;
+  check result "error" expected (headers ~status:`Not_Found "/account/x") ;
+  check result "form" expected (headers ~method_:`POST "/account/login") ;
+  check result "form from another page" expected
+    (headers ~method_:`POST ~from:other_page "/account/login") ;
+  check result "what a page has already set"
+    (["DENY"], ["default-src 'none'"; "frame-ancestors 'none'"])
+    (headers "/admin/blobs/view"
+       ~headers:
+         [ ("X-Frame-Options", "SAMEORIGIN")
+         ; ("Content-Security-Policy", "default-src 'none'") ] ) ;
+  check result "for apps" ([], ["sandbox"])
+    (headers "/xrpc/com.atproto.sync.getBlob"
+       ~headers:[("Content-Security-Policy", "sandbox")] )
 
 let own = "https://" ^ host
 
@@ -397,19 +460,49 @@ let test_passkeys db =
   let count did =
     Passkey.get_credentials_for_user ~did db |> Lwt.map List.length
   in
-  (* started by one account, finished by another *)
+  (* another account *)
   let%lwt challenge = start_register ~signed_in_as:other_did () in
   let%lwt status, body =
     register ~challenge (make_passkey public_key challenge)
   in
   check int body 400 status ;
-  (* made for a challenge from before *)
+  (* another challenge *)
   let%lwt earlier = start_register () in
   let%lwt challenge = start_register () in
   let%lwt status, body =
     register ~challenge (make_passkey public_key earlier)
   in
   check int body 400 status ;
+  (* one for signing in *)
+  let%lwt challenge = start_login () in
+  let%lwt status, body =
+    register ~challenge (make_passkey public_key challenge)
+  in
+  check int body 400 status ;
+  (* one that has expired, and the same if it hadn't *)
+  let register_after ms =
+    let challenge = Base64.encode_string (sha256 (string_of_int ms)) in
+    let now = Util.Time.now_ms () in
+    let%lwt () =
+      Util.Sqlite.use_pool db
+      @@ Passkey.Queries.insert_challenge ~challenge ~did:(Some other_did)
+           ~challenge_type:"register"
+           ~expires_at:(now + Passkey.challenge_expiry_ms - ms)
+           ~created_at:(now - ms)
+    in
+    Lwt.map fst
+      (register ~signed_in_as:other_did ~challenge
+         (make_passkey public_key challenge) )
+  in
+  let%lwt status = register_after (Passkey.challenge_expiry_ms + 1) in
+  check int "expired" 400 status ;
+  let%lwt status = register_after (Passkey.challenge_expiry_ms - 60_000) in
+  check int "not yet" 200 status ;
+  let%lwt passkeys = Passkey.get_credentials_for_user ~did:other_did db in
+  check int "only that one" 1 (List.length passkeys) ;
+  let%lwt _ =
+    Passkey.delete_credential ~id:(List.hd passkeys).id ~did:other_did db
+  in
   let%lwt none = count did in
   check int "no passkeys" 0 none ;
   let%lwt challenge = start_register () in
@@ -424,7 +517,12 @@ let test_passkeys db =
   let%lwt earlier = start_login () in
   let%lwt challenge = start_login () in
   let%lwt status, body = log_in ~challenge (use_passkey private_key earlier) in
-  check int ("an earlier answer: " ^ body) 401 status ;
+  check int ("another challenge: " ^ body) 401 status ;
+  let%lwt challenge = start_register () in
+  let%lwt status, body =
+    log_in ~challenge (use_passkey private_key challenge)
+  in
+  check int ("one for registering: " ^ body) 401 status ;
   let%lwt challenge = start_login () in
   let response = use_passkey private_key challenge in
   let%lwt status, body = log_in ~challenge response in
@@ -500,7 +598,10 @@ let () =
       , [ test_case "api needs a token" `Quick (with_db test_api_needs_a_token)
         ; test_case "import" `Quick (with_db test_import)
         ; test_case "import with a token" `Quick
-            (with_db test_import_with_token) ] )
-    ; ("own pages", [test_case "headers" `Quick test_own_pages])
+            (with_db test_import_with_token)
+        ; test_case "invalid import" `Quick (with_db test_invalid_import) ] )
+    ; ( "own pages"
+      , [ test_case "requests" `Quick test_own_pages
+        ; test_case "headers" `Quick test_page_headers ] )
     ; ("passkeys", [test_case "challenges" `Quick (with_db test_passkeys)])
     ; ("json", [test_case "nested deeply" `Quick (with_db test_nested_json)]) ]

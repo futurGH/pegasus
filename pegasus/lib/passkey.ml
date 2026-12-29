@@ -85,22 +85,15 @@ module Queries = struct
               VALUES (%string{challenge}, %string?{did}, %string{challenge_type}, %int{expires_at}, %int{created_at})
         |sql}]
 
-  let get_challenge challenge now =
+  let take_challenge =
     [%rapper
       get_opt
-        {sql| SELECT @string{challenge}, @string?{did}, @string{challenge_type},
-                     @int{expires_at}, @int{created_at}
-              FROM passkey_challenges
-              WHERE challenge = %string{challenge} AND expires_at > %int{now}
+        {sql| DELETE FROM passkey_challenges
+              WHERE challenge = %string{challenge}
+              RETURNING @string{challenge}, @string?{did}, @string{challenge_type},
+                        @int{expires_at}, @int{created_at}
         |sql}
         record_out]
-      ~challenge ~now
-
-  let delete_challenge =
-    [%rapper
-      execute
-        {sql| DELETE FROM passkey_challenges WHERE challenge = %string{challenge}
-        |sql}]
 end
 
 let webauthn_instance : Webauthn.t option ref = ref None
@@ -142,7 +135,8 @@ let create_challenge ?did ~challenge_type db =
   in
   Lwt.return challenge_b64
 
-let verify_challenge ~challenge ~challenge_type db =
+(* there's one answer to each challenge *)
+let take_challenge ~challenge ~challenge_type db =
   let now = Util.Time.now_ms () in
   let expected_type =
     match challenge_type with
@@ -151,14 +145,11 @@ let verify_challenge ~challenge ~challenge_type db =
     | `Authenticate ->
         "authenticate"
   in
-  match%lwt Util.Sqlite.use_pool db @@ Queries.get_challenge challenge now with
-  | Some c when c.challenge_type = expected_type ->
+  match%lwt Util.Sqlite.use_pool db @@ Queries.take_challenge ~challenge with
+  | Some c when c.challenge_type = expected_type && c.expires_at > now ->
       Lwt.return_some c
   | _ ->
       Lwt.return_none
-
-let delete_challenge ~challenge db =
-  Util.Sqlite.use_pool db @@ Queries.delete_challenge ~challenge
 
 let store_credential ~did ~credential_id ~public_key ~name db =
   let now = Util.Time.now_ms () in
@@ -233,14 +224,13 @@ let generate_registration_options ~did ~email ~existing_credentials db =
              ; ("userVerification", `String "preferred") ] ) ]
 
 let verify_registration ~did ~challenge ~response db =
-  match%lwt verify_challenge ~challenge ~challenge_type:`Register db with
+  match%lwt take_challenge ~challenge ~challenge_type:`Register db with
   | None ->
       Lwt.return_error "Invalid or expired challenge"
   | Some c when c.did <> Some did ->
       (* they switched to another account since they started *)
       Lwt.return_error "Invalid or expired challenge"
   | Some _ -> (
-      let%lwt () = delete_challenge ~challenge db in
       let credential_json = Json_input.of_string response in
       let credential_id =
         match credential_json with
@@ -308,11 +298,10 @@ let generate_authentication_options ?did:_did db =
        ; ("allowCredentials", `List []) ]
 
 let verify_authentication ~challenge ~response db =
-  match%lwt verify_challenge ~challenge ~challenge_type:`Authenticate db with
+  match%lwt take_challenge ~challenge ~challenge_type:`Authenticate db with
   | None ->
       Lwt.return_error "invalid or expired challenge"
   | Some _ -> (
-      let%lwt () = delete_challenge ~challenge db in
       let credential_json = Json_input.of_string response in
       let credential_id =
         match credential_json with

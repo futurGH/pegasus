@@ -19,7 +19,7 @@ let handler =
       match result with
       | Ok _ ->
           Dream.empty `OK
-      | Error (Failure msg) ->
+      | Error (Failure msg | Invalid_argument msg) ->
           Errors.invalid_request msg
       | Error e ->
           Errors.internal_error ~msg:(Printexc.to_string e) () )

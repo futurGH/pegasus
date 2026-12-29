@@ -39,18 +39,40 @@ let test_max_size () =
   Cache.clear cache ;
   check int "after removing all" 0 cache.size
 
-let test_oldest_first () =
+let test_unused_first () =
   let cache = Cache.create ~max_size:(100 * kb) hour () in
   List.iter
     (fun (key, ttl_ms) -> Cache.set cache key ~ttl_ms (value (20 * kb)))
     [("b", 2 * hour); ("a", hour); ("d", 4 * hour); ("c", 3 * hour)] ;
   check (list string) "all of them" ["a"; "b"; "c"; "d"] (keys cache) ;
-  Cache.set cache "e" ~ttl_ms:(5 * hour) (value (20 * kb)) ;
-  check (list string) "without the ones that expire first" ["c"; "d"; "e"]
+  ignore (Cache.get cache "b") ;
+  Cache.set cache "e" ~ttl_ms:(hour / 2) (value (20 * kb)) ;
+  check (list string) "without the ones that weren't used" ["b"; "c"; "e"]
     (keys cache) ;
+  Cache.set cache "c" (value (20 * kb)) ;
   Cache.set cache "f" (value (20 * kb)) ;
-  Cache.set cache "g" ~ttl_ms:(hour / 2) (value (20 * kb)) ;
-  check (list string) "with the new one" ["d"; "e"; "g"] (keys cache)
+  Cache.set cache "g" ~ttl_ms:1_000 (value (20 * kb)) ;
+  check (list string) "a new value counts as a use" ["c"; "f"; "g"] (keys cache)
+
+(* one that's used all the time stays, however many others there are *)
+let test_many_others () =
+  let cache =
+    Cache.create ~max_size:(100 * kb) ~max_entry_size:(5 * kb) hour ()
+  in
+  Cache.set cache "used" ~ttl_ms:(hour / 2) (value kb) ;
+  for i = 1 to 1000 do
+    Cache.set cache (string_of_int i) (value (4 * kb)) ;
+    check bool "still there" true (Cache.mem cache "used") ;
+    (* too large for one entry *)
+    Cache.set cache ("large" ^ string_of_int i) (value (6 * kb)) ;
+    check bool "not kept" false (Cache.mem cache ("large" ^ string_of_int i)) ;
+    check bool "within the limit" true (cache.size <= 100 * kb)
+  done ;
+  let cache =
+    Cache.create ~max_size:(100 * kb) ~max_entry_size:(50 * kb) hour ()
+  in
+  Cache.set cache "a" (value (30 * kb)) ;
+  check bool "never more than a quarter" false (Cache.mem cache "a")
 
 let test_expired_first () =
   let cache = Cache.create ~max_size:(100 * kb) hour () in
@@ -84,7 +106,8 @@ let () =
   run "ttl cache"
     [ ( "size"
       , [ ("max size", `Quick, test_max_size)
-        ; ("oldest first", `Quick, test_oldest_first)
+        ; ("unused first", `Quick, test_unused_first)
+        ; ("many others", `Quick, test_many_others)
         ; ("expired first", `Quick, test_expired_first)
         ; ("too large", `Quick, test_too_large)
         ; ("no max size", `Quick, test_no_max_size) ] ) ]

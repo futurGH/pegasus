@@ -458,13 +458,24 @@ let cors_middleware inner_handler req =
   Dream.set_header res "Access-Control-Max-Age" "86400" ;
   Lwt.return res
 
+let is_under_xrpc path = String.starts_with ~prefix:"/xrpc/" path
+
+(* the pages of this server are only shown in a window of their own, like the ones of
+   the reference implementation. added to what a page has set itself, not instead *)
+let page_headers_middleware inner_handler req =
+  let%lwt res = inner_handler req in
+  let path, _ = Dream.split_target (Dream.target req) in
+  if not (is_under_xrpc path) then (
+    Dream.set_header res "X-Frame-Options" "DENY" ;
+    Dream.add_header res "Content-Security-Policy" "frame-ancestors 'none'" ) ;
+  Lwt.return res
+
 (* apps send what they want to do to /xrpc, with a token. everything else belongs to
    the pages of this server, and only works from there *)
 let own_pages_middleware inner_handler req =
   let path, _ = Dream.split_target (Dream.target req) in
   let is_for_apps =
-    String.starts_with ~prefix:"/xrpc/" path
-    || path = "/oauth/par" || path = "/oauth/token"
+    is_under_xrpc path || path = "/oauth/par" || path = "/oauth/token"
   in
   match Dream.method_ req with
   | `GET | `HEAD | `OPTIONS ->

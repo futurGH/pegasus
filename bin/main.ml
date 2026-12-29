@@ -333,6 +333,7 @@ let serve () =
        ; Dream.cookie_sessions
        ; Xrpc.dpop_middleware
        ; Xrpc.cors_middleware
+       ; Xrpc.page_headers_middleware
        ; Xrpc.own_pages_middleware ]
   @@ Dream.router
   @@ List.map

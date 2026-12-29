@@ -368,7 +368,9 @@ module Decoder = struct
     let t = {buf; pos= 0} in
     let rec decode_first' depth =
       if depth > Json_input.max_existing_depth then
-        invalid_arg "decode_first: nested too deeply" ;
+        invalid_arg
+          (Printf.sprintf "nested more than %d levels deep"
+             Json_input.max_existing_depth ) ;
       if t.pos >= Bytes.length t.buf then
         invalid_arg "decode_first: no more bytes to decode" ;
       let prelude = read_uint_8 t in

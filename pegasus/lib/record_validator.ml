@@ -4,13 +4,15 @@ exception Validation_error of string
 
 let fail fmt = Printf.ksprintf (fun msg -> raise (Validation_error msg)) fmt
 
+(* what validating has taken so far, and until when it can look up lexicons *)
+type budget = {mutable steps: int; deadline: float}
+
 type ctx =
   { current_doc: Types.lexicon_doc
   ; visited: (string * string) list
-  ; steps: int ref
-  ; deadline: float }
+  ; budget: budget }
 
-(* far more than any real record needs, and less than a second *)
+(* far more than any real request needs, and about a second *)
 let max_steps = 20_000_000
 
 (* how many steps there can be before someone else has a turn *)
@@ -22,20 +24,33 @@ let steps_per_lookup = 100_000
 (* how long fetching them can take, in seconds *)
 let max_lookup_time = ref 30.
 
-(* a record and a lexicon can both be large, and some checks go through all of one
-   for every part of the other. each one says here how many comparisons it makes *)
+(* a request has one of these for all records in it *)
+let new_budget () =
+  {steps= 0; deadline= Unix.gettimeofday () +. !max_lookup_time}
+
+(* each check says here how much it does *)
 let count_steps ctx n =
-  let before = !(ctx.steps) in
+  let before = ctx.budget.steps in
   let after = before + n in
-  ctx.steps := after ;
+  ctx.budget.steps <- after ;
   if after > max_steps then fail "record takes too long to validate"
   else if after / steps_per_turn > before / steps_per_turn then Lwt.pause ()
   else Lwt.return_unit
 
 let length_opt list = Option.fold ~none:0 ~some:List.length list
 
-(* refs are taken apart every time *)
-let ref_steps ref_ = 1 + (String.length ref_ / 32)
+(* for going through a text once *)
+let text_steps text = 1 + (String.length text / 16)
+
+let texts_steps texts =
+  List.fold_left (fun steps text -> steps + text_steps text) 0 texts
+
+(* the only text in a string, bytes or a link *)
+let text_of : Yojson.Safe.t -> string = function
+  | `String s | `Assoc [(_, `String s)] ->
+      s
+  | _ ->
+      ""
 
 let count_graphemes s =
   Uuseg_string.fold_utf_8 `Grapheme_cluster (fun acc _ -> acc + 1) 0 s
@@ -151,7 +166,7 @@ let resolve_ref ctx ref_str =
   else
     let%lwt () =
       if Lexicon_resolver.is_schema_cached target_nsid then Lwt.return_unit
-      else if Unix.gettimeofday () > ctx.deadline then
+      else if Unix.gettimeofday () > ctx.budget.deadline then
         fail "ref %s: it took too long to fetch the lexicons before it" ref_str
       else count_steps ctx steps_per_lookup
     in
@@ -341,19 +356,36 @@ let validate_blob (spec : Types.blob_spec) json =
   | _ ->
       ()
 
+(* the type is compared with each one that's accepted *)
+let blob_steps accept json =
+  let accept = Option.value accept ~default:[] in
+  let fields = match json with `Assoc fields -> fields | _ -> [] in
+  let mime_type =
+    Option.fold ~none:"" ~some:text_of (List.assoc_opt "mimeType" fields)
+  in
+  1 + List.length fields + texts_steps accept
+  + (List.length accept * text_steps mime_type)
+
 let rec validate_value ctx (td : Types.type_def) (json : Yojson.Safe.t) :
     unit Lwt.t =
   let%lwt () =
     count_steps ctx
       ( match td with
-      | String {enum; _} ->
-          1 + length_opt enum
+      | String {enum; min_graphemes; max_graphemes; _} ->
+          let text = text_of json in
+          let graphemes =
+            if min_graphemes = None && max_graphemes = None then 0
+            else String.length text
+          in
+          text_steps text + graphemes + length_opt enum
       | Integer {enum; _} ->
           1 + length_opt enum
+      | Bytes _ | CidLink _ ->
+          text_steps (text_of json)
       | Blob {accept; _} ->
-          1 + length_opt accept
+          blob_steps accept json
       | Ref {ref_; _} ->
-          ref_steps ref_ + List.length ctx.visited
+          text_steps ref_ + List.length ctx.visited
       | _ ->
           1 )
   in
@@ -456,7 +488,12 @@ and validate_ref ctx (spec : Types.ref_spec) json =
   if List.mem key ctx.visited then Lwt.return_unit
   else
     let%lwt _nsid, doc, td = resolve_ref ctx spec.ref_ in
-    let%lwt () = count_steps ctx (List.length doc.defs) in
+    let%lwt () =
+      count_steps ctx
+        (List.fold_left
+           (fun steps (def : Types.def_entry) -> steps + text_steps def.name)
+           0 doc.defs )
+    in
     let ctx' = {ctx with current_doc= doc; visited= key :: ctx.visited} in
     (* A ref may resolve to a Record def; record's content is the inner object. *)
     let td =
@@ -490,10 +527,7 @@ and validate_union ctx (spec : Types.union_spec) json =
       else Lwt.return_unit
   | Some tag -> (
       let%lwt () =
-        count_steps ctx
-          (List.fold_left
-             (fun steps ref_ -> steps + ref_steps ref_)
-             0 spec.refs )
+        count_steps ctx (List.length fields + texts_steps spec.refs)
       in
       match List.find_opt (ref_matches_tag tag) spec.refs with
       | Some matched ->
@@ -516,7 +550,7 @@ let is_valid_rkey ~key rkey =
       is_record_key rkey
 
 (* also checks the record's key if there's one *)
-let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
+let validate_record_at ~budget ~rkey ~nsid ~(record : Yojson.Safe.t) =
   match%lwt Lexicon_resolver.resolve_schema nsid with
   | Error e ->
       Lwt.return_error ("could not resolve lexicon: " ^ e)
@@ -529,12 +563,7 @@ let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
                not (is_valid_rkey ~key rkey) ) ->
         Lwt.return_error ("the lexicon needs an rkey of type " ^ key)
     | Some (Record rec_spec) ->
-        let ctx =
-          { current_doc= doc
-          ; visited= [(nsid, "main")]
-          ; steps= ref 0
-          ; deadline= Unix.gettimeofday () +. !max_lookup_time }
-        in
+        let ctx = {current_doc= doc; visited= [(nsid, "main")]; budget} in
         Lwt.catch
           (fun () ->
             let%lwt () = validate_object ctx rec_spec.record record in
@@ -547,4 +576,5 @@ let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
     | Some _ ->
         Lwt.return_error "defs.main is not a record type" )
 
-let validate_record ~nsid ~record = validate_record_at ~rkey:None ~nsid ~record
+let validate_record ~budget ~nsid ~record =
+  validate_record_at ~budget ~rkey:None ~nsid ~record

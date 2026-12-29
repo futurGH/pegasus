@@ -13,7 +13,7 @@ let check_collection collection =
       ( "only this server writes " ^ collection
       ^ " records, from the settings of a space" )
 
-let prepare_value ~collection ~rkey ~validate json : value Lwt.t =
+let prepare_value ~budget ~collection ~rkey ~validate json : value Lwt.t =
   let record =
     match Space.Record.parse ~collection json with
     | Ok record ->
@@ -25,7 +25,8 @@ let prepare_value ~collection ~rkey ~validate json : value Lwt.t =
     match validate with
     | Some true -> (
       match%lwt
-        Record_validator.validate_record_at ~rkey:(Some rkey) ~nsid:collection
+        Record_validator.validate_record_at ~budget ~rkey:(Some rkey)
+          ~nsid:collection
           ~record:(Mist.Lex.repo_record_to_yojson record)
       with
       | Ok () ->

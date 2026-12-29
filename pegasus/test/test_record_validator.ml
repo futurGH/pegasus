@@ -87,7 +87,7 @@ let setup_schema_cache nsid json_str =
 
 let validate_json ~nsid json_str =
   let json = Yojson.Safe.from_string json_str in
-  Record_validator.validate_record ~nsid ~record:json
+  Record_validator.(validate_record ~budget:(new_budget ())) ~nsid ~record:json
 
 let check_ok msg result =
   match result with
@@ -526,10 +526,14 @@ let validate_with_others ~nsid record =
        if !is_done then Lwt.return_unit else others ()
      in
      let others = others () in
-     let%lwt result = Record_validator.validate_record ~nsid ~record in
+     let%lwt result =
+       Record_validator.(validate_record ~budget:(new_budget ())) ~nsid ~record
+     in
      is_done := true ;
      let%lwt () = others in
      Lwt.return (result, !longest) )
+
+let text length = String.make length 'x'
 
 let test_large_ones () =
   let nsid = "com.test.large" in
@@ -584,7 +588,44 @@ let test_large_ones () =
          ( numbered 10_000 (fun name ->
                (name, `Assoc [("type", `String "integer")]) )
          @ [("last", `Assoc [("type", `String "integer")])] ) )
-    (`Assoc [("list", `List (List.init 100_000 (fun _ -> `Int 1)))])
+    (`Assoc [("list", `List (List.init 100_000 (fun _ -> `Int 1)))]) ;
+  is_refused "characters"
+    (object_lexicon nsid
+       ~properties:
+         [ ( "list"
+           , array_of
+               (`Assoc
+                  [("type", `String "string"); ("maxGraphemes", `Int 10_000_000)]
+               ) ) ] )
+    (`Assoc [("list", `List (List.init 30 (fun _ -> `String (text 1_000_000))))]) ;
+  let blob mime_type =
+    `Assoc
+      [ ("$type", `String "blob")
+      ; ("mimeType", `String mime_type)
+      ; ("size", `Int 1)
+      ; ( "ref"
+        , `Assoc
+            [ ( "$link"
+              , `String
+                  "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a"
+              ) ] ) ]
+  in
+  let blob_lexicon ~accept =
+    object_lexicon nsid
+      ~properties:
+        [ ( "list"
+          , array_of
+              (`Assoc
+                 [ ("type", `String "blob")
+                 ; ("accept", `List (List.map (fun s -> `String s) accept)) ] )
+          ) ]
+  in
+  is_refused "a long type"
+    (blob_lexicon ~accept:(List.init 30_000 (fun _ -> "a/b")))
+    (`Assoc [("list", `List [blob (text 1_000_000)])]) ;
+  is_refused "a long accepted type"
+    (blob_lexicon ~accept:[text 500_000; "a/b"])
+    (`Assoc [("list", `List (List.init 5_000 (fun _ -> blob "a/b")))])
 
 let test_large_ones_that_are_fine () =
   let nsid = "com.test.large" in
@@ -592,7 +633,10 @@ let test_large_ones_that_are_fine () =
     (object_lexicon nsid ~required:["list"]
        ~properties:
          [ ("list", array_of (ref_to "#item"))
-         ; ("text", `Assoc [("type", `String "string")]) ]
+         ; ( "text"
+           , `Assoc
+               [("type", `String "string"); ("maxGraphemes", `Int 1_000_000)] )
+         ]
        ~defs:
          [ ( "item"
            , `Assoc
@@ -612,10 +656,56 @@ let test_large_ones_that_are_fine () =
            , `List
                (List.init 100_000 (fun i ->
                     `Assoc [("a", `Int i); ("b", `String "short")] ) ) )
-         ; ("text", `String (String.make 1_000_000 'x')) ] )
+         ; ("text", `String (text 1_000_000)) ] )
   in
   check_ok "a record of the largest size" result ;
   if longest > 0.5 then failf "held up others for %.1f s" longest
+
+(* only one of them counts *)
+let test_repeated_property () =
+  let nsid = "com.test.large" in
+  let property max =
+    ("a", `Assoc [("type", `String "string"); ("maxGraphemes", `Int max)])
+  in
+  let validate properties record =
+    setup_schema_cache nsid (object_lexicon nsid ~properties) ;
+    let start = Unix.gettimeofday () in
+    let result, _ = validate_with_others ~nsid record in
+    if Unix.gettimeofday () -. start > 10. then fail "took too long" ;
+    result
+  in
+  check_ok "many times"
+    (validate
+       (List.init 1_000 (fun _ -> property 1_000_000))
+       (`Assoc [("a", `String (text 1_000_000))]) ) ;
+  let record = `Assoc [("a", `String "ab")] in
+  check_ok "the last one" (validate [property 1; property 2] record) ;
+  check_err "maxGraphemes" (validate [property 2; property 1] record)
+
+(* all records in a request together *)
+let test_budget () =
+  let nsid = "com.test.large" in
+  setup_schema_cache nsid
+    (object_lexicon nsid
+       ~properties:
+         [ ( "a"
+           , `Assoc
+               [("type", `String "string"); ("maxGraphemes", `Int 1_000_000)] )
+         ] ) ;
+  let record = `Assoc [("a", `String (text 1_000_000))] in
+  let budget = Record_validator.new_budget () in
+  let rec validate n =
+    match
+      Lwt_main.run (Record_validator.validate_record ~budget ~nsid ~record)
+    with
+    | Ok () when n < 100 ->
+        validate (n + 1)
+    | result ->
+        (n, result)
+  in
+  let count, result = validate 0 in
+  check_err "takes too long" result ;
+  if count < 10 then failf "only %d were validated" count
 
 (* refs to lexicons that aren't known, which are looked up one after another *)
 let test_many_lookups () =
@@ -651,11 +741,16 @@ let test_many_lookups () =
   in
   known (numbered 300 Fun.id) ;
   check_ok "all known"
-    (Lwt_main.run (Record_validator.validate_record ~nsid ~record)) ;
+    (Lwt_main.run
+       (Record_validator.(validate_record ~budget:(new_budget ()))
+          ~nsid ~record ) ) ;
   Lexicon_resolver.clear_schema_cache "com.test.field299" ;
   let max_time = !Record_validator.max_lookup_time in
   Record_validator.max_lookup_time := -1. ;
-  let result = Lwt_main.run (Record_validator.validate_record ~nsid ~record) in
+  let result =
+    Lwt_main.run
+      (Record_validator.(validate_record ~budget:(new_budget ())) ~nsid ~record)
+  in
   Record_validator.max_lookup_time := max_time ;
   check_err "took too long to fetch" result
 
@@ -701,4 +796,6 @@ let () =
     ; ( "size"
       , [ ("large ones", `Quick, test_large_ones)
         ; ("large ones that are fine", `Quick, test_large_ones_that_are_fine)
+        ; ("repeated property", `Quick, test_repeated_property)
+        ; ("several records", `Quick, test_budget)
         ; ("many lookups", `Quick, test_many_lookups) ] ) ]

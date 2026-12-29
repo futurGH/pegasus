@@ -40,6 +40,7 @@ module Handle = struct
   let cache =
     Ttl_cache.String_cache.create
       ~max_size:(16 * 1024 * 1024)
+      ~max_entry_size:(4 * 1024)
       (3 * 60 * 60 * 1000)
       ()
 
@@ -165,6 +166,7 @@ module Did = struct
   let cache =
     Ttl_cache.String_cache.create
       ~max_size:(32 * 1024 * 1024)
+      ~max_entry_size:(64 * 1024)
       (12 * 60 * 60 * 1000)
       ()
 

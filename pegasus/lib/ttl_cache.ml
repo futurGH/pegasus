@@ -3,13 +3,16 @@ module Make (K : Hashtbl.HashedType) = struct
 
   type time_ms = int
 
-  type 'a entry = {value: 'a; mutable expires_at: time_ms; size: int}
+  type 'a entry =
+    {value: 'a; mutable expires_at: time_ms; size: int; mutable last_use: int}
 
   type 'a t =
     { table: 'a entry H.t
     ; mutable capacity: int option
     ; max_size: int option
+    ; max_entry_size: int
     ; mutable size: int
+    ; mutable uses: int
     ; default_ttl: time_ms }
 
   let default_initial_capacity = 16
@@ -17,11 +20,20 @@ module Make (K : Hashtbl.HashedType) = struct
   let[@inline] _now_ms () : time_ms = Util.Time.now_ms ()
 
   (* [max_size] is how many bytes of memory the keys and values can take up together.
-     the oldest ones make room for new ones. one that would need more than a quarter
-     of it isn't kept *)
-  let create ?capacity ?max_size ?(initial_capacity = default_initial_capacity)
-      default_ttl () : 'a t =
-    {table= H.create initial_capacity; capacity; max_size; size= 0; default_ttl}
+     the ones that haven't been used for the longest time make room for new ones.
+     one that would need more than [max_entry_size] isn't kept, or without that, one
+     that would need more than a quarter of [max_size] *)
+  let create ?capacity ?max_size ?max_entry_size
+      ?(initial_capacity = default_initial_capacity) default_ttl () : 'a t =
+    let largest = Option.value max_size ~default:max_int / 4 in
+    { table= H.create initial_capacity
+    ; capacity
+    ; max_size
+    ; max_entry_size=
+        Option.fold max_entry_size ~none:largest ~some:(Int.min largest)
+    ; size= 0
+    ; uses= 0
+    ; default_ttl }
 
   let clear (t : 'a t) : unit =
     H.clear t.table ;
@@ -49,6 +61,10 @@ module Make (K : Hashtbl.HashedType) = struct
   let _find_entry_opt (t : 'a t) (k : K.t) : 'a entry option =
     try Some (H.find t.table k) with Not_found -> None
 
+  let _next_use (t : 'a t) : int =
+    t.uses <- t.uses + 1 ;
+    t.uses
+
   let get (t : 'a t) (k : K.t) : 'a option =
     let now = _now_ms () in
     match _find_entry_opt t k with
@@ -59,7 +75,9 @@ module Make (K : Hashtbl.HashedType) = struct
           (* lazy eviction *)
           remove t k ;
           None )
-        else Some e.value
+        else (
+          e.last_use <- _next_use t ;
+          Some e.value )
 
   let mem (t : 'a t) (k : K.t) : bool =
     match get t k with None -> false | Some _ -> true
@@ -88,17 +106,16 @@ module Make (K : Hashtbl.HashedType) = struct
         done
 
   (* frees a quarter each time, since it has to go through all of them. the new one
-     always stays, some are only kept for a short time *)
-  let _enforce_max_size_after_insert (t : 'a t) (inserted : K.t) : unit =
+     is the last that would go, and it's smaller than what can stay *)
+  let _enforce_max_size_after_insert (t : 'a t) : unit =
     match t.max_size with
     | Some max_size when t.size > max_size ->
         cleanup t ;
         if t.size > max_size then
-          H.fold (fun k e acc -> (e.expires_at, k) :: acc) t.table []
+          H.fold (fun k e acc -> (e.last_use, k) :: acc) t.table []
           |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
           |> List.iter (fun (_, k) ->
-              if t.size > max_size / 4 * 3 && not (K.equal k inserted) then
-                remove t k )
+              if t.size > max_size / 4 * 3 then remove t k )
     | _ ->
         ()
 
@@ -109,13 +126,13 @@ module Make (K : Hashtbl.HashedType) = struct
     let ttl_ms = Option.value ttl_ms ~default:t.default_ttl in
     let size = if t.max_size = None then 0 else _size_of (k, v) in
     remove t k ;
-    if ttl_ms > 0 && size <= Option.value t.max_size ~default:max_int / 4 then (
+    if ttl_ms > 0 && size <= t.max_entry_size then (
       let expires_at = now + ttl_ms in
-      let entry = {value= v; expires_at; size} in
+      let entry = {value= v; expires_at; size; last_use= _next_use t} in
       H.replace t.table k entry ;
       t.size <- t.size + size ;
       _enforce_capacity_after_insert t ;
-      _enforce_max_size_after_insert t k )
+      _enforce_max_size_after_insert t )
 
   let replace = set
 
