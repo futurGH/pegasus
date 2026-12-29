@@ -283,6 +283,15 @@ let handlers =
   ; ( post
     , "/xrpc/com.atproto.space.authorizeSpaceSync"
     , Api.Space_.AuthorizeSpaceSync.handler )
+  ; ( post
+    , "/xrpc/com.atproto.memberspace.putMembers"
+    , Api.Memberspace.PutMembers.handler )
+  ; ( post
+    , "/xrpc/com.atproto.memberspace.removeMembers"
+    , Api.Memberspace.RemoveMembers.handler )
+  ; ( get
+    , "/xrpc/com.atproto.memberspace.listMembers"
+    , Api.Memberspace.ListMembers.handler )
   ; (* misc *)
     ( get
     , "/xrpc/app.bsky.actor.getPreferences"

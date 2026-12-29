@@ -81,6 +81,41 @@ module Queries = struct
               WHERE uri = %string{uri}
         |sql}]
 
+  let get_member =
+    [%rapper
+      get_opt
+        {sql| SELECT @bool{can_read}, @bool{can_write} FROM space_member
+              WHERE space = %string{space} AND did = %string{did}
+        |sql}]
+
+  let list_members =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @bool{can_read}, @bool{can_write}
+              FROM space_member
+              WHERE space = %string{space} AND did > %string{after}
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  let put_member =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_member (space, did, can_read, can_write)
+              VALUES (%string{space}, %string{did}, %bool{can_read},
+                %bool{can_write})
+              ON CONFLICT (space, did) DO UPDATE SET
+                can_read = excluded.can_read, can_write = excluded.can_write
+        |sql}]
+
+  let delete_member =
+    [%rapper
+      get_opt
+        {sql| DELETE FROM space_member
+              WHERE space = %string{space} AND did = %string{did}
+              RETURNING @string{did}
+        |sql}]
+
   let delete_members space =
     [%rapper
       execute {sql| DELETE FROM space_member WHERE space = %string{space} |sql}]
@@ -733,7 +768,56 @@ let delete_space tx space : bool Lwt.t =
       in
       Lwt.return_true
 
+(* members, for the policy that has a list of them *)
+
+let get_member conn space ~did : Policy.access option Lwt.t =
+  let$! row =
+    Queries.get_member ~space:(Space_uri.space_to_string space) ~did conn
+  in
+  Lwt.return
+    (Option.map (fun (read, write) : Policy.access -> {read; write}) row)
+
+(* in the order of their dids. [cursor] is the last one on the previous page *)
+let list_members ?(cursor = "") conn space ~limit :
+    (string * Policy.access) list Lwt.t =
+  let$! rows =
+    Queries.list_members
+      ~space:(Space_uri.space_to_string space)
+      ~after:cursor ~limit conn
+  in
+  Lwt.return
+    (List.map
+       (fun (did, read, write) : (string * Policy.access) ->
+         (did, {read; write}) )
+       rows )
+
+let put_member tx space ~did ({read; write} : Policy.access) : unit Lwt.t =
+  assert_authority tx space ;
+  let$! () =
+    Queries.put_member
+      ~space:(Space_uri.space_to_string space)
+      ~did ~can_read:read ~can_write:write tx.conn
+  in
+  Lwt.return_unit
+
+(* returns false if it wasn't a member *)
+let delete_member tx space ~did : bool Lwt.t =
+  assert_authority tx space ;
+  let$! deleted =
+    Queries.delete_member ~space:(Space_uri.space_to_string space) ~did tx.conn
+  in
+  Lwt.return (Option.is_some deleted)
+
+let delete_members tx space : unit Lwt.t =
+  assert_authority tx space ;
+  let$! () = Queries.delete_members (Space_uri.space_to_string space) tx.conn in
+  Lwt.return_unit
+
 (* writes *)
+
+(* what's stored for a record *)
+let encode ~collection value : Cid.t * bytes =
+  Lex.to_cbor_block (`LexMap (Repository.record_with_type collection value))
 
 (* until backfill_blob_refs has run, every blob is public, including the ones that
    would be uploaded for a space. see User_store.get_public_blob *)
@@ -847,10 +931,7 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
             let$! () = Queries.delete_record ~space:uri ~path conn in
             Lwt.return_none
         | Some value ->
-            let cid, data =
-              Lex.to_cbor_block
-                (`LexMap (Repository.record_with_type collection value))
-            in
+            let cid, data = encode ~collection value in
             if Bytes.length data > Star.max_value_length then
               Errors.invalid_request ("record is too large: " ^ path) ;
             let blobs =

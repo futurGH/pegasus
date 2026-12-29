@@ -15,33 +15,6 @@ let forum = "did:web:forum.invalid"
 
 let forum_key = Kleidos.K256.generate_keypair () |> fst
 
-let reader_did = "did:web:reader.invalid"
-
-let reader_key = Kleidos.K256.generate_keypair () |> fst
-
-let k256 key : Kleidos.key = (key, (module Kleidos.K256))
-
-let did_key key = Kleidos.P256.(pubkey_to_did_key (derive_pubkey ~privkey:key))
-
-let new_key () = fst (Kleidos.P256.generate_keypair ())
-
-let publish_key ?(id = "#atproto") did signing_key =
-  let multikey =
-    let did_key = Kleidos.(pubkey_to_did_key (derive_pubkey signing_key)) in
-    String.sub did_key 8 (String.length did_key - 8)
-  in
-  `Assoc
-    [ ("id", `String did)
-    ; ( "verificationMethod"
-      , `List
-          [ `Assoc
-              [ ("id", `String (did ^ id))
-              ; ("type", `String "Multikey")
-              ; ("controller", `String did)
-              ; ("publicKeyMultibase", `String multikey) ] ] ) ]
-  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
-  |> Ttl_cache.String_cache.set Id_resolver.Did.cache did
-
 let with_db f =
   with_db (fun db ->
       publish_key forum (k256 forum_key) ;
@@ -54,8 +27,6 @@ let with_db f =
 
 (* a space that belongs to someone on another server *)
 let lobby = uri ~authority:forum "lobby"
-
-let parsed space = Option.get (Util.Space_uri.parse_space space)
 
 (* reading with a credential *)
 
@@ -133,12 +104,6 @@ let profile_of name : Mac.profile option =
   if name = "getRecord" then Some Record
   else if List.mem name commit_methods then Some Commit
   else None
-
-let query_of fields =
-  List.map
-    (fun (key, value) ->
-      (key, match value with `String s -> s | value -> Json.to_string value) )
-    fields
 
 (* everything that can be read, for a record com.example.post/a that exists *)
 let reads ?repo space =
@@ -223,10 +188,6 @@ let claims token =
   , number "exp" - number "iat"
   , text "jti" payload )
 
-let get_delegation ?auth db space =
-  succeed ?auth db "getDelegationToken" [("space", `String space)]
-  >|= text "token"
-
 let test_delegation db =
   let%lwt token = get_delegation db lobby in
   let typ, iss, sub, lifetime, jti = claims token in
@@ -284,13 +245,6 @@ let test_delegation db =
       refuse db "getDelegationToken" [("space", `String space)] invalid )
     [""; "at://" ^ did; lobby ^ "/"; lobby ^ "/" ^ did ^ "/com.example.post/a"]
 
-let authorization ?key ?token space fields =
-  let key = Option.value key ~default:(did_key (new_key ())) in
-  ("space", `String space)
-  :: ("credentialKey", `String key)
-  :: (Option.to_list token |> List.map (fun t -> ("delegationToken", `String t)))
-  @ fields
-
 let authorize ?(space_of_token = Fun.id) ?(fields = []) db space =
   let%lwt token = get_delegation db (space_of_token space) in
   let key = new_key () in
@@ -334,26 +288,6 @@ let test_authorize db =
   check (option string) "isn't stored" (Some "no-store")
     (Dream.header response "Cache-Control") ;
   Lwt.return_unit
-
-let refuse_authorization ?why db fields expected =
-  refuse ~auth:Anonymous ?why db "authorizeSpaceSync" fields expected
-
-let bad_token = (400, "InvalidDelegationToken")
-
-let not_found = (400, "SpaceNotFound")
-
-let delegation ?(iss = reader_did) ?(signing_key = k256 reader_key)
-    ?(typ = "atproto-space-delegation+jwt") ?aud ?(life = 60) space =
-  let aud = Option.value aud ~default:(did ^ "#atproto_pds") in
-  let now = Util.Time.now_s () in
-  Jwt.sign_jwt ~typ ~kid:"#atproto" ~signing_key
-    (`Assoc
-       [ ("iss", `String iss)
-       ; ("sub", `String space)
-       ; ("aud", `String aud)
-       ; ("iat", `Int (now + min 0 life))
-       ; ("exp", `Int (now + life))
-       ; ("jti", `String (Oauth.Token.next_token_id "")) ] )
 
 let test_authorize_refusals db =
   let%lwt space = create_space db "own" in
@@ -589,7 +523,7 @@ let test_lookups _ =
     Did.forget issuer ;
     check bool "forgotten" true
       ( Ttl_cache.String_cache.get Did.cache issuer = None
-      && Ttl_cache.String_cache.get Did.settled issuer = None )
+      && Ttl_cache.String_cache.get Did.lookups.settled issuer = None )
   in
   start_over () ;
   let lookups = ref 0 in
@@ -616,7 +550,7 @@ let test_lookups _ =
   let%lwt found = Lwt.all all in
   check bool "the same" true (List.for_all (( = ) (Ok first)) found) ;
   check int "one lookup" 1 !lookups ;
-  check int "nothing is left" 0 (Hashtbl.length Did.lookups) ;
+  check int "nothing is left" 0 (Hashtbl.length Did.lookups.running) ;
   (* a new key counts at once, but it's not looked up again right away *)
   result := Ok second ;
   let%lwt () = expect "cached" 1 (Ok first) in
@@ -627,10 +561,10 @@ let test_lookups _ =
   Ttl_cache.String_cache.set Did.cache issuer third ;
   let%lwt () = expect "found elsewhere" ~skip_cache:true 2 (Ok third) in
   let lifetime did =
-    Option.get (Ttl_cache.String_cache.ttl_remaining_ms Did.settled did)
+    Option.get (Ttl_cache.String_cache.ttl_remaining_ms Did.lookups.settled did)
   in
   check bool "for a while" true (lifetime issuer > 25_000) ;
-  Ttl_cache.String_cache.remove Did.settled issuer ;
+  Ttl_cache.String_cache.remove Did.lookups.settled issuer ;
   result := Ok first ;
   let%lwt () = expect "later" ~skip_cache:true 3 (Ok first) in
   (* failures *)
@@ -643,7 +577,7 @@ let test_lookups _ =
   Ttl_cache.String_cache.set Did.cache issuer first ;
   let%lwt () = expect "what's known still counts" 4 (Ok first) in
   let%lwt () = expect "unless it's skipped" ~skip_cache:true 4 (Error "down") in
-  Ttl_cache.String_cache.remove Did.settled issuer ;
+  Ttl_cache.String_cache.remove Did.lookups.settled issuer ;
   result := Ok second ;
   let%lwt () = expect "works again" ~skip_cache:true 5 (Ok second) in
   start_over () ; Lwt.return_unit

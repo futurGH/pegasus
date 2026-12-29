@@ -170,7 +170,7 @@ let request_whole ~public_only ~max_size ?body ~headers meth uri =
 (* for small documents from hosts we don't control; [timeout] covers everything
    from connecting to reading the end of the response, including redirects.
    posts [body] if there is one, which isn't redirected *)
-let fetch_response ?(timeout = 10.0) ?(max_size = 512 * 1024)
+let fetch_response ?(timeout = 10.0) ?(max_size = 512 * 1024) ?max_redirects
     ?(public_only = false) ?(headers = Http.Header.init ()) ?body uri =
   let send uri =
     let meth = if body = None then `GET else `POST in
@@ -180,13 +180,24 @@ let fetch_response ?(timeout = 10.0) ?(max_size = 512 * 1024)
     Lwt.return (response, (response, body))
   in
   Lwt_unix.with_timeout timeout (fun () ->
-      if body = None then follow_redirects send uri else Lwt.map snd (send uri) )
+      if body = None then follow_redirects ?max_redirects send uri
+      else Lwt.map snd (send uri) )
 
-let fetch ?timeout ?max_size ?public_only ?headers ?body uri =
+let fetch ?timeout ?max_size ?max_redirects ?public_only ?headers ?body uri =
   let%lwt response, body =
-    fetch_response ?timeout ?max_size ?public_only ?headers ?body uri
+    fetch_response ?timeout ?max_size ?max_redirects ?public_only ?headers ?body
+      uri
   in
   Lwt.return (Http.Response.status response, body)
+
+let is_json response =
+  match Http.Header.get (Http.Response.headers response) "content-type" with
+  | Some content_type ->
+      String.split_on_char ';' content_type
+      |> List.hd |> String.trim |> String.lowercase_ascii
+      |> String.equal "application/json"
+  | None ->
+      false
 
 (* xrpc client for services chosen by users, whose responses can be up to
    [max_size] bytes *)

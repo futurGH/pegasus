@@ -234,9 +234,14 @@ let parse_body (req : Dream.request)
         | _ ->
             Lwt.return (`Assoc []) )
     in
-    (* what's in a space is only for those who can read it *)
-    if not (String.starts_with ~prefix:"com.atproto.space." (extract_nsid req))
-    then Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
+    (* what's in a space, and who can read it, is only for those who can *)
+    let is_about_space =
+      List.exists
+        (fun prefix -> String.starts_with ~prefix (extract_nsid req))
+        ["com.atproto.space."; "com.atproto.memberspace."]
+    in
+    if not is_about_space then
+      Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
     match of_yojson body_assoc with
     | Error e ->
         Log.debug (fun log -> log "error parsing body: %s" e) ;

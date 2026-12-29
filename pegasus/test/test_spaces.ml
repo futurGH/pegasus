@@ -74,14 +74,8 @@ let test_policies db =
   let policy ?(fields = []) name = `Assoc (("$type", `String name) :: fields) in
   let unsupported = (400, "UnsupportedPolicy") in
   let refused =
-    [ (policy "com.atproto.memberspace.policy", unsupported)
-    ; ( policy "com.atproto.memberspace.policy"
-          ~fields:[("publicRead", `Bool true)]
-      , unsupported )
-    ; ( policy "com.atproto.managedspace.policy"
-          ~fields:[("managingApp", `String "did:web:example.com#forum")]
-      , unsupported )
-    ; (policy "com.example.policy", unsupported)
+    [ (policy "com.example.policy", unsupported)
+    ; (policy "com.atproto.memberspace.member", unsupported)
     ; (policy "com.atproto.personalspace.policy#main", unsupported)
     ; (policy "", unsupported)
     ; (`Assoc [], invalid)
@@ -684,7 +678,10 @@ let test_authentication db =
   in
   let path = "com.example.post/a" in
   let requests =
-    [ ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
+    [ ("putMembers", [("space", `String space); ("members", `List [])])
+    ; ("removeMembers", [("space", `String space); ("dids", `List [])])
+    ; ("listMembers", [("space", `String space)])
+    ; ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
     ; ("updateSpace", [("space", `String space); ("policy", personal)])
     ; ("deleteSpace", [("space", `String space)])
     ; ("getSpace", [("space", `String space)])

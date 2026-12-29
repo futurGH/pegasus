@@ -117,6 +117,18 @@ let pauses () : bytes option -> unit Lwt.t =
 let record_to_yojson data =
   Mist.Lex.repo_record_to_yojson (Mist.Lex.of_cbor data)
 
+(* for methods that change who is a member *)
+let check_member_dids dids =
+  let max_length = 100 in
+  if List.length dids > max_length then
+    Errors.invalid_request
+      (Printf.sprintf "can't change more than %d members at once" max_length) ;
+  List.iter
+    (fun did ->
+      if not (Util.Syntax.is_did did) then
+        Errors.invalid_request ("invalid did: " ^ did) )
+    dids
+
 (* access *)
 
 let space_match ({authority; space_type; skey} : Space_uri.space) op :
@@ -231,3 +243,13 @@ let request_kem_key (ctx : Xrpc.context) ~did =
             log "couldn't request a kem key for %s: %s" did
               (Printexc.to_string exn) ) ;
         Lwt.return_unit )
+
+(* changes the settings of a space with [f], which returns the writes that publish them *)
+let change_settings (ctx : Xrpc.context) space ~did
+    (f : Store.tx -> Store.write list Lwt.t) : unit Lwt.t =
+  let%lwt _ =
+    transact ctx ~did (fun tx ->
+        let%lwt writes = f tx in
+        Store.apply_writes tx space writes )
+  in
+  request_kem_key ctx ~did ; Lwt.return_unit
