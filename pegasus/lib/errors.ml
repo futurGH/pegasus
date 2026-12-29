@@ -6,6 +6,8 @@ exception AuthError of (string * string)
 
 exception NotFoundError of (string * string)
 
+exception PayloadTooLargeError
+
 exception Redirect of string
 
 (* HTTP 400, { error: "..." } — https://datatracker.ietf.org/doc/html/rfc9449#section-8 *)
@@ -18,7 +20,8 @@ let is_xrpc_error = function
   | InvalidRequestError _
   | InternalServerError _
   | AuthError _
-  | NotFoundError _ ->
+  | NotFoundError _
+  | PayloadTooLargeError ->
       true
   | _ ->
       false
@@ -47,6 +50,8 @@ let printer = function
       Some (Printf.sprintf "Auth error (%s): %s" error message)
   | NotFoundError (error, message) ->
       Some (Printf.sprintf "Not found (%s): %s" error message)
+  | PayloadTooLargeError ->
+      Some "Request body too large"
   | DpopAuthError error ->
       Some (Printf.sprintf "DPoP auth error (%s)" error)
   | DpopResourceError error ->
@@ -72,6 +77,10 @@ let exn_to_response exn =
   | NotFoundError (error, message) ->
       Log.debug (fun log -> log "not found error: %s - %s" error message) ;
       format_response error message `Not_Found
+  | PayloadTooLargeError ->
+      Log.debug (fun log -> log "request body too large") ;
+      format_response "PayloadTooLarge" "request entity too large"
+        `Payload_Too_Large
   | DpopAuthError e ->
       Log.debug (fun log -> log "dpop auth error") ;
       Dream.json ~status:`Bad_Request
