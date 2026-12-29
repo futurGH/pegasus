@@ -17,7 +17,8 @@ let handler =
       let%lwt repo = Repository.load did ~ensure_active:true in
       let%lwt result = Repository.import_car repo car_stream in
       match result with
-      | Ok _ ->
+      | Ok {db; _} ->
+          let%lwt () = User_store.delete_dropped_blobs db in
           Dream.empty `OK
       | Error (Failure msg) ->
           Errors.invalid_request msg

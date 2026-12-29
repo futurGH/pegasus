@@ -99,7 +99,11 @@ let user_agent = "pegasus (" ^ Env.host_endpoint ^ ")"
 
 let is_redirect response =
   match Http.Response.status response with
-  | `Moved_permanently | `Permanent_redirect | `Found | `Temporary_redirect ->
+  | `Moved_permanently
+  | `Permanent_redirect
+  | `Found
+  | `See_other
+  | `Temporary_redirect ->
       true
   | _ ->
       false

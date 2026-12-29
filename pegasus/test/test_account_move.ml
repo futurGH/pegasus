@@ -979,6 +979,8 @@ let test_declared_type db =
     ; ("empty", "", None)
     ; ("something else", "png", None)
     ; ("two headers", "image/png\r\nx-other: a", None)
+    ; ("any type", "image/*", Some "video/mp4")
+    ; ("only any type", "image/*", None)
     ; ("long", "image/" ^ String.make 300 'a', None) ]
   in
   let%lwt () =
@@ -988,7 +990,11 @@ let test_declared_type db =
            with_blob ~mimetype (string_of_int i) name )
          types )
   in
-  let%lwt () = write [with_link "link" "linked"] in
+  let%lwt () =
+    write
+      [ with_link "link" "linked"
+      ; with_blob "again" "any type" ~mimetype:"video/mp4" ]
+  in
   let%lwt {db= us; _} = Repository.load did in
   let%lwt () =
     User_store.put_blob_ref us (text_cid "linked") (collection ^ "/link")
@@ -1000,14 +1006,13 @@ let test_declared_type db =
       Lwt.return_unit )
     (types @ [("linked", "", None); ("not used", "", None)])
 
+let texts = ["a"; "b"; "c"; "d"; "e"; "f"]
+
 let check_blobs name us ~kept ~served =
   let find f =
-    let%lwt blobs =
-      Lwt_list.filter_s
-        (fun text -> f us (text_cid text) |> Lwt.map Option.is_some)
-        ["a"; "b"; "c"; "d"; "e"]
-    in
-    Lwt.return blobs
+    Lwt_list.filter_s
+      (fun text -> f us (text_cid text) |> Lwt.map Option.is_some)
+      texts
   in
   let%lwt actual = find User_store.get_blob in
   check (list string) (name ^ ": kept") kept actual ;
@@ -1018,7 +1023,7 @@ let check_blobs name us ~kept ~served =
       (fun text ->
         Sys.file_exists
           (Blob_store.local_path ~did ~cid:(Cid.to_string (text_cid text))) )
-      ["a"; "b"; "c"; "d"; "e"]
+      texts
   in
   check (list string) (name ^ ": files") kept files ;
   Lwt.return_unit
@@ -1032,32 +1037,36 @@ let put_blobs us =
       Lwt.return_unit )
 
 (* media of posts that were deleted while the account was away is deleted here
-   too, but nothing that's still used *)
+   too, but nothing that's still used, and not before the move is complete *)
 let test_deleted_media db old_pds client =
   let%lwt {db= us; _} = Repository.load did in
-  let%lwt () = put_blobs us ["a"; "b"; "c"; "d"; "e"] in
+  let%lwt () = put_blobs us texts in
   (* like it's for records that were here before refs were *)
   let%lwt () =
     User_store.put_blob_ref us (text_cid "d") (collection ^ "/link")
   in
   let%lwt () =
-    check_blobs "before" us ~kept:["a"; "b"; "c"; "d"; "e"]
-      ~served:["a"; "b"; "c"; "d"]
+    check_blobs "before" us ~kept:texts ~served:["a"; "b"; "c"; "d"]
   in
   let%lwt state = new_state db in
   let%lwt _ =
     check_sync "copies the repo" ~downloads:1 old_pds client db state imported
   in
   let%lwt () = User_store.wait_for_tidying us in
-  (* only e was never used by a record *)
-  check_blobs "after" us ~kept:["b"; "c"; "d"; "e"] ~served:["b"; "c"; "d"]
+  (* e is linked to too. only f was never used by a record *)
+  let served = ["b"; "c"; "d"; "e"] in
+  let%lwt () = check_blobs "copied" us ~kept:texts ~served in
+  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt () = User_store.wait_for_tidying us in
+  check_blobs "active" us ~kept:["b"; "c"; "d"; "e"; "f"] ~served
 
 let deleted_media_before =
   [ with_blob "deleted" "a"
   ; with_blob "deleted-shared" "b"
   ; with_blob "shared" "b"
   ; with_blob "moved" "c"
-  ; with_link "link" "d" ]
+  ; with_link "link" "d"
+  ; with_link "link-without-ref" "e" ]
 
 let deleted_media_since =
   [ delete "deleted"
@@ -1065,45 +1074,64 @@ let deleted_media_since =
   ; delete "moved"
   ; with_blob "moved-here" "c" ]
 
-(* somebody who puts back an older copy by mistake can still undo it *)
-let test_media_of_older_copy db =
+(* somebody who puts back an older copy by mistake, or one from a host that the
+   account has left, can still undo it *)
+let test_media_of_other_copies db =
   let%lwt () = create_account db in
   let export () =
     let%lwt car, _, _ = export () in
     Lwt.return car
   in
-  let import car =
+  let import ?key car =
     let%lwt repo = Repository.load did in
     let signing_keys _ =
       Lwt.return
         { Repository.current= Kleidos.derive_pubkey repo.key
-        ; earlier= (fun () -> Lwt.return []) }
+        ; earlier= (fun () -> Lwt.return (Option.to_list key)) }
     in
     match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.return car) with
     | Ok {db= us; _} ->
+        let%lwt () = User_store.delete_dropped_blobs us in
         User_store.wait_for_tidying us
     | Error e ->
         Lwt.reraise e
   in
+  let%lwt {signing_key; _} = actor db in
   let%lwt {db= us; _} = Repository.load did in
   let%lwt () = put_blobs us ["a"; "b"] in
-  let%lwt () = write [with_blob "one" "a"] in
+  let%lwt () = write [with_blob "one" "a"; with_link "link" "b"] in
   let%lwt older = export () in
   let%lwt () = write [with_blob "two" "b"] in
   let%lwt newer = export () in
   let%lwt saved = save_database () in
-  let%lwt () = write [delete "two"] in
+  let%lwt () = write [delete "two"; delete "link"] in
   let%lwt newest = export () in
   let%lwt () = restore_database saved in
+  let other_key, _ = Kleidos.K256.generate_keypair () in
+  let other_key = Kleidos.K256.privkey_to_multikey other_key in
+  let%lwt () = use_signing_key db other_key in
+  let%lwt () = write [delete "two"; delete "link"] in
+  let%lwt from_other_host = export () in
+  let%lwt () = restore_database saved in
+  let%lwt () = use_signing_key db signing_key in
   let%lwt {db= us; _} = Repository.load did in
-  let%lwt () = put_blobs us ["b"] in
+  let both = ["a"; "b"] in
+  let%lwt () = put_blobs us both in
   let%lwt () = import older in
-  let%lwt () = check_records "older" ["one"] in
-  let%lwt () = check_blobs "older" us ~kept:["a"; "b"] ~served:["a"] in
+  let%lwt () = check_records "older" ["link"; "one"] in
+  let%lwt () = check_blobs "older" us ~kept:both ~served:both in
   let%lwt () = import newer in
-  let%lwt () = check_blobs "newer" us ~kept:["a"; "b"] ~served:["a"; "b"] in
+  let%lwt () = check_blobs "newer" us ~kept:both ~served:both in
   let%lwt () = import newer in
-  let%lwt () = check_blobs "again" us ~kept:["a"; "b"] ~served:["a"; "b"] in
+  let%lwt () = check_blobs "again" us ~kept:both ~served:both in
+  let%lwt () =
+    import from_other_host
+      ~key:(Kleidos.derive_pubkey (Kleidos.parse_multikey_str other_key))
+  in
+  let%lwt () = check_records "from another host" ["one"] in
+  let%lwt () = check_blobs "from another host" us ~kept:both ~served:["a"] in
+  let%lwt () = import newer in
+  let%lwt () = check_blobs "undone" us ~kept:both ~served:both in
   let%lwt () = import newest in
   let%lwt () = check_records "newest" ["one"] in
   check_blobs "newest" us ~kept:["a"] ~served:["a"]
@@ -1258,9 +1286,9 @@ let () =
           , with_db
               (with_former_account test_deleted_media
                  ~before:deleted_media_before ~since:deleted_media_since ) )
-        ; ( "keeps media when an older copy is put back"
+        ; ( "keeps media when another copy is put back"
           , `Quick
-          , with_db test_media_of_older_copy )
+          , with_db test_media_of_other_copies )
         ; ( "signs the repo again"
           , `Quick
           , with_db (with_former_account test_activate) )
