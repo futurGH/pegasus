@@ -10,9 +10,17 @@ type success_response = {success: bool; message: string option [@default None]}
 
 type error_response = {error: string} [@@deriving yojson {strict= false}]
 
+let with_current_did (ctx : Xrpc.context) f =
+  match%lwt Session.Raw.get_current_did ctx.req with
+  | None ->
+      Dream.redirect ctx.req "/account/login"
+  | Some did ->
+      f did
+
 let get_handler =
   Xrpc.handler (fun ctx ->
-      let%lwt did = Session.get_current_did_exn ctx.req in
+      with_current_did ctx
+      @@ fun did ->
       let%lwt current_user, logged_in_users =
         Session.list_logged_in_actors ctx.req ctx.db
       in
@@ -69,7 +77,8 @@ let get_handler =
 
 let post_handler =
   Xrpc.handler (fun ctx ->
-      let%lwt did = Session.get_current_did_exn ctx.req in
+      with_current_did ctx
+      @@ fun did ->
       match%lwt Dream.form ctx.req with
       | `Ok fields -> (
           let action = List.assoc_opt "action" fields in

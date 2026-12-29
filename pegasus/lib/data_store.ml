@@ -75,6 +75,13 @@ module Queries = struct
               FROM actors WHERE did = %string{did}
         |sql}]
 
+  let get_creation =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{created_at}, @bool{has_older_cookies}
+              FROM actors WHERE did = %string{did}
+        |sql}]
+
   let activate_actor =
     [%rapper
       execute
@@ -481,6 +488,11 @@ let create_migrating_actor ~did ~handle ~email ~password conn =
 
 let get_actor_by_identifier id conn =
   Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
+
+(* when an account was created, and whether it can have cookies from before they
+   said that *)
+let get_creation ~did conn : (int * bool) option Lwt.t =
+  Util.Sqlite.use_pool conn @@ Queries.get_creation ~did
 
 (* saves [events] for the firehose in the same step, and returns their numbers *)
 let activate_actor_with_events ~events did conn : int list Lwt.t =

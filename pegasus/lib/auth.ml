@@ -49,6 +49,21 @@ let verify_bearer_jwt t token expected_scope =
             else Lwt.return_ok jwt
     with _ -> Lwt.return_error "invalid token format" )
 
+(* the account that a token was issued for, if it's still here. an account that was
+   deleted can come back with the same did, for example by moving here again, but
+   it's a new one then *)
+let find_account ~did ~iat db : Data_store.Types.actor option Lwt.t =
+  match%lwt Data_store.get_actor_by_identifier did db with
+  | Some {created_at; _} as account ->
+      (* tokens only have whole seconds *)
+      let created_at = created_at / 1000 in
+      (* if the clock was set back since, new tokens look older than the account *)
+      let is_clock_right = created_at <= Util.Time.now_s () in
+      if iat < created_at && is_clock_right then Lwt.return_none
+      else Lwt.return account
+  | None ->
+      Lwt.return_none
+
 let verify_auth ?(refresh = false) credentials did =
   match credentials with
   | Admin ->
@@ -346,8 +361,8 @@ module Verifiers = struct
     match parse_bearer req with
     | Ok jwt -> (
       match%lwt verify_bearer_jwt db jwt "com.atproto.access" with
-      | Ok {sub= did; _} -> (
-        match%lwt Data_store.get_actor_by_identifier did db with
+      | Ok {sub= did; iat; _} -> (
+        match%lwt find_account ~did ~iat db with
         | Some {deactivated_at= None; _} ->
             Lwt.return_ok (Access {did})
         | Some {deactivated_at= Some _; _} ->
@@ -356,7 +371,8 @@ module Verifiers = struct
                  "account is deactivated"
         | None ->
             Lwt.return_error
-            @@ Errors.internal_error ~msg:"invalid credentials" () )
+            @@ Errors.invalid_request ~name:"ExpiredToken"
+                 "token has been revoked" )
       | Error "ExpiredToken" ->
           Lwt.return_error
           @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
@@ -457,25 +473,16 @@ module Verifiers = struct
                       @@ Errors.invalid_request ~name:"InvalidToken"
                            "oauth token missing 'atproto' scope"
                     else
-                      let%lwt session =
-                        try%lwt
-                          let%lwt sess = get_session_info did db in
-                          Lwt.return_ok sess
-                        with _ ->
-                          Lwt.return_error
-                          @@ Errors.internal_error ~msg:"invalid credentials" ()
-                      in
-                      match session with
-                      | Ok {active= Some true; _} ->
+                      match%lwt find_account ~did ~iat db with
+                      | Some {deactivated_at= None; _} ->
                           Lwt.return_ok (OAuth {did; proof; scopes})
-                      | Ok _ ->
+                      | Some {deactivated_at= Some _; _} ->
                           Lwt.return_error
                           @@ Errors.invalid_request ~name:"AccountDeactivated"
                                "account is deactivated"
-                      | Error _ ->
+                      | None ->
                           Lwt.return_error
-                          @@ Errors.internal_error ~msg:"invalid credentials" ()
-                    )
+                          @@ Errors.dpop_resource "invalid_token" )
             with _ ->
               Lwt.return_error @@ Errors.auth_required "malformed JWT claims" )
         ) )
@@ -497,9 +504,7 @@ module Verifiers = struct
           @@ Errors.invalid_request ~name:"AccountDeactivated"
                "account is deactivated"
       | None ->
-          let%lwt () = Session.Raw.clear_session req in
-          Lwt.return_error @@ Errors.internal_error ~msg:"no active session" ()
-      )
+          Lwt.return_error @@ Errors.auth_required "no active session" )
     | None ->
         Lwt.return_error @@ Errors.auth_required "no active session"
 
@@ -508,8 +513,8 @@ module Verifiers = struct
     match parse_bearer req with
     | Ok jwt -> (
       match%lwt verify_bearer_jwt db jwt "com.atproto.refresh" with
-      | Ok {sub= did; jti; _} -> (
-        match%lwt Data_store.get_actor_by_identifier did db with
+      | Ok {sub= did; jti; iat; _} -> (
+        match%lwt find_account ~did ~iat db with
         | Some {deactivated_at= None; _} ->
             Lwt.return_ok (Refresh {did; jti})
         | Some {deactivated_at= Some _; _} ->
@@ -518,7 +523,8 @@ module Verifiers = struct
                  "account is deactivated"
         | None ->
             Lwt.return_error
-            @@ Errors.internal_error ~msg:"invalid credentials" () )
+            @@ Errors.invalid_request ~name:"ExpiredToken"
+                 "token has been revoked" )
       | Error "ExpiredToken" ->
           Lwt.return_error
           @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
@@ -539,7 +545,7 @@ module Verifiers = struct
                "account is deactivated"
       | None ->
           Lwt.return_error
-          @@ Errors.internal_error ~msg:"invalid credentials" ()
+          @@ Errors.auth_required ~name:"AccountNotFound" "account not found"
     in
     let verify_with_key token pubkey_multibase did db =
       let pubkey = Kleidos.parse_multikey_str pubkey_multibase in

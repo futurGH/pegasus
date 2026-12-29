@@ -1,6 +1,10 @@
 type data =
   { current_did: string option [@default None]
   ; logged_in_dids: string list [@default []]
+  ; created_at: int list [@default []]
+        (** when each of [logged_in_dids] was created, in the same order. an account
+            that was deleted can come back with the same did, but it's a new one
+            then. cookies from before this was added don't have it *)
   ; session_id: string option [@default None]
   ; admin_authenticated: bool [@default false] }
 [@@deriving yojson {strict= false}]
@@ -12,6 +16,7 @@ type actor = Frontend.AccountSwitcher.actor =
 let default =
   { current_did= None
   ; logged_in_dids= []
+  ; created_at= []
   ; session_id= None
   ; admin_authenticated= false }
 
@@ -30,7 +35,7 @@ module Raw = struct
     Dream.set_session_field req "pegasus.session"
       (data_to_yojson data_with_id |> Yojson.Safe.to_string)
 
-  let get_session req =
+  let read_session req =
     match Dream.session_field req "pegasus.session" with
     | Some data_str -> (
       match
@@ -58,9 +63,63 @@ module Raw = struct
     | None ->
         Lwt.return_none
 
+  let get_accounts session =
+    List.combine session.logged_in_dids session.created_at
+
+  let with_accounts session accounts =
+    let logged_in_dids, created_at = List.split accounts in
+    {session with logged_in_dids; created_at}
+
+  (* only those that are still here, and when they were created *)
+  let find_accounts {logged_in_dids; created_at; _} =
+    let accounts =
+      if List.compare_lengths logged_in_dids created_at = 0 then
+        List.combine logged_in_dids (List.map Option.some created_at)
+      else List.map (fun did -> (did, None)) logged_in_dids
+    in
+    if accounts = [] then Lwt.return []
+    else
+      let%lwt db = Data_store.connect () in
+      Lwt_list.filter_map_s
+        (fun (did, expected) ->
+          let%lwt account = Data_store.get_creation ~did db in
+          Lwt.return
+            ( match (account, expected) with
+            | Some (created_at, _), Some expected when created_at = expected ->
+                Some (did, created_at)
+            | Some (created_at, true), None ->
+                Some (did, created_at)
+            | _ ->
+                None ) )
+        accounts
+
+  (* if the current account is gone, a page that's opened next is for another one.
+     everything else comes from a page of the one that's gone, so there's no current
+     account for it *)
+  let get_session ?(is_page = true) req =
+    match%lwt read_session req with
+    | None ->
+        Lwt.return_none
+    | Some session ->
+        let%lwt accounts = find_accounts session in
+        let current_did =
+          match session.current_did with
+          | Some did when List.mem_assoc did accounts ->
+              Some did
+          | _ when is_page && Dream.method_ req = `GET ->
+              List.nth_opt accounts 0 |> Option.map fst
+          | _ ->
+              None
+        in
+        let updated = with_accounts {session with current_did} accounts in
+        let%lwt () =
+          if updated = session then Lwt.return_unit else set_session req updated
+        in
+        Lwt.return_some updated
+
   let clear_session req =
     let%lwt () =
-      match%lwt get_session req with
+      match%lwt read_session req with
       | Some {session_id= Some id; _} ->
           Hashtbl.remove cache id ; Lwt.return_unit
       | _ ->
@@ -70,26 +129,16 @@ module Raw = struct
 
   let set_current_did req did =
     match%lwt get_session req with
-    | Some {logged_in_dids; session_id; admin_authenticated; _} ->
-        let%lwt () =
-          set_session req
-            { current_did= Some did
-            ; logged_in_dids
-            ; session_id
-            ; admin_authenticated }
-        in
-        Lwt.return_unit
+    | Some session ->
+        set_session req {session with current_did= Some did}
     | None ->
         Lwt.return_unit
 
-  let get_current_did req =
-    match%lwt get_session req with
-    | Some {current_did= Some did; _} ->
-        Lwt.return_some did
-    | Some {logged_in_dids= first :: _; _} ->
-        let%lwt () = set_current_did req first in
-        Lwt.return_some first
-    | _ ->
+  let get_current_did ?is_page req =
+    match%lwt get_session ?is_page req with
+    | Some {current_did; _} ->
+        Lwt.return current_did
+    | None ->
         Lwt.return_none
 
   let get_logged_in_dids req =
@@ -99,70 +148,54 @@ module Raw = struct
     | None ->
         Lwt.return []
 
-  let set_logged_in_dids req dids =
-    match%lwt get_session req with
-    | Some {current_did; session_id; admin_authenticated; _} ->
-        let%lwt () =
-          set_session req
-            {current_did; logged_in_dids= dids; session_id; admin_authenticated}
-        in
-        Lwt.return_unit
-    | None ->
-        Lwt.return_unit
+  (* for when someone has signed in, which is only for the cookie they get now *)
+  let renew_session req data =
+    Option.iter (Hashtbl.remove cache) data.session_id ;
+    set_session req {data with session_id= None}
 end
 
 open Raw
 
 let get_current_did_exn req =
-  match%lwt get_current_did req with
+  match%lwt get_current_did ~is_page:false req with
   | None ->
       Errors.auth_required "not authorized"
   | Some did ->
       Lwt.return did
 
 let log_in_did req did =
-  match%lwt get_session req with
-  | Some {logged_in_dids; session_id; admin_authenticated; _} ->
-      let%lwt () =
-        set_session req
-          { current_did= Some did
-          ; logged_in_dids=
-              ( if List.mem did logged_in_dids then logged_in_dids
-                else did :: logged_in_dids )
-          ; session_id
-          ; admin_authenticated }
-      in
-      Lwt.return_unit
+  let%lwt db = Data_store.connect () in
+  match%lwt Data_store.get_creation ~did db with
   | None ->
-      set_session req
-        { current_did= Some did
-        ; logged_in_dids= [did]
-        ; session_id= None
-        ; admin_authenticated= false }
+      (* it was deleted in the meantime *)
+      Lwt.return_unit
+  | Some (created_at, _) ->
+      let%lwt session = get_session req |> Lwt.map (Option.value ~default) in
+      renew_session req
+        ( if List.mem did session.logged_in_dids then
+            {session with current_did= Some did}
+          else
+            with_accounts
+              {session with current_did= Some did}
+              ((did, created_at) :: get_accounts session) )
 
 let log_out_did req did =
   match%lwt get_session req with
-  | Some {current_did; logged_in_dids; session_id; admin_authenticated} ->
-      let logged_in_dids = List.filter (fun d -> d <> did) logged_in_dids in
+  | Some session ->
+      let accounts = List.remove_assoc did (get_accounts session) in
       let current_did =
-        if current_did = Some did then List.nth_opt logged_in_dids 0
-        else current_did
+        if session.current_did = Some did then
+          List.nth_opt accounts 0 |> Option.map fst
+        else session.current_did
       in
-      let%lwt () =
-        set_session req
-          {current_did; logged_in_dids; session_id; admin_authenticated}
-      in
-      Lwt.return_unit
+      set_session req (with_accounts {session with current_did} accounts)
   | None ->
       Lwt.return_unit
 
 let log_out_all_dids req =
   match%lwt get_session req with
   | Some session ->
-      let%lwt () =
-        set_session req {session with logged_in_dids= []; current_did= None}
-      in
-      Lwt.return_unit
+      set_session req (with_accounts {session with current_did= None} [])
   | None ->
       Lwt.return_unit
 
@@ -215,19 +248,8 @@ let list_logged_in_actors req db =
       Lwt.return (current_actor, actors)
 
 let set_admin_authenticated req authenticated =
-  match%lwt get_session req with
-  | Some {current_did; logged_in_dids; session_id; _} ->
-      set_session req
-        { current_did
-        ; logged_in_dids
-        ; session_id
-        ; admin_authenticated= authenticated }
-  | None ->
-      set_session req
-        { current_did= None
-        ; logged_in_dids= []
-        ; session_id= None
-        ; admin_authenticated= authenticated }
+  let%lwt session = get_session req |> Lwt.map (Option.value ~default) in
+  renew_session req {session with admin_authenticated= authenticated}
 
 let is_admin_authenticated req =
   match%lwt get_session req with

@@ -130,7 +130,12 @@ let post_handler =
                 Errors.invalid_request "expired refresh token"
             | Error (Oauth_token.Invalid _) ->
                 Errors.invalid_request "invalid refresh token"
-            | Ok verified_refresh -> (
+            | Ok ({sub= did; iat; _} as verified_refresh) -> (
+                let%lwt account = Auth.find_account ~did ~iat ctx.db in
+                (* the error that makes apps sign out *)
+                if Option.is_none account then
+                  Errors.invalid_request ~name:"invalid_grant"
+                    "refresh token has been revoked" ;
                 let%lwt token_record =
                   Queries.get_oauth_token_by_refresh ctx.db refresh_token
                 in
