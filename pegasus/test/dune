@@ -27,6 +27,7 @@
   test_identity_update
   test_reserved_keys
   test_disconnects
+  test_repo_downloads
   test_limits
   test_ttl_cache
   test_turns

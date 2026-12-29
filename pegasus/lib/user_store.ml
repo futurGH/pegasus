@@ -161,6 +161,16 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
 
+  let list_record_sizes paths =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid}, @int{LENGTH(data)} FROM records
+              WHERE path IN (SELECT value FROM json_each(%string{paths}))
+        |sql}]
+      ~paths:
+        (Yojson.Safe.to_string
+           (`List (List.map (fun path -> `String path) paths)) )
+
   let list_records =
     [%rapper
       get_many
@@ -2246,6 +2256,24 @@ type record_change =
   | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}
   | Remove
 
+(* for everyone who's reading the repo as it was before its records at [paths] are
+   replaced. has to be done before that's committed, or they wouldn't find them *)
+let keep_replaced_records t paths conn : unit Lwt.t =
+  let$! records = Queries.list_record_sizes paths conn in
+  (* there's no limit on how much can be deleted at once. this doesn't read more than
+     what can be kept *)
+  let _, cids =
+    List.fold_left
+      (fun (size, cids) (cid, length) ->
+        if size + length > !Replaced_records.max_repo_size then (size, cids)
+        else (size + length, cid :: cids) )
+      (0, []) records
+  in
+  let$! records = Queries.get_records_by_cids cids conn in
+  Replaced_records.add t.did
+    (List.map (fun ({cid; data} : block) -> (cid, data)) records) ;
+  Lwt.return_unit
+
 (* moves the repo from the commit [expected] to [commit], along with everything
    that has to agree with it, or changes nothing at all. needs the write lock.
    returns false if the repo isn't at [expected], which only happens when another
@@ -2257,6 +2285,8 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
   let committed = ref false in
   let changed_blobs = ref [] in
   let%lwt () =
+    Replaced_records.while_writing t.did
+    @@ fun ~keep ->
     Util.Sqlite.use_pool ~timeout:600. t.db (fun conn ->
         Util.Sqlite.transact ~immediate:true conn (fun () ->
             let$! current = Queries.get_commit conn in
@@ -2267,6 +2297,10 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                 if replace_mst then Queries.clear_mst conn else Lwt.return_ok ()
               in
               let$! () = Bulk.put_blocks blocks conn in
+              let%lwt () =
+                if keep then keep_replaced_records t (List.map fst records) conn
+                else Lwt.return_unit
+              in
               let%lwt unused =
                 Lwt_list.fold_left_s
                   (fun unused (path, change) ->
