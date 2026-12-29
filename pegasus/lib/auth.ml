@@ -586,31 +586,24 @@ module Verifiers = struct
         bearer ctx
     | Some ("DPoP" :: _) ->
         oauth ctx
-    | _ -> (
+    | _ ->
+        Lwt.return_error
+        @@ Errors.auth_required ~name:"InvalidToken"
+             "unexpected authorization type"
+
+  (* for methods that the account page calls too. it's signed in with a cookie, so
+     there's no token that it could send *)
+  let authorization_or_session : verifier =
+   fun ctx ->
+    match Dream.header ctx.req "Authorization" with
+    | None when not (Util.Http.is_from_another_site ctx.req) -> (
       match%lwt session ctx with
       | Ok creds ->
           Lwt.return_ok creds
       | Error _ ->
-          Lwt.return_error
-          @@ Errors.auth_required ~name:"InvalidToken"
-               "unexpected authorization type" )
-
-  (* only what a client puts into the authorization header, from the account itself or
-     from an app *)
-  let access_token : verifier =
-   fun ctx ->
-    match
-      Dream.header ctx.req "Authorization"
-      |> Option.map @@ String.split_on_char ' '
-    with
-    | Some ("Bearer" :: _) ->
-        bearer ctx
-    | Some ("DPoP" :: _) ->
-        oauth ctx
+          authorization ctx )
     | _ ->
-        Lwt.return_error
-        @@ Errors.auth_required
-             "an authorization header with an access token is needed"
+        authorization ctx
 
   (* with the names that the reference pds gives these *)
   let refuse_space_credential (error : Space.Token.error) =
@@ -689,7 +682,7 @@ module Verifiers = struct
            = String.lowercase_ascii Space.Token.scheme ->
         space_credential ctx
     | _ ->
-        access_token ctx
+        authorization ctx
 
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)
@@ -711,9 +704,9 @@ module Verifiers = struct
     | OAuth
     | Refresh
     | Session
-    | AccessToken
     | SpaceRead
     | Authorization
+    | AuthorizationOrSession
     | AuthorizationOrServiceAuth
     | Any
 
@@ -732,12 +725,12 @@ module Verifiers = struct
         refresh
     | Session ->
         session
-    | AccessToken ->
-        access_token
     | SpaceRead ->
         space_read
     | Authorization ->
         authorization
+    | AuthorizationOrSession ->
+        authorization_or_session
     | AuthorizationOrServiceAuth ->
         authorization_or_service_auth
     | Any ->

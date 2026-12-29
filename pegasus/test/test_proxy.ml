@@ -1,5 +1,6 @@
 (* requests that are passed on to another service, from clients that are slow or
-   leave. unlike in the other tests, that service can be on this machine *)
+   leave, and files that are somewhere else. unlike in the other tests, those can be
+   on this machine *)
 
 open Alcotest
 open Pegasus
@@ -136,6 +137,63 @@ let test_too_slow data rest port =
   check (list string) "passed on" [] !received ;
   Lwt_unix.close socket
 
+(* like a PDS that keeps its blobs behind a cdn *)
+let test_redirected_blob _port =
+  let module Remote = Api.Account_.Migrate.Remote in
+  let answer = ref (fun () -> Dream.respond "file") in
+  let%lwt cdn_port =
+    serve
+      (Dream.router
+         [ Dream.get "/again" (fun req ->
+               Dream.redirect req ~code:301 "/blobs/abc?a=b" )
+         ; Dream.get "/blobs/abc" (fun req ->
+               check (option string) "query" (Some "b") (Dream.query req "a") ;
+               !answer () ) ] )
+  in
+  let target = ref "" in
+  let%lwt pds_port =
+    serve
+      (Dream.router
+         [ Dream.get "/xrpc/com.atproto.sync.getBlob" (fun _ ->
+               Dream.respond ~status:`Found ~headers:[("Location", !target)] "" )
+         ] )
+  in
+  let client =
+    Hermes.make_client
+      ~service:(Printf.sprintf "http://127.0.0.1:%d" pds_port)
+      ()
+  in
+  let fetch path =
+    target := Printf.sprintf "http://127.0.0.1:%d%s" cdn_port path ;
+    match%lwt Remote.fetch_blob ~did ~cid:"abc" client with
+    | Ok (data, mimetype) ->
+        Lwt.return
+          ( Bytes.to_string data
+          ^ Option.fold mimetype ~none:"" ~some:(fun type' -> " " ^ type') )
+    | Error (Unavailable e) ->
+        Lwt.return e
+    | Error (Wait_until time) ->
+        Lwt.return (Printf.sprintf "wait %.0f" (time -. Unix.gettimeofday ()))
+  in
+  let check name expected path =
+    let%lwt actual = fetch path in
+    check string name expected actual ;
+    Lwt.return_unit
+  in
+  let%lwt () = check "redirected" "file" "/blobs/abc?a=b" in
+  let%lwt () = check "redirected again" "file" "/again" in
+  let%lwt () =
+    check "not there"
+      "Failed to fetch blob abc. Your current PDS answered with an error (404)."
+      "/other"
+  in
+  (answer :=
+     fun () ->
+       Dream.respond ~status:`Too_Many_Requests
+         ~headers:[("Retry-After", "100")]
+         "" ) ;
+  check "too many requests" "wait 100" "/blobs/abc?a=b"
+
 let start () =
   let path = Filename.temp_file "pegasus-proxy-test" ".db" in
   at_exit (fun () ->
@@ -191,4 +249,5 @@ let () =
         ; test "some chunks" (test_cut_short (chunked () ^ half_chunked))
         ; test "too slow" (test_too_slow (with_length () ^ half) half)
         ; test "chunks that are too slow"
-            (test_too_slow (chunked () ^ half_chunked) "0\r\n\r\n") ] ) ]
+            (test_too_slow (chunked () ^ half_chunked) "0\r\n\r\n") ] )
+    ; ("somewhere else", [test "blob" test_redirected_blob]) ]

@@ -468,6 +468,30 @@ let assert_active ~did ds : unit Lwt.t =
 
 let check_active t ds : unit Lwt.t = assert_active ~did:t.did ds
 
+(* signs the repo again, as it is, and then runs [f] before anything can be written
+   to it. none if there's no repo *)
+let renew_commit t (f : Cid.t * signed_commit * bytes -> 'a Lwt.t) :
+    'a option Lwt.t =
+  let%lwt ds = Data_store.connect () in
+  with_write_lock t (fun () ->
+      let%lwt () = check_active t ds in
+      let%lwt () = announce_commits t ds in
+      match%lwt User_store.get_commit t.db with
+      | None ->
+          Lwt.return_some None
+      | Some (previous_cid, previous) ->
+          let cid, commit, block =
+            create_commit t ~previous:(Some previous) previous.data
+          in
+          if%lwt
+            User_store.commit_changes t.db ~expected:(Some previous_cid)
+              ~commit:(cid, block) ~blocks:[] ~records:[]
+          then (
+            t.commit <- Some (cid, commit) ;
+            let%lwt result = f (cid, commit, block) in
+            Lwt.return_some (Some result) )
+          else Lwt.return_none )
+
 (* like apply_writes, but [plan] decides what to write once nothing else can
    change the repo. it gets the cid of the current commit, and can run more than
    once. nothing is written if it returns an error *)
@@ -720,13 +744,16 @@ type signing_keys =
   ; earlier: unit -> Kleidos.key list Lwt.t
         (** only looked up if it isn't signed with the current one *) }
 
+(* the keys couldn't be looked up, which says nothing about the repo *)
+exception Keys_unavailable of string
+
 let published_signing_keys did : signing_keys Lwt.t =
   let%lwt did_doc =
     match%lwt Id_resolver.Did.resolve ~skip_cache:true did with
     | Ok doc ->
         Lwt.return doc
     | Error e ->
-        Lwt.fail_with ("could not resolve commit signer: " ^ e)
+        Lwt.fail (Keys_unavailable ("could not resolve commit signer: " ^ e))
   in
   let current =
     match Id_resolver.Did.Document.get_verification_key did_doc "#atproto" with
@@ -746,12 +773,40 @@ let published_signing_keys did : signing_keys Lwt.t =
             keys
           |> Lwt.return
       | Error e ->
-          Lwt.fail_with ("could not look up earlier signing keys: " ^ e)
+          Lwt.fail
+            (Keys_unavailable ("could not look up earlier signing keys: " ^ e))
   in
   Lwt.return {current; earlier}
 
-let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
-    : (t, exn) Lwt_result.t =
+(* some refs are to blobs that are only linked to, see User_store.backfill_blob_refs.
+   adds the ones to any of [blobs], and returns the blobs that nothing links to *)
+let add_linked_blobs ~records blobs conn : Cid.Set.t Lwt.t =
+  let open Util.Syntax in
+  if Cid.Set.is_empty blobs then Lwt.return blobs
+  else
+    let seen = ref 0 in
+    let%lwt links =
+      Lwt_list.fold_left_s
+        (fun links (path, _, data, _) ->
+          incr seen ;
+          let%lwt () =
+            if !seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
+          in
+          User_store.find_raw_cids data
+          |> Cid.Set.inter blobs |> Cid.Set.elements
+          |> List.map (fun cid -> (path, cid))
+          |> Fun.flip List.rev_append links
+          |> Lwt.return )
+        [] records
+    in
+    let$! () = User_store.Bulk.put_blob_refs ~only_uploaded:true links conn in
+    Lwt.return (Cid.Set.diff blobs (Cid.Set.of_list (List.map snd links)))
+
+(* [before_replacing] can refuse the new repo by raising. nothing else can write to
+   the account's repo while it runs, or between that and replacing it *)
+let import_car ?(signing_keys = published_signing_keys)
+    ?(before_replacing = fun ~record_count:_ _ -> Lwt.return_unit) t
+    (stream : Car.stream) : (t, exn) Lwt_result.t =
   let open Util.Syntax in
   try%lwt
     let%lwt roots, blocks_seq = Car.read_car_stream stream in
@@ -849,21 +904,25 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
       Kleidos.(
         pubkey_to_did_key keys.current = pubkey_to_did_key (derive_pubkey t.key) )
     in
-    let is_older_than current_bytes =
-      (not has_current_signature)
-      && lives_here
-      &&
+    let compare_rev current_bytes =
       match
         current_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
       with
       | Ok current ->
-          commit.rev < current.rev
+          String.compare commit.rev current.rev
       | Error _ | (exception _) ->
-          false
+          0
     in
+    let is_older_than current_bytes =
+      (not has_current_signature) && lives_here && compare_rev current_bytes < 0
+    in
+    let is_active = t.actor.deactivated_at = None in
     let is_outdated = ref false in
     let%lwt () =
       User_store.with_write_lock t.db (fun () ->
+          let%lwt () =
+            before_replacing ~record_count:(List.length record_data) commit
+          in
           let%lwt () =
             Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
                 Util.Sqlite.transact ~immediate:true conn (fun () ->
@@ -881,6 +940,9 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
                         is_outdated := true ;
                         Lwt.return_ok ()
                     | _ ->
+                        let$! old_blobs =
+                          User_store.Queries.list_referenced_blobs conn
+                        in
                         let$! _ =
                           User_store.Queries.put_commit root commit_bytes conn
                         in
@@ -895,6 +957,43 @@ let import_car ?(signing_keys = published_signing_keys) t (stream : Car.stream)
                         in
                         let$! () =
                           User_store.Bulk.put_blob_refs blob_refs conn
+                        in
+                        let old_blobs = Cid.Set.of_list old_blobs in
+                        let dropped =
+                          Cid.Set.diff old_blobs
+                            (Cid.Set.of_list (List.map snd blob_refs))
+                        in
+                        let$! unused =
+                          User_store.Queries.list_unused_blobs conn
+                        in
+                        let%lwt unused =
+                          add_linked_blobs ~records:record_data
+                            (Cid.Set.union dropped (Cid.Set.of_list unused))
+                            conn
+                        in
+                        (* an older copy doesn't say that anything was deleted, and
+                           a newer one can still replace it. neither does one from
+                           a host that the account has left, unless it isn't active
+                           here yet *)
+                        let is_newer =
+                          ( has_current_signature || (not lives_here)
+                          || not is_active )
+                          && Option.fold current ~none:false
+                               ~some:(fun (_, data) -> compare_rev data > 0 )
+                        in
+                        let%lwt () =
+                          if is_newer then
+                            User_store.add_dropped_blobs
+                              (Cid.Set.elements (Cid.Set.inter dropped unused))
+                              conn
+                          else Lwt.return_unit
+                        in
+                        (* here already, so that nothing's left if the server
+                           stops right after this *)
+                        let%lwt () =
+                          if is_active then
+                            User_store.delete_dropped_blobs_in_transaction conn
+                          else Lwt.return_unit
                         in
                         Lwt.return_ok () ) )
           in

@@ -55,6 +55,10 @@ val get_session : client -> session option
 
 val get_service : client -> Uri.t
 
+val get_rate_limited_until : client -> float option
+(** when the service accepts requests again, as a unix time. comes from the last
+    response with status 429, and is none if that didn't say or there wasn't one *)
+
 val query :
      client
   -> string
@@ -82,7 +86,16 @@ val procedure_blob :
 val query_bytes : client -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
 val query_stream :
-  client -> string -> Yojson.Safe.t -> (Cohttp_lwt.Body.t * string) Lwt.t
+     ?get_redirected:
+       (   headers:Cohttp.Header.t
+        -> Uri.t
+        -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+  -> client
+  -> string
+  -> Yojson.Safe.t
+  -> (Cohttp_lwt.Body.t * string) Lwt.t
+(** [get_redirected] is used if the service redirects to somewhere else, and gets
+    the request's headers without the session. without it, a redirect is an error *)
 
 val procedure_bytes :
      client
@@ -178,6 +191,8 @@ module Client : sig
 
     val get_service : t -> Uri.t
 
+    val get_rate_limited_until : t -> float option
+
     val query :
          t
       -> string
@@ -196,7 +211,14 @@ module Client : sig
     val query_bytes : t -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
     val query_stream :
-      t -> string -> Yojson.Safe.t -> (Cohttp_lwt.Body.t * string) Lwt.t
+         ?get_redirected:
+           (   headers:Cohttp.Header.t
+            -> Uri.t
+            -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+      -> t
+      -> string
+      -> Yojson.Safe.t
+      -> (Cohttp_lwt.Body.t * string) Lwt.t
 
     val procedure_bytes :
          t

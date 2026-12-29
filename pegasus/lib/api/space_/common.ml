@@ -19,7 +19,7 @@ let consume_rate_limits ~did ~points =
     ["space-write-hour"; "space-write-day"]
 
 (* a cache must never give one account's answer to another *)
-let handler ?(auth : Auth.Verifiers.t = AccessToken) ?(rate_limits = [])
+let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
     ?(cache_control = "private") hdlr : Xrpc.init -> Dream.response Lwt.t =
   if Env.spaces_enabled then
     Xrpc.handler ~auth ~rate_limits (fun ctx ->

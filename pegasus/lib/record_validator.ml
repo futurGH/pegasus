@@ -4,7 +4,53 @@ exception Validation_error of string
 
 let fail fmt = Printf.ksprintf (fun msg -> raise (Validation_error msg)) fmt
 
-type ctx = {current_doc: Types.lexicon_doc; visited: (string * string) list}
+(* what validating has taken so far, and until when it can look up lexicons *)
+type budget = {mutable steps: int; deadline: float}
+
+type ctx =
+  { current_doc: Types.lexicon_doc
+  ; visited: (string * string) list
+  ; budget: budget }
+
+(* far more than any real request needs, and about a second *)
+let max_steps = 20_000_000
+
+(* how many steps there can be before someone else has a turn *)
+let steps_per_turn = 100_000
+
+(* so there can be 200 lexicons that have to be fetched *)
+let steps_per_lookup = 100_000
+
+(* how long fetching them can take, in seconds *)
+let max_lookup_time = ref 30.
+
+(* a request has one of these for all records in it *)
+let new_budget () =
+  {steps= 0; deadline= Unix.gettimeofday () +. !max_lookup_time}
+
+(* each check says here how much it does *)
+let count_steps ctx n =
+  let before = ctx.budget.steps in
+  let after = before + n in
+  ctx.budget.steps <- after ;
+  if after > max_steps then fail "record takes too long to validate"
+  else if after / steps_per_turn > before / steps_per_turn then Lwt.pause ()
+  else Lwt.return_unit
+
+let length_opt list = Option.fold ~none:0 ~some:List.length list
+
+(* for going through a text once *)
+let text_steps text = 1 + (String.length text / 16)
+
+let texts_steps texts =
+  List.fold_left (fun steps text -> steps + text_steps text) 0 texts
+
+(* the only text in a string, bytes or a link *)
+let text_of : Yojson.Safe.t -> string = function
+  | `String s | `Assoc [(_, `String s)] ->
+      s
+  | _ ->
+      ""
 
 let count_graphemes s =
   Uuseg_string.fold_utf_8 `Grapheme_cluster (fun acc _ -> acc + 1) 0 s
@@ -118,6 +164,12 @@ let resolve_ref ctx ref_str =
     | None ->
         fail "ref %s: no def %s in lexicon" ref_str pr.fragment
   else
+    let%lwt () =
+      if Lexicon_resolver.is_schema_cached target_nsid then Lwt.return_unit
+      else if Unix.gettimeofday () > ctx.budget.deadline then
+        fail "ref %s: it took too long to fetch the lexicons before it" ref_str
+      else count_steps ctx steps_per_lookup
+    in
     match%lwt Lexicon_resolver.resolve_schema target_nsid with
     | Error e ->
         fail "ref %s: could not resolve lexicon: %s" ref_str e
@@ -304,8 +356,39 @@ let validate_blob (spec : Types.blob_spec) json =
   | _ ->
       ()
 
+(* the type is compared with each one that's accepted *)
+let blob_steps accept json =
+  let accept = Option.value accept ~default:[] in
+  let fields = match json with `Assoc fields -> fields | _ -> [] in
+  let mime_type =
+    Option.fold ~none:"" ~some:text_of (List.assoc_opt "mimeType" fields)
+  in
+  1 + List.length fields + texts_steps accept
+  + (List.length accept * text_steps mime_type)
+
 let rec validate_value ctx (td : Types.type_def) (json : Yojson.Safe.t) :
     unit Lwt.t =
+  let%lwt () =
+    count_steps ctx
+      ( match td with
+      | String {enum; min_graphemes; max_graphemes; _} ->
+          let text = text_of json in
+          let graphemes =
+            if min_graphemes = None && max_graphemes = None then 0
+            else String.length text
+          in
+          text_steps text + graphemes + length_opt enum
+      | Integer {enum; _} ->
+          1 + length_opt enum
+      | Bytes _ | CidLink _ ->
+          text_steps (text_of json)
+      | Blob {accept; _} ->
+          blob_steps accept json
+      | Ref {ref_; _} ->
+          text_steps ref_ + List.length ctx.visited
+      | _ ->
+          1 )
+  in
   match td with
   | String spec ->
       validate_string spec json ; Lwt.return_unit
@@ -371,12 +454,19 @@ and validate_object ctx (spec : Types.object_spec) json =
   in
   let required = Option.value spec.required ~default:[] in
   let nullable = Option.value spec.nullable ~default:[] in
-  List.iter
-    (fun k ->
-      if not (List.mem_assoc k fields) then fail "missing required field %S" k )
-    required ;
+  let field_count = List.length fields in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun k ->
+        let%lwt () = count_steps ctx field_count in
+        if not (List.mem_assoc k fields) then fail "missing required field %S" k ;
+        Lwt.return_unit )
+      required
+  in
+  let steps_per_property = field_count + List.length nullable in
   Lwt_list.iter_s
     (fun (name, (prop : Types.property)) ->
+      let%lwt () = count_steps ctx steps_per_property in
       match List.assoc_opt name fields with
       | None ->
           Lwt.return_unit
@@ -398,7 +488,13 @@ and validate_ref ctx (spec : Types.ref_spec) json =
   if List.mem key ctx.visited then Lwt.return_unit
   else
     let%lwt _nsid, doc, td = resolve_ref ctx spec.ref_ in
-    let ctx' = {current_doc= doc; visited= key :: ctx.visited} in
+    let%lwt () =
+      count_steps ctx
+        (List.fold_left
+           (fun steps (def : Types.def_entry) -> steps + text_steps def.name)
+           0 doc.defs )
+    in
+    let ctx' = {ctx with current_doc= doc; visited= key :: ctx.visited} in
     (* A ref may resolve to a Record def; record's content is the inner object. *)
     let td =
       match td with Types.Record {record; _} -> Types.Object record | t -> t
@@ -430,13 +526,16 @@ and validate_union ctx (spec : Types.union_spec) json =
       if closed then fail "union value missing $type (closed union)"
       else Lwt.return_unit
   | Some tag -> (
-    match List.find_opt (ref_matches_tag tag) spec.refs with
-    | Some matched ->
-        let fake_ref : Types.ref_spec = {ref_= matched; description= None} in
-        validate_ref ctx fake_ref json
-    | None ->
-        if closed then fail "$type %S not in closed union" tag
-        else Lwt.return_unit )
+      let%lwt () =
+        count_steps ctx (List.length fields + texts_steps spec.refs)
+      in
+      match List.find_opt (ref_matches_tag tag) spec.refs with
+      | Some matched ->
+          let fake_ref : Types.ref_spec = {ref_= matched; description= None} in
+          validate_ref ctx fake_ref json
+      | None ->
+          if closed then fail "$type %S not in closed union" tag
+          else Lwt.return_unit )
 
 let is_valid_rkey ~key rkey =
   match key with
@@ -451,7 +550,7 @@ let is_valid_rkey ~key rkey =
       is_record_key rkey
 
 (* also checks the record's key if there's one *)
-let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
+let validate_record_at ~budget ~rkey ~nsid ~(record : Yojson.Safe.t) =
   match%lwt Lexicon_resolver.resolve_schema nsid with
   | Error e ->
       Lwt.return_error ("could not resolve lexicon: " ^ e)
@@ -464,7 +563,7 @@ let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
                not (is_valid_rkey ~key rkey) ) ->
         Lwt.return_error ("the lexicon needs an rkey of type " ^ key)
     | Some (Record rec_spec) ->
-        let ctx = {current_doc= doc; visited= [(nsid, "main")]} in
+        let ctx = {current_doc= doc; visited= [(nsid, "main")]; budget} in
         Lwt.catch
           (fun () ->
             let%lwt () = validate_object ctx rec_spec.record record in
@@ -477,4 +576,5 @@ let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
     | Some _ ->
         Lwt.return_error "defs.main is not a record type" )
 
-let validate_record ~nsid ~record = validate_record_at ~rkey:None ~nsid ~record
+let validate_record ~budget ~nsid ~record =
+  validate_record_at ~budget ~rkey:None ~nsid ~record

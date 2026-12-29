@@ -7,7 +7,7 @@ let rec stream_to_seq stream () =
       Lwt.return (Lwt_seq.Cons (Bytes.of_string data, stream_to_seq stream))
 
 let handler =
-  Xrpc.handler ~auth:Authorization (fun ctx ->
+  Xrpc.handler ~auth:AuthorizationOrSession (fun ctx ->
       Auth.assert_account_scope ctx.auth ~attr:Oauth.Scopes.Repo
         ~action:Oauth.Scopes.Manage ;
       let did = Auth.get_authed_did_exn ctx.auth in
@@ -19,7 +19,9 @@ let handler =
       match result with
       | Ok _ ->
           Dream.empty `OK
-      | Error (Failure msg) ->
+      | Error (Failure msg | Invalid_argument msg) ->
           Errors.invalid_request msg
+      | Error (Repository.Keys_unavailable msg) ->
+          Errors.internal_error ~msg ()
       | Error e ->
           Errors.internal_error ~msg:(Printexc.to_string e) () )

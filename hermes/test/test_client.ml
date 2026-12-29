@@ -135,6 +135,69 @@ let test_query_stream () =
   Test_utils.assert_request_has_header "accept" "*/*" req ;
   Lwt.return_unit
 
+(* the body is somewhere else, which the session isn't for *)
+let test_query_stream_redirected () =
+  let query ?get_redirected ?(headers = [("Location", "/files/abc?a=b")]) () =
+    run_lwt
+    @@ fun () ->
+    let response =
+      Mock_http.json_response ~status:`Found ~headers (`Assoc [])
+    in
+    let* result, _ =
+      Test_utils.with_mock_responses [response] (fun (module C) client ->
+          C.set_session client
+            { access_jwt= "secret"
+            ; refresh_jwt= "secret"
+            ; did= "did:plc:123"
+            ; handle= "test.bsky.social"
+            ; pds_uri= None
+            ; email= None
+            ; email_confirmed= None
+            ; email_auth_factor= None
+            ; active= None
+            ; status= None } ;
+          Lwt.catch
+            (fun () ->
+              let* body, content_type =
+                C.query_stream ?get_redirected client "some.endpoint" (`Assoc [])
+              in
+              let* body = Cohttp_lwt.Body.to_string body in
+              Lwt.return_ok (body, content_type) )
+            (function
+              | Hermes.Xrpc_error {status; _} ->
+                  Lwt.return_error status
+              | e ->
+                  Lwt.reraise e ) )
+    in
+    Lwt.return result
+  in
+  let requests = ref [] in
+  let get_redirected status ~headers uri =
+    requests := (Uri.path_and_query uri, headers) :: !requests ;
+    Mock_http.bytes_response ~status ~content_type:"image/png" "file"
+    |> Mock_http.make_cohttp_response |> Lwt.return
+  in
+  let check = check (result (pair string string) int) in
+  check "without permission" (Error 302) (query ()) ;
+  check "without a target" (Error 302)
+    (query ~headers:[] ~get_redirected:(get_redirected `OK) ()) ;
+  Alcotest.(check int) "not followed" 0 (List.length !requests) ;
+  check "followed"
+    (Ok ("file", "image/png"))
+    (query ~get_redirected:(get_redirected `OK) ()) ;
+  let target, headers = List.hd !requests in
+  Alcotest.(check string) "target" "/files/abc?a=b" target ;
+  Alcotest.(check (option string))
+    "no session" None
+    (Cohttp.Header.get headers "authorization") ;
+  Alcotest.(check (option string))
+    "other headers" (Some "*/*")
+    (Cohttp.Header.get headers "accept") ;
+  check "an error there" (Error 404)
+    (query ~get_redirected:(get_redirected `Not_found) ()) ;
+  check "can't be reached" (Error 0)
+    (query ~get_redirected:(fun ~headers:_ _ -> Lwt.fail Not_found) ())
+
 (** procedure tests *)
 
 let test_procedure_success () =
@@ -284,6 +347,41 @@ let test_401_unauthorized () =
   in
   Lwt.return_unit
 
+let test_429_rate_limited () =
+  let limited_for headers =
+    run_lwt
+    @@ fun () ->
+    let response =
+      Mock_http.json_response ~status:`Too_many_requests ~headers (`Assoc [])
+    in
+    Test_utils.with_mock_responses [response] (fun (module C) client ->
+        let* () =
+          Lwt.catch
+            (fun () ->
+              let* _ = C.query_stream client "some.endpoint" (`Assoc []) in
+              fail "should have raised" )
+            (function
+              | Hermes.Xrpc_error {status= 429; _} ->
+                  Lwt.return_unit
+              | e ->
+                  Lwt.reraise e )
+        in
+        Lwt.return
+          (Option.map
+             (fun time -> Float.round (time -. Unix.gettimeofday ()))
+             (C.get_rate_limited_until client) ) )
+    |> Lwt.map fst
+  in
+  let check = check (option (float 1.5)) in
+  let reset = Printf.sprintf "%.0f" (Unix.gettimeofday () +. 100.) in
+  check "unix time" (Some 100.) (limited_for [("RateLimit-Reset", reset)]) ;
+  check "seconds" (Some 100.) (limited_for [("RateLimit-Reset", "100")]) ;
+  check "retry-after" (Some 100.)
+    (limited_for [("Retry-After", "100"); ("RateLimit-Reset", "5")]) ;
+  check "a date" None
+    (limited_for [("Retry-After", "Tue, 29 Dec 2026 07:28:00 GMT")]) ;
+  check "neither" None (limited_for [])
+
 let test_500_server_error () =
   run_lwt
   @@ fun () ->
@@ -366,7 +464,8 @@ let query_tests =
   ; ("query error response", `Quick, test_query_error_response)
   ; ("query empty response", `Quick, test_query_empty_response)
   ; ("query bytes", `Quick, test_query_bytes)
-  ; ("query stream", `Quick, test_query_stream) ]
+  ; ("query stream", `Quick, test_query_stream)
+  ; ("query stream redirected", `Quick, test_query_stream_redirected) ]
 
 let procedure_tests =
   [ ("procedure success", `Quick, test_procedure_success)
@@ -380,6 +479,7 @@ let auth_tests =
 
 let error_tests =
   [ ("401 unauthorized", `Quick, test_401_unauthorized)
+  ; ("429 rate limited", `Quick, test_429_rate_limited)
   ; ("500 server error", `Quick, test_500_server_error)
   ; ("malformed error response", `Quick, test_malformed_error_response) ]
 

@@ -689,6 +689,34 @@ let sequence_identity (conn : Data_store.t) ~(did : string)
   let%lwt () = Bus.publish {seq; bytes= frame} in
   Lwt.return seq
 
+(* in one step, because nothing else would tell consumers if the server stopped in
+   between. [is_new] is for an account that they might know from another host *)
+let activate_account (conn : Data_store.t) ~(did : string) ~(is_new : bool) :
+    unit Lwt.t =
+  let time_ms = Util.Time.now_ms () in
+  let time = Util.Time.ms_to_iso8601 time_ms in
+  let account : account_evt = {did; active= true; status= None} in
+  let identity : identity_evt = {did; handle= None} in
+  let events =
+    (`Account, Encode.format_account account, Account account)
+    ::
+    ( if is_new then
+        [(`Identity, Encode.format_identity identity, Identity identity)]
+      else [] )
+  in
+  let%lwt seqs =
+    Data_store.activate_actor_with_events did conn
+      ~events:
+        (List.map
+           (fun (t, event, _) ->
+             (header_t_to_string t, time_ms, Dag_cbor.encode_yojson event) )
+           events )
+  in
+  Lwt_list.iter_s
+    (fun (seq, (_, _, message)) ->
+      Bus.publish {seq; bytes= Frame.encode_message ~seq ~time message} )
+    (List.combine seqs events)
+
 let sequence_account (conn : Data_store.t) ~(did : string) ~(active : bool)
     ?(status : account_status option) () : int Lwt.t =
   let time_ms = Util.Time.now_ms () in

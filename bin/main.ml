@@ -343,7 +343,9 @@ let serve () =
        ; Dream.set_secret (Env.jwt_key |> Kleidos.privkey_to_multikey)
        ; Dream.cookie_sessions
        ; Xrpc.dpop_middleware
-       ; Xrpc.cors_middleware ]
+       ; Xrpc.cors_middleware
+       ; Xrpc.page_headers_middleware
+       ; Xrpc.own_pages_middleware ]
   @@ Dream.router
   @@ List.map
        (fun (fn, path, handler) ->

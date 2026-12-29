@@ -13,6 +13,8 @@ let delete_account ~did db =
       (* a write that's being saved finishes first *)
       User_store.with_account_lock did
       @@ fun () ->
+      User_store.with_closed did
+      @@ fun () ->
       Util.Sqlite.use_pool db (fun conn ->
           Util.Sqlite.transact conn (fun () ->
               let open Util.Syntax in
@@ -20,10 +22,8 @@ let delete_account ~did db =
                 Data_store.Queries.delete_reserved_keys_by_did ~did conn
               in
               let$! () = Data_store.Queries.delete_actor ~did conn in
-              let user_db_file = Util.Constants.user_db_filepath did in
               let user_blobs_dir = Util.Constants.user_blobs_location did in
-              ( if Sys.file_exists user_db_file then
-                  try Sys.remove user_db_file with _ -> () ) ;
+              User_store.delete_files did ;
               ( if Sys.file_exists user_blobs_dir then
                   try rm_rf user_blobs_dir with _ -> () ) ;
               Lwt.return_ok () ) )

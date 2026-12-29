@@ -482,6 +482,22 @@ let create_migrating_actor ~did ~handle ~email ~password conn =
 let get_actor_by_identifier id conn =
   Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
 
+(* saves [events] for the firehose in the same step, and returns their numbers *)
+let activate_actor_with_events ~events did conn : int list Lwt.t =
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Util.Syntax in
+      let$! () = Queries.activate_actor ~did db in
+      let rec save seqs = function
+        | [] ->
+            Lwt.return_ok (List.rev seqs)
+        | (t, time, data) :: rest ->
+            let$! seq = Queries.firehose_insert ~time ~t ~data db in
+            save (seq :: seqs) rest
+      in
+      save [] events )
+
 let activate_actor did conn =
   Util.Sqlite.use_pool conn @@ Queries.activate_actor ~did
 
@@ -623,9 +639,12 @@ let add_kem_key ~did ~kem_key conn =
   Util.Sqlite.use_pool conn
   @@ fun db -> Util.Sqlite.commit_to_disk db (Queries.add_kem_key ~did ~kem_key)
 
+let update_password_hash ~did ~password_hash conn =
+  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
+
 let update_password ~did ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
-  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
+  update_password_hash ~did ~password_hash conn
 
 let update_email ~did ~email conn =
   updating_credentials ~did conn (Queries.update_email ~did ~email)

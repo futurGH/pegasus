@@ -316,7 +316,10 @@ let create_did_credentials (pds_rotation_key : Kleidos.key)
       (Rec_curve.derive_pubkey ~privkey:recovery_privkey)
   in
   let rotation_keys =
-    recovery_did_key :: Option.value rotation_did_keys ~default:[]
+    recovery_did_key
+    :: List.filter
+         (fun key -> key <> recovery_did_key)
+         (Option.value rotation_did_keys ~default:[])
   in
   { rotation_keys
   ; verification_methods=

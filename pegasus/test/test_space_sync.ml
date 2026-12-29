@@ -271,7 +271,7 @@ let test_delegation db =
   let%lwt () =
     refuse db "getDelegationToken"
       ~auth:(Headers (sign reader))
-      fields (401, "AuthRequired")
+      fields (401, "InvalidToken")
   in
   let%lwt () = refuse db "getDelegationToken" [] invalid in
   Lwt_list.iter_s
@@ -676,7 +676,7 @@ let test_access db =
           (Printf.sprintf "%s: %s" name value)
           lobby expected ~reader
           ~headers:[(name, value)] )
-      [ ("Authorization", "", refused "AuthRequired")
+      [ ("Authorization", "", refused "InvalidToken")
       ; ("Authorization", Token.scheme, refused "BadJwt")
       ; ( "Authorization"
         , "Bearer " ^ reader.credential
@@ -729,7 +729,7 @@ let test_access db =
     let auth = Headers (sign reader) in
     let path = "com.example.post/b" in
     Lwt_list.iter_s
-      (fun (name, fields) -> refuse ~auth db name fields (401, "AuthRequired"))
+      (fun (name, fields) -> refuse ~auth db name fields (401, "InvalidToken"))
       [ ( "createSpace"
         , [("spaceType", `String space_type); ("policy", personal)] )
       ; ("updateSpace", [("space", `String lobby); ("policy", personal)])

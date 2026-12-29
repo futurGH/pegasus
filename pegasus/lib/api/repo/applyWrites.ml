@@ -36,13 +36,14 @@ let handler =
       let%lwt validation_statuses =
         match input.validate with
         | Some true ->
+            let budget = Record_validator.new_budget () in
             Lwt_list.map_s
               (fun w ->
                 match w with
                 | Create {collection; value; _} | Update {collection; value; _}
                   -> (
                   match%lwt
-                    Record_validator.validate_record ~nsid:collection
+                    Record_validator.validate_record ~budget ~nsid:collection
                       ~record:value
                   with
                   | Ok () ->
