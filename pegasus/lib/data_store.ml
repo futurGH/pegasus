@@ -521,7 +521,12 @@ let get_actor_by_login id conn =
     | None ->
         second id conn
   in
-  or_in_lowercase find id
+  match%lwt or_in_lowercase find id with
+  (* some email addresses were saved with the characters that this removes *)
+  | None when Util.trim id <> id ->
+      or_in_lowercase find (Util.trim id)
+  | actor ->
+      Lwt.return actor
 
 (* the keys that were reserved for the account are its own from then on *)
 let mark_as_active ~did db =

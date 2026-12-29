@@ -107,7 +107,7 @@ let post_handler =
                         ; pending_2fa_token= Some token
                         ; two_fa_methods= Some methods } ) )
           | _ -> (
-              let identifier = List.assoc "identifier" fields |> Util.trim in
+              let identifier = List.assoc "identifier" fields in
               let password = List.assoc "password" fields in
               let%lwt actor =
                 Data_store.try_login ~id:identifier ~password ctx.db

@@ -124,6 +124,11 @@ let test_login db =
   let%lwt () = expect "Twin@example.invalid" upper in
   let%lwt () = expect "TWIN@example.invalid" lower in
   let%lwt () = expect " twin@example.invalid\xc2\xa0" lower in
+  (* saved before that was refused *)
+  let odd = "odd@example.invalid\xe2\x80\x8b" in
+  let%lwt spaced = add_actor db ~name:"spaced" ~email:odd in
+  let%lwt () = expect odd spaced in
+  let%lwt () = expect (String.uppercase_ascii odd) spaced in
   expect "LOWER.invalid" lower
 
 let test_public_endpoints db =
@@ -725,49 +730,89 @@ let test_unreadable db =
     [damaged; odd; odd_text; newer] ;
   Lwt.return_unit
 
-let document ?(service_id = Fun.const "#atproto_pds") ?endpoint did =
-  let services =
-    Option.to_list endpoint
-    |> List.map (fun endpoint ->
-        `Assoc
-          [ ("id", `String (service_id did))
-          ; ("type", `String "AtprotoPersonalDataServer")
-          ; ("serviceEndpoint", `String endpoint) ] )
+(* the DID document of an account here *)
+let document ?(service_id = "#atproto_pds") ?(key_id = "#atproto") ?key
+    ?(endpoint = `String Env.host_endpoint) ?(context = `Null)
+    (actor : Data_store.Types.actor) =
+  let key =
+    Option.value key ~default:(Plc.did_key_of_multikey actor.signing_key)
   in
-  `Assoc [("id", `String did); ("service", `List services)]
+  `Assoc
+    [ ("@context", context)
+    ; ("id", `String actor.did)
+    ; ( "verificationMethod"
+      , `List
+          [ `Assoc
+              [ ("id", `String key_id)
+              ; ("type", `String "Multikey")
+              ; ("controller", `String actor.did)
+              ; ( "publicKeyMultibase"
+                , `String (Str.string_after key (String.length "did:key:")) ) ]
+          ] )
+    ; ( "service"
+      , `List
+          [ `Assoc
+              [ ("id", `String service_id)
+              ; ("type", `String "AtprotoPersonalDataServer")
+              ; ("serviceEndpoint", endpoint) ] ] ) ]
   |> Id_resolver.Did.Document.of_yojson
 
-let lives_here did = Lwt.return (document did ~endpoint:Env.host_endpoint)
+let lives_here db did =
+  let%lwt actor = Data_store.get_actor_by_identifier did db in
+  Lwt.return (document (Option.get actor))
 
-let test_location () =
-  let locate document =
-    Lwt_main.run
-      (Identity_util.locate "did:web:someone.invalid" ~resolve:(fun did ->
-           Lwt.return (document did) ) )
+let new_did_key () =
+  Kleidos.K256.generate_keypair () |> snd |> Kleidos.K256.pubkey_to_did_key
+
+let test_location db =
+  let did = next_did () in
+  let%lwt () = create_ok ~did db in
+  let%lwt actor = Data_store.get_actor_by_identifier did db in
+  let actor = Option.get actor in
+  let expect name expected document =
+    check bool name true
+      (Result.map (Identity_util.find_location ~actor) document = Ok expected)
   in
-  let is_here name expected document =
-    check bool name true (locate document = Ok expected)
-  in
-  is_here "here" Here (document ~endpoint:Env.host_endpoint) ;
-  is_here "written differently" Here
-    (document
-       ~endpoint:("HTTPS://" ^ String.uppercase_ascii Env.hostname ^ ":443/") ) ;
-  is_here "with the whole id" Here
-    (document ~endpoint:Env.host_endpoint ~service_id:(fun did ->
-         did ^ "#atproto_pds" ) ) ;
+  let open Identity_util in
+  expect "here" Here (document actor) ;
+  expect "with the whole ids" Here
+    (document actor ~service_id:(did ^ "#atproto_pds") ~key_id:(did ^ "#atproto")) ;
   List.iter
     (fun endpoint ->
-      is_here endpoint (Elsewhere (Some endpoint)) (document ~endpoint) )
+      expect (Yojson.Safe.to_string endpoint) Here (document actor ~endpoint) )
+    [ `String ("HTTPS://" ^ String.uppercase_ascii Env.hostname ^ ":443/")
+    ; `List [`String Env.host_endpoint]
+    ; `Assoc [("pds", `String Env.host_endpoint)] ] ;
+  List.iter
+    (fun context ->
+      expect (Yojson.Safe.to_string context) Here (document actor ~context) )
+    [ `String "https://www.w3.org/ns/did/v1"
+    ; `List [`String "https://www.w3.org/ns/did/v1"]
+    ; `List [`String "https://www.w3.org/ns/did/v1"; `Assoc [("a", `String "b")]]
+    ; `Assoc [("a", `String "b")] ] ;
+  List.iter
+    (fun endpoint ->
+      expect endpoint (Elsewhere (Some endpoint))
+        (document actor ~endpoint:(`String endpoint)) )
     [ "https://other.invalid"
     ; "http://" ^ Env.hostname
     ; Env.host_endpoint ^ ":8443"
     ; Env.host_endpoint ^ ".invalid"
     ; "" ] ;
-  is_here "nowhere" (Elsewhere None) (document ?endpoint:None) ;
-  is_here "another service" (Elsewhere None)
-    (document ~endpoint:Env.host_endpoint ~service_id:(Fun.const "#other")) ;
-  check bool "unknown" true
-    (Result.is_error (locate (fun _ -> Error "timeout")))
+  List.iter
+    (fun endpoint ->
+      expect
+        (Yojson.Safe.to_string endpoint)
+        (Elsewhere None) (document actor ~endpoint) )
+    [`List []; `Assoc []; `List [`Assoc []]] ;
+  expect "another service" (Elsewhere None)
+    (document actor ~service_id:"#other") ;
+  let key = new_did_key () in
+  expect "another key"
+    (Here_with_other_key (Some (Str.string_after key 8)))
+    (document actor ~key) ;
+  expect "no key" (Here_with_other_key None) (document actor ~key_id:"#other") ;
+  Lwt.return_unit
 
 (* another server says what happens to its posts *)
 let test_activate_elsewhere db =
@@ -775,9 +820,12 @@ let test_activate_elsewhere db =
   let%lwt () = create_ok ~did db in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt seq = Data_store.latest_firehose_seq db in
-  let refused name expected resolve =
+  let%lwt actor = Data_store.get_actor_by_identifier did db in
+  let actor = Option.get actor in
+  let open Api.Server.ActivateAccount in
+  let refused name expected document =
     let%lwt result =
-      Api.Server.ActivateAccount.activate_account ~resolve ~did db
+      activate_account ~resolve:(fun _ -> Lwt.return document) ~did db
     in
     check bool name true (result = Error expected) ;
     let%lwt actor = Data_store.get_actor_by_identifier did db in
@@ -788,16 +836,76 @@ let test_activate_elsewhere db =
     Lwt.return_unit
   in
   let elsewhere = "https://other.invalid" in
-  let open Api.Server.ActivateAccount in
   let%lwt () =
-    refused "moved away" (Elsewhere (Some elsewhere)) (fun did ->
-        Lwt.return (document did ~endpoint:elsewhere) )
+    refused "moved away" (Elsewhere (Some elsewhere))
+      (document actor ~endpoint:(`String elsewhere))
   in
+  let key = OtherKey (Plc.did_key_of_multikey actor.signing_key) in
   let%lwt () =
-    refused "unknown" UnknownLocation (fun _ -> Lwt.return_error "timeout")
+    refused "with another key" key (document actor ~key:(new_did_key ()))
   in
-  let%lwt result = activate_account ~resolve:lives_here ~did db in
+  let%lwt () = refused "without a key" key (document actor ~key_id:"#other") in
+  let%lwt () = refused "unknown" UnknownLocation (Error "timeout") in
+  let%lwt result = activate_account ~resolve:(lives_here db) ~did db in
   check bool "moved back" true (result = Ok ()) ;
+  Lwt.return_unit
+
+(* what the account's owner is told *)
+let test_explanations () =
+  let open Api.Server.ActivateAccount in
+  let explain ?(did = "did:plc:someone") error =
+    describe_activate_error ~did error
+  in
+  let has part text =
+    check bool (text ^ " has " ^ part) true (Util.str_contains ~affix:part text)
+  in
+  let migrate = Env.hostname ^ "/account/migrate" in
+  let did = "did:web:someone.invalid" in
+  explain NoRepo |> has migrate ;
+  let elsewhere = Elsewhere (Some "https://other.invalid/path") in
+  explain elsewhere |> has "belongs to other.invalid now" ;
+  explain elsewhere |> has migrate ;
+  explain ~did elsewhere |> has migrate ;
+  explain ~did elsewhere |> has ("did.json to " ^ Env.host_endpoint) ;
+  List.iter
+    (fun pds -> explain (Elsewhere pds) |> has "doesn't name a PDS")
+    [None; Some ""; Some "https://"; Some "other"] ;
+  explain (Elsewhere (Some ("http://" ^ Env.hostname)))
+  |> has
+       (Printf.sprintf "points to http://%s, but it has to be %s" Env.hostname
+          Env.host_endpoint ) ;
+  explain (OtherKey "did:key:zabc") |> has " did:key:zabc." ;
+  explain ~did (OtherKey "did:key:zabc") |> has "publicKeyMultibase to zabc," ;
+  explain ~did UnknownLocation |> has "did.json"
+
+(* the server that has the DID document can take as long as it wants *)
+let test_slow_lookup db =
+  let did = next_did () in
+  let%lwt () = create_ok ~did db in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let activate during =
+    Api.Server.ActivateAccount.activate_account ~did db ~resolve:(fun did ->
+        let%lwt document = lives_here db did in
+        let%lwt () =
+          Lwt.pick
+            [ during ()
+            ; (let%lwt () = Lwt_unix.sleep 5. in
+               fail "it's locked" ) ]
+        in
+        Lwt.return document )
+  in
+  let%lwt result =
+    activate (fun () -> User_store.with_account_lock did Lwt.return)
+  in
+  check bool "activated" true (result = Ok ()) ;
+  let%lwt result =
+    activate (fun () ->
+        Api.Server.DeleteAccount.delete_account ~did db |> Lwt.map ignore )
+  in
+  check bool "deleted in the meantime" true (result = Error NoRepo) ;
+  let%lwt actor = Data_store.get_actor_by_identifier did db in
+  check found "it stays deleted" None (did_of actor) ;
+  check bool "without a database" false (Sys.file_exists (user_db_path did)) ;
   Lwt.return_unit
 
 (* the server stopped before the database was created. the pages need to load, so that
@@ -815,7 +923,7 @@ let test_interrupted_early db =
   let%lwt avatar = Session.find_avatar did in
   check (option string) "no picture" None avatar ;
   let%lwt result =
-    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+    Api.Server.ActivateAccount.activate_account ~resolve:(lives_here db) ~did db
   in
   check bool "activated" true (result = Ok ()) ;
   let%lwt repos = list_repos db in
@@ -834,7 +942,7 @@ let test_activate_request db =
   let activate =
     call
       (Xrpc.handler ~auth:BearerOrDeactivated
-         (Api.Server.ActivateAccount.respond ~resolve:lives_here) )
+         (Api.Server.ActivateAccount.respond ~resolve:(lives_here db)) )
   in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt status, _ = activate refresh in
@@ -866,7 +974,7 @@ let test_reserved_keys_are_forgotten db =
   let%lwt is_reserved = reserved () in
   check bool "reserved until it's active" true is_reserved ;
   let%lwt result =
-    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+    Api.Server.ActivateAccount.activate_account ~resolve:(lives_here db) ~did db
   in
   check bool "activated" true (Result.is_ok result) ;
   let%lwt is_reserved = reserved () in
@@ -875,7 +983,7 @@ let test_reserved_keys_are_forgotten db =
 
 let test_activation db =
   let activate did =
-    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+    Api.Server.ActivateAccount.activate_account ~resolve:(lives_here db) ~did db
   in
   let is_active did =
     let%lwt actor = Data_store.get_actor_by_identifier did db in
@@ -1118,8 +1226,10 @@ let () =
         ; ("some can't be read", `Quick, with_db test_unreadable) ] )
     ; ( "activate"
       , [ ("needs a repo", `Quick, with_db test_activation)
-        ; ("find the pds", `Quick, test_location)
+        ; ("find the pds", `Quick, with_db test_location)
         ; ("not if it moved away", `Quick, with_db test_activate_elsewhere)
+        ; ("say what to do", `Quick, test_explanations)
+        ; ("without holding up others", `Quick, with_db test_slow_lookup)
         ; ("without a database", `Quick, with_db test_interrupted_early)
         ; ("when deactivated", `Quick, with_db test_activate_request)
         ; ( "forgets reserved keys"

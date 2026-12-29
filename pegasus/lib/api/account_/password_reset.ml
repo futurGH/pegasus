@@ -69,10 +69,9 @@ let post_handler =
                                new one." } )
           | _ ->
               let email =
-                List.assoc_opt "email" fields
-                |> Option.value ~default:"" |> Util.trim
+                List.assoc_opt "email" fields |> Option.value ~default:""
               in
-              if String.length email = 0 then
+              if Util.trim email = "" then
                 Util.Html.render_page ~status:`Bad_Request
                   ~title:"Reset Password"
                   (module Frontend.PasswordResetPage)

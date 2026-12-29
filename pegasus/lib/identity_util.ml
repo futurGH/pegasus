@@ -97,23 +97,25 @@ let normalize_endpoint s =
 let is_this_pds endpoint =
   normalize_endpoint endpoint = normalize_endpoint Env.host_endpoint
 
+(* what a DID document says about an account on this PDS *)
 type location =
   | Here
-  | Elsewhere of string option  (** the endpoint of its pds, if it has one *)
+  | Here_with_other_key of string option
+      (** nobody can verify its posts then. this is the published key *)
+  | Elsewhere of string option  (** the endpoint of its PDS, if it has one *)
 
-(* where the DID document says the account is *)
-let locate ?(resolve = Id_resolver.Did.resolve ~skip_cache:true) did :
-    (location, string) Lwt_result.t =
-  match%lwt resolve did with
-  | Error e ->
-      Lwt.return_error e
-  | Ok doc ->
-      Lwt.return_ok
-        ( match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
-        | Some endpoint when is_this_pds endpoint ->
-            Here
-        | endpoint ->
-            Elsewhere endpoint )
+let find_location (doc : Id_resolver.Did.document)
+    ~(actor : Data_store.Types.actor) =
+  match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
+  | Some endpoint when is_this_pds endpoint ->
+      let key = Id_resolver.Did.Document.get_verification_key doc "#atproto" in
+      if
+        Option.map (( ^ ) "did:key:") key
+        = Some (Plc.did_key_of_multikey actor.signing_key)
+      then Here
+      else Here_with_other_key key
+  | endpoint ->
+      Elsewhere endpoint
 
 type update_handle_error =
   | InvalidFormat of string

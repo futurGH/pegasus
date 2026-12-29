@@ -176,7 +176,7 @@ let post_handler =
                   | Error e ->
                       render_page
                         ~error:
-                          (Server.ActivateAccount.activate_error_to_string e)
+                          (Server.ActivateAccount.describe_activate_error ~did e)
                         () )
                 | Some "deactivate" ->
                     let%lwt _ =

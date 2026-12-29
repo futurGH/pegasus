@@ -101,11 +101,10 @@ let check_unfinished (state : t) db :
 
 let is_this_pds = Identity_util.is_this_pds
 
-type identity =
+type identity = Identity_util.location =
   | Here
   | Here_with_other_key of string option
-      (** the account can't be used like this. this is the published key *)
-  | Elsewhere
+  | Elsewhere of string option
 
 (* where the account's DID document says it is *)
 let check_identity ~(actor : Data_store.Types.actor) :
@@ -114,16 +113,4 @@ let check_identity ~(actor : Data_store.Types.actor) :
   | Error e ->
       Lwt.return_error ("Failed to resolve DID: " ^ e)
   | Ok doc ->
-      Lwt.return_ok
-        ( match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
-        | Some endpoint when is_this_pds endpoint ->
-            let key =
-              Id_resolver.Did.Document.get_verification_key doc "#atproto"
-            in
-            if
-              Option.map (( ^ ) "did:key:") key
-              = Some (Plc.did_key_of_multikey actor.signing_key)
-            then Here
-            else Here_with_other_key key
-        | _ ->
-            Elsewhere )
+      Lwt.return_ok (Identity_util.find_location doc ~actor)

@@ -109,7 +109,7 @@ module Did = struct
           Error "invalid field value"
 
     type t =
-      { context: string list option [@key "@context"] [@default None]
+      { context: Yojson.Safe.t option [@key "@context"] [@default None]
       ; id: string
       ; controller: string_or_strings option [@default None]
       ; also_known_as: string list option [@key "alsoKnownAs"] [@default None]
@@ -122,16 +122,12 @@ module Did = struct
 
     let get_service_endpoint s =
       match s.service_endpoint with
-      | `String e ->
-          e
-      | `List l -> (
-        match List.hd l with
-        | `String e ->
-            e
-        | `String_map m ->
-            List.hd m |> snd )
-      | `String_map m ->
-          List.hd m |> snd
+      | `String e | `List (`String e :: _) ->
+          Some e
+      | `String_map ((_, e) :: _) | `List (`String_map ((_, e) :: _) :: _) ->
+          Some e
+      | `String_map [] | `List [] | `List (`String_map [] :: _) ->
+          None
 
     let get_service t fragment =
       match t.service with
@@ -141,7 +137,7 @@ module Did = struct
           List.find_map
             (fun (s : service) ->
               if s.id = fragment || s.id = t.id ^ fragment then
-                Some (get_service_endpoint s)
+                get_service_endpoint s
               else None )
             services
 

@@ -279,6 +279,9 @@ let post_handler =
                           "belongs to "
                           ^ Option.value pds ~default:"another PDS"
                           ^ " now."
+                      | OtherKey key ->
+                          "has another signing key in its identity. It should \
+                           be " ^ key ^ "."
                       | UnknownLocation ->
                           "can't be looked up right now. Please try again in a \
                            few minutes."

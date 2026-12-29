@@ -244,7 +244,7 @@ let describe_did_web (identity : (State.identity, string) result) =
   match identity with
   | Ok (Here_with_other_key _) ->
       "It points to this PDS now, but the key isn't the right one yet."
-  | Ok (Here | Elsewhere) ->
+  | Ok (Here | Elsewhere _) ->
       "It doesn't point to this PDS yet. If you've just changed it, wait a \
        moment and check again."
   | Error _ ->
@@ -527,7 +527,7 @@ let with_latest_changes ctx ~old_client ~is_here (state : State.t) ~next =
 let check_identity (state : State.t) db =
   match%lwt Data_store.get_actor_by_identifier state.did db with
   | None ->
-      Lwt.return_ok State.Elsewhere
+      Lwt.return_ok (State.Elsewhere None)
   | Some actor ->
       State.check_identity ~actor
 
