@@ -104,6 +104,23 @@ let read_until_closed socket =
   in
   go ()
 
+(* the body of a chunked response, however it was split up *)
+let body_of_chunks response =
+  let body = Buffer.create (String.length response) in
+  let end_of_line pos =
+    Str.search_forward (Str.regexp_string "\r\n") response pos
+  in
+  let rec go pos =
+    let start = end_of_line pos + 2 in
+    let size =
+      int_of_string ("0x" ^ String.sub response pos (start - pos - 2))
+    in
+    Buffer.add_substring body response start size ;
+    if size > 0 then go (start + size + 2)
+  in
+  go (Str.search_forward (Str.regexp_string "\r\n\r\n") response 0 + 4) ;
+  Buffer.contents body
+
 let request ?(meth = "GET") ?(headers = []) path =
   String.concat "\r\n"
     ( ((meth ^ " " ^ path ^ " HTTP/1.1") :: "Host: localhost" :: headers)
@@ -273,7 +290,7 @@ let test_repo =
         in
         let%lwt response = read_until_closed socket in
         let%lwt () = close socket in
-        Lwt.return (String.length response)
+        Lwt.return (body_of_chunks response)
       in
       (* sqlite keeps a file that it has closed for the next connection while
          others use the same database. so this opens as many as are needed *)
@@ -288,12 +305,12 @@ let test_repo =
           (fun (store : User_store.t) -> Caqti_lwt_unix.Pool.drain store.db)
           stores
       in
-      let%lwt length = whole () in
-      Alcotest.(check bool) "large" true (length > 5_000_000) ;
+      let%lwt first = whole () in
+      Alcotest.(check bool) "large" true (String.length first > 5_000_000) ;
       let%lwt () = leaves ~read:false download () in
       let%lwt () = leaves download () in
       let%lwt again = whole () in
-      Alcotest.(check int) "same length" length again ;
+      Alcotest.(check bool) "same repo" true (String.equal first again) ;
       Lwt.return_unit )
 
 let test_other_errors () =
