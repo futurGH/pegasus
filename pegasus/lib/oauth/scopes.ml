@@ -649,7 +649,20 @@ type space_operation =
   | ReadOwnRepo
   | ReadSpace
   | WriteRecord of repo_action * string  (** action, collection *)
+  | DeleteSomeRecords  (** from any collection *)
   | ManageSpace of repo_action
+
+let show_space_operation = function
+  | ReadOwnRepo ->
+      "read_self"
+  | ReadSpace ->
+      "read"
+  | WriteRecord (action, collection) ->
+      show_repo_action action ^ " on " ^ collection
+  | DeleteSomeRecords ->
+      "delete"
+  | ManageSpace action ->
+      "manage=" ^ show_repo_action action
 
 type space_match =
   {space_type: string; authority: string; skey: string; op: space_operation}
@@ -721,6 +734,8 @@ let space_permission_matches (perm : space_permission) ~declared
       | DeclaredCollections, AnySpaceType ->
           (* no single declaration to draw a default from *)
           false )
+  | DeleteSomeRecords ->
+      List.mem (SpaceWrite Delete) perm.actions
   | ManageSpace action ->
       List.mem action perm.manage
 

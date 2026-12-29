@@ -123,6 +123,51 @@ let assert_rpc_scope credentials ~lxm ~aud =
   | _ ->
       ()
 
+let allows_space_scope ?(declared = []) credentials opts =
+  match credentials with
+  | OAuth {scopes; _} ->
+      Oauth.Scopes.allows_space scopes ~declared opts
+  | _ ->
+      true
+
+let assert_space_scope ?declared credentials (opts : Oauth.Scopes.space_match) =
+  if not (allows_space_scope ?declared credentials opts) then
+    Errors.auth_required ~name:"InsufficientScope"
+      (Printf.sprintf "scope doesn't allow %s in spaces of type %s"
+         (Oauth.Scopes.show_space_operation opts.op)
+         opts.space_type )
+
+(* the collections that a space type declares, if one of [writes] is only allowed
+   because of them. they can come from another server, so this has to be done before
+   a transaction starts *)
+let get_declared_collections credentials (writes : Oauth.Scopes.space_match list)
+    : string list Lwt.t =
+  let depends_on_declaration (opts : Oauth.Scopes.space_match) =
+    match opts.op with
+    | WriteRecord (_, collection)
+      when (not (allows_space_scope credentials opts))
+           && allows_space_scope ~declared:[collection] credentials opts ->
+        Some (opts.space_type, collection)
+    | _ ->
+        None
+  in
+  match List.filter_map depends_on_declaration writes with
+  | [] ->
+      Lwt.return []
+  | (space_type, _) :: _ as depending -> (
+      let wanted = List.map snd depending in
+      match%lwt Lexicon_resolver.declared_collections ~wanted space_type with
+      | Ok declared ->
+          Lwt.return declared
+      | Error e ->
+          Errors.internal_error ~name:"LexiconUnavailable"
+            ~msg:
+              (Printf.sprintf
+                 "this app may only write what the space type %s declares, but \
+                  its lexicon couldn't be looked up: %s"
+                 space_type e )
+            () )
+
 (* the appview that preferences are stored on behalf of. they need the same
    permission as proxying a request to it would *)
 let preferences_appview = "did:web:api.bsky.app#bsky_appview"
@@ -551,6 +596,23 @@ module Verifiers = struct
           @@ Errors.auth_required ~name:"InvalidToken"
                "unexpected authorization type" )
 
+  (* only what a client puts into the authorization header, from the account itself or
+     from an app *)
+  let access_token : verifier =
+   fun ctx ->
+    match
+      Dream.header ctx.req "Authorization"
+      |> Option.map @@ String.split_on_char ' '
+    with
+    | Some ("Bearer" :: _) ->
+        bearer ctx
+    | Some ("DPoP" :: _) ->
+        oauth ctx
+    | _ ->
+        Lwt.return_error
+        @@ Errors.auth_required
+             "an authorization header with an access token is needed"
+
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)
   let authorization_or_service_auth : verifier =
@@ -572,6 +634,7 @@ module Verifiers = struct
     | OAuth
     | Refresh
     | Session
+    | AccessToken
     | Authorization
     | AuthorizationOrServiceAuth
     | Any
@@ -593,6 +656,8 @@ module Verifiers = struct
         refresh
     | Session ->
         session
+    | AccessToken ->
+        access_token
     | Authorization ->
         authorization
     | AuthorizationOrServiceAuth ->

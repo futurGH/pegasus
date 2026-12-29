@@ -11,16 +11,13 @@ let parse_cursor = function
 let handler =
   Xrpc.handler (fun {req; db; _} ->
       let cursor = parse_cursor (Dream.query req "cursor") in
-      Dream.websocket (fun ws ->
+      Util.Http.websocket req (fun ~closed:left ~send ->
           let closed = ref false in
           let send (bytes : bytes) =
             if !closed then Lwt.fail Exit
             else
               Lwt.catch
-                (fun () ->
-                  Lwt_unix.with_timeout 30.0 (fun () ->
-                      Dream.send ~text_or_binary:`Binary ws
-                        (Bytes.unsafe_to_string bytes) ) )
+                (fun () -> Lwt_unix.with_timeout 30.0 (fun () -> send bytes))
                 (fun _ ->
                   closed := true ;
                   Lwt.fail Exit )
@@ -29,15 +26,9 @@ let handler =
             Sequencer.Live.stream_with_backfill ~conn:db ~cursor ~send
           in
           let wait_for_close () =
-            let rec loop () =
-              match%lwt Dream.receive ws with
-              | Some _ ->
-                  loop ()
-              | None ->
-                  closed := true ;
-                  Lwt.fail Exit
-            in
-            loop ()
+            let%lwt () = left in
+            closed := true ;
+            Lwt.fail Exit
           in
           Lwt.catch
             (fun () -> Lwt.pick [stream (); wait_for_close ()])

@@ -137,8 +137,8 @@ let handler ?(auth : Auth.Verifiers.t = Any)
             let nsid = extract_nsid init.req in
             apply_rate_limits ~nsid rate_limits ctx ;
             try%lwt hdlr ctx with
-            (* some of them count requests themselves *)
             | Rate_limiter.Rate_limit_exceeded status ->
+                (* from a limit that depends on what's in the request *)
                 rate_limit_response status
             | e ->
                 if not (is_xrpc_error e) then log_exn e ;
@@ -202,6 +202,10 @@ let parse_query (req : Dream.request)
         query
   with _ -> Errors.invalid_request "invalid query string"
 
+(* for requests with records or preferences. records can be up to 1 MB, and take up
+   more space as json *)
+let allow_large_json req = Util.Http.allow_body req ~max_size:(5 * 1024 * 1024)
+
 let parse_body (req : Dream.request)
     (of_yojson : Yojson.Safe.t -> ('a, string) result) : 'a Lwt.t =
   try%lwt
@@ -228,14 +232,20 @@ let parse_body (req : Dream.request)
         | _ ->
             Lwt.return (`Assoc []) )
     in
-    Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
+    (* what's in a space is only for those who can read it *)
+    if not (String.starts_with ~prefix:"com.atproto.space." (extract_nsid req))
+    then Log.debug (fun l -> l "body: %s" (Yojson.Safe.to_string body_assoc)) ;
     match of_yojson body_assoc with
     | Error e ->
         Log.debug (fun log -> log "error parsing body: %s" e) ;
         Errors.internal_error ()
     | Ok body ->
         Lwt.return body
-  with _ -> Errors.invalid_request "invalid request body"
+  with
+  | Errors.PayloadTooLargeError as e ->
+      Lwt.reraise e
+  | _ ->
+      Errors.invalid_request "invalid request body"
 
 let parse_proxy_header req =
   match Dream.header req "atproto-proxy" with
@@ -321,7 +331,11 @@ let proxy_timeout = ref 30.0
    passed. if the client has left by then, what it returns is incomplete, so
    nothing that uses the body can be under the same limit *)
 let proxied_body req =
-  try%lwt Lwt_unix.with_timeout !proxy_timeout (fun () -> Dream.body req)
+  (* these can also be files, for services that take uploads *)
+  Util.Http.allow_body req ~max_size:max_int ;
+  try%lwt
+    Lwt_unix.with_timeout !proxy_timeout (fun () ->
+        Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
   with Lwt_unix.Timeout ->
     Errors.internal_error ~msg:"timed out waiting for the request body" ()
 

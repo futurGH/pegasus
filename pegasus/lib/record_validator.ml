@@ -438,7 +438,20 @@ and validate_union ctx (spec : Types.union_spec) json =
         if closed then fail "$type %S not in closed union" tag
         else Lwt.return_unit )
 
-let validate_record ~nsid ~(record : Yojson.Safe.t) =
+let is_valid_rkey ~key rkey =
+  match key with
+  | "tid" ->
+      is_tid rkey
+  | "nsid" ->
+      is_nsid rkey
+  | _ when String.starts_with ~prefix:"literal:" key ->
+      key = "literal:" ^ rkey
+  | _ ->
+      (* any key that's allowed at all *)
+      is_record_key rkey
+
+(* also checks the record's key if there's one *)
+let validate_record_at ~rkey ~nsid ~(record : Yojson.Safe.t) =
   match%lwt Lexicon_resolver.resolve_schema nsid with
   | Error e ->
       Lwt.return_error ("could not resolve lexicon: " ^ e)
@@ -446,6 +459,10 @@ let validate_record ~nsid ~(record : Yojson.Safe.t) =
     match lookup_def doc "main" with
     | None ->
         Lwt.return_error "lexicon has no defs.main"
+    | Some (Record {key; _})
+      when Option.fold rkey ~none:false ~some:(fun rkey ->
+               not (is_valid_rkey ~key rkey) ) ->
+        Lwt.return_error ("the lexicon needs an rkey of type " ^ key)
     | Some (Record rec_spec) ->
         let ctx = {current_doc= doc; visited= [(nsid, "main")]} in
         Lwt.catch
@@ -459,3 +476,5 @@ let validate_record ~nsid ~(record : Yojson.Safe.t) =
                 Lwt.return_error (Printexc.to_string e) )
     | Some _ ->
         Lwt.return_error "defs.main is not a record type" )
+
+let validate_record ~nsid ~record = validate_record_at ~rkey:None ~nsid ~record

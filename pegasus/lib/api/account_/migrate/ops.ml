@@ -85,11 +85,6 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                     "Another account with this handle or email address was \
                      just created. Please try again."
               | Ok signing_key ->
-                  let () =
-                    Util.mkfile_p
-                      (Util.Constants.user_db_filepath did)
-                      ~perm:0o644
-                  in
                   let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
                   let%lwt _ =
                     Sequencer.sequence_account db ~did ~active:false
@@ -168,12 +163,65 @@ let signing_keys ~old_signing_key did =
   | _ ->
       Lwt.return keys
 
+(* moves take turns at what needs a lot of memory. nobody can have all of the turns,
+   or a slow old PDS would keep everyone else waiting *)
+module Turns = struct
+  type for_address = {turns: unit Lwt_pool.t; mutable users: int}
+
+  type t = {all: unit Lwt_pool.t; addresses: (string, for_address) Hashtbl.t}
+
+  let create () =
+    {all= Lwt_pool.create 4 Lwt.return; addresses= Hashtbl.create 16}
+
+  (* [address] is where the person is *)
+  let take {all; addresses} ~address f =
+    let used =
+      match Hashtbl.find_opt addresses address with
+      | Some used ->
+          used
+      | None ->
+          let used = {turns= Lwt_pool.create 2 Lwt.return; users= 0} in
+          Hashtbl.replace addresses address used ;
+          used
+    in
+    used.users <- used.users + 1 ;
+    Lwt.finalize
+      (fun () -> Lwt_pool.use used.turns (fun () -> Lwt_pool.use all f))
+      (fun () ->
+        used.users <- used.users - 1 ;
+        if used.users = 0 then Hashtbl.remove addresses address ;
+        Lwt.return_unit )
+end
+
 (* a repo is kept in memory until all of it is there *)
-let repo_imports = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
+let repo_imports = Turns.create ()
+
+(* like State.check_unfinished, but also makes sure that the account has a database.
+   it's missing if the move stopped right after the account was saved. the lock is
+   because an account that's being deleted shouldn't get a new one *)
+let check_unfinished (state : State.t) db =
+  let database = Util.Constants.user_db_filepath state.did in
+  if Sys.file_exists database then State.check_unfinished state db
+  else
+    User_store.with_account_lock state.did (fun () ->
+        match%lwt State.check_unfinished state db with
+        | Error e ->
+            Lwt.return_error e
+        | Ok actor -> (
+          match Util.mkfile_p database ~perm:0o644 with
+          | () ->
+              Lwt.return_ok actor
+          | exception exn ->
+              Log.err (fun log ->
+                  log "migration %s: failed to create the database: %s"
+                    state.did (Printexc.to_string exn) ) ;
+              Lwt.return_error
+                "This PDS can't save your data right now. Please try again \
+                 later, or contact its administrator." ) )
 
 (* makes the repo that's here the same as the one on the old PDS, unless the person
    chose to keep it *)
-let sync_repo ?signing_keys:keys (state : State.t) client db :
+let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
     (sync_result, sync_error) Lwt_result.t =
   let did = state.did in
   let signing_keys =
@@ -207,7 +255,7 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
     else Lwt.return_unit
   in
   let import () =
-    Lwt_pool.use repo_imports
+    Turns.take repo_imports ~address
     @@ fun () ->
     match%lwt Remote.fetch_repo ~did client with
     | Error e ->
@@ -227,7 +275,7 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
           Lwt.return_error
             (Failed ("Failed to import repository: " ^ friendly_exception e)) )
   in
-  match%lwt State.check_unfinished state db with
+  match%lwt check_unfinished state db with
   | Error e ->
       Lwt.return_error (Failed e)
   | Ok _ -> (
@@ -256,6 +304,7 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
 
 type blob_batch =
   { imported: int
+  ; bytes: int
   ; last_tried: string  (** the ones after it weren't *)
   ; problem: State.blob_problem option
   ; wait_until: float option
@@ -265,16 +314,15 @@ type blob_batch =
    browsers don't wait forever *)
 let max_batch_duration = ref 30.
 
-let blob_imports = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
+let blob_imports = Turns.create ()
 
-(* one batch at a time for each account, or somebody who sends a lot of requests
-   could take everyone else's turns *)
+(* one batch at a time for each account, so that the same files aren't copied twice *)
 let importing_blobs = Util.Keyed_lock.create ()
 
-let import_blobs_batch ~did ~cids client =
+let import_blobs_batch ~address ~did ~cids client =
   Util.Keyed_lock.with_lock importing_blobs did
   @@ fun () ->
-  Lwt_pool.use blob_imports
+  Turns.take blob_imports ~address
   @@ fun () ->
   let cids = List.sort_uniq String.compare cids in
   let pool = Lwt_pool.create 6 (fun () -> Lwt.return_unit) in
@@ -282,6 +330,7 @@ let import_blobs_batch ~did ~cids client =
   let is_late () = Unix.gettimeofday () > until in
   let wait_until = ref None in
   let last_tried = ref "" in
+  let bytes = ref 0 in
   (* another request can have copied it while this one waited for its turn *)
   let is_here cid_str =
     match Cid.of_string cid_str with
@@ -322,6 +371,7 @@ let import_blobs_batch ~did ~cids client =
               try%lwt
                 let%lwt user_db = User_store.connect did in
                 let%lwt _ = User_store.put_blob user_db cid mimetype data in
+                bytes := !bytes + Bytes.length data ;
                 Lwt.return_true
               with exn ->
                 Log.warn (fun log ->
@@ -357,7 +407,11 @@ let import_blobs_batch ~did ~cids client =
     else None
   in
   Lwt.return
-    {imported; last_tried= !last_tried; problem; wait_until= !wait_until}
+    { imported
+    ; bytes= !bytes
+    ; last_tried= !last_tried
+    ; problem
+    ; wait_until= !wait_until }
 
 let list_missing_blobs ~did ~limit ~cursor =
   try%lwt
@@ -368,14 +422,12 @@ let list_missing_blobs ~did ~limit ~cursor =
     Lwt.return_error ("Failed to list missing blobs: " ^ Printexc.to_string exn)
 
 let list_all_missing_blobs ~did =
+  let open Lwt_result.Syntax in
   let limit = 1000 in
   let rec go acc cursor =
-    let%lwt cids =
-      list_missing_blobs ~did ~limit ~cursor
-      |> Lwt.map (Result.value ~default:[])
-    in
+    let* cids = list_missing_blobs ~did ~limit ~cursor in
     let acc = List.rev_append cids acc in
-    if List.length cids < limit then Lwt.return acc else go acc (List.hd acc)
+    if List.length cids < limit then Lwt.return_ok acc else go acc (List.hd acc)
   in
   go [] ""
 

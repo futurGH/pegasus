@@ -3,7 +3,8 @@ open Lexicons.Com.Atproto.Repo.UploadBlob.Main
 let handler =
   Xrpc.handler ~auth:AuthorizationOrServiceAuth (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
-      let%lwt data = Dream.body ctx.req |> Lwt.map Bytes.of_string in
+      Util.Http.allow_body ctx.req ~max_size:max_int ;
+      let%lwt data = Util.Http.large_body ctx.req in
       let mime_type =
         match Dream.header ctx.req "Content-Type" with
         | Some ct ->
