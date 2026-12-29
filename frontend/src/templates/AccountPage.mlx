@@ -89,8 +89,8 @@ let[@react.component] make
   let%browser_only request init =
     Fetch.fetchWithInit "/account" init
     |> Js.Promise.then_ (fun response ->
-        if Fetch.Response.status response = 409 then
-          Webapi.Dom.(Window.setLocation window "/account?wrong_page=1") ;
+        ( if Fetch.Response.status response = 409 then
+            Webapi.Dom.(Window.setLocation window "/account?wrong_page=1") ) ;
         Js.Promise.resolve response )
   in
   let fileInputRef : Dom.element Js.nullable React.ref =

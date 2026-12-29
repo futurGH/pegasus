@@ -91,7 +91,8 @@ let[@react.component] make
         | Some error ->
             <span
               className="inline-flex items-center text-phoenix-100 text-sm mb-4">
-              <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" /> (string error)
+              <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" />
+              (string error)
             </span>
         | None ->
             null )
@@ -129,7 +130,8 @@ let[@react.component] make
                       <form className="inline">
                         <input type_="hidden" name="dream.csrf" value=csrf_token
                         />
-                        <input type_="hidden" name="did" value=current_user.did />
+                        <input type_="hidden" name="did" value=current_user.did
+                        />
                         <input
                           type_="hidden" name="client_id" value=app.client_id
                         />
@@ -177,7 +179,9 @@ let[@react.component] make
                           <input
                             type_="hidden" name="dream.csrf" value=csrf_token
                           />
-                          <input type_="hidden" name="did" value=current_user.did />
+                          <input
+                            type_="hidden" name="did" value=current_user.did
+                          />
                           <input
                             type_="hidden" name="last_ip" value=device.last_ip
                           />

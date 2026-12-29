@@ -106,8 +106,9 @@ let[@react.component] make
       (path ^ "?did=" ^ Js.Global.encodeURIComponent current_user.did)
       init
     |> Js.Promise.then_ (fun response ->
-        if Fetch.Response.status response = 401 then
-          Webapi.Dom.(Window.setLocation window "/account/security?wrong_page=1") ;
+        ( if Fetch.Response.status response = 401 then
+            Webapi.Dom.(
+              Window.setLocation window "/account/security?wrong_page=1" ) ) ;
         Js.Promise.resolve response )
   in
   let _ =
@@ -216,7 +217,8 @@ let[@react.component] make
                 setAddingPasskey (fun _ -> true) ;
                 setPasskeyError (fun _ -> None) ;
                 let _ =
-                  request "/account/passkeys/register/options" (Fetch.RequestInit.make ())
+                  request "/account/passkeys/register/options"
+                    (Fetch.RequestInit.make ())
                   |> Js.Promise.then_ (fun response ->
                       if Fetch.Response.ok response then
                         Fetch.Response.json response
@@ -423,7 +425,8 @@ let[@react.component] make
                   setTotpLoading (fun _ -> true) ;
                   setTotpError (fun _ -> None) ;
                   let _ =
-                    request "/account/security/totp/setup" (Fetch.RequestInit.make ())
+                    request "/account/security/totp/setup"
+                      (Fetch.RequestInit.make ())
                     |> Js.Promise.then_ (fun response ->
                         if Fetch.Response.ok response then
                           Fetch.Response.json response
@@ -1219,8 +1222,7 @@ let[@react.component] make
                     let regenerateCodes () =
                       setRegeneratingCodes (fun _ -> true) ;
                       let _ =
-                        request
-                          "/account/security/backup-codes/regenerate"
+                        request "/account/security/backup-codes/regenerate"
                           (Fetch.RequestInit.make ~method_:Post
                              ~headers:
                                (Fetch.HeadersInit.makeWithArray
