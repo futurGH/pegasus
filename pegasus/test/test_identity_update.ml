@@ -484,17 +484,23 @@ let test_failures () =
       , describe 400 "InvalidToken" ~message:"Token is invalid" )
     ; ( {|Failed. Your current PDS says: "Token is invalid".|}
       , describe 400 "InvalidToken" ~message:"Token is invalid." )
-    ; ("Failed: 400 InvalidToken.", describe 400 "InvalidToken")
-    ; ("Failed: 400 InvalidToken.", describe 400 "InvalidToken" ~message:" ")
-    ; ( "Failed: 404 UnknownError."
+    ; ( "Failed. Your current PDS answered with an error (400 InvalidToken)."
+      , describe 400 "InvalidToken" )
+    ; ( "Failed. Your current PDS answered with an error (400 InvalidToken)."
+      , describe 400 "InvalidToken" ~message:" " )
+    ; ( "Failed. Your current PDS answered with an error (404)."
       , describe 404 "UnknownError" ~message:"<html>not found</html>" )
-    ; ("Failed: 503 Down.", describe 503 "Down" ~message:"internal details")
+    ; ( "Failed. Your current PDS answered with an error (503 Down). Try again \
+         in a few minutes."
+      , describe 503 "Down" ~message:"internal details" )
     ; ( "Failed. Your old PDS has had too many requests in a short time. Try \
          again in a few minutes."
       , describe 429 "RateLimitExceeded" ~pds:"old PDS"
           ~message:"Rate Limit Exceeded" )
-    ; ("Failed: 400 a b.", describe 400 "a\n\u{202e}b")
-    ; ("Failed: 400.", describe 400 "\n") ]
+    ; ( "Failed. Your current PDS answered with an error (400 a b)."
+      , describe 400 "a\n\u{202e}b" )
+    ; ( "Failed. Your current PDS answered with an error (400)."
+      , describe 400 "\n" ) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;

@@ -17,30 +17,31 @@ let renew_repo (repo : Repository.t) db =
           (Printexc.to_string exn) ) ;
     Lwt.return_unit
 
+(* whether another host signed the latest commit *)
+let is_moved (repo : Repository.t) =
+  match repo.commit with
+  | Some (_, commit) -> (
+    try
+      not
+        (Repository.verify_commit_signature commit
+           ~public_key:(Kleidos.derive_pubkey repo.key) )
+    with _ -> true )
+  | None ->
+      false
+
+(* for an active account, in case the server stopped right after activating it *)
+let renew_if_moved ~did db =
+  let%lwt repo = Repository.load did in
+  if is_moved repo then renew_repo repo db else Lwt.return_unit
+
 (* [prepare] can refuse. nothing else can change the account's repo between that and
    the account being active *)
 let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
     ('a, 'e) Lwt_result.t =
   let activate () =
     let%lwt repo = Repository.load ~ensure_active:false did in
-    let is_moved =
-      match repo.commit with
-      | Some (_, commit) -> (
-        try
-          not
-            (Repository.verify_commit_signature commit
-               ~public_key:(Kleidos.derive_pubkey repo.key) )
-        with _ -> true )
-      | None ->
-          false
-    in
-    let is_new = is_moved || repo.actor.deactivated_at <> None in
-    let%lwt () = Data_store.activate_actor did db in
-    let%lwt _ = Sequencer.sequence_account db ~did ~active:true () in
-    let%lwt () =
-      if is_new then Sequencer.sequence_identity db ~did () |> Lwt.map ignore
-      else Lwt.return_unit
-    in
+    let is_new = is_moved repo || repo.actor.deactivated_at <> None in
+    let%lwt () = Sequencer.activate_account db ~did ~is_new in
     Lwt.return (if is_new then Some repo else None)
   in
   let open Lwt_result.Syntax in

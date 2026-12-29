@@ -243,6 +243,11 @@ let new_state db : State.t Lwt.t =
     ; blobs_failed= 0
     ; blobs_cursor= ""
     ; blobs_wait_until= 0
+    ; blob_problem= None
+    ; blobs_stalled= 0
+    ; blobs_refused= false
+    ; blobs_tried= false
+    ; blobs_untried= 0
     ; plc_requested= false
     ; blob_failures_blocked= false
     ; deactivated_at
@@ -301,7 +306,9 @@ let test_sync db old_pds client =
   let%lwt state = new_state db in
   old_pds.failing <- ["com.atproto.sync.getRepo"] ;
   let%lwt _ =
-    check_sync "unavailable" state "Failed to fetch repo: 503 UnknownError."
+    check_sync "unavailable" state
+      "Downloading your repository failed. Your current PDS answered with an \
+       error (503). Try again in a few minutes."
   in
   old_pds.failing <- [] ;
   let other_key, _ = Kleidos.K256.generate_keypair () in
@@ -504,6 +511,54 @@ let test_activate db old_pds client =
     (types events) ;
   let%lwt () = write [create "four"] in
   check_records "can be written to" ["four"; "three"; "two"]
+
+let exec sql conn =
+  let module C = (val conn : Caqti_lwt.CONNECTION) in
+  C.exec Caqti_request.Infix.(Caqti_type.(unit ->. unit) ~oneshot:true sql) ()
+
+(* the server can stop, or its disk can be full, at any point of it *)
+let test_interrupted_activation db old_pds client =
+  let sql sql = Util.Sqlite.use_pool db (exec sql) in
+  let is_active () =
+    let%lwt {deactivated_at; _} = actor db in
+    Lwt.return (deactivated_at = None)
+  in
+  let events f =
+    let%lwt seq = latest_seq db in
+    let%lwt () = f () in
+    let%lwt events = events_since db seq in
+    Lwt.return
+      (List.map (fun ({t; _} : Data_store.Types.firehose_event) -> t) events)
+  in
+  let%lwt state = new_state db in
+  let%lwt _ = sync old_pds client db state in
+  let%lwt () =
+    sql
+      "CREATE TRIGGER full_disk BEFORE INSERT ON firehose WHEN NEW.t = \
+       '#identity' BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+  in
+  let%lwt failed =
+    try%lwt
+      let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+      Lwt.return_false
+    with _ -> Lwt.return_true
+  in
+  let%lwt () = sql "DROP TRIGGER full_disk" in
+  check bool "fails" true failed ;
+  let%lwt active = is_active () in
+  check bool "isn't active if consumers can't be told" false active ;
+  let%lwt told =
+    events (fun () -> Sequencer.activate_account db ~did ~is_new:true)
+  in
+  check (list string) "tells them" ["#account"; "#identity"] told ;
+  let%lwt active = is_active () in
+  check bool "is active" true active ;
+  let renew () = Api.Server.ActivateAccount.renew_if_moved ~did db in
+  let%lwt told = events renew in
+  check (list string) "signs the repo later" ["#sync"] told ;
+  let%lwt told = events renew in
+  check (list string) "only once" [] told ;
+  Lwt.return_unit
 
 (* nothing has been copied yet, so there's no commit to sign *)
 let test_activate_empty db =
@@ -725,15 +780,10 @@ let test_blob_limit _db old_pds client =
     check int name expected (List.length stored) ;
     Lwt.return_unit
   in
-  let%lwt {imported; stopped} = import () in
+  let%lwt {imported; wait_until; problem; _} = import () in
   check int "until the limit" 4 imported ;
-  let seconds =
-    match stopped with
-    | Some (Rate_limited {wait_until}) ->
-        wait_until -. Unix.gettimeofday ()
-    | _ ->
-        0.
-  in
+  check bool "says why" true (problem = Some Too_many_requests) ;
+  let seconds = Option.get wait_until -. Unix.gettimeofday () in
   check bool "waits for as long as it's told" true
     (seconds > 190. && seconds <= 200.) ;
   (* the ones that were asked for at the same time, and three times for the one
@@ -741,9 +791,10 @@ let test_blob_limit _db old_pds client =
   check bool "stops asking" true (old_pds.downloads <= 4 + 6 + 2) ;
   let%lwt () = check_stored "keeps what it got" 4 in
   old_pds.blobs_left <- 100 ;
-  let%lwt {imported; stopped} = import () in
+  let%lwt {imported; wait_until; problem; _} = import () in
   check int "after the wait" 10 imported ;
-  check bool "one that's gone is no reason to wait" true (stopped = None) ;
+  check bool "one that's gone is no reason to wait" true
+    (wait_until = None && problem = None) ;
   check_stored "all of them" 10
 
 (* a request ends in time, and the next one goes on where it stopped *)
@@ -756,17 +807,18 @@ let test_slow_blobs _db old_pds client =
   Ops.max_batch_duration := 0.3 ;
   Lwt.finalize
     (fun () ->
-      let%lwt {imported; stopped} =
+      let%lwt {imported; last_tried; problem; _} =
         Ops.import_blobs_batch ~did ~cids:all client
       in
       check int "the ones it had time for" 12 imported ;
-      let last_tried = List.nth all 11 in
-      check bool "says where to go on" true
-        (stopped = Some (Too_slow {last_tried})) ;
+      check string "says where to go on" (List.nth all 11) last_tried ;
+      check bool "says why" true (problem = Some No_answer) ;
       let cids = List.filter (fun cid -> cid > last_tried) all in
-      let%lwt {imported; stopped} = Ops.import_blobs_batch ~did ~cids client in
+      let%lwt {imported; last_tried; _} =
+        Ops.import_blobs_batch ~did ~cids client
+      in
       check int "the rest" 8 imported ;
-      check bool "all are done" true (stopped = None) ;
+      check string "all are done" (List.nth all 19) last_tried ;
       Lwt.return_unit )
     (fun () ->
       Ops.max_batch_duration := max_batch_duration ;
@@ -799,6 +851,7 @@ let test_state () =
             ; imported_rev= Some "rev"
             ; head= Some "head"
             ; blobs_wait_until= 1
+            ; blob_problem= Some No_answer
             ; new_password_hash= Some "hash" }
           in
           check bool
@@ -839,6 +892,9 @@ let () =
         ; ( "signs the repo again"
           , `Quick
           , with_db (with_former_account test_activate) )
+        ; ( "becomes active in one step"
+          , `Quick
+          , with_db (with_former_account test_interrupted_activation) )
         ; ("follows the handle", `Quick, with_db test_handle)
         ; ("follows the login", `Quick, with_db test_login)
         ; ("after being deleted here", `Quick, with_db test_deleted_account) ]

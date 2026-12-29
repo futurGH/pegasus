@@ -305,7 +305,8 @@ module Queries = struct
       get_one
         {sql| SELECT @int{COUNT(DISTINCT blob_cid)}
               FROM blobs_records
-              WHERE NOT EXISTS (
+              WHERE blob_cid > %string{cursor}
+              AND NOT EXISTS (
                 SELECT 1 FROM blobs WHERE cid = blobs_records.blob_cid
               )
         |sql}]
@@ -1043,8 +1044,8 @@ let count_referenced_blobs t : int Lwt.t =
 let count_imported_blobs t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_imported_blobs ()
 
-let count_missing_blobs t : int Lwt.t =
-  Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ()
+let count_missing_blobs ?(cursor = "") t : int Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ~cursor
 
 let log_undeleted_blob cid exn =
   Logs.warn (fun m ->

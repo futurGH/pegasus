@@ -58,6 +58,17 @@ let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
         get (fun {blobs_wait_until; _} ->
             max 0 (blobs_wait_until - int_of_float (Unix.gettimeofday ())) )
         |> Option.value ~default:0
+    ; blobs_untried=
+        get (fun {blobs_untried; _} -> blobs_untried) |> Option.value ~default:0
+    ; blob_problem=
+        Option.bind state (fun {blob_problem; _} ->
+            Option.map
+              (function
+                | State.Too_many_requests ->
+                    "too_many_requests"
+                | No_answer ->
+                    "no_answer" )
+              blob_problem )
     ; did_document=
         Option.map
           (fun ({did; signing_key; _} : Data_store.Types.actor) ->
@@ -136,7 +147,7 @@ let get_moved_account did db =
 let show_finished ctx ~is_theirs ({did; handle; _} : Data_store.Types.actor) =
   let%lwt blobs_failed =
     if is_theirs then
-      Ops.count_missing_blobs ~did |> Lwt.map (Result.value ~default:0)
+      Ops.count_missing_blobs ~did () |> Lwt.map (Result.value ~default:0)
     else Lwt.return 0
   in
   render ctx ~did ~handle ~blobs_failed
@@ -154,6 +165,9 @@ let unless_finished (ctx : Xrpc.context) (state : State.t) f =
       let%lwt () = State.clear ctx.req in
       match%lwt get_moved_account state.did ctx.db with
       | Some actor ->
+          let%lwt () =
+            Server.ActivateAccount.renew_if_moved ~did:actor.did ctx.db
+          in
           show_finished ctx ~is_theirs:true actor
       | None ->
           render_error ctx e )
@@ -297,6 +311,9 @@ let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
   let%lwt () = save ctx ~old_client state in
   render ctx ~state "importing_data"
 
+(* the old PDS might send more later, but how long that takes is up to the person *)
+let max_stalls = 3
+
 (* copies blobs until there are none left, and then goes on with [next]. a request
    only does this for a while, because browsers don't wait forever. it shouldn't be
    too short either, because the number of requests per hour is limited *)
@@ -308,32 +325,52 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
     let* cids =
       Ops.list_missing_blobs ~did ~limit:50 ~cursor:state.blobs_cursor
     in
-    let%lwt ({imported; stopped} : Ops.blob_batch) =
-      if cids = [] then Lwt.return {Ops.imported= 0; stopped= None}
+    let%lwt
+        ({imported; last_tried= blobs_cursor; problem; wait_until}
+          : Ops.blob_batch ) =
+      if cids = [] then
+        Lwt.return
+          { Ops.imported= 0
+          ; last_tried= state.blobs_cursor
+          ; problem= None
+          ; wait_until= None }
       else Ops.import_blobs_batch old_client ~did ~cids
     in
-    let* remaining = Ops.count_missing_blobs ~did in
+    let* blobs_failed = Ops.count_missing_blobs ~did () in
+    let* left = Ops.count_missing_blobs ~did ~cursor:blobs_cursor () in
+    let blobs_tried = state.blobs_tried || left = 0 in
     let state =
       { state with
         blobs_imported= state.blobs_imported + imported
-      ; blobs_failed= remaining }
+      ; blobs_failed
+      ; blobs_cursor
+      ; blobs_tried
+      ; blobs_untried= (if blobs_tried then 0 else left)
+      ; blobs_refused= state.blobs_refused || problem = Some Too_many_requests
+      }
     in
-    match (stopped, Mist.Util.last cids) with
-    | _, _ when remaining = 0 ->
-        Lwt.return_ok (`Done {state with blobs_cursor= ""})
-    | Some (Rate_limited {wait_until}), _ ->
-        Lwt.return_ok (`Wait (state, wait_until))
-    | Some (Too_slow {last_tried}), _ ->
-        let state = {state with blobs_cursor= last_tried} in
-        (* the person can wait for the others, or go on without them *)
-        Lwt.return_ok (if imported = 0 then `Some_missing state else `More state)
-    | None, None ->
-        Lwt.return_ok (`Some_missing {state with blobs_cursor= ""})
-    | None, Some cursor ->
-        let* rest = Ops.list_missing_blobs ~did ~limit:1 ~cursor in
-        Lwt.return_ok
-          ( if rest = [] then `Some_missing {state with blobs_cursor= ""}
-            else `More {state with blobs_cursor= cursor} )
+    let state =
+      if imported > 0 then {state with blob_problem= None; blobs_stalled= 0}
+      else if problem <> None then
+        { state with
+          blob_problem= problem
+        ; blobs_stalled= state.blobs_stalled + 1 }
+      else state
+    in
+    let from_start = {state with blobs_cursor= ""; blobs_refused= false} in
+    Lwt.return_ok
+      ( if blobs_failed = 0 then `Done from_start
+        else if state.blobs_stalled >= max_stalls then `Some_missing state
+        else
+          match wait_until with
+          | Some wait_until ->
+              `Wait (state, wait_until)
+          | None when left > 0 ->
+              `More state
+          | None when state.blobs_refused ->
+              `More from_start
+          | None ->
+              `Some_missing from_start )
   in
   match result with
   | Error e ->
@@ -350,8 +387,48 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
   | Ok (`More state) ->
       show_blob_progress ctx ~old_client state
 
-(* like import_blobs, but in a single request, because the person has already
-   entered their code. [known] are the ones they chose to go on without *)
+(* tries each of [cids] once. gives up after a while, or when the old PDS doesn't
+   send any more *)
+let import_blobs_once ~old_client (state : State.t) cids =
+  let until = Unix.gettimeofday () +. 15. in
+  let rec go (state : State.t) = function
+    | [] ->
+        Lwt.return (state, `Tried_all)
+    | _ when Unix.gettimeofday () > until ->
+        Lwt.return (state, `Gave_up None)
+    | cids :: rest -> (
+        let%lwt {imported; problem; wait_until; _} =
+          Ops.import_blobs_batch old_client ~did:state.did ~cids
+        in
+        let state =
+          {state with blobs_imported= state.blobs_imported + imported}
+        in
+        match problem with
+        | None ->
+            go state rest
+        | Some _ ->
+            Lwt.return (state, `Gave_up wait_until) )
+  in
+  go state (User_store.Bulk.chunk_list 50 cids)
+
+(* the ones that the person chose to go on without. they can be there by now, or
+   there wasn't enough time to try them *)
+let retry_accepted_blobs ~old_client (state : State.t) =
+  if state.missing_accepted then
+    let%lwt cids = Ops.list_all_missing_blobs ~did:state.did in
+    let tried, untried =
+      List.partition (fun cid -> cid <= state.blobs_cursor) cids
+    in
+    let%lwt state, _ = import_blobs_once ~old_client state (untried @ tried) in
+    let%lwt blobs_failed =
+      Ops.count_missing_blobs ~did:state.did ()
+      |> Lwt.map (Result.value ~default:state.blobs_failed)
+    in
+    Lwt.return {state with blobs_failed}
+  else Lwt.return state
+
+(* like import_blobs, but in a single request if possible, because the person has
+   already entered their code. [known] are the ones they chose to go on without *)
 let import_new_blobs ctx ~old_client ~known (state : State.t) ~next =
   let did = state.did in
   let known = String_set.of_list known in
@@ -362,37 +439,25 @@ let import_new_blobs ctx ~old_client ~known (state : State.t) ~next =
       , List.filter (fun cid -> not (String_set.mem cid known)) missing )
   in
   let%lwt _, cids = list_new () in
-  if List.length cids > 500 then
-    import_blobs ctx ~old_client {state with blobs_cursor= ""} ~next
+  let%lwt state, result = import_blobs_once ~old_client state cids in
+  let%lwt blobs_failed, still_missing = list_new () in
+  let state = {state with blobs_failed} in
+  if still_missing = [] then next state
   else
-    let%lwt imported, stopped =
-      Lwt_list.fold_left_s
-        (fun (total, stopped) cids ->
-          if stopped <> None then Lwt.return (total, stopped)
-          else
-            let%lwt {imported; stopped} =
-              Ops.import_blobs_batch old_client ~did ~cids
-            in
-            Lwt.return (total + imported, stopped) )
-        (0, None)
-        (User_store.Bulk.chunk_list 50 cids)
-    in
-    let%lwt remaining, still_missing = list_new () in
     let state =
       { state with
-        blobs_imported= state.blobs_imported + imported
-      ; blobs_failed= remaining
-      ; blobs_cursor= "" }
+        blobs_cursor= ""
+      ; blob_problem= None
+      ; blobs_stalled= 0
+      ; blobs_refused= false
+      ; blobs_tried= false
+      ; blobs_untried= 0
+      ; missing_accepted= false }
     in
-    let continue = {state with missing_accepted= false} in
-    match stopped with
-    | _ when still_missing = [] ->
-        next state
-    | Some (Rate_limited {wait_until}) ->
-        show_blob_progress ctx ~old_client ~wait_until continue
-    | Some (Too_slow _) when imported > 0 ->
-        show_blob_progress ctx ~old_client continue
-    | _ ->
+    match result with
+    | `Gave_up wait_until ->
+        show_blob_progress ctx ~old_client ?wait_until state
+    | `Tried_all ->
         show_missing_blobs ctx ~old_client state
 
 let choose_repo ctx ~old_client state =
@@ -441,12 +506,15 @@ let with_latest_changes ctx ~old_client ~is_here (state : State.t) ~next =
         show_step ctx ~actor ~status:`Bad_Request ~error state
       else render_error ctx ~state ~step:"error" error
 
-let is_identity_here (state : State.t) db =
+let check_identity (state : State.t) db =
   match%lwt Data_store.get_actor_by_identifier state.did db with
   | None ->
-      Lwt.return_false
+      Lwt.return_ok State.Elsewhere
   | Some actor ->
-      State.check_identity ~actor |> Lwt.map (( = ) (Ok State.Here))
+      State.check_identity ~actor
+
+let is_identity_here state db =
+  check_identity state db |> Lwt.map (( = ) (Ok State.Here))
 
 let complete (ctx : Xrpc.context) ~old_client (state : State.t)
     ({password_updated; email_in_use} : Ops.login_update) =
@@ -502,6 +570,7 @@ type refusal =
       (** from another browser, after this request made sure that it's the right
           one *)
   | Not_published of string
+  | Maybe_published  (** the directory didn't answer, and still doesn't *)
 
 (* the last step. [publish] updates the identity, unless it points here already.
    where a move that was interrupted after that ends up too *)
@@ -509,6 +578,21 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
     (state : State.t) ~on_error =
   let did = state.did in
   let is_here = Option.is_none publish in
+  let not_published e =
+    let e = if String.ends_with ~suffix:"." e then e else e ^ "." in
+    on_error
+      ( if is_here then e
+        else
+          Printf.sprintf
+            "Your identity couldn't be updated: %s Codes only work once, so \
+             request a new one before you try again."
+            e )
+  in
+  let maybe_published () =
+    on_error
+      "We couldn't find out if your identity was updated. Try again in a few \
+       minutes. If it was, that finishes the move."
+  in
   (* nothing else can change the repo while this runs, or before the account is
      active. after that, nobody replaces it anymore *)
   let prepare () =
@@ -522,10 +606,7 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
       if Option.map fst commit = state.head then Lwt.return_ok ()
       else Lwt.return_error Repo_changed
     in
-    let* () =
-      Option.value publish ~default:Lwt.return_ok ()
-      |> Lwt_result.map_error (fun e -> Not_published e)
-    in
+    let* () = Option.value publish ~default:Lwt.return_ok () in
     let%lwt login =
       Ops.update_login ~did ~email:state.email
         ~new_password_hash:state.new_password_hash ctx.db
@@ -536,28 +617,34 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
   | Ok login ->
       complete ctx ~old_client state login
   | Error Already_finished ->
-      unless_finished ctx state (fun _ -> on_error State.already_active)
+      unless_finished ctx state (fun _ -> not_published State.already_active)
   | Error (Not_published e) ->
-      on_error e
+      not_published e
+  | Error Maybe_published ->
+      maybe_published ()
   | Error Repo_changed when attempts > 1 ->
       with_latest_changes ctx ~old_client ~is_here state ~next:(fun state ->
           finish ~attempts:(attempts - 1) ?publish ctx ~old_client state
             ~on_error )
   | Error Repo_changed ->
-      on_error
+      not_published
         "Your account is being moved from another browser too. Please close \
          all other tabs with this page, and try again."
-  | exception exn ->
+  | exception exn -> (
       Log.err (fun log ->
           log "migration %s: failed to activate account: %s" did
             (Printexc.to_string exn) ) ;
-      if%lwt is_identity_here state ctx.db then
-        let state = {state with plc_requested= false} in
-        let%lwt () = save ctx ~old_client state in
-        render_error ctx ~state ~step:"error"
-          "Your identity points to this PDS now, but your account couldn't be \
-           activated here."
-      else on_error "Something went wrong, so your account hasn't moved yet."
+      match%lwt check_identity state ctx.db with
+      | Ok Here ->
+          let state = {state with plc_requested= false} in
+          let%lwt () = save ctx ~old_client state in
+          render_error ctx ~state ~step:"error"
+            "Your identity points to this PDS now, but your account couldn't \
+             be activated here."
+      | Ok _ ->
+          not_published "Something went wrong on this PDS."
+      | Error _ ->
+          maybe_published () )
 
 (* once everything has been copied, what's left is to update the identity *)
 let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
@@ -602,9 +689,7 @@ let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
           ~message:
             "Data import complete! Check your email for a confirmation code."
     | Error e ->
-        show state
-          ~error:
-            ("We couldn't request the confirmation code automatically. " ^ e) )
+        show state ~error:e )
 
 let import_data ctx ~old_client (state : State.t) ~on_error =
   match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
@@ -635,7 +720,7 @@ let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t
   in
   match (old_credentials, plc_data) with
   | Error e, _ | _, Error e ->
-      on_error ("Could not safely prepare the identity update. " ^ e)
+      on_error e
   | Ok old_credentials, Ok {rotation_keys; handle} -> (
     match%lwt
       (* it can have changed since the move was started *)
@@ -676,6 +761,16 @@ let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t
         | Error e ->
             on_error e
         | Ok operation ->
+            (* it can have been accepted even though the answer was lost *)
+            let unless_published e =
+              match%lwt check_identity state ctx.db with
+              | Ok Here ->
+                  Lwt.return_ok ()
+              | Ok _ ->
+                  Lwt.return_error (Not_published e)
+              | Error _ ->
+                  Lwt.return_error Maybe_published
+            in
             let publish () =
               match%lwt
                 Ops.submit_plc_operation ~did ~handle:actor.handle
@@ -684,23 +779,14 @@ let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t
               | Ok () ->
                   Lwt.return_ok ()
               | Error e ->
-                  (* it can have been accepted even though the answer was lost *)
-                  if%lwt is_identity_here state ctx.db then Lwt.return_ok ()
-                  else Lwt.return_error e
+                  unless_published e
               | exception exn ->
                   Log.warn (fun log ->
                       log "migration %s: failed to submit PLC operation: %s" did
                         (Printexc.to_string exn) ) ;
-                  if%lwt is_identity_here state ctx.db then Lwt.return_ok ()
-                  else Lwt.return_error "we couldn't reach the PLC directory"
+                  unless_published "we couldn't reach the PLC directory"
             in
-            finish ~publish ctx ~old_client state ~on_error:(fun e ->
-                let e = if String.ends_with ~suffix:"." e then e else e ^ "." in
-                on_error
-                  (Printf.sprintf
-                     "Your identity couldn't be updated: %s Codes only work \
-                      once, so request a new one before you try again."
-                     e ) ) ) )
+            finish ~publish ctx ~old_client state ~on_error ) )
 
 let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
     ~did ~handle ~old_pds ~old_signing_key =
@@ -743,6 +829,11 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
                   ; blobs_failed= 0
                   ; blobs_cursor= ""
                   ; blobs_wait_until= 0
+                  ; blob_problem= None
+                  ; blobs_stalled= 0
+                  ; blobs_refused= false
+                  ; blobs_tried= false
+                  ; blobs_untried= 0
                   ; plc_requested= false
                   ; blob_failures_blocked= false
                   ; deactivated_at
@@ -883,9 +974,19 @@ let handle_continue_blobs (ctx : Xrpc.context) fields ~without_missing =
   let next (state : State.t) =
     if state.missing_accepted then finish_import ctx ~old_client state
     else
+      let state =
+        (* the person wants to try again *)
+        if state.blob_failures_blocked then
+          {state with blob_problem= None; blobs_stalled= 0}
+        else state
+      in
       import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
   in
   if is_did_web state.did then
+    let%lwt state =
+      if without_missing then Lwt.return state
+      else retry_accepted_blobs ~old_client state
+    in
     let%lwt is_here = is_identity_here state ctx.db in
     with_latest_changes ctx ~old_client ~is_here state ~next
   else next state
@@ -900,6 +1001,7 @@ let handle_submit_plc_token (ctx : Xrpc.context) fields =
     render_error ctx ~step:"enter_plc_token" ~state
       "Please enter the confirmation code from your email"
   else
+    let%lwt state = retry_accepted_blobs ~old_client state in
     (* the identity can have been updated by an earlier attempt already *)
     let%lwt is_here = is_identity_here state ctx.db in
     with_latest_changes ctx ~old_client ~is_here state ~next:(fun state ->
@@ -963,8 +1065,7 @@ let show_rate_limit (ctx : Xrpc.context)
   let error =
     Printf.sprintf
       "There were too many requests from your network. Please try again in %s."
-      ( if seconds <= 60 then "a minute"
-        else Printf.sprintf "%d minutes" ((seconds + 59) / 60) )
+      (Frontend.MigratePage.describe_wait seconds)
   in
   let wait (state : State.t) =
     let until = int_of_float (Unix.gettimeofday ()) + seconds in
