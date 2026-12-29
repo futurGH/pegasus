@@ -289,6 +289,16 @@ let handlers =
   ; ( post
     , "/xrpc/com.atproto.space.authorizeSpaceSync"
     , Api.Space_.AuthorizeSpaceSync.handler )
+  ; (get, "/xrpc/com.atproto.space.listWriters", Api.Space_.ListWriters.handler)
+  ; ( post
+    , "/xrpc/com.atproto.space.removeWriter"
+    , Api.Space_.RemoveWriter.handler )
+  ; ( post
+    , "/xrpc/com.atproto.space.notifyRepoUpdate"
+    , Api.Space_.NotifyRepoUpdate.handler )
+  ; ( post
+    , "/xrpc/com.atproto.space.notifyCredentialsRevoked"
+    , Api.Space_.NotifyCredentialsRevoked.handler )
   ; ( post
     , "/xrpc/com.atproto.memberspace.putMembers"
     , Api.Memberspace.PutMembers.handler )
@@ -352,6 +362,7 @@ let serve () =
   S3.Backup.start () ;
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
+  if Env.spaces_enabled then Space.Notifier.start_worker db ;
   Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger

@@ -49,6 +49,26 @@ type commit =
   { repo: repo
   ; cids: Cid.t option list  (** of each written record, none for a delete *) }
 
+type writer_state =
+  | Written of {rev: Tid.t; data: bytes}
+      (** [data] is the lthash of the repo's records, like in a commit *)
+  | Removed
+
+(** what the authority of a space knows about a repo in it *)
+type writer =
+  { did: string
+  ; state: writer_state
+  ; space_rev: Tid.t  (** the rev that the space got with this *) }
+
+type update =
+  { space: Space_uri.space
+  ; writer: writer
+  ; previous: Tid.t option  (** the space's rev before it *) }
+
+(** an app that wants to know when a space changes. the token is a secret between the
+    app and this server *)
+type registration = {endpoint: string; token: string}
+
 module Queries = struct
   (* spaces *)
 
@@ -166,6 +186,113 @@ module Queries = struct
               ON CONFLICT (space, did) DO UPDATE SET
                 space_rev = excluded.space_rev, repo_rev = excluded.repo_rev,
                 data = excluded.data, removed_at = NULL
+        |sql}]
+
+  let get_writer_rev =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{repo_rev} FROM space_writer
+              WHERE space = %string{space} AND did = %string{did}
+        |sql}]
+
+  let list_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @string{repo_rev}, @Octets{data},
+                @string{space_rev}, @int?{removed_at}
+              FROM space_writer
+              WHERE space = %string{space} AND space_rev > %string{after}
+              ORDER BY space_rev
+              LIMIT %int{limit}
+        |sql}]
+
+  let remove_writer =
+    [%rapper
+      get_opt
+        {sql| UPDATE space_writer
+              SET space_rev = %string{space_rev}, removed_at = %int{removed_at}
+              WHERE space = %string{space} AND did = %string{did}
+              AND removed_at IS NULL
+              RETURNING @string{did}
+        |sql}]
+
+  (* registrations. one that has expired stays, because the app still has to be told
+     if the space is deleted *)
+
+  let get_registration_expiry =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{expires_at} FROM space_registration
+              WHERE space = %string{space} AND endpoint = %string{endpoint}
+              AND token = %string{token}
+        |sql}]
+
+  let count_registrations space =
+    [%rapper
+      get_one
+        {sql| SELECT count(*) AS @int{count} FROM space_registration
+              WHERE space = %string{space}
+        |sql}]
+      ~space
+
+  let put_registration =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_registration (space, endpoint, token,
+                credential_id, expires_at)
+              VALUES (%string{space}, %string{endpoint}, %string{token},
+                %string{credential_id}, %int{expires_at})
+              ON CONFLICT (space, endpoint, token) DO UPDATE SET
+                credential_id = excluded.credential_id,
+                expires_at = excluded.expires_at, expiry_notified = 0
+        |sql}]
+
+  let list_registrations space =
+    [%rapper
+      get_many
+        {sql| SELECT @string{endpoint}, @string{token} FROM space_registration
+              WHERE space = %string{space}
+        |sql}]
+      ~space
+
+  let list_active_registrations =
+    [%rapper
+      get_many
+        {sql| SELECT @string{endpoint}, @string{token}, @int{expires_at}
+              FROM space_registration
+              WHERE space = %string{space} AND expires_at > %int{now}
+        |sql}]
+
+  let claim_expired_registrations =
+    [%rapper
+      get_many
+        {sql| UPDATE space_registration SET expiry_notified = 1
+              WHERE space = %string{space} AND expires_at <= %int{now}
+              AND expiry_notified = 0
+              RETURNING @string{endpoint}, @string{token}
+        |sql}]
+
+  let delete_registration =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_registration
+              WHERE space = %string{space} AND endpoint = %string{endpoint}
+              AND token = %string{token} AND expires_at <= %int{expired_by}
+        |sql}]
+
+  let delete_registrations_by_credential =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_registration
+              WHERE space = %string{space}
+              AND credential_id IN (SELECT value FROM json_each(%string{ids}))
+        |sql}]
+
+  let delete_expired_registrations =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_registration
+              WHERE space = %string{space} AND expires_at <= %int{now}
         |sql}]
 
   let delete_registrations space =
@@ -495,14 +622,27 @@ type tx =
   ; conn: Caqti_lwt.connection
   ; mutable changed_blobs: Cid.t list
         (** ones that something started to use, or doesn't use anymore *)
-  ; mutable released_blobs: Cid.t list }
+  ; mutable released_blobs: Cid.t list
+  ; mutable updates: update list
+        (** what changed about the writers of the account's own spaces, from the last
+            change to the first *)
+  ; mutable changed_elsewhere: Space_uri.space list
+        (** spaces of others that the account wrote to *) }
+
+let new_tx store conn =
+  { store
+  ; conn
+  ; changed_blobs= []
+  ; released_blobs= []
+  ; updates= []
+  ; changed_elsewhere= [] }
 
 (* saves everything that [f] does, or nothing if it fails. it can only use the store
    through the transaction it's given *)
 let transact store (f : tx -> 'a Lwt.t) : 'a Lwt.t =
   let%lwt result, changed_blobs =
     User_store.write_transaction ~timeout:600. store (fun conn ->
-        let tx = {store; conn; changed_blobs= []; released_blobs= []} in
+        let tx = new_tx store conn in
         let%lwt result = f tx in
         (* a blob can move from one record to another, so this has to be last *)
         let%lwt () = User_store.delete_unused_blobs tx.released_blobs conn in
@@ -890,6 +1030,167 @@ let delete_members tx space : unit Lwt.t =
   let$! () = Queries.delete_members (Space_uri.space_to_string space) tx.conn in
   Lwt.return_unit
 
+(* writers, which is everyone whose repo is part of a space. each change gives the space
+   a new rev *)
+
+(* what comes after [previous], which has to be the space's rev *)
+let add_update tx space ~previous writer =
+  tx.updates <- {space; writer; previous} :: tx.updates
+
+let put_writer tx space ~did ~rev ~data : unit Lwt.t =
+  assert_authority tx space ;
+  let%lwt previous = get_space_rev tx.conn space in
+  let space_rev = Tid.next previous in
+  let$! () =
+    Queries.put_writer
+      ~space:(Space_uri.space_to_string space)
+      ~did ~space_rev ~repo_rev:rev ~data tx.conn
+  in
+  add_update tx space ~previous {did; state= Written {rev; data}; space_rev} ;
+  Lwt.return_unit
+
+(* the last rev of a repo that's known. also of one that was removed, which is only part
+   of the space again once there's a newer one *)
+let get_writer_rev conn space ~did : Tid.t option Lwt.t =
+  let$! rev =
+    Queries.get_writer_rev ~space:(Space_uri.space_to_string space) ~did conn
+  in
+  Lwt.return rev
+
+(* in the order of their changes. [cursor] is the space's rev at the last one on the
+   previous page *)
+let list_writers ?(cursor = "") conn space ~limit : writer list Lwt.t =
+  let$! rows =
+    Queries.list_writers
+      ~space:(Space_uri.space_to_string space)
+      ~after:cursor ~limit conn
+  in
+  Lwt.return
+    (List.map
+       (fun (did, rev, data, space_rev, removed_at) ->
+         { did
+         ; state= (if removed_at = None then Written {rev; data} else Removed)
+         ; space_rev } )
+       rows )
+
+(* does nothing for those who aren't writers *)
+let remove_writers tx space dids : unit Lwt.t =
+  assert_authority tx space ;
+  Lwt_list.iter_s
+    (fun did ->
+      let%lwt previous = get_space_rev tx.conn space in
+      let space_rev = Tid.next previous in
+      let$! removed =
+        Queries.remove_writer
+          ~space:(Space_uri.space_to_string space)
+          ~did ~space_rev ~removed_at:(Util.Time.now_ms ()) tx.conn
+      in
+      if Option.is_some removed then
+        add_update tx space ~previous {did; state= Removed; space_rev} ;
+      Lwt.return_unit )
+    dids
+
+(* registrations of apps, which are active until they expire *)
+
+let registration_of_row (endpoint, token) : registration = {endpoint; token}
+
+let has_registration conn space ({endpoint; token} : registration) : bool Lwt.t
+    =
+  let$! found =
+    Queries.get_registration_expiry
+      ~space:(Space_uri.space_to_string space)
+      ~endpoint ~token conn
+  in
+  Lwt.return (Option.is_some found)
+
+(* whether it has expired, and wasn't renewed since *)
+let is_registration_expired conn space ({endpoint; token} : registration) ~now :
+    bool Lwt.t =
+  let$! found =
+    Queries.get_registration_expiry
+      ~space:(Space_uri.space_to_string space)
+      ~endpoint ~token conn
+  in
+  Lwt.return (Option.fold found ~none:false ~some:(fun at -> at <= now))
+
+(* for each space *)
+let max_registrations = ref 1000
+
+(* adds one, or renews it. false if there are too many *)
+let put_registration tx space ({endpoint; token} as registration : registration)
+    ~credential_id ~expires_at ~now : bool Lwt.t =
+  assert_authority tx space ;
+  let space_uri = Space_uri.space_to_string space in
+  let%lwt has_room =
+    if%lwt has_registration tx.conn space registration then Lwt.return_true
+    else
+      let has_room () =
+        let$! count = Queries.count_registrations space_uri tx.conn in
+        Lwt.return (count < !max_registrations)
+      in
+      if%lwt has_room () then Lwt.return_true
+      else
+        let$! () =
+          Queries.delete_expired_registrations ~space:space_uri ~now tx.conn
+        in
+        has_room ()
+  in
+  if not has_room then Lwt.return_false
+  else
+    let$! () =
+      Queries.put_registration ~space:space_uri ~endpoint ~token ~credential_id
+        ~expires_at tx.conn
+    in
+    Lwt.return_true
+
+let list_registrations conn space : registration list Lwt.t =
+  let$! rows =
+    Queries.list_registrations (Space_uri.space_to_string space) conn
+  in
+  Lwt.return (List.map registration_of_row rows)
+
+(* with the time when each expires *)
+let list_active_registrations conn space ~now : (registration * int) list Lwt.t
+    =
+  let$! rows =
+    Queries.list_active_registrations
+      ~space:(Space_uri.space_to_string space)
+      ~now conn
+  in
+  Lwt.return
+    (List.map
+       (fun (endpoint, token, expires_at) ->
+         (registration_of_row (endpoint, token), expires_at) )
+       rows )
+
+(* the ones that have expired since this was last called. each has to be told once *)
+let claim_expired_registrations tx space ~now : registration list Lwt.t =
+  let$! rows =
+    Queries.claim_expired_registrations
+      ~space:(Space_uri.space_to_string space)
+      ~now tx.conn
+  in
+  Lwt.return (List.map registration_of_row rows)
+
+(* only if it had expired by [expired_by], if that's given *)
+let delete_registration ?(expired_by = max_int) tx space
+    ({endpoint; token} : registration) : unit Lwt.t =
+  let$! () =
+    Queries.delete_registration
+      ~space:(Space_uri.space_to_string space)
+      ~endpoint ~token ~expired_by tx.conn
+  in
+  Lwt.return_unit
+
+(* the ones that were last renewed along with these credentials *)
+let delete_registrations_by_credential tx space ids : unit Lwt.t =
+  let$! () =
+    Queries.delete_registrations_by_credential
+      ~space:(Space_uri.space_to_string space)
+      ~ids:(json_strings ids) tx.conn
+  in
+  Lwt.return_unit
+
 (* writes *)
 
 (* what's stored for a record *)
@@ -914,20 +1215,13 @@ let check_write ~collection ~rkey =
   if not (Util.Syntax.is_record_key rkey) then
     Errors.invalid_request "invalid rkey"
 
-(* notes the new state of the account's own repo in a space that it's the authority
-   for. the space gets a new rev with it. for other spaces, their authority does this *)
-let record_own_write tx (space : Space_uri.space) ({rev; hash} : repo) :
-    unit Lwt.t =
-  if space.authority <> tx.store.did then Lwt.return_unit
-  else
-    let uri = Space_uri.space_to_string space in
-    let$! latest = Queries.get_space_rev uri tx.conn in
-    let$! () =
-      Queries.put_writer ~space:uri ~did:tx.store.did
-        ~space_rev:(Tid.next latest) ~repo_rev:rev ~data:(Lthash.digest hash)
-        tx.conn
-    in
-    Lwt.return_unit
+(* the authority of a space has to hear of every new state of the account's repo in it *)
+let note_change tx (space : Space_uri.space) ({rev; hash} : repo) : unit Lwt.t =
+  if space.authority = tx.store.did then
+    put_writer tx space ~did:tx.store.did ~rev ~data:(Lthash.digest hash)
+  else (
+    tx.changed_elsewhere <- space :: tx.changed_elsewhere ;
+    Lwt.return_unit )
 
 type encoded = {cid: Cid.t; data: bytes; blobs: Cid.t list}
 
@@ -1184,7 +1478,7 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
     let%lwt cids = save [] 0 writes in
     let$! () = put_repo () in
     let repo = {rev; hash} in
-    let%lwt () = record_own_write tx space repo in
+    let%lwt () = note_change tx space repo in
     Lwt.return_some {repo; cids}
 
 (* deletes every record that's not in one of the collections [keep], and the log with
@@ -1232,5 +1526,5 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
         Queries.put_repo ~space:uri ~rev ~hash:(Lthash.to_state hash) conn
       in
       let repo = {rev; hash} in
-      let%lwt () = record_own_write tx space repo in
+      let%lwt () = note_change tx space repo in
       Lwt.return_some repo

@@ -212,6 +212,16 @@ let update (tx : Store.tx) space policy : change Lwt.t =
   in
   Lwt.return {writes= policy_writes @ member_writes; points; exclusions= 0}
 
+(* the repos of those who can't write anymore aren't part of the space from now on.
+   its authority always can, whatever the list says.
+
+   a new policy doesn't do this. someone who doesn't want more people to write to a space
+   doesn't have to want everything gone that they wrote before *)
+let remove_writers (tx : Store.tx) (space : Util.Space_uri.space) dids :
+    unit Lwt.t =
+  Store.remove_writers tx space
+    (List.filter (fun did -> did <> space.authority) dids)
+
 (* adds [members], or changes what they can do. if someone is on the list more than once,
    the last one counts *)
 let put_members (tx : Store.tx) space members : change Lwt.t =
@@ -236,6 +246,13 @@ let put_members (tx : Store.tx) space members : change Lwt.t =
       (0, 0) members
   in
   let%lwt () = Store.put_members tx space members in
+  let%lwt () =
+    remove_writers tx space
+      (List.filter_map
+         (fun (did, ({write; _} : Policy.access)) ->
+           if write then None else Some did )
+         members )
+  in
   let%lwt () = assert_can_publish_members tx.conn space policy in
   let%lwt writes =
     if Policy.publishes_members policy then
@@ -250,6 +267,7 @@ let put_members (tx : Store.tx) space members : change Lwt.t =
 let remove_members (tx : Store.tx) space dids : change Lwt.t =
   let%lwt policy = get_policy_with_members tx.conn space in
   let%lwt removed = Store.remove_members tx space dids in
+  let%lwt () = remove_writers tx space removed in
   let%lwt writes =
     if Policy.publishes_members policy then
       publish_records tx space ~collection:Policy.member_collection

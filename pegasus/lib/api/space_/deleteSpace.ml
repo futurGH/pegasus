@@ -4,9 +4,8 @@ let handler =
   Common.handler (fun ctx ->
       let%lwt {space} = Xrpc.parse_body ctx.req input_of_yojson in
       let space = Common.parse_space space in
-      let did = Common.assert_authority ctx space (ManageSpace Delete) in
-      (* it's fine if it was deleted before *)
-      let%lwt (_ : bool) =
-        Common.transact ctx ~did (fun tx -> Space.Store.delete_space tx space)
+      let (_ : string) =
+        Common.assert_authority ctx space (ManageSpace Delete)
       in
+      let%lwt () = Space.Changes.delete_space space ctx.db in
       Dream.empty `OK )

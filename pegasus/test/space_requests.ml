@@ -123,7 +123,12 @@ let handlers =
       ; ("listRepoOps", (`GET, ListRepoOps.handler))
       ; ("getRepo", (`GET, GetRepo.handler))
       ; ("getDelegationToken", (`GET, GetDelegationToken.handler))
-      ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler)) ]
+      ; ("authorizeSpaceSync", (`POST, AuthorizeSpaceSync.handler))
+      ; ("listWriters", (`GET, ListWriters.handler))
+      ; ("removeWriter", (`POST, RemoveWriter.handler))
+      ; ("notifyRepoUpdate", (`POST, NotifyRepoUpdate.handler))
+      ; ("notifyCredentialsRevoked", (`POST, NotifyCredentialsRevoked.handler))
+      ]
 
 let request ?body ?(query = []) ~auth db name =
   let method_, handler = List.assoc name handlers in
@@ -486,3 +491,84 @@ let full_policy ?(public_read = false) ?(public_write = false) ?allowed_apps
         [("allowedApps", strings apps)] )
     @ [ ("publishPolicy", `Bool publish_policy)
       ; ("publishMembers", `Bool publish_members) ] )
+
+(* other services, for tests that need them. they're all on one server on this machine *)
+
+let answers : (string, Dream.request -> Dream.response Lwt.t) Hashtbl.t =
+  Hashtbl.create 10
+
+let requests : Dream.request list ref = ref []
+
+let path_of req = fst (Dream.split_target (Dream.target req))
+
+let serve () =
+  let socket = Unix.socket PF_INET SOCK_STREAM 0 in
+  Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) ;
+  let port =
+    match Unix.getsockname socket with ADDR_INET (_, port) -> port | _ -> 0
+  in
+  Unix.close socket ;
+  Lwt.async (fun () ->
+      Util.Http.serve ~interface:"127.0.0.1" ~port (fun req ->
+          requests := req :: !requests ;
+          match Hashtbl.find_opt answers (path_of req) with
+          | Some answer ->
+              answer req
+          | None ->
+              Dream.empty `Not_Found ) ) ;
+  let origin = Printf.sprintf "http://127.0.0.1:%d" port in
+  let rec wait () =
+    try%lwt Lwt.map ignore (Util.Http.fetch (Uri.of_string origin))
+    with _ ->
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait ()
+  in
+  let%lwt () = wait () in
+  Lwt.return origin
+
+let respond ?(status = `OK) ?(content_type = "application/json") body _ =
+  Dream.respond ~status ~headers:[("Content-Type", content_type)] body
+
+let respond_json json = respond (Json.to_string json)
+
+let redirect_to url _ =
+  Dream.respond ~status:`Found ~headers:[("Location", url)] ""
+
+(* using credentials *)
+
+(* someone else who has spaces, also on another server *)
+let forum = "did:web:forum.invalid"
+
+let forum_key = Kleidos.K256.generate_keypair () |> fst
+
+type reader = {credential: string; key: bytes}
+
+let get_credential ?expires_in ?(signing_key = k256 forum_key) space =
+  let key = new_key () in
+  let credential =
+    Space.Token.create_credential ?expires_in ~space ~key:(did_key key)
+      ~signing_key ()
+    |> Result.get_ok
+  in
+  {credential; key}
+
+let sign ?(scheme = Space.Token.scheme) ?(repo = did) {credential; key} =
+  let authorization = scheme ^ " " ^ credential in
+  let params =
+    {|("authorization" "atproto-space-audience");tag="atproto-space-credential"|}
+  in
+  let base =
+    Printf.sprintf
+      "\"authorization\": %s\n\
+       \"atproto-space-audience\": %s\n\
+       \"@signature-params\": %s"
+      authorization repo params
+  in
+  let signature =
+    Kleidos.P256.sign ~privkey:key ~msg:(Bytes.of_string base)
+    |> Bytes.to_string |> Base64.encode_string
+  in
+  [ ("Authorization", authorization)
+  ; ("Atproto-Space-Audience", repo)
+  ; ("Signature-Input", "sig=" ^ params)
+  ; ("Signature", "sig=:" ^ signature ^ ":") ]

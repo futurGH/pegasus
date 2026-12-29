@@ -6,15 +6,6 @@ module Mac = Space.Mac
 module Token = Space.Token
 module Archive = Space.Archive
 
-(* who else there is
-
-   both of these are on other servers. their names can't be looked up, so what's in the
-   cache is all that there is to know about them *)
-
-let forum = "did:web:forum.invalid"
-
-let forum_key = Kleidos.K256.generate_keypair () |> fst
-
 let with_db f =
   with_db (fun db ->
       publish_key forum (k256 forum_key) ;
@@ -29,38 +20,6 @@ let with_db f =
 let lobby = uri ~authority:forum "lobby"
 
 (* reading with a credential *)
-
-type reader = {credential: string; key: bytes}
-
-let get_credential ?expires_in ?(signing_key = k256 forum_key) space =
-  let key = new_key () in
-  let credential =
-    Token.create_credential ?expires_in ~space ~key:(did_key key) ~signing_key
-      ()
-    |> Result.get_ok
-  in
-  {credential; key}
-
-let sign ?(scheme = Token.scheme) ?(repo = did) {credential; key} =
-  let authorization = scheme ^ " " ^ credential in
-  let params =
-    {|("authorization" "atproto-space-audience");tag="atproto-space-credential"|}
-  in
-  let base =
-    Printf.sprintf
-      "\"authorization\": %s\n\
-       \"atproto-space-audience\": %s\n\
-       \"@signature-params\": %s"
-      authorization repo params
-  in
-  let signature =
-    Kleidos.P256.sign ~privkey:key ~msg:(Bytes.of_string base)
-    |> Bytes.to_string |> Base64.encode_string
-  in
-  [ ("Authorization", authorization)
-  ; ("Atproto-Space-Audience", repo)
-  ; ("Signature-Input", "sig=" ^ params)
-  ; ("Signature", "sig=:" ^ signature ^ ":") ]
 
 let accept_signature ?profile_tag profile key =
   let tag = Mac.tag profile in
@@ -394,7 +353,7 @@ let test_authorize_refusals db =
       ; String.sub (did_key (new_key ())) 8 40
       ; Kleidos.K256.(pubkey_to_did_key (derive_pubkey ~privkey:forum_key)) ]
   in
-  (* nobody would be told that notices never come *)
+  (* an app that can't be reached *)
   let notify =
     ( "notify"
     , `Assoc

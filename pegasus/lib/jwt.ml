@@ -176,8 +176,10 @@ let is_other_token_type header =
   | _ ->
       false
 
-(* if no did is provided, iss did will be assumed to be correct *)
-let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
+(* if no did is provided, iss did will be assumed to be correct. [audiences] is who it
+   can be for, which is this server unless a method says otherwise *)
+let verify_service_jwt ~nsid ?did ?(audiences = [Env.did])
+    ~(verify_sig : string -> string -> 'a) token =
   match decode_jwt token with
   | Error e ->
       Lwt.return_error @@ AuthRequired e
@@ -192,7 +194,7 @@ let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
       let lxm = payload |> member "lxm" |> to_string_option in
       let now = int_of_float (Unix.gettimeofday ()) in
       if exp < now then Lwt.return_error @@ ExpiredToken "token expired"
-      else if aud <> Env.did then
+      else if not (List.mem aud audiences) then
         Lwt.return_error
         @@ InvalidToken "jwt audience does not match service did"
       else

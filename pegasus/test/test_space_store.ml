@@ -667,8 +667,9 @@ let test_spaces =
                NULL)"
               uri
           ; Printf.sprintf
-              "INSERT INTO space_registration VALUES ('%s', 'e', 't', 1, 0)" uri
-          ]
+              "INSERT INTO space_registration VALUES ('%s', 'e', 't', 1, 0, \
+               'c')"
+              uri ]
       in
       let%lwt before = get_repo ~space:own store in
       let%lwt deleted = delete_space () in
@@ -1163,9 +1164,7 @@ let test_simultaneous_writes =
         if store == second then
           (* like Store.transact, without its lock *)
           Util.Sqlite.transaction ~immediate:true store.db (fun conn ->
-              Store.apply_writes
-                {store; conn; changed_blobs= []; released_blobs= []}
-                other writes )
+              Store.apply_writes (Store.new_tx store conn) other writes )
         else write store writes
       in
       let%lwt commits =

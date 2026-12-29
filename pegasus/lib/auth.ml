@@ -269,11 +269,11 @@ let get_session_info identifier db =
     ; active
     ; status }
 
-(* for accounts that don't exist here yet; raises unless the token was issued
+(* for accounts that don't have to be here; raises unless the token was issued
    by [did] for this method *)
-let verify_did_ownership ~nsid ~did token =
+let verify_did_ownership ~nsid ~did ?audiences token =
   match%lwt
-    Jwt.verify_service_jwt ~nsid ~did
+    Jwt.verify_service_jwt ~nsid ~did ?audiences
       ~verify_sig:(fun _did pk ->
         Lwt.return
         @@ Jwt.verify_jwt token ~pubkey:(Kleidos.parse_multikey_str pk) )
@@ -728,6 +728,7 @@ module Verifiers = struct
     | OAuth
     | Refresh
     | Session
+    | SpaceCredential
     | SpaceRead
     | Authorization
     | AuthorizationOrSession
@@ -749,6 +750,8 @@ module Verifiers = struct
         refresh
     | Session ->
         session
+    | SpaceCredential ->
+        space_credential
     | SpaceRead ->
         space_read
     | Authorization ->
