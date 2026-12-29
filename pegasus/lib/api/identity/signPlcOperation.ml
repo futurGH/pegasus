@@ -18,7 +18,12 @@ let handler =
             ~did db
         with
         | Ok () -> (
-          match%lwt Plc.get_latest_operation did with
+          match%lwt
+            Plc.with_update_lock did (fun () ->
+                (* it can only be submitted if nothing else is before that *)
+                let%lwt () = Kem_backfill.hold_off ~did db in
+                Plc.get_latest_operation did )
+          with
           | Ok latest ->
               if
                 not

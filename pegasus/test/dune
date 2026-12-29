@@ -18,6 +18,7 @@
   test_put_record
   test_apply_writes
   test_kem_key
+  test_kem_backfill
   test_identity_update
   test_reserved_keys
   test_disconnects

@@ -470,8 +470,7 @@ let test_handles =
       let%lwt result = update "sixth" in
       check string "tried again" "ok" result ;
       let%lwt () = check_names "tried again" "sixth" in
-      check int "no locks are left" 0
-        (Hashtbl.length Identity_util.updating_handles) ;
+      check int "no locks are left" 0 (Hashtbl.length Plc.updating) ;
       Lwt.return_unit )
 
 let test_failures () =
