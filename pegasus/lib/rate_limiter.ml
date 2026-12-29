@@ -18,6 +18,7 @@ let create ~duration_ms ~points =
 
 let now_ms () = Unix.gettimeofday () *. 1000.0
 
+(* gives them back if [points] is negative *)
 let consume t ~key ~points =
   let now = now_ms () in
   let bucket =
@@ -44,7 +45,7 @@ let consume t ~key ~points =
       ; ms_before_next
       ; consumed_points= t.max_points - bucket.points }
   else (
-    bucket.points <- bucket.points - points ;
+    bucket.points <- min t.max_points (bucket.points - points) ;
     Ok
       { limit= t.max_points
       ; duration_ms= t.duration_ms
