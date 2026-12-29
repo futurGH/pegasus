@@ -661,6 +661,15 @@ let test_moved_authority db origin =
   let%lwt () = run db in
   let%lwt () = check_outbox db "found" [] in
   check int "asked the new one" 3 (List.length !hosts) ;
+  (* it says no, and is still the one to ask *)
+  publish forum ~endpoint:origin ;
+  make_known forum ;
+  answer_status notify_repo_update 400 ;
+  forget_received () ;
+  let%lwt _ = put db lobby path ~value:(record "d") in
+  let%lwt () = run db in
+  let%lwt () = check_outbox db "refused" [] in
+  check int "asked once" 1 (count_received notify_repo_update ()) ;
   let host = Env.hostname in
   List.iter
     (fun (endpoint, expected) ->
@@ -719,9 +728,26 @@ let test_fairness db origin =
   check int "only some of the slow ones" 3 !most ;
   Lwt.wakeup_later release () ;
   let%lwt () = running in
-  List.iter2 ( := ) limits before ;
   check int "never more" 3 !most ;
-  check_outbox db "all of them" []
+  let%lwt () = check_outbox db "all of them" [] in
+  (* no more than that in all, whoever they're from *)
+  List.iter2 ( := ) limits [1; 3; 200] ;
+  most := 0 ;
+  answer_with notify_repo_update (fun _ ->
+      incr at_once ;
+      most := max !most !at_once ;
+      let%lwt () = Lwt_unix.sleep 0.05 in
+      decr at_once ; Dream.empty `OK ) ;
+  let space = uri ~authority:forum "all" in
+  let%lwt _ = put db space path in
+  let%lwt _ =
+    succeed ~auth db "putRecord"
+      (at ~repo:other_did space path [("record", record "hi")])
+  in
+  let%lwt () = run db in
+  List.iter2 ( := ) limits before ;
+  check int "one after the other" 1 !most ;
+  check_outbox db "both" []
 
 (* even if those who have slow ones on the way are many *)
 let test_room_for_others db origin =
@@ -1072,6 +1098,10 @@ let test_wrong_notices db _ =
       ; uri ~authority:"did:plc:nobody" "own"
       ; uri ~authority:other_did "own"
       ; uri ~space_type:"com.example.other" "own" ]
+  in
+  (* nobody's key is looked up for an account that isn't here *)
+  let%lwt () =
+    refuse_notice db (notice lobby) not_found ~auth:(bearer "a.b.c")
   in
   let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
   refuse_notice db (notice space) not_found
@@ -2245,6 +2275,12 @@ let test_expiry db origin =
   check int "only for the other" 1
     (List.length (get_updates ~token:"renewed" ())) ;
   let%lwt () = check_outbox db "noted" [("expired", space, "secret")] in
+  let%lwt active =
+    Store.read store (fun conn ->
+        Store.list_active_registrations conn (parsed space) ~now:!time )
+  in
+  check (list string) "still registered" ["renewed"]
+    (List.map (fun (({token; _} : Store.registration), _) -> token) active) ;
   answer_status notify_space_update 500 ;
   let%lwt () = run db in
   let%lwt _ = put db space path ~value:(record "b") in
@@ -2631,7 +2667,20 @@ let test_revoking db _ =
       (fun _ -> expect "many" ids (200, ""))
       (List.init 100 Fun.id)
   in
-  expect "too many" ["a"] (429, "RateLimitExceeded")
+  let limited = (429, "RateLimitExceeded") in
+  let%lwt () = expect "too many" ["a"] limited in
+  (* the same account can be told by other authorities as well *)
+  let find what =
+    "com.atproto.space.notifyCredentialsRevoked-credentials-" ^ what
+  in
+  Hashtbl.remove Rate_limiter.Route.limiters (find "10000") ;
+  let {buckets; _} : Rate_limiter.t =
+    Hashtbl.find Rate_limiter.Route.limiters (find "20000")
+  in
+  let bucket = Hashtbl.find buckets did in
+  check int "left" 10_000 bucket.points ;
+  bucket.points <- 0 ;
+  expect "too many for the account" ["a"] limited
 
 (* the owner of a space, on the same server as the repos in it *)
 let test_revoking_registrations db origin =
@@ -2653,6 +2702,10 @@ let test_revoking_registrations db origin =
   let%lwt body = register db space origin ~token:"another" in
   let second, _ = Space.Token.describe_credential (text "credential" body) in
   let%lwt _ = revoke db space [first] ~auth:(auth ()) in
+  (* nor does one for another space *)
+  let%lwt other = create_public db ~skey:"other" in
+  let%lwt status, _ = revoke db other [second] ~auth:(auth ()) in
+  check int "nothing to do" 200 status ;
   let%lwt () = check_registrations "renewed since" space ["another"] in
   let%lwt _ =
     succeed db "putRecord" ~auth:(Session other_did)
