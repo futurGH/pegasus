@@ -17,7 +17,7 @@ Use these in order. With Docker, put `docker compose exec pds` in front of them.
 5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
 6. `pegasus kem-keys publish --all` does the rest.
 
-Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with.
+Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If there was trouble with any account, it says so at the end and exits with 1.
 
 `--limit` and `--all` leave out accounts that the directory refused before, and accounts whose key was in their document once and has been removed since. Their owners may have done that on purpose. Publishing such an account by itself tries it again or puts the key back.
 
@@ -36,7 +36,7 @@ Each update is a signed operation in a public, append-only log, against the iden
 | We update an account that has moved away | We interfere with another host's account | The document has to name our signing key, rotation key and address |
 | An account's owner is changing or moving their identity | The operation they were given is refused | The account is left alone while they have a code for an operation, and for an hour after they got one |
 | Two updates, or a restart, race | Duplicate operations, or two different keys | A key is only saved where there was none. One update per account at a time, and one published key at a time |
-| Many keys at once | The PLC directory is overloaded or rate limits us | One account at a time with a second in between, and a pause for all of them if the directory has trouble |
+| Many keys at once | The PLC directory is overloaded or rate limits us | One account at a time with a second in between, and a pause for all of them if the directory has trouble with several |
 
 ## How it works
 
@@ -79,7 +79,7 @@ For each account, the server:
 
 An account that was skipped is looked at again when its key is next asked for. For the use of a space, that's at most once an hour.
 
-Whatever interrupts this, starting over is safe, because every step can be repeated. The result is one key and one operation. The `#identity` event can be sent twice if the server stops right after the first one, which is harmless. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, all accounts wait for a minute, then for two, and so on up to an hour. After that, the accounts with the fewest attempts go first, so one that keeps failing doesn't hold up the others. An operation that the directory refuses isn't tried again by itself.
+Whatever interrupts this, starting over is safe, because every step can be repeated. The result is one key and one operation. The `#identity` event can be sent twice if the server stops right after the first one, which is harmless. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, the account waits for a minute, then for two, and so on up to an hour. If the same happens to the next account, all of them wait for a minute, then for two, and so on up to five minutes. After that, the accounts with the fewest attempts go first, so one that keeps failing doesn't hold up the others. An operation that the directory refuses isn't tried again by itself.
 
 Handle changes and operations that owners submit take the same lock on the account, so the server never makes two operations from the same one.
 

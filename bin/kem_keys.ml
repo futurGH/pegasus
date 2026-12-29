@@ -346,7 +346,8 @@ let find_accounts_to_publish ~limit db =
   let leave_out actor reason hint =
     say "Leaving out %s: %s%s." (name actor) reason hint
   in
-  let%lwt ready, _ =
+  let trouble = ref 0 in
+  let%lwt ready, count =
     fold_accounts
       (fun (ready, count) (actor : actor) ->
         let%lwt finding = inspect actor db in
@@ -371,16 +372,22 @@ let find_accounts_to_publish ~limit db =
               to_put_back ;
             unchanged
         | Error reason, _ ->
-            leave_out actor reason "" ; unchanged
+            incr trouble ; leave_out actor reason "" ; unchanged
         | Ok (Listed | Blocked _), _ ->
             unchanged )
       ([], 0) db
   in
   if ready = [] then
-    say
-      "There are no keys to publish. To see why an account was left out: \
-       pegasus kem-keys check" ;
-  Lwt.return (List.rev ready, false)
+    if !trouble > 0 then
+      stop "No keys were published, since there was trouble with %s."
+        (accounts !trouble)
+    else
+      say
+        "There are no keys to publish. To see why an account was left out: \
+         pegasus kem-keys check" ;
+  (* doesn't matter if there were enough others *)
+  if count >= limit then trouble := 0 ;
+  Lwt.return (List.rev ready, !trouble)
 
 let confirm ~yes count =
   say
@@ -513,14 +520,16 @@ let publish_one ~impatient ~restore (actor : actor) db =
 let publish ~yes target =
   let%lwt db = connect () in
   let impatient = match target with Account _ -> false | _ -> true in
-  let%lwt ready, restore =
+  (* [left_out] is how many there was trouble with *)
+  let%lwt ready, left_out, restore =
     match target with
     | Account id ->
-        find_account_to_publish id db
-    | Limit limit ->
-        find_accounts_to_publish ~limit db
-    | All ->
-        find_accounts_to_publish ~limit:max_int db
+        let%lwt ready, restore = find_account_to_publish id db in
+        Lwt.return (ready, 0, restore)
+    | Limit _ | All ->
+        let limit = match target with Limit limit -> limit | _ -> max_int in
+        let%lwt ready, left_out = find_accounts_to_publish ~limit db in
+        Lwt.return (ready, left_out, false)
   in
   let total = List.length ready in
   if total = 0 then Lwt.return_unit
@@ -538,10 +547,10 @@ let publish ~yes target =
     in
     List.iter stop_for Sys.[sigint; sigterm; sighup] ;
     let published = ref 0 in
-    let stuck = ref 0 in
+    let stuck = ref left_out in
     let finish_early reason =
       stop "%s\nPublished %d of %d. To carry on with the rest, run this again."
-        reason !published total
+        reason !published (total + left_out)
     in
     (* [stuck_in_a_row] is about the directory, [stuck] about what's left *)
     let rec go index stuck_in_a_row = function

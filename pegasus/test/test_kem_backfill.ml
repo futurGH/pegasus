@@ -1133,7 +1133,7 @@ let test_worker ~endpoint directory =
   let blocked =
     new_account directory "blocked" ~change:(fun op -> {op with services= []})
   in
-  (* trouble with the directory pauses everything *)
+  (* trouble with the directory pauses everything, once it's not just with one *)
   Directory.always directory Read (fun _ -> Directory.error 429 "slow down") ;
   let%lwt () =
     Lwt_list.iter_s (fun did -> Kem_backfill.request_now ~did db) dids
@@ -1152,7 +1152,7 @@ let test_worker ~endpoint directory =
          in
          Lwt_unix.sleep 0.3 ) ]
   in
-  check int "requests during the pause" 1 (List.length directory.requests) ;
+  check int "requests before the pause" 2 (List.length directory.requests) ;
   let next =
     sql "SELECT min(next_attempt_at) FROM kem_publication"
     |> List.hd |> List.hd |> int_of_string
@@ -1191,41 +1191,55 @@ let test_worker ~endpoint directory =
 (* trouble with one account only slows down the others *)
 let test_worker_with_bad_account ~endpoint directory =
   let bad = new_account directory "bad" in
-  let good = List.map (new_account directory) ["a"; "b"] in
-  let ask did next =
+  let good = List.map (new_account directory) ["a"; "b"; "c"] in
+  let ask did ~attempts =
     run_sql
       (Printf.sprintf
          "INSERT INTO kem_publication (did, state, attempts, next_attempt_at, \
-          updated_at) VALUES ('%s', 'queued', %d, 0, %d)"
-         did
-         (if did = bad then 1 else 0)
-         next )
+          updated_at) VALUES ('%s', 'queued', %d, 0, 0)"
+         did attempts )
   in
-  List.iteri (fun i did -> ask did i) (bad :: good) ;
-  let answer = ref (Directory.error 500 "Internal Server Error") in
   Directory.always directory Read (fun as_usual ->
       match directory.requests with
       | (_, did) :: _ when did = bad ->
-          !answer
+          Directory.error 500 "Internal Server Error"
       | _ ->
           as_usual () ) ;
-  let%lwt () =
+  let tries () =
+    List.length (List.filter (fun (_, did) -> did = bad) directory.requests)
+  in
+  let is_published did =
+    let state, _, _ = row did in
+    state = "published"
+  in
+  let run_until what condition =
     Lwt.pick
       [ Kem_backfill.run ~endpoint ~poll_interval:0.05 ~spacing:0. db
-      ; until "the others are published" (fun () ->
-            List.for_all
-              (fun did ->
-                let state, _, _ = row did in
-                state = "published" )
-              good
-            &&
-            let _, detail, _ = row bad in
-            detail <> "" ) ]
+      ; until what condition ]
   in
-  let%lwt () = Lwt_list.iter_s (check_published directory) good in
-  check (option string) "the last one" (Some bad)
-    (Option.map snd (List.nth_opt directory.requests 0)) ;
-  Lwt.return_unit
+  (* it's the first one, and doesn't delay the others *)
+  ask bad ~attempts:0 ;
+  List.iter (ask ~attempts:1) (List.take 2 good) ;
+  let%lwt () =
+    run_until "the others are published" (fun () ->
+        List.for_all is_published (List.take 2 good) )
+  in
+  check int "tried once" 1 (tries ()) ;
+  (* the same if it's the only one that's left, however often it was tried *)
+  let last = List.nth good 2 in
+  let again () =
+    run_sql
+      (Printf.sprintf
+         "UPDATE kem_publication SET next_attempt_at = 0 WHERE did = '%s'" bad )
+  in
+  let%lwt () =
+    run_until "one that's asked for later is published" (fun () ->
+        let state, _, _ = row last in
+        if tries () < 5 then again ()
+        else if state = "none" then ask last ~attempts:0 ;
+        state = "published" )
+  in
+  Lwt_list.iter_s (check_published directory) good
 
 let test_fold_accounts ~endpoint:_ directory =
   let names = List.init 5 string_of_int in
@@ -1256,6 +1270,12 @@ let test_retry_delay () =
     (List.map
        (fun attempts -> Kem_backfill.retry_delay ~attempts / Util.Time.minute)
        [0; 1; 2; 3; 6; 7; 100; max_int] )
+
+let test_pause () =
+  check (list int) "minutes" [0; 0; 1; 2; 4; 5; 5; 5]
+    (List.map
+       (fun accounts -> Kem_backfill.pause ~accounts / Util.Time.minute)
+       [0; 1; 2; 3; 4; 5; 100; max_int] )
 
 let test_generate ~endpoint:_ directory =
   let first = new_account directory "first" in
@@ -1465,7 +1485,8 @@ let () =
       , [ test "first use of a space" test_request
         ; test "worker" test_worker
         ; test "worker with a bad account" test_worker_with_bad_account
-        ; ("retry delay", `Quick, test_retry_delay) ] )
+        ; ("retry delay", `Quick, test_retry_delay)
+        ; ("pause", `Quick, test_pause) ] )
     ; ( "keys"
       , [ test "generate" test_generate
         ; test "every account" test_fold_accounts

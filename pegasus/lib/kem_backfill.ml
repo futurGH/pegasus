@@ -535,39 +535,48 @@ let request ~did db =
 let withdraw ~did db =
   Util.Sqlite.use_pool db @@ Queries.withdraw ~did |> Lwt.map Option.is_some
 
+(* how long to leave the directory alone once it had trouble with this many
+   accounts in a row. one could be that account's fault, and is only tried again
+   later itself. not too long, since accounts without trouble wait as well *)
+let pause ~accounts =
+  if accounts <= 1 then 0
+  else min (5 * Util.Time.minute) (retry_delay ~attempts:(accounts - 1))
+
 (* handles requests one at a time, including ones that another process puts in the
-   database. waits longer and longer while the directory has trouble *)
+   database *)
 let run ?endpoint ?(poll_interval = 5.) ?(spacing = 1.) db =
-  let rec loop ~failures ~paused_until ~reason =
+  (* [in_trouble] is the last account the directory had trouble with, unless
+     another one went fine since *)
+  let rec loop ~in_trouble ~failures ~paused_until ~reason =
     let now = Util.Time.now_ms () in
     match%lwt Util.Sqlite.use_pool db @@ Queries.next_due ~now with
     | None ->
         let%lwt () =
           Lwt.pick [Lwt_unix.sleep poll_interval; Lwt_condition.wait requested]
         in
-        loop ~failures ~paused_until ~reason
+        loop ~in_trouble ~failures ~paused_until ~reason
     | Some _ when now < paused_until ->
         let%lwt () =
           Util.Sqlite.use_pool db
           @@ Queries.postpone_due ~now ~until:paused_until ~detail:reason
         in
-        loop ~failures ~paused_until ~reason
+        loop ~in_trouble ~failures ~paused_until ~reason
     | Some did -> (
         let%lwt outcome = process ?endpoint ~did db in
         let%lwt () = Lwt_unix.sleep spacing in
         match outcome with
+        | Postponed {directory= true; _} when in_trouble = Some did ->
+            loop ~in_trouble ~failures ~paused_until ~reason
         | Postponed {directory= true; reason} ->
             let failures = failures + 1 in
-            let paused_until =
-              Util.Time.now_ms () + retry_delay ~attempts:failures
-            in
-            loop ~failures ~paused_until ~reason
+            let paused_until = Util.Time.now_ms () + pause ~accounts:failures in
+            loop ~in_trouble:(Some did) ~failures ~paused_until ~reason
         | _ ->
-            loop ~failures:0 ~paused_until:0 ~reason:"" )
+            loop ~in_trouble:None ~failures:0 ~paused_until:0 ~reason:"" )
   in
   let rec restart () =
     let%lwt () =
-      try%lwt loop ~failures:0 ~paused_until:0 ~reason:""
+      try%lwt loop ~in_trouble:None ~failures:0 ~paused_until:0 ~reason:""
       with exn ->
         Log.err (fun log ->
             log "adding KEM keys was interrupted: %s" (Printexc.to_string exn) ) ;
