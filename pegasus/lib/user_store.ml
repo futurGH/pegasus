@@ -944,12 +944,12 @@ let get_blob_usage t cid : blob_usage Lwt.t =
 
 (* where a blob's file should be instead, if it's not in the right place. ones that
    nothing uses stay where they are *)
-let better_storage t : blob_usage -> Blob_store.storage option = function
+let better_storage t cid : blob_usage -> Blob_store.storage option = function
   | {blob= Some {storage= S3_private _; _}; is_public= true; _}
     when Blob_store.has_cdn () ->
       Some S3
   | {blob= Some {storage= S3; _}; is_public= false; is_in_space= true} ->
-      Some (Blob_store.new_private_storage ~did:t.did)
+      Some (Blob_store.new_private_storage ~did:t.did ~cid)
   | _ ->
       None
 
@@ -1000,7 +1000,7 @@ let write_file t cid storage data : (unit, write_error) Lwt_result.t =
   if is_claimed then Lwt.return_error `Being_deleted
   else
     Blob_store.put ~did:t.did ~cid ~storage data
-    |> Lwt_result.map_error (fun e -> `Failed e)
+    |> Lwt_result.map_error (fun e -> `Failed (Blob_store.error_to_string e))
 
 let account_exists t : bool Lwt.t =
   let%lwt ds = Data_store.connect () in
@@ -1066,7 +1066,7 @@ let start_using_file t cid storage (decide : blob_usage -> string option) :
             Log.warn (fun log ->
                 log "failed to delete blob %s of deleted account %s: %s"
                   (Cid.to_string cid) t.did
-                  (Blob_store.delete_error_to_string e) ) ;
+                  (Blob_store.error_to_string e) ) ;
             Lwt.return_unit
       in
       (* writing the file created this again. it's only deleted if it's empty *)
@@ -1090,6 +1090,34 @@ let matches_cid (cid : Cid.t) data : bool Lwt.t =
   let%lwt digest = hash Digestif.SHA256.empty 0 in
   Lwt.return (String.equal digest (Bytes.to_string cid.digest.contents))
 
+let fetch_file t ({cid; storage; _} : blob) =
+  Blob_store.fetch ~did:t.did ~cid ~storage
+
+(* looks elsewhere if [fetch_file] didn't find a file, see Blob_store.other_places *)
+let find_file t (blob : blob) (fetched : (bytes option, Blob_store.error) result)
+    : (bytes option, Blob_store.error) Lwt_result.t =
+  let rec find = function
+    | [] ->
+        Lwt.return fetched
+    | storage :: others -> (
+      match%lwt fetch_file t {blob with storage} with
+      | Ok (Some data) ->
+          if%lwt matches_cid blob.cid data then Lwt.return_ok (Some data)
+          else find others
+      | Ok None | Error _ ->
+          find others )
+  in
+  match fetched with
+  (* s3 only says that a file is missing if the credentials can list files, and
+     refuses otherwise *)
+  | Ok None | Error (Refused _) ->
+      let%lwt others =
+        Blob_store.other_places ~did:t.did ~cid:blob.cid ~storage:blob.storage
+      in
+      find others
+  | Ok (Some _) | Error (No_answer _) ->
+      Lwt.return fetched
+
 (* limits how many blobs are in memory at once *)
 let moves = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
 
@@ -1112,9 +1140,10 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
   | None, _ | _, None ->
       Lwt.return `Not_moved
   | Some blob, Some storage -> (
-    match%lwt Blob_store.fetch ~did:t.did ~cid ~storage:blob.storage with
+    match%lwt fetch_file t blob >>= find_file t blob with
     | Error e ->
-        failed "%s" e ; Lwt.return `Try_again
+        failed "%s" (Blob_store.error_to_string e) ;
+        Lwt.return `Try_again
     | Ok None ->
         failed "its file is missing" ;
         Lwt.return `Not_moved
@@ -1146,9 +1175,16 @@ let move_blob_to_s3 t cid =
     | {blob= Some {storage= Local; _}; is_public; _}
       when Blob_store.uploads_to_s3 () ->
         if is_public then Some (Blob_store.public_storage ())
-        else Some (Blob_store.new_private_storage ~did:t.did)
+        else Some (Blob_store.new_private_storage ~did:t.did ~cid)
     | _ ->
         None )
+
+(* finds a blob's file if it's not where it should be, and writes it again *)
+let restore_file t cid : unit Lwt.t =
+  move_blob t cid (fun {is_public; _} ->
+      if is_public then Some (Blob_store.public_storage ())
+      else Some (Blob_store.new_private_storage ~did:t.did ~cid) )
+  >|= ignore
 
 let deletions = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
 
@@ -1176,7 +1212,7 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
           (Cid.to_string cid) t.did e )
   in
   let delete () = Blob_store.delete ~did:t.did ~cid ~storage in
-  try%lwt
+  let delete_file () =
     match storage with
     | Local ->
         write_transaction t (fun conn ->
@@ -1185,7 +1221,7 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
               | Ok () ->
                   Lwt.return_unit
               | Error e ->
-                  Lwt.fail_with (Blob_store.delete_error_to_string e)
+                  Lwt.fail_with (Blob_store.error_to_string e)
             else Lwt.return_unit )
     | S3 | S3_private _ ->
         Lwt_pool.use deletions (fun () ->
@@ -1203,6 +1239,27 @@ let delete_claimed_file t ~claimed_until (cid, storage_column, s3_key) :
                   write_transaction t try_again_soon
               | Error (No_answer e) ->
                   failed e ; Lwt.return_unit )
+  in
+  (* if the database was restored from a backup, the blob's row can be wrong about
+     where its file is, and this could be the only one *)
+  let is_needed () =
+    match%lwt get_blob_usage t cid with
+    | {blob= Some blob; _} ->
+        Blob_store.exists ~did:t.did ~cid ~storage:blob.storage
+        |> Lwt_result.map not
+    | {blob= None; _} ->
+        Lwt.return_ok false
+  in
+  try%lwt
+    match%lwt Lwt_pool.use deletions is_needed with
+    | Ok false ->
+        delete_file ()
+    | Ok true ->
+        let%lwt () = write_transaction t try_again_soon in
+        restore_file t cid
+    | Error e ->
+        failed (Blob_store.error_to_string e) ;
+        write_transaction t try_again_soon
   with exn ->
     failed (Printexc.to_string exn) ;
     Lwt.return_unit
@@ -1260,8 +1317,8 @@ let move_blobs t ~all cids : Cid.Set.t Lwt.t =
   in
   let should_retry cid =
     let%lwt usage = get_blob_usage t cid in
-    if Option.is_none (better_storage t usage) then Lwt.return_false
-    else move_blob t cid (better_storage t) >|= ( = ) `Try_again
+    if Option.is_none (better_storage t cid usage) then Lwt.return_false
+    else move_blob t cid (better_storage t cid) >|= ( = ) `Try_again
   in
   Cid.Set.union cids (Cid.Set.of_list misplaced)
   |> Cid.Set.elements
@@ -1422,8 +1479,10 @@ let connect ?create did : t Lwt.t =
               let location = db_location did in
               (* the pool itself can't create it. otherwise something that still
                  uses the pool after the account was deleted would bring it back *)
-              if create = Some true then
-                Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+              let file = Util.Constants.user_db_filepath did in
+              (* closing it would drop any locks that sqlite has on it *)
+              if create = Some true && not (Sys.file_exists file) then
+                Util.mkfile_p file ~perm:0o644 ;
               let%lwt db = Util.Sqlite.connect ~write:true location in
               let%lwt () = Migrations.run_migrations User_store db in
               let%lwt backfilled = backfill_blob_refs db in
@@ -1608,23 +1667,28 @@ let rec get_blob ?(attempts = 3) t cid : blob_with_contents option Lwt.t =
   match%lwt get_blob_metadata t cid with
   | None ->
       Lwt.return_none
-  | Some {mimetype; storage; _} -> (
-    match%lwt Blob_store.fetch ~did:t.did ~cid ~storage with
+  | Some ({mimetype; storage; _} as blob) -> (
+    match%lwt fetch_file t blob with
     | Ok (Some data) ->
         Lwt.return_some {cid; mimetype; data; storage}
-    | (Ok None | Error _) as result -> (
+    | fetched -> (
       match%lwt get_blob_metadata t cid with
       | Some moved when moved.storage <> storage && attempts > 1 ->
           get_blob ~attempts:(attempts - 1) t cid
-      | _ ->
-          Log.err (fun log ->
-              log "failed to read blob %s of %s: %s" (Cid.to_string cid) t.did
-                ( match result with
-                | Error e ->
-                    e
-                | Ok _ ->
-                    "its file is missing" ) ) ;
-          Lwt.return_none ) )
+      | _ -> (
+          let failed e =
+            Log.err (fun log ->
+                log "failed to read blob %s of %s: %s" (Cid.to_string cid) t.did
+                  e ) ;
+            Lwt.return_none
+          in
+          match%lwt find_file t blob fetched with
+          | Ok (Some data) ->
+              Lwt.return_some {cid; mimetype; data; storage}
+          | Ok None ->
+              failed "its file is missing"
+          | Error e ->
+              failed (Blob_store.error_to_string e) ) ) )
 
 (* like get_blob_metadata, but only finds blobs that a record in the public repo
    refers to. use this for anything served without auth *)
@@ -1676,11 +1740,13 @@ let put_blob t cid mimetype data : Cid.t Lwt.t =
         when Blob_store.uploads_to_s3 () ->
           current
       | None, _ ->
-          Blob_store.new_private_storage ~did:t.did
+          Blob_store.new_private_storage ~did:t.did ~cid
     in
     match%lwt write_file t cid storage data with
     | Error `Being_deleted when attempts > 1 ->
-        go ~storage:(Blob_store.new_private_storage ~did:t.did) (attempts - 1)
+        go
+          ~storage:(Blob_store.new_private_storage ~did:t.did ~cid)
+          (attempts - 1)
     | Error e ->
         failwith ("failed to store blob: " ^ write_error_message e)
     | Ok () -> (

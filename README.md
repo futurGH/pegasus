@@ -99,7 +99,7 @@ The PDS can be configured to back up server data to and/or store blobs in S3(-co
 Blobs in S3 are stored in two places:
 
 - `blobs/{did}/{cid}` has the ones that public records use. `PDS_S3_CDN_URL` only needs access to these.
-- `blobs/private/{did}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave this folder out if you can, and make sure that the contents of the bucket can't be listed.
+- `blobs/private/{did}/{cid}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave `blobs/private/` out if you can, and make sure that nobody else can list the contents of the bucket.
 
 With a CDN, a blob moves to the first folder when a public record starts to use it. Its file there is deleted once no public record uses it, so the S3 credentials need to be allowed to delete files. Without that, everything still works, but blobs that aren't public anymore can still be found through the CDN.
 
@@ -108,6 +108,7 @@ With a CDN, a blob moves to the first folder when a public record starts to use 
 Every backup has a complete copy of the main database and of each account's database, including deactivated accounts. A few things to know:
 
 - Blobs that are stored locally aren't backed up, and neither are your environment variables. You need the same `PDS_ROTATION_KEY_MULTIBASE` and `PDS_JWK_MULTIBASE` to restore a backup, so keep a copy of them somewhere safe.
+- Blobs in S3 aren't copied into backups. If you restore one, blobs that were deleted after it was made are missing. The PDS can still find blobs that were only moved, as long as its S3 credentials are allowed to list files.
 - Old backups are never deleted. You can set up a lifecycle rule in your bucket that deletes files in `backups/` after some time. Add one that aborts incomplete multipart uploads too, because stopping the PDS during an upload can leave one behind.
 - A copy is made in `PDS_DATA_DIR` before it's uploaded, so there has to be enough free disk space for a copy of your largest database, plus the same again or 100 MB, whichever is less.
 - The PDS logs `S3 backup completed` when everything was uploaded, and `S3 backup is incomplete` or `S3 backup stopped` with the reasons when it wasn't. It doesn't make backups while it has no accounts.

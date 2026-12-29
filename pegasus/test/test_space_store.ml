@@ -1169,6 +1169,52 @@ let test_deleted_store () =
          check bool "or when it's opened" false (Sys.file_exists file) ;
          Lwt.return_unit )
 
+(* while a database is open, sqlite has a lock on this part of its file *)
+let is_locked file =
+  match Lwt_unix.fork () with
+  | 0 ->
+      (* a process doesn't see its own locks *)
+      let fd = Unix.openfile file [O_RDWR] 0 in
+      ignore (Unix.lseek fd 0x40000002 SEEK_SET) ;
+      Unix._exit
+        ( match Unix.lockf fd F_TEST 510 with
+        | () ->
+            0
+        | exception Unix.Unix_error _ ->
+            1 )
+  | pid ->
+      let%lwt _, status = Lwt_unix.waitpid [] pid in
+      Lwt.return (status = WEXITED 1)
+
+let test_connected_twice () =
+  Lwt_main.run
+    (let did = "did:plc:connectedtwicetest" in
+     let file = Util.Constants.user_db_filepath did in
+     let connect () =
+       Hashtbl.remove User_store.pool_cache did ;
+       let%lwt store = User_store.connect ~create:true did in
+       let%lwt () = User_store.wait_for_tidying store in
+       Lwt.return store
+     in
+     let%lwt first = connect () in
+     let%lwt before = is_locked file in
+     check bool "locked" true before ;
+     let%lwt second = connect () in
+     let%lwt after = is_locked file in
+     check bool "still locked" true after ;
+     let%lwt () =
+       Lwt_list.iter_s
+         (fun (store : User_store.t) -> Caqti_lwt_unix.Pool.drain store.db)
+         [first; second]
+     in
+     let%lwt closed = is_locked file in
+     check bool "until it's closed" false closed ;
+     Hashtbl.remove User_store.pool_cache did ;
+     List.iter
+       (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+       [""; "-wal"; "-shm"] ;
+     Lwt.return_unit )
+
 let test_old_store () =
   Lwt_main.run
     (let did = "did:plc:oldspacestoretest" in
@@ -1262,5 +1308,6 @@ let () =
           ; ("not backfilled", test_not_backfilled)
           ; ("shared blobs", test_shared_blobs)
           ; ("simultaneous writes", test_simultaneous_writes)
+          ; ("connected twice", test_connected_twice)
           ; ("old store", test_old_store)
           ; ("deleted store", test_deleted_store) ] ) ]

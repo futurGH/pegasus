@@ -1,5 +1,6 @@
 open Alcotest
 open Pegasus
+open Lwt.Infix
 module S3 = Util.S3_client
 
 (* a server that remembers what it received, and sends [answer] as soon as it gets
@@ -146,6 +147,11 @@ let test_early_answer =
         (String.length received < String.length large_file) ;
       Lwt.return_unit )
 
+let answer ?(body = "<Error><Code>Some</Code><Message>x</Message></Error>")
+    status =
+  Printf.sprintf "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n%s" status
+    (String.length body) body
+
 (* only an answer means that nothing will happen later *)
 let test_refusals () =
   let check_all expected answers =
@@ -161,11 +167,6 @@ let test_refusals () =
                 Lwt.return_unit )
           () )
       answers
-  in
-  let answer ?(body = "<Error><Code>Some</Code><Message>x</Message></Error>")
-      status =
-    Printf.sprintf "HTTP/1.1 %s\r\nContent-Length: %d\r\n\r\n%s" status
-      (String.length body) body
   in
   check_all true
     [ answer "403 Forbidden"
@@ -195,6 +196,104 @@ let test_connected_too_late =
       check string "nothing is sent" "" received ;
       Lwt.return_unit )
 
+(* what each of the blob store's requests makes of an answer *)
+let test_blob_store () =
+  let connect endpoint =
+    Blob_store.connect_s3
+      { blobs_enabled= true
+      ; backups_enabled= false
+      ; backup_interval_s= 0.
+      ; endpoint= None
+      ; region= "test"
+      ; bucket= "test"
+      ; access_key= "a"
+      ; secret_key= "b"
+      ; cdn_url= None
+      ; credentials_obj= credentials
+      ; endpoint_obj= endpoint }
+  in
+  let show f = function
+    | Ok result ->
+        f result
+    | Error (Blob_store.Refused _) ->
+        "refused"
+    | Error (No_answer _) ->
+        "no answer"
+  in
+  let check_all answer expected =
+    let check_one name expected request =
+      with_server ~answer
+        (fun endpoint connections ->
+          let%lwt actual = request (connect endpoint) in
+          check string
+            (name ^ ": " ^ List.hd (String.split_on_char '\r' answer))
+            expected actual ;
+          next connections >|= ignore )
+        ()
+    in
+    let put, get, delete, exists, list = expected in
+    check_one "put" put (fun s3 ->
+        s3.put ~key:"a" "data" >|= show (fun () -> "done") ) ;
+    check_one "get" get (fun s3 ->
+        s3.get ~key:"a" >|= show (Option.value ~default:"missing") ) ;
+    check_one "delete" delete (fun s3 ->
+        s3.delete ~key:"a" >|= show (fun () -> "done") ) ;
+    check_one "exists" exists (fun s3 ->
+        s3.exists ~key:"a" >|= show Bool.to_string ) ;
+    check_one "list" list (fun s3 ->
+        s3.list ~prefix:"a" >|= show (String.concat ",") )
+  in
+  let refused = ("refused", "refused", "refused", "refused", "refused") in
+  let no_answer =
+    ("no answer", "no answer", "no answer", "no answer", "no answer")
+  in
+  let files keys =
+    let file key =
+      Printf.sprintf
+        "<Contents><Key>%s</Key><Size>1</Size><ETag>\"a\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified><StorageClass>STANDARD</StorageClass></Contents>"
+        key
+    in
+    Printf.sprintf
+      "<ListBucketResult><Name>test</Name><Prefix>a</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>%s</ListBucketResult>"
+      (List.length keys)
+      (String.concat "" (List.map file keys))
+  in
+  List.iter
+    (fun keys ->
+      let body = files keys in
+      check_all
+        (Printf.sprintf
+           "HTTP/1.1 200 OK\r\nETag: a\r\nContent-Length: %d\r\n\r\n%s"
+           (String.length body) body )
+        ("done", body, "done", "true", String.concat "," keys) )
+    [[]; ["a/b"]; ["a/b"; "a/c"]] ;
+  check_all (answer "404 Not Found")
+    ("refused", "missing", "done", "false", "refused") ;
+  check_all (answer "403 Forbidden") refused ;
+  check_all (answer "500 Internal Server Error") refused ;
+  (* there's no first byte in an empty file *)
+  check_all
+    (answer "416 Range Not Satisfiable")
+    ("refused", "refused", "refused", "true", "refused") ;
+  check_all (answer "504 Gateway Timeout") no_answer ;
+  let check_request name expected request =
+    with_server ~answer:(answer "404 Not Found")
+      (fun endpoint connections ->
+        let%lwt _ = request (connect endpoint) in
+        let%lwt received = next connections in
+        check bool
+          (name ^ ": " ^ received)
+          true
+          (Util.str_contains ~affix:expected received) ;
+        Lwt.return_unit )
+      ()
+  in
+  check_request "only reads one byte" "bytes=0-0" (fun s3 -> s3.exists ~key:"a") ;
+  (* this is where the other requests put its files *)
+  check_request "decodes did:webs with a port"
+    "prefix=blobs/did:web:localhost:80/ " (fun s3 ->
+      s3.list ~prefix:"blobs/did:web:localhost%3A80/" )
+
 let () =
   run "s3 client"
     [ ( "timeouts"
@@ -203,4 +302,5 @@ let () =
         ; test_case "unfinished upload" `Quick test_unfinished_upload
         ; test_case "early answer" `Quick test_early_answer
         ; test_case "refusals" `Quick test_refusals
-        ; test_case "connected too late" `Quick test_connected_too_late ] ) ]
+        ; test_case "connected too late" `Quick test_connected_too_late ] )
+    ; ("blob store", [test_case "answers" `Quick test_blob_store]) ]
