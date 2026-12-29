@@ -177,10 +177,14 @@ let post_handler =
                   | Ok () ->
                       render_page ~success:"Your account has been reactivated."
                         ()
-                  | Error e ->
+                  | Error NoRepo ->
                       render_page
                         ~error:
-                          (Server.ActivateAccount.describe_activate_error ~did e)
+                          (Printf.sprintf
+                             "This account has no posts here yet, so it can't \
+                              be activated. To move it here, go to \
+                              %s/account/migrate."
+                             Env.hostname )
                         () )
                 | Some "deactivate" ->
                     let%lwt _ =

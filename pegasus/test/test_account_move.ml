@@ -33,30 +33,7 @@ let create_account db =
 
 let actor db = Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
 
-(* its identity has been moved here already *)
-let activate_account db =
-  let resolve did =
-    let%lwt {signing_key; _} = actor db in
-    let key = Plc.did_key_of_multikey signing_key in
-    `Assoc
-      [ ("id", `String did)
-      ; ( "verificationMethod"
-        , `List
-            [ `Assoc
-                [ ("id", `String "#atproto")
-                ; ("type", `String "Multikey")
-                ; ("controller", `String did)
-                ; ("publicKeyMultibase", `String (Str.string_after key 8)) ] ]
-        )
-      ; ( "service"
-        , `List
-            [ `Assoc
-                [ ("id", `String "#atproto_pds")
-                ; ("type", `String "AtprotoPersonalDataServer")
-                ; ("serviceEndpoint", `String Env.host_endpoint) ] ] ) ]
-    |> Id_resolver.Did.Document.of_yojson |> Lwt.return
-  in
-  Api.Server.ActivateAccount.activate_account ~resolve ~did db
+let activate_account db = Api.Server.ActivateAccount.activate_account ~did db
 
 (* repositories always use the main database, so these tests do too *)
 let with_db f () =

@@ -62,63 +62,6 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   in
   Lwt.return_ok prepared
 
-type activate_error =
-  | NoRepo
-  | Elsewhere of string option  (** the pds that the identity points to *)
-  | OtherKey of string  (** the did:key that the identity should have *)
-  | UnknownLocation
-
-(* for the account's owner *)
-let describe_activate_error ~did error =
-  let is_did_web = String.starts_with ~prefix:"did:web:" did in
-  let how_to_move =
-    Printf.sprintf "To move it here, go to %s/account/migrate." Env.hostname
-  in
-  match error with
-  | NoRepo ->
-      "This account has no posts here yet, so it can't be activated. "
-      ^ how_to_move
-  | Elsewhere pds -> (
-      let how_to_move_by_hand =
-        if is_did_web then
-          Printf.sprintf
-            " If you've already moved it, change the PDS in its did.json to %s."
-            Env.host_endpoint
-        else ""
-      in
-      match Option.bind pds (fun pds -> Uri.host (Uri.of_string pds)) with
-      | None | Some "" ->
-          "This account's identity doesn't name a PDS, so it can't be \
-           activated." ^ how_to_move_by_hand
-      | Some host
-        when String.(lowercase_ascii host = lowercase_ascii Env.hostname) ->
-          Printf.sprintf
-            "This account's identity points to %s, but it has to be %s."
-            (Option.get pds) Env.host_endpoint
-      | Some host ->
-          Printf.sprintf
-            "This account belongs to %s now, so it can't be activated here. \
-             %s%s"
-            host how_to_move how_to_move_by_hand )
-  | OtherKey key when is_did_web ->
-      Printf.sprintf
-        "This account's did.json has the wrong signing key, so nobody could \
-         verify its posts. Change its publicKeyMultibase to %s, then try \
-         again."
-        (Str.string_after key (String.length "did:key:"))
-  | OtherKey key ->
-      Printf.sprintf
-        "This account's identity has the wrong signing key, so nobody could \
-         verify its posts. Please contact the PDS administrator. The right key \
-         is %s."
-        key
-  | UnknownLocation when is_did_web ->
-      "We couldn't load this account's did.json. Check that it's online and \
-       valid JSON, and try again."
-  | UnknownLocation ->
-      "We couldn't check whether this account still belongs to this PDS. \
-       Please try again in a few minutes."
-
 (* an account that's still being moved here doesn't always have a repo yet *)
 let has_repo did =
   if Sys.file_exists (Util.Constants.user_db_filepath did) then
@@ -126,8 +69,11 @@ let has_repo did =
     Lwt.return (commit <> None)
   else Lwt.return_false
 
-let activate_account ?(resolve = Id_resolver.Did.resolve ~skip_cache:true) ~did
-    db =
+type activate_error = NoRepo
+
+(* it doesn't matter where the account's identity points to. its owner can also use this
+   for an account that was moved to another pds *)
+let activate_account ~did db =
   let%lwt () =
     match%lwt Data_store.get_actor_by_identifier did db with
     (* it was interrupted while it was being created *)
@@ -140,46 +86,20 @@ let activate_account ?(resolve = Id_resolver.Did.resolve ~skip_cache:true) ~did
     | _ ->
         Lwt.return_unit
   in
-  if%lwt has_repo did then
-    (* another server decides how long this takes, so the account isn't locked yet *)
-    match%lwt resolve did with
-    | Error e ->
-        Log.warn (fun log ->
-            log "failed to look up %s to activate it: %s" did e ) ;
-        Lwt.return_error UnknownLocation
-    | Ok doc ->
-        activate_if ~did db ~prepare:(fun () ->
-            let%lwt actor = Data_store.get_actor_by_identifier did db in
-            let%lwt has_repo = has_repo did in
-            Lwt.return
-              ( match actor with
-              | Some actor when has_repo -> (
-                match Identity_util.find_location doc ~actor with
-                | Here ->
-                    Ok ()
-                | Here_with_other_key _ ->
-                    Error (OtherKey (Plc.did_key_of_multikey actor.signing_key))
-                | Elsewhere pds ->
-                    Error (Elsewhere pds) )
-              | _ ->
-                  (* it was deleted in the meantime *)
-                  Error NoRepo ) )
-  else Lwt.return_error NoRepo
+  activate_if ~did db ~prepare:(fun () ->
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | None ->
+          Lwt.return_error NoRepo
+      | Some _ ->
+          let%lwt has_repo = has_repo did in
+          Lwt.return (if has_repo then Ok () else Error NoRepo) )
 
-let respond ?resolve (ctx : Xrpc.context) =
-  let did = Auth.get_authed_did_exn ctx.auth in
-  match%lwt activate_account ?resolve ~did ctx.db with
-  | Ok () ->
-      Dream.empty `OK
-  | Error NoRepo ->
-      Errors.invalid_request ~name:"RepoNotFound"
-        "import a repository before activating this account"
-  | Error (Elsewhere _) ->
-      Errors.invalid_request "the account's did doesn't point to this pds"
-  | Error (OtherKey _) ->
-      Errors.invalid_request
-        "the account's did has another signing key than the account"
-  | Error UnknownLocation ->
-      Errors.internal_error ~msg:"failed to resolve the account's did" ()
-
-let handler = Xrpc.handler ~auth:BearerOrDeactivated (fun ctx -> respond ctx)
+let handler =
+  Xrpc.handler ~auth:Bearer (fun ctx ->
+      let did = Auth.get_authed_did_exn ctx.auth in
+      match%lwt activate_account ~did ctx.db with
+      | Ok () ->
+          Dream.empty `OK
+      | Error NoRepo ->
+          Errors.invalid_request ~name:"RepoNotFound"
+            "import a repository before activating this account" )

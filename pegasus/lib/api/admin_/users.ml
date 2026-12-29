@@ -270,25 +270,11 @@ let post_handler =
                 with
                 | Ok () ->
                     render_page ~success:"Account reactivated." ()
-                | Error e ->
-                    let reason =
-                      match e with
-                      | NoRepo ->
-                          "has no repo yet. It might still be moving here."
-                      | Elsewhere pds ->
-                          "belongs to "
-                          ^ Option.value pds ~default:"another PDS"
-                          ^ " now."
-                      | OtherKey key ->
-                          "has another signing key in its identity. It should \
-                           be " ^ key ^ "."
-                      | UnknownLocation ->
-                          "can't be looked up right now. Please try again in a \
-                           few minutes."
-                    in
+                | Error NoRepo ->
                     render_page
                       ~error:
-                        ("This account wasn't activated, because it " ^ reason)
+                        "This account wasn't activated, because it has no repo \
+                         yet. It might still be moving here."
                       () )
               | Some "delete" ->
                   let%lwt _ = Server.DeleteAccount.delete_account ~did ctx.db in
