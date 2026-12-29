@@ -1,7 +1,11 @@
 open Lexicons.Com.Atproto.Server.DeactivateAccount.Main
 
 let deactivate_account ~did db =
-  let%lwt () = Data_store.deactivate_actor did db in
+  (* so that a commit can't be announced after this *)
+  let%lwt () =
+    User_store.with_account_lock did (fun () ->
+        Data_store.deactivate_actor did db )
+  in
   Sequencer.sequence_account db ~did ~active:false ~status:`Deactivated ()
 
 let handler =

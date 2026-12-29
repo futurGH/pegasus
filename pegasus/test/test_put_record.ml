@@ -577,6 +577,8 @@ let test_leftover_records =
             ; ("rkey", `String rkey) ] ) )
   in
   with_repo (fun db store ->
+      (* unused blobs are only deleted after this *)
+      let%lwt _ = User_store.backfill_blob_refs store.db in
       let succeeds name (status, body) =
         check int (name ^ ": " ^ body) 200 status
       in

@@ -55,9 +55,11 @@ let test_bus_publish_order () =
           ; cid= Some (mk_cid ())
           ; prev= None } ]
       in
-      let%lwt _ =
-        Sequencer.sequence_commit conn ~did ~commit:cid ~rev ~blocks ~ops ()
+      let data =
+        Sequencer.encode_commit ~did ~commit:cid ~rev ~blocks ~ops ()
       in
+      let evt = Sequencer.Parse.parse_commit data |> Result.get_ok in
+      let%lwt _seq = Sequencer.sequence_commit conn evt ~data in
       (* drain two events from bus *)
       let%lwt i1 = Sequencer.Bus.wait_next sub in
       let%lwt i2 = Sequencer.Bus.wait_next sub in
@@ -178,6 +180,73 @@ let test_gap_healing () =
       Alcotest.(check (list int)) "gap healed 1..4" [1; 2; 3; 4] !collected ;
       Lwt.return_unit )
 
+(* events are published after they're saved, so a later one can be first *)
+let test_late_event () =
+  with_db (fun conn ->
+      let did = "did:example:dave" in
+      let sequence_identity () = Sequencer.sequence_identity conn ~did () in
+      let evt : Sequencer.Types.identity_evt = {did; handle= None} in
+      (* go past what the other tests left in the bus *)
+      let%lwt last = Lwt_list.map_s sequence_identity (List.init 20 ignore) in
+      let last = List.fold_left max 0 last in
+      let%lwt sub = Sequencer.Bus.subscribe () in
+      let%lwt late =
+        Sequencer.DB.append_event conn ~t:`Identity ~time:(Util.Time.now_ms ())
+          ~data:(Dag_cbor.encode_yojson @@ Sequencer.Encode.format_identity evt)
+      in
+      let%lwt next = sequence_identity () in
+      Alcotest.(check (list int)) "seqs" [last + 1; last + 2] [late; next] ;
+      let receive name ~cursor ~expected f =
+        let received = ref [] in
+        let done_, wake = Lwt.wait () in
+        let send bytes =
+          let seq, _, _, _, _ = decode_frame bytes in
+          received := seq :: !received ;
+          if List.length !received = List.length expected then
+            Lwt.wakeup_later wake () ;
+          Lwt.return_unit
+        in
+        let stream =
+          Sequencer.Live.stream_with_backfill ~conn ~cursor:(Some cursor) ~send
+        in
+        let%lwt () = Lwt.pause () in
+        let%lwt () = f () in
+        let%lwt () = Lwt.pick [done_; stream; Lwt_unix.sleep 5.] in
+        Lwt.cancel stream ;
+        Alcotest.(check (list int)) name expected (List.rev !received) ;
+        Lwt.return_unit
+      in
+      let%lwt () =
+        receive "not published yet" ~cursor:last ~expected:[late; next]
+          (fun () -> Lwt.return_unit )
+      in
+      let%lwt () =
+        receive "published late" ~cursor:last
+          ~expected:[late; next; next + 1]
+          (fun () ->
+            let%lwt () = Lwt_unix.sleep 0.05 in
+            let time = Util.Time.ms_to_iso8601 (Util.Time.now_ms ()) in
+            let bytes =
+              Sequencer.Frame.encode_message ~seq:late ~time (Identity evt)
+            in
+            let%lwt () = Sequencer.Bus.publish {seq= late; bytes} in
+            Lwt.map ignore (sequence_identity ()) )
+      in
+      (* a consumer that was already there gets both, in order *)
+      let received = ref [] in
+      let live =
+        Sequencer.Live.live_loop ~conn ~sub ~start_seq:last ~send:(fun bytes ->
+            let seq, _, _, _, _ = decode_frame bytes in
+            received := seq :: !received ;
+            Lwt.return_unit )
+      in
+      let%lwt () = Lwt.pick [live; Lwt_unix.sleep 0.2] in
+      Alcotest.(check (list int))
+        "already connected"
+        [late; next; next + 1]
+        (List.rev !received) ;
+      Lwt.return_unit )
+
 let () =
   let run_test test () =
     try Lwt_main.run (test ()) with e -> Alcotest.fail (Printexc.to_string e)
@@ -186,4 +255,5 @@ let () =
     [ ("bus", [("publish and order", `Quick, run_test test_bus_publish_order)])
     ; ( "live"
       , [ ("backfill then live", `Quick, run_test test_backfill_then_live)
-        ; ("gap healing", `Quick, run_test test_gap_healing) ] ) ]
+        ; ("gap healing", `Quick, run_test test_gap_healing)
+        ; ("late event", `Quick, run_test test_late_event) ] ) ]

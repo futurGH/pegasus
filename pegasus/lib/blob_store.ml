@@ -27,14 +27,27 @@ let cdn_redirect_url ~did ~cid : string option =
   | _ ->
       None
 
+(* enough for several large files at once on a slow connection *)
+let s3_upload_timeout = 600.
+
+let s3_delete_timeout = 60.
+
+(* requests to s3 don't have a time limit of their own, so one that's never
+   answered would keep whoever waits for the blob's lock waiting too *)
+let with_s3_timeout seconds f =
+  try%lwt Lwt_unix.with_timeout seconds f
+  with Lwt_unix.Timeout ->
+    failwith (Printf.sprintf "S3 didn't answer within %.0f seconds" seconds)
+
 let put_s3 ~did ~cid ~data : unit Lwt.t =
   match Env.s3_config with
   | Some config when config.blobs_enabled -> (
       let key = s3_key ~did ~cid in
       let%lwt result =
-        Aws_s3_lwt.S3.put ~credentials:config.credentials_obj
-          ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key
-          ~data:(Bytes.to_string data) ()
+        with_s3_timeout s3_upload_timeout (fun () ->
+            Aws_s3_lwt.S3.put ~credentials:config.credentials_obj
+              ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key
+              ~data:(Bytes.to_string data) () )
       in
       match result with
       | Ok _ ->
@@ -66,8 +79,9 @@ let delete_s3 ~did ~cid : unit Lwt.t =
   | Some config -> (
       let key = s3_key ~did ~cid in
       let%lwt result =
-        Aws_s3_lwt.S3.delete ~credentials:config.credentials_obj
-          ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key ()
+        with_s3_timeout s3_delete_timeout (fun () ->
+            Aws_s3_lwt.S3.delete ~credentials:config.credentials_obj
+              ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key () )
       in
       match result with
       | Ok () ->
