@@ -1,12 +1,18 @@
 (* abstract http backend for dependency injection *)
 
-type response = Cohttp.Response.t * Cohttp_lwt.Body.t
+type exchange =
+  { response: Cohttp.Response.t
+  ; body: Cohttp_lwt.Body.t
+  ; close: unit -> unit Lwt.t
+        (** for when the rest of the body isn't needed. at its end, this happens
+            by itself *)
+  }
 
 module type S = sig
-  val get : headers:Cohttp.Header.t -> Uri.t -> response Lwt.t
+  val get : headers:Cohttp.Header.t -> Uri.t -> exchange Lwt.t
 
   val post :
-    headers:Cohttp.Header.t -> body:Cohttp_lwt.Body.t -> Uri.t -> response Lwt.t
+    headers:Cohttp.Header.t -> body:Cohttp_lwt.Body.t -> Uri.t -> exchange Lwt.t
 end
 
 exception Response_too_large of string
@@ -17,11 +23,6 @@ let () =
         Some ("response from " ^ url ^ " is too large")
     | _ ->
         None )
-
-type exchange =
-  { response: Cohttp.Response.t
-  ; body: Cohttp_lwt.Body.t
-  ; close: unit -> unit Lwt.t }
 
 (* sends a request over its own connection, which is closed at the end of the
    response, or when no more of it arrives for [idle_timeout] seconds, or when
@@ -178,11 +179,7 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
 
 (* default implementation using cohttp-lwt-unix *)
 module Default : S = struct
-  let request ?body ~headers meth uri =
-    let%lwt {response; body; _} = start ?body ~headers meth uri in
-    Lwt.return (response, body)
+  let get ~headers uri = start ~headers `GET uri
 
-  let get ~headers uri = request ~headers `GET uri
-
-  let post ~headers ~body uri = request ~body ~headers `POST uri
+  let post ~headers ~body uri = start ~body ~headers `POST uri
 end

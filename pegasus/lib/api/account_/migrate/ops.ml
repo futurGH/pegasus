@@ -263,8 +263,12 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
     match%lwt Remote.fetch_repo ~did client with
     | Error e ->
         Lwt.return_error (Failed e)
-    | Ok car_stream -> (
-      match%lwt import_repo ~signing_keys ~before_replacing ~did car_stream with
+    | Ok (car_stream, close) -> (
+      match%lwt
+        Lwt.finalize
+          (fun () -> import_repo ~signing_keys ~before_replacing ~did car_stream)
+          close
+      with
       | Ok commit ->
           Lwt.return_ok
             (Imported
@@ -307,6 +311,7 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
 
 type blob_batch =
   { imported: int
+  ; too_large: int  (** for this PDS *)
   ; bytes: int
   ; last_tried: string  (** the ones after it weren't *)
   ; problem: State.blob_problem option
@@ -333,6 +338,7 @@ let import_blobs_batch ~address ~did ~cids client =
   let is_late () = Unix.gettimeofday () > until in
   let wait_until = ref None in
   let last_tried = ref "" in
+  let too_large = ref 0 in
   let bytes = ref 0 in
   (* another request can have copied it while this one waited for its turn *)
   let is_here cid_str =
@@ -348,6 +354,12 @@ let import_blobs_batch ~address ~did ~cids client =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
       | Error (Wait_until time) ->
           wait_until := Some time ;
+          Lwt.return_false
+      | Error Too_large ->
+          incr too_large ;
+          Log.warn (fun log ->
+              log "migration %s: blob %s is larger than PDS_BLOB_UPLOAD_LIMIT"
+                did cid_str ) ;
           Lwt.return_false
       | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
@@ -423,6 +435,7 @@ let import_blobs_batch ~address ~did ~cids client =
   in
   Lwt.return
     { imported
+    ; too_large= !too_large
     ; bytes= !bytes
     ; last_tried= !last_tried
     ; problem
