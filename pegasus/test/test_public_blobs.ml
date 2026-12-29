@@ -745,11 +745,14 @@ let test_getrepo_closes_its_connection =
       Lwt.finalize
         (fun () ->
           let%lwt () = execute store (Printf.sprintf "VACUUM INTO '%s'" file) in
-          (* it's in wal mode once it was opened normally *)
+          (* opening it normally puts it in wal mode. apple's sqlite can only open
+             it read-only once something was read, too *)
           let%lwt copy =
             Util.Sqlite.connect (Util.Constants.user_db_location did)
           in
-          let%lwt () = execute {store with db= copy} "SELECT 1" in
+          let%lwt () =
+            execute {store with db= copy} "SELECT count(*) FROM records"
+          in
           let%lwt () = Caqti_lwt_unix.Pool.drain copy in
           let%lwt status, first = get_repo () in
           check int "status" 200 status ;

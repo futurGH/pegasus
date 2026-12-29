@@ -735,6 +735,15 @@ let test_leftover_events =
               ; (no_file, false)
               ; (empty, false) ]
           in
+          (* it could be a new store that's just being opened *)
+          let%lwt look =
+            User_store.with_connect_lock did (fun () ->
+                let look = User_store.has_pending_events did in
+                let%lwt () = Lwt_unix.sleep 0.05 in
+                check bool "waits" true (Lwt.is_sleeping look) ;
+                Lwt.return (fun () -> look) )
+          in
+          let%lwt _ = look () in
           let%lwt () = Repository.announce_all_pending db in
           let%lwt after = commit_events db in
           check int "announced" (List.length before + 1) (List.length after) ;

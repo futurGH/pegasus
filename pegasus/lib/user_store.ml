@@ -1755,8 +1755,11 @@ let delete_pending_event t rev : unit Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.delete_pending_event ~rev
 
 (* only looks into the file if the store isn't open yet, so that it's cheap enough
-   to do for every account *)
+   to do for every account. the lock is because connect fails if it has to change a
+   new file while this has it open *)
 let has_pending_events did : bool Lwt.t =
+  with_connect_lock did
+  @@ fun () ->
   match Hashtbl.find_opt pool_cache did with
   | Some t ->
       let%lwt events = list_pending_events t in
