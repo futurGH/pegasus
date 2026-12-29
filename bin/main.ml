@@ -405,6 +405,7 @@ let migrate_blobs ?did () =
   if errors > 0 then exit 1 else Lwt.return_unit
 
 let rebuild_mst ~did () =
+  Dream.initialize_log ~level:Env.log_level () ;
   print_endline ("rebuilding MST for " ^ did) ;
   let%lwt repo = Repository.load did in
   match%lwt Repository.rebuild_mst repo with

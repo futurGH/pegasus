@@ -223,6 +223,30 @@ let is_logged_in req did =
   | None ->
       Lwt.return false
 
+(* someone whose database can't be used still has to be able to switch accounts and
+   sign out, so this never fails *)
+let get_avatar did : string option Lwt.t =
+  try%lwt
+    let%lwt us = User_store.connect did in
+    match%lwt User_store.get_record us "app.bsky.actor.profile/self" with
+    | Some {value= profile; _} -> (
+      match Mist.Lex.String_map.find_opt "avatar" profile with
+      | Some (`BlobRef {ref; _}) -> (
+        match%lwt User_store.get_blob us ref with
+        | Some {data; mimetype; _}
+          when String.starts_with ~prefix:"image/" mimetype ->
+            Lwt.return_some (Util.Html.make_data_uri ~mimetype ~data)
+        | _ ->
+            Lwt.return_none )
+      | _ ->
+          Lwt.return_none )
+    | None ->
+        Lwt.return_none
+  with exn ->
+    Log.warn (fun log ->
+        log "couldn't get the avatar of %s: %s" did (Printexc.to_string exn) ) ;
+    Lwt.return_none
+
 let list_logged_in_actors req db =
   match%lwt get_logged_in_dids req with
   | [] ->
@@ -233,28 +257,9 @@ let list_logged_in_actors req db =
         Lwt_list.filter_map_s
           (fun did ->
             match%lwt Data_store.get_actor_by_identifier did db with
-            | Some {handle; _} -> (
-                let actor = {did; handle; avatar_data_uri= None} in
-                let%lwt us = User_store.connect did in
-                match%lwt
-                  User_store.get_record us "app.bsky.actor.profile/self"
-                with
-                | Some {value= profile; _} -> (
-                  match Mist.Lex.String_map.find_opt "avatar" profile with
-                  | Some (`BlobRef {ref; _}) -> (
-                    match%lwt User_store.get_blob us ref with
-                    | Some {data; mimetype; _}
-                      when String.starts_with ~prefix:"image/" mimetype ->
-                        Lwt.return_some
-                          { actor with
-                            avatar_data_uri=
-                              Some (Util.Html.make_data_uri ~mimetype ~data) }
-                    | _ ->
-                        Lwt.return_some actor )
-                  | _ ->
-                      Lwt.return_some actor )
-                | None ->
-                    Lwt.return_some actor )
+            | Some {handle; _} ->
+                let%lwt avatar_data_uri = get_avatar did in
+                Lwt.return_some {did; handle; avatar_data_uri}
             | _ ->
                 Lwt.return_none )
           dids

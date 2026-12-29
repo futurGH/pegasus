@@ -29,6 +29,8 @@
   test_disconnects
   test_limits
   test_ttl_cache
+  test_closable
+  test_open_databases
   test_page_requests
   test_account_sessions
   test_access_control)

@@ -54,7 +54,11 @@ let list_all_blobs ~limit ~cursor db =
           in
           let filtered_blobs = List.filter_map (fun x -> x) blob_metadata in
           Lwt.return (acc @ filtered_blobs)
-        with _ -> Lwt.return acc )
+        with exn ->
+          Log.warn (fun log ->
+              log "couldn't list the blobs of %s: %s" actor.did
+                (Printexc.to_string exn) ) ;
+          Lwt.return acc )
       [] actors
   in
   let sorted_blobs =

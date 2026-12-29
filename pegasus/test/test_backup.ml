@@ -418,7 +418,7 @@ let test_damaged_main_database =
           let bucket = Hashtbl.create 8 in
           let%lwt _ = Backup.backup_all ~upload:(upload_to bucket) broken in
           List.iter (fun did -> ignore (find_account_backup bucket did)) dids ;
-          Caqti_lwt_unix.Pool.drain broken ) )
+          Util.Sqlite.close broken ) )
 
 (* a database that the main one doesn't list is only backed up if the main one is
    damaged. it could be what's left of a deleted account otherwise *)
@@ -478,7 +478,7 @@ let test_damaged_index =
           let%lwt pool = Util.Sqlite.connect (Util.Sqlite.uri_of_file file) in
           let%lwt found = Data_store.list_dids pool in
           check (list string) "every account" dids found ;
-          Caqti_lwt_unix.Pool.drain pool ) )
+          Util.Sqlite.close pool ) )
 
 let test_failed_uploads =
   with_data_store (fun ds ->
@@ -680,7 +680,7 @@ let test_concurrent_writes () =
                writing := false ;
                writer )
          in
-         Caqti_lwt_unix.Pool.drain pool ) )
+         Util.Sqlite.close pool ) )
 
 let test_copy () =
   let dir = Filename.temp_dir "pegasus backup" "%3A?#" in

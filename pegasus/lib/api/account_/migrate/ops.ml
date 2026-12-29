@@ -92,7 +92,8 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
 let friendly_exception = function
   | Failure message
   | Invalid_argument message
-  | Repository.Keys_unavailable message ->
+  | Repository.Keys_unavailable message
+  | Errors.InternalServerError (_, message) ->
       message
   | exn ->
       Printexc.to_string exn
@@ -102,9 +103,10 @@ let describe_commit ({commit; _} : Repository.t) =
     (fun (cid, commit) -> (Cid.to_string cid, commit.User_store.Types.rev))
     commit
 
+(* none if there's no repo here. fails if there is one, but it can't be read *)
 let get_local_commit did =
   try%lwt Repository.load did |> Lwt.map describe_commit
-  with _ -> Lwt.return_none
+  with Errors.InvalidRequestError _ -> Lwt.return_none
 
 (* returns the cid and rev of the commit that's here now *)
 let import_repo ?signing_keys ?before_replacing ~did car_stream =
@@ -130,7 +132,7 @@ let count_local_records did =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
     User_store.count_records us
-  with _ -> Lwt.return 0
+  with Errors.InvalidRequestError _ -> Lwt.return 0
 
 (* the repo on the old PDS replaces the one that's here. that's wrong if records
    went missing there, for example because an earlier move didn't copy them, and
@@ -276,8 +278,14 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
   | Error e ->
       Lwt.return_error (Failed e)
   | Ok _ -> (
-      let%lwt local = get_local_commit did in
-      match (state.local_repo, local) with
+      match%lwt
+        Lwt.map
+          (fun local -> (state.local_repo, local))
+          (get_local_commit did)
+      with
+      | exception exn ->
+          Lwt.return_error
+            (Failed ("Failed to read your repository: " ^ friendly_exception exn))
       | Keep {head}, Some (cid, _) when cid = head ->
           Lwt.return_ok (Unchanged {state with head= Some head})
       | Keep _, _ ->
