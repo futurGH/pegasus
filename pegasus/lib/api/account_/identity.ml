@@ -68,6 +68,65 @@ let get_handler =
                   ; error= None
                   ; success= None } ) )
 
+(* submits what the owner put on the page. errors are for them *)
+let submit ?endpoint ~did (credentials : Plc.credentials) db :
+    (unit, Dream.status * string) Lwt_result.t =
+  Plc.with_update_lock did
+  @@ fun () ->
+  match%lwt Plc.get_latest_operation ?endpoint did with
+  | Error e ->
+      Lwt.return_error (`Internal_Server_Error, "Failed to get audit log: " ^ e)
+  | Ok {operation= {rotation_keys; _}; _}
+    when not (Plc.can_sign_next ~rotation_keys) ->
+      Lwt.return_error (`Bad_Request, Plc.cannot_sign_next)
+  | Ok latest -> (
+      let signed_op =
+        Plc.sign_operation Env.rotation_key
+          (Operation
+             { type'= "plc_operation"
+             ; rotation_keys= credentials.rotation_keys
+             ; verification_methods= credentials.verification_methods
+             ; also_known_as= credentials.also_known_as
+             ; services= credentials.services
+             ; prev= Some latest.cid } )
+      in
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | None ->
+          Lwt.return_error (`Internal_Server_Error, "Actor not found")
+      | Some actor -> (
+        match
+          Result.bind
+            (Plc.validate_operation ~handle:actor.handle
+               ~signing_key:actor.signing_key signed_op ) (fun () ->
+              Plc.validate_kem_key ~kem_key:actor.kem_key
+                ~published_methods:latest.operation.verification_methods
+                signed_op )
+        with
+        | Error e when e = Plc.removes_kem_key ->
+            (* it could have been published after they opened the page *)
+            Lwt.return_error
+              ( `Bad_Request
+              , "Your DID document has a key for spaces (atproto_kem) that's \
+                 missing here. This server needs it, so it can't be removed. \
+                 Reload this page to get it, and make your changes again." )
+        | Error e ->
+            Lwt.return_error (`Bad_Request, e)
+        | Ok () -> (
+          match%lwt
+            Plc.submit_operation ?endpoint ~if_latest:latest.cid did signed_op
+          with
+          | Ok () ->
+              Lwt.return_ok ()
+          | Error ((409 | 412), _) ->
+              Lwt.return_error
+                ( `Conflict
+                , "Your DID document was changed somewhere else at the same \
+                   time, so nothing was submitted. This would replace that \
+                   change, so take a look at it before you try again." )
+          | Error (_status, msg) ->
+              Lwt.return_error
+                (`Bad_Request, "The directory returned an error: " ^ msg) ) ) )
+
 type post_response = {error: string option [@default None]}
 [@@deriving yojson {strict= false}]
 
@@ -104,80 +163,20 @@ let post_handler =
                              (post_response_to_yojson
                                 {error= Some ("Invalid JSON: " ^ e)} ) )
                     | Ok credentials -> (
-                        Plc.with_update_lock did
-                        @@ fun () ->
-                        match%lwt Plc.get_latest_operation did with
-                        | Error e ->
-                            Dream.json ~status:`Internal_Server_Error
-                              (Yojson.Safe.to_string
-                                 (post_response_to_yojson
-                                    { error=
-                                        Some ("Failed to get audit log: " ^ e)
-                                    } ) )
-                        | Ok {operation= {rotation_keys; _}; _}
-                          when not (Plc.can_sign_next ~rotation_keys) ->
-                            Dream.json ~status:`Bad_Request
-                              (Yojson.Safe.to_string
-                                 (post_response_to_yojson
-                                    {error= Some Plc.cannot_sign_next} ) )
-                        | Ok latest -> (
-                            let unsigned_op : Plc.unsigned_operation =
-                              Operation
-                                { type'= "plc_operation"
-                                ; rotation_keys= credentials.rotation_keys
-                                ; verification_methods=
-                                    credentials.verification_methods
-                                ; also_known_as= credentials.also_known_as
-                                ; services= credentials.services
-                                ; prev= Some latest.cid }
-                            in
-                            let signed_op =
-                              Plc.sign_operation Env.rotation_key unsigned_op
-                            in
-                            match%lwt
-                              Data_store.get_actor_by_identifier did ctx.db
-                            with
-                            | None ->
-                                Dream.json ~status:`Internal_Server_Error
-                                  (Yojson.Safe.to_string
-                                     (post_response_to_yojson
-                                        {error= Some "Actor not found"} ) )
-                            | Some actor -> (
-                              match
-                                Result.bind
-                                  (Plc.validate_operation ~handle:actor.handle
-                                     ~signing_key:actor.signing_key signed_op )
-                                  (fun () ->
-                                    Plc.validate_kem_key ~kem_key:actor.kem_key
-                                      ~published_methods:
-                                        latest.operation.verification_methods
-                                      signed_op )
-                              with
-                              | Error e ->
-                                  Dream.json ~status:`Bad_Request
-                                    (Yojson.Safe.to_string
-                                       (post_response_to_yojson {error= Some e}) )
-                              | Ok () -> (
-                                match%lwt
-                                  Plc.submit_operation did signed_op
-                                with
-                                | Ok () ->
-                                    let%lwt _ =
-                                      Sequencer.sequence_identity ctx.db ~did ()
-                                    in
-                                    let%lwt _ = Id_resolver.Did.resolve did in
-                                    Dream.json ~status:`OK
-                                      (Yojson.Safe.to_string
-                                         (post_response_to_yojson {error= None}) )
-                                | Error (_status, msg) ->
-                                    Dream.json ~status:`Bad_Request
-                                      (Yojson.Safe.to_string
-                                         (post_response_to_yojson
-                                            { error=
-                                                Some
-                                                  ( "The directory returned an \
-                                                     error: " ^ msg ) } ) ) ) )
-                            ) ) )
+                      match%lwt submit ~did credentials ctx.db with
+                      | Ok () ->
+                          let%lwt _ =
+                            Sequencer.sequence_identity ctx.db ~did ()
+                          in
+                          let%lwt _ = Id_resolver.Did.resolve did in
+                          Dream.json ~status:`OK
+                            (Yojson.Safe.to_string
+                               (post_response_to_yojson {error= None}) )
+                      | Error (status, message) ->
+                          Dream.json ~status
+                            (Yojson.Safe.to_string
+                               (post_response_to_yojson {error= Some message}) )
+                      ) )
                 | _ ->
                     Dream.json ~status:`Bad_Request
                       (Yojson.Safe.to_string

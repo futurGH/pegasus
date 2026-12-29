@@ -100,6 +100,31 @@ let with_handle ~create db_uri (f : Sqlite3.db -> 'a Lwt.t) : 'a Lwt.t =
   | Error e ->
       raise (Caqti_error.Exn e)
 
+(* what went wrong with a database, for people. exceptions about something else have
+   none. Printexc would show the whole query as well *)
+let explain_error exn : string option =
+  let explain : Caqti_error.msg -> string option = function
+    | Caqti_driver_sqlite3.Error_msg {errcode= BUSY | LOCKED; _} ->
+        Some "another program is keeping the database locked"
+    | Caqti_driver_sqlite3.Error_msg {errcode; errmsg; _} ->
+        Some
+          ( "the database can't be used: "
+          ^ Option.value errmsg ~default:(Sqlite3.Rc.to_string errcode) )
+    | _ ->
+        None
+  in
+  match exn with
+  | Caqti_error.Exn
+      ( `Request_failed {msg; _}
+      | `Response_failed {msg; _}
+      | `Post_connect (`Request_failed {msg; _} | `Response_failed {msg; _}) )
+    ->
+      explain msg
+  | Caqti_error.Exn (`Connect_failed {msg; _} | `Connect_rejected {msg; _}) ->
+      explain msg
+  | _ ->
+      None
+
 (* gives [f] an sqlite handle for a copy of a database that nothing is using, which it
    can only read from. if there's a -wal file with changes next to it, sqlite leaves
    a -shm file there too. it doesn't matter, and removing it would harm a database that
@@ -108,6 +133,8 @@ let with_handle ~create db_uri (f : Sqlite3.db -> 'a Lwt.t) : 'a Lwt.t =
    caqti has no option for that, so this has to close the handle itself. to keep the
    garbage collector away from it until that's done, it's used once more afterwards *)
 let with_copy file (f : Sqlite3.db -> 'a) : 'a =
+  (* sqlite follows links before it looks for the -wal file *)
+  let file = Unix.realpath file in
   (* keeps sqlite from putting new files next to it, but also from reading the -wal
      file *)
   let immutable =

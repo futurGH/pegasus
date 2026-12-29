@@ -510,7 +510,12 @@ let process ?endpoint ~did db : outcome Lwt.t =
               attempt ?endpoint ~restore ~submitted:(state = Submitting) ~did db )
         with exn ->
           Lwt.return
-            (Postponed {reason= Printexc.to_string exn; directory= false})
+            (Postponed
+               { reason=
+                   Option.value
+                     (Util.Sqlite.explain_error exn)
+                     ~default:(Printexc.to_string exn)
+               ; directory= false } )
       in
       let now = Util.Time.now_ms () in
       let finish state detail =
@@ -685,8 +690,37 @@ let missing_from_backup ~path db =
     | _ ->
         Error (Sqlite3.errmsg database)
   in
-  match Util.Sqlite.with_copy path read with
-  | Error e | (exception Sqlite3.Error e) ->
+  let result =
+    match Util.Sqlite.with_copy path read with
+    | result ->
+        result
+    | exception Sqlite3.Error e ->
+        Error e
+    | exception Unix.Unix_error (error, _, _) ->
+        Error (Unix.error_message error)
+  in
+  (* sqlite has to put another file next to a -wal file to read it *)
+  let is_read_only () =
+    match
+      let path = Unix.realpath path in
+      ignore (Unix.stat (path ^ "-wal")) ;
+      path
+    with
+    | exception Unix.Unix_error _ ->
+        false
+    | path -> (
+      match Unix.access (Filename.dirname path) [W_OK] with
+      | () ->
+          false
+      | exception Unix.Unix_error _ ->
+          true )
+  in
+  match result with
+  | Error _ when is_read_only () ->
+      Lwt.return_error
+        "it has a -wal file, which can't be read in a read-only folder. Copy \
+         both files to another folder first."
+  | Error e ->
       Lwt.return_error e
   | Ok keys ->
       fold_accounts

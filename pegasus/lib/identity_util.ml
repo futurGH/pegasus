@@ -78,17 +78,23 @@ let update_handle ?plc_endpoint ~did ~handle db =
                 && String.ends_with ~suffix:("." ^ Env.hostname) name ) )
          also_known_as
   in
-  let update_plc ~prev_handle =
+  (* [renamed] is whether the handle was changed here already *)
+  let rec update_plc ?(tries = 3) ?(renamed = false) ~prev_handle () =
     match%lwt Plc.get_latest_operation ?endpoint:plc_endpoint did with
     | Error e ->
         Lwt.return_error (InternalServerError ("failed to fetch did doc: " ^ e))
     | Ok {operation; _}
-      when prev_handle = handle
+      when (renamed || prev_handle = handle)
            && operation.also_known_as
               = rename ~prev_handle operation.also_known_as ->
         Lwt.return_ok ()
     | Ok {operation= {rotation_keys; _}; _}
       when not (Plc.can_sign_next ~rotation_keys) ->
+        let%lwt () =
+          if renamed then
+            Data_store.update_actor_handle ~did ~handle:prev_handle db
+          else Lwt.return_unit
+        in
         Lwt.return_error CannotSign
     | Ok {cid; operation; _} -> (
       match%lwt update_actor () with
@@ -105,9 +111,15 @@ let update_handle ?plc_endpoint ~did ~handle db =
                  ; verification_methods= operation.verification_methods
                  ; services= operation.services } )
           in
-          match%lwt Plc.submit_operation ?endpoint:plc_endpoint did signed with
+          match%lwt
+            Plc.submit_operation ?endpoint:plc_endpoint ~if_latest:cid did
+              signed
+          with
           | Ok _ ->
               Lwt.return_ok ()
+          (* there's another operation by now, which this one has to follow *)
+          | Error ((409 | 412), _) when tries > 1 ->
+              update_plc ~tries:(tries - 1) ~renamed:true ~prev_handle ()
           | Error (status, msg) ->
               Lwt.return_error
                 (InternalServerError
@@ -131,7 +143,7 @@ let update_handle ?plc_endpoint ~did ~handle db =
         in
         let%lwt plc_result =
           if String.starts_with ~prefix:"did:plc:" did then
-            update_plc ~prev_handle
+            update_plc ~prev_handle ()
           else update_actor ()
         in
         match plc_result with

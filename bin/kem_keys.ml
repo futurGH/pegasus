@@ -54,12 +54,14 @@ let hold_open path =
     held_open := Some database ;
     Sqlite3.busy_timeout database 5000 ;
     (* it only counts as being in use after something was read from it *)
-    Sqlite3.exec database "SELECT count(*) FROM sqlite_master"
-    |> Sqlite3.Rc.check
+    if
+      Sqlite3.exec database "SELECT count(*) FROM sqlite_master"
+      <> Sqlite3.Rc.OK
+    then raise (Sqlite3.Error (Sqlite3.errmsg database))
   with
   | () ->
       ()
-  | exception (Sqlite3.Error e | Sqlite3.SqliteError e) ->
+  | exception Sqlite3.Error e ->
       stop "The database at %s can't be read: %s" path e
 
 let connect () =
@@ -507,8 +509,11 @@ let publish_one ~impatient ~restore (actor : actor) db =
     | Some {state= Queued | Submitting; _} ->
         (* an app asked for this one, not us *)
         Lwt.return_false
-    | _ ->
-        Kem_backfill.withdraw ?earlier ~did db
+    | _ -> (
+      try%lwt Kem_backfill.withdraw ?earlier ~did db
+      with exn when Util.Sqlite.explain_error exn <> None ->
+        (* the request is still there *)
+        Lwt.return_false )
   in
   let result = wait ~impatient ~did db in
   match%lwt
@@ -587,6 +592,11 @@ let publish ~yes target =
           match%lwt publish_one ~impatient ~restore actor db with
           | exception Stop reason ->
               finish_early reason
+          | exception exn when Util.Sqlite.explain_error exn <> None ->
+              Util.Sqlite.explain_error exn
+              |> Option.get
+              |> Printf.sprintf "\nStopped, since %s."
+              |> finish_early
           | None ->
               finish_early "\nStopped."
           | Some Published ->
@@ -664,5 +674,14 @@ let run args =
       print_endline usage ;
       exit (match args with [("help" | "--help" | "-h")] -> 0 | _ -> 1)
   | Some command -> (
-    try Lwt_main.run (command ())
-    with Stop message -> prerr_endline message ; exit 1 )
+    try Lwt_main.run (command ()) with
+    | Stop message ->
+        prerr_endline message ; exit 1
+    | exn -> (
+      match Util.Sqlite.explain_error exn with
+      | Some reason ->
+          Printf.eprintf "This couldn't be finished: %s. Run it again later.\n"
+            reason ;
+          exit 1
+      | None ->
+          raise exn ) )

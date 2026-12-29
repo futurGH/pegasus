@@ -235,6 +235,8 @@ let did_key_of_multikey privkey =
   privkey |> Kleidos.parse_multikey_str |> Kleidos.derive_pubkey
   |> Kleidos.pubkey_to_did_key
 
+let removes_kem_key = "operation would remove the KEM key"
+
 (* an operation must never publish a KEM key this PDS doesn't hold, or drop the
    one it holds once that's published. leaving out a key that isn't published
    yet is fine; migration tools that build their own operations may do so.
@@ -256,7 +258,7 @@ let validate_kem_key ~kem_key ~published_methods (op : signed_operation) =
       | None
         when held <> None && List.assoc_opt kem_method published_methods = held
         ->
-          Error "operation would remove the KEM key"
+          Error removes_kem_key
       | _ ->
           Ok () )
 
@@ -377,15 +379,13 @@ let get_data ?(endpoint = default_endpoint) did :
   let uri = Uri.of_string @@ Format.sprintf "%s/%s/data" endpoint did in
   let headers = Http.Header.init_with "Accept" "application/json" in
   try%lwt
-    let%lwt {response; body; _} = Util.Http.get ~headers uri in
-    let%lwt body_str = Body.to_string body in
-    match response.status with
-    | `OK ->
-        Lwt.return @@ credentials_of_yojson @@ Yojson.Safe.from_string body_str
-    | s ->
+    match%lwt Util.Http.fetch ~timeout:30. ~headers uri with
+    | `OK, body ->
+        Lwt.return @@ credentials_of_yojson @@ Yojson.Safe.from_string body
+    | s, body ->
         Lwt.return_error
         @@ Format.sprintf "error %d while fetching plc data; %s"
-             (Http.Status.to_int s) body_str
+             (Http.Status.to_int s) body
   with e -> Lwt.return_error (Printexc.to_string e)
 
 (* leaves out the entries that were undone by a later one *)

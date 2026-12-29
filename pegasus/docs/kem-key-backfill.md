@@ -83,7 +83,7 @@ An account that was skipped is looked at again when its key is next asked for. F
 
 Whatever interrupts this, starting over is safe, because every step can be repeated. The result is one key and one operation. The `#identity` event can be sent twice if the server stops right after the first one, which is harmless. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, the account waits for a minute, then for two, and so on up to an hour. If the same happens to the next account, all of them wait for a minute, then for two, and so on up to five minutes. After that, the accounts with the fewest attempts go first, so one that keeps failing doesn't hold up the others. An operation that the directory refuses isn't tried again by itself.
 
-Handle changes and operations that owners submit take the same lock on the account, so the server never makes two operations from the same one.
+Handle changes and operations that owners submit take the same lock on the account, so the server never makes two operations from the same one. Handle changes and the identity page also use `If-Match`, so they keep a change that the owner submits to the directory at the same time.
 
 ### The directory has to support `If-Match`
 

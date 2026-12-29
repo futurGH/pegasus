@@ -52,8 +52,6 @@ module Directory = struct
     { logs: (string, entry list) Hashtbl.t  (** the latest operation is first *)
     ; mutable requests: (request * string) list
     ; mutable etag: string -> string option  (** from the latest cid *)
-    ; mutable needs_if_match: bool
-          (** the backfill always has to send it, but other updates don't *)
     ; mutable intercept: interceptor }
 
   let cid_of operation =
@@ -86,24 +84,37 @@ module Directory = struct
     in
     Util.sig_matches_some_did_key ~did_keys:rotation_keys ~signature ~msg
 
+  (* every key counts as one with a high priority: without if-match, an operation
+     undoes the ones after the one it follows *)
   let submit t did ~if_match operation =
     let open Yojson.Safe.Util in
-    match latest t did with
-    | exception Not_found ->
+    let prev = member "prev" operation in
+    let current = List.filter (fun entry -> not entry.nullified) (log t did) in
+    match
+      (current, List.find_opt (fun {cid; _} -> prev = `String cid) current)
+    with
+    | [], _ ->
         error 404 "DID not registered"
-    | {cid; _}
-      when if_match <> Some (Printf.sprintf "%S" cid)
-           && (t.needs_if_match || if_match <> None) ->
+    | {cid; _} :: _, _
+      when if_match <> None && if_match <> Some (Printf.sprintf "%S" cid) ->
         error 412 "Not the latest operation"
-    | {cid; _} when member "prev" operation <> `String cid ->
+    | _, None ->
         error 409 "Conflict"
-    | {operation= previous; _} ->
+    | _, Some previous ->
         let rotation_keys =
-          Plc.normalize_legacy_operation previous
+          Plc.normalize_legacy_operation previous.operation
           |> member "rotationKeys" |> convert_each to_string
         in
         if is_signed ~rotation_keys operation then (
-          append t did operation ; (200, "") )
+          let rec undo = function
+            | entry :: rest when entry.cid <> previous.cid ->
+                {entry with nullified= true} :: undo rest
+            | rest ->
+                rest
+          in
+          Hashtbl.replace t.logs did (undo (log t did)) ;
+          append t did operation ;
+          (200, "") )
         else error 400 "Invalid signature"
 
   let read t did =
@@ -134,6 +145,10 @@ module Directory = struct
       | `GET, [""; did; "log"; "audit"] ->
           (Read, did, fun () -> read t did)
       | `GET, [""; did; "log"; "last"] ->
+          ( Read_last
+          , did
+          , fun () -> (200, Yojson.Safe.to_string (latest t did).operation) )
+      | `GET, [""; did; "data"] ->
           ( Read_last
           , did
           , fun () -> (200, Yojson.Safe.to_string (latest t did).operation) )
@@ -180,7 +195,6 @@ module Directory = struct
       { logs= Hashtbl.create 16
       ; requests= []
       ; etag= (fun cid -> Some (Printf.sprintf "%S" cid))
-      ; needs_if_match= true
       ; intercept= as_usual }
     in
     let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
@@ -266,6 +280,11 @@ let new_account ?(change = Fun.id) directory name =
   insert_actor ~did name
     ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key) ;
   did
+
+let undone directory did =
+  Directory.log directory did
+  |> List.filter (fun ({nullified; _} : Directory.entry) -> nullified)
+  |> List.length
 
 let latest directory did : Plc.signed_operation_op =
   match
@@ -380,12 +399,13 @@ let process ~endpoint did =
   Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
 
 (* the account ended up with one key, added once, and everyone was told once *)
-let check_published ?(operations = 2) directory did =
+let check_published ?(operations = 2) ?(already_undone = 0) directory did =
   let%lwt held = held_key did in
   check bool "has a key" true (held <> None) ;
   check (option string) "lists the key that's held" held
     (published_key directory did) ;
   check int "operations" operations (List.length (Directory.log directory did)) ;
+  check int "nothing else undone" already_undone (undone directory did) ;
   check int "identity events" 1 (events did) ;
   check row_testable "recorded" ("published", "", true) (row did) ;
   Lwt.return_unit
@@ -705,7 +725,7 @@ let test_unreadable ~endpoint directory =
   check string "after an undone operation" "done" outcome ;
   check (option string) "follows the current one" (Some entry.cid)
     (latest directory did).prev ;
-  check_published ~operations:3 directory did
+  check_published ~operations:3 ~already_undone:1 directory did
 
 let lost = (504, "<html>timeout</html>")
 
@@ -1104,7 +1124,6 @@ let test_update_lock ~endpoint directory =
     (latest directory did).also_known_as ;
   let%lwt () = check_published ~operations:3 directory did in
   (* handle changes wait for it too *)
-  directory.needs_if_match <- false ;
   let handle = "robert." ^ Env.hostname in
   let requests = List.length directory.requests in
   let%lwt renaming =
@@ -1125,6 +1144,206 @@ let test_update_lock ~endpoint directory =
   let%lwt held = held_key did in
   check (option string) "still has the key" held (published_key directory did) ;
   Lwt.return_unit
+
+(* the owner can submit operations without this server, with a key of their own *)
+let test_owners_changes ~endpoint directory =
+  let add_alias did =
+    change directory did (fun op ->
+        {op with also_known_as= op.also_known_as @ ["at://mine.invalid"]} )
+  in
+  (* [f] happens after our operation was made, and before the directory has it *)
+  let in_between f =
+    Directory.on directory Submit (fun answer -> f () ; answer ())
+  in
+  let submitted () = Directory.count directory Submit in
+  (* the handle *)
+  let did = new_account directory "alice" in
+  let rename name =
+    Identity_util.update_handle ~plc_endpoint:endpoint ~did
+      ~handle:(name ^ "." ^ Env.hostname)
+      db
+    |> Lwt.map (Result.map_error Identity_util.update_handle_error_to_string)
+  in
+  let check_handle message name =
+    let%lwt actor = get_actor did in
+    check string message (name ^ "." ^ Env.hostname) actor.handle ;
+    Lwt.return_unit
+  in
+  let outcome = result unit string in
+  in_between (fun () -> add_alias did) ;
+  let%lwt renamed = rename "first" in
+  check outcome "renamed" (Ok ()) renamed ;
+  let%lwt () = check_handle "here" "first" in
+  check (list string) "both changes"
+    ["at://first." ^ Env.hostname; "at://mine.invalid"]
+    (latest directory did).also_known_as ;
+  check int "nothing undone" 0 (undone directory did) ;
+  let before = submitted () in
+  Directory.always directory Submit (fun answer -> add_alias did ; answer ()) ;
+  let%lwt renamed = rename "second" in
+  check outcome "always something else"
+    (Error
+       "failed to submit plc operation: 412 {\"message\":\"Not the latest \
+        operation\"}" )
+    renamed ;
+  check int "gives up" (before + 3) (submitted ()) ;
+  directory.intercept <- Directory.as_usual ;
+  let%lwt renamed = rename "second" in
+  check outcome "later" (Ok ()) renamed ;
+  let%lwt () = check_handle "here" "second" in
+  check string "in the directory"
+    ("at://second." ^ Env.hostname)
+    (List.hd (latest directory did).also_known_as) ;
+  in_between (fun () ->
+      change directory did (fun op ->
+          {op with rotation_keys= [new_did_key ()]} ) ) ;
+  let%lwt renamed = rename "third" in
+  check outcome "without our key" (Error Plc.cannot_sign_next) renamed ;
+  let%lwt () = check_handle "put back" "second" in
+  check int "nothing undone at all" 0 (undone directory did) ;
+  (* the identity page *)
+  let did = new_account directory "bob" in
+  let submit credentials =
+    Api.Account_.Identity.submit ~endpoint ~did credentials db
+    |> Lwt.map (Result.map_error snd)
+  in
+  let credentials () =
+    let%lwt {handle; signing_key; kem_key; _} = get_actor did in
+    Lwt.return
+      (Plc.get_recommended_credentials ~handle ~signing_key ~kem_key ())
+  in
+  let%lwt from_before = credentials () in
+  let%lwt result = submit from_before in
+  check outcome "before there's a key" (Ok ()) result ;
+  let%lwt published = publish ~endpoint did in
+  check string "published" "done" published ;
+  let before = submitted () in
+  let%lwt result = submit from_before in
+  check outcome "page from before"
+    (Error
+       "Your DID document has a key for spaces (atproto_kem) that's missing \
+        here. This server needs it, so it can't be removed. Reload this page \
+        to get it, and make your changes again." )
+    result ;
+  check int "not submitted" before (submitted ()) ;
+  in_between (fun () -> add_alias did) ;
+  let%lwt reloaded = credentials () in
+  let%lwt result = submit reloaded in
+  check outcome "changed in between"
+    (Error
+       "Your DID document was changed somewhere else at the same time, so \
+        nothing was submitted. This would replace that change, so take a look \
+        at it before you try again." )
+    result ;
+  check int "their change is still there" 0 (undone directory did) ;
+  let%lwt result = submit reloaded in
+  check outcome "again" (Ok ()) result ;
+  let%lwt held = held_key did in
+  check (option string) "still has the key" held (published_key directory did) ;
+  Lwt.return_unit
+
+(* an operation of the owner's own that they submit here *)
+let test_submit_during_publication ~endpoint directory =
+  let did = new_account directory "alice" in
+  let submit operation =
+    Lwt.catch
+      (fun () ->
+        let%lwt () =
+          Api.Identity.SubmitPlcOperation.submit ~endpoint ~did operation db
+        in
+        Lwt.return "ok" )
+      (function
+        | Errors.InvalidRequestError (_, message) ->
+            Lwt.return message
+        | exn ->
+            Lwt.reraise exn )
+  in
+  let make () =
+    let {cid; _} : Directory.entry = Directory.latest directory did in
+    let op = latest directory did in
+    match
+      sign
+        { type'= op.type'
+        ; rotation_keys= op.rotation_keys
+        ; verification_methods= op.verification_methods
+        ; also_known_as= op.also_known_as @ ["at://mine.invalid"]
+        ; services= op.services
+        ; prev= Some cid }
+    with
+    | Operation op ->
+        op
+    | Tombstone _ ->
+        fail "expected a regular operation"
+  in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let%lwt result = submit (make ()) in
+  check string "without a published key" "ok" result ;
+  let operation = make () in
+  let submitting = ref None in
+  (* that's right before the key is submitted *)
+  Directory.on directory Read_last (fun answer ->
+      submitting := Some (submit operation) ;
+      answer () ) ;
+  let%lwt outcome = publish ~endpoint did in
+  check string "published" "done" outcome ;
+  let%lwt result = Option.get !submitting in
+  check string "during that" Plc.removes_kem_key result ;
+  let%lwt () = check_published ~operations:3 directory did in
+  let%lwt result = submit (make ()) in
+  check string "made after it" "ok" result ;
+  check int "nothing undone" 0 (undone directory did) ;
+  Lwt.return_unit
+
+(* another program can lock the database for longer than we wait for it *)
+let test_locked_database ~endpoint directory =
+  let set_timeout ms =
+    Util.Sqlite.use_pool db (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        C.find
+          Caqti_request.Infix.(
+            Caqti_type.(unit ->! int)
+              ~oneshot:true
+              (Printf.sprintf "PRAGMA busy_timeout = %d" ms) )
+          () )
+  in
+  let did = new_account directory "alice" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  let locking = Sqlite3.db_open db_path in
+  let exec query = Sqlite3.Rc.check (Sqlite3.exec locking query) in
+  let%lwt _ = set_timeout 200 in
+  let%lwt () = Kem_backfill.request_now ~did db in
+  Directory.on directory Read_last (fun answer ->
+      exec "BEGIN IMMEDIATE" ;
+      Lwt.async (fun () ->
+          let%lwt () = Lwt_unix.sleep 0.3 in
+          exec "ROLLBACK" ; Lwt.return_unit ) ;
+      answer () ) ;
+  let%lwt outcome = process ~endpoint did in
+  check string "outcome"
+    "postponed: another program is keeping the database locked" outcome ;
+  let state, detail, _ = row did in
+  check (pair string string) "recorded"
+    ("queued", "another program is keeping the database locked")
+    (state, detail) ;
+  check int "nothing submitted" 0 (Directory.count directory Submit) ;
+  exec "BEGIN IMMEDIATE" ;
+  let%lwt explained =
+    match%lwt Kem_backfill.request_now ~did db with
+    | () ->
+        Lwt.return_none
+    | exception exn ->
+        Lwt.return (Util.Sqlite.explain_error exn)
+  in
+  exec "ROLLBACK" ;
+  close locking ;
+  check (option string) "explained"
+    (Some "another program is keeping the database locked") explained ;
+  check (option string) "something else" None
+    (Util.Sqlite.explain_error Not_found) ;
+  let%lwt _ = set_timeout 5000 in
+  let%lwt outcome = publish ~endpoint did in
+  check string "later" "done" outcome ;
+  check_published directory did
 
 let test_withdrawn ~endpoint directory =
   let withdraw did = Kem_backfill.withdraw ~did db in
@@ -1540,15 +1759,37 @@ let test_backup ~endpoint:_ directory =
   copy_file "-wal" ;
   let%lwt none = missing copy in
   check accounts "with its wal" (Ok []) none ;
+  let link = Filename.concat dir "link.db" in
+  Unix.symlink copy link ;
+  let%lwt none = missing link in
+  check accounts "link to it" (Ok []) none ;
+  Sys.remove link ;
+  if Sys.file_exists (copy ^ "-shm") then Sys.remove (copy ^ "-shm") ;
+  Unix.chmod dir 0o500 ;
+  let%lwt unreadable = missing copy in
+  Unix.chmod dir 0o700 ;
+  check accounts "in a read-only folder"
+    (* root can write to it anyway *)
+    ( if Unix.geteuid () = 0 then Ok []
+      else
+        Error
+          "it has a -wal file, which can't be read in a read-only folder. Copy \
+           both files to another folder first." )
+    unreadable ;
   let%lwt held = held_key carol in
   check bool "has a key" true (held <> None) ;
   (* like an s3 backup that's been downloaded *)
-  Sys.remove copy ;
-  Sys.remove (copy ^ "-wal") ;
+  Array.iter
+    (fun file -> Sys.remove (Filename.concat dir file))
+    (Sys.readdir dir) ;
   let%lwt damage =
     Util.Sqlite.copy (Util.Sqlite.uri_of_file db_path) ~file:copy
   in
   check (option string) "not damaged" None damage ;
+  (* macos keeps these, but only the database is uploaded *)
+  List.iter
+    (fun suffix -> try Sys.remove (copy ^ suffix) with Sys_error _ -> ())
+    ["-wal"; "-shm"] ;
   let%lwt none = missing copy in
   check accounts "from a backup" (Ok []) none ;
   let _ = new_account directory "dave" in
@@ -1669,6 +1910,9 @@ let () =
         ; test "refused" test_refused
         ; test "late changes" test_late_changes
         ; test "other updates" test_update_lock
+        ; test "owners' own changes" test_owners_changes
+        ; test "submitted during a publication" test_submit_during_publication
+        ; test "locked database" test_locked_database
         ; test "withdrawn" test_withdrawn ] )
     ; ( "requests"
       , [ test "first use of a space" test_request
