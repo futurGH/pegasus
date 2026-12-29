@@ -1,6 +1,10 @@
 open Pegasus
 open Dream
 
+(* reading from a database takes up a thread until it's done, so when the disk is
+   slow, lwt's default of 4 isn't enough for everyone *)
+let () = Lwt_preemptive.init 0 20 ignore
+
 let () =
   Rate_limiter.Shared.register ~name:"repo-write-hour"
     ~duration_ms:Util.Time.hour ~points:5000 ;

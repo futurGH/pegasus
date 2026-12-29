@@ -201,6 +201,10 @@ let parse_query (req : Dream.request)
         query
   with _ -> Errors.invalid_request "invalid query string"
 
+(* for requests with records or preferences. records can be up to 1 MB, and take up
+   more space as json *)
+let allow_large_json req = Util.Http.allow_body req ~max_size:(5 * 1024 * 1024)
+
 let parse_body (req : Dream.request)
     (of_yojson : Yojson.Safe.t -> ('a, string) result) : 'a Lwt.t =
   try%lwt
@@ -234,7 +238,11 @@ let parse_body (req : Dream.request)
         Errors.internal_error ()
     | Ok body ->
         Lwt.return body
-  with _ -> Errors.invalid_request "invalid request body"
+  with
+  | Errors.PayloadTooLargeError as e ->
+      Lwt.reraise e
+  | _ ->
+      Errors.invalid_request "invalid request body"
 
 let parse_proxy_header req =
   match Dream.header req "atproto-proxy" with
@@ -320,7 +328,11 @@ let proxy_timeout = ref 30.0
    passed. if the client has left by then, what it returns is incomplete, so
    nothing that uses the body can be under the same limit *)
 let proxied_body req =
-  try%lwt Lwt_unix.with_timeout !proxy_timeout (fun () -> Dream.body req)
+  (* these can also be files, for services that take uploads *)
+  Util.Http.allow_body req ~max_size:max_int ;
+  try%lwt
+    Lwt_unix.with_timeout !proxy_timeout (fun () ->
+        Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
   with Lwt_unix.Timeout ->
     Errors.internal_error ~msg:"timed out waiting for the request body" ()
 

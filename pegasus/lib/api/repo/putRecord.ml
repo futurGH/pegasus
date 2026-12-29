@@ -53,6 +53,7 @@ let handler =
           ; calc_key= Some calc_key_did
           ; calc_points= Some calc_points_put } ]
     (fun ctx ->
+      Xrpc.allow_large_json ctx.req ;
       let%lwt input = Xrpc.parse_body ctx.req input_of_yojson in
       (* assert create and update because we don't know which will end up happening *)
       Auth.assert_repo_scope ctx.auth ~collection:input.collection

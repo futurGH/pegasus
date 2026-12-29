@@ -238,25 +238,195 @@ let stream ?status ?headers handler =
        Stream.no_writer ) ;
   Lwt.return res
 
+let max_body_size : int Dream.field = Dream.new_field ()
+
+(* most requests are small. handlers that can get larger ones have to call this
+   before they read the body, and only once it's clear who sent it *)
+let allow_body req ~max_size = Dream.set_field req max_body_size max_size
+
+(* limits how much of a request's body is read, whatever the handler reads it
+   with. what it hasn't read when it's done isn't kept *)
+let limit_body handler req =
+  let open Dream_pure in
+  let body = Message.server_stream req in
+  let length =
+    Option.bind (Dream.header req "content-length") int_of_string_opt
+    |> Option.value ~default:0
+  in
+  let received = ref 0 in
+  let is_reading = ref false and is_done = ref false in
+  let read ~data ~close ~exn =
+    is_reading := true ;
+    Stream.read body ~flush:ignore
+      ~ping:(fun _ _ _ -> ())
+      ~pong:(fun _ _ _ -> ())
+      ~exn ~close
+      ~data:(fun buffer offset length binary fin ->
+        is_reading := false ;
+        received := !received + length ;
+        data buffer offset length binary fin )
+  in
+  let rec skip_rest () =
+    if not !is_reading then
+      read ~close:ignore ~exn:ignore ~data:(fun _ _ _ _ _ -> skip_rest ())
+  in
+  let read ~data ~flush:_ ~ping:_ ~pong:_ ~close ~exn =
+    let max_size =
+      Dream.field req max_body_size |> Option.value ~default:(150 * 1024)
+    in
+    let refuse () =
+      skip_rest () ;
+      exn Errors.PayloadTooLargeError
+    in
+    if max length !received > max_size then refuse ()
+    else
+      read ~close ~exn ~data:(fun buffer offset length binary fin ->
+          if !is_done then skip_rest ()
+          else if !received > max_size then refuse ()
+          else data buffer offset length binary fin )
+  in
+  Message.set_server_stream req
+    (Stream.stream
+       (Stream.reader ~read ~close:(Stream.close body)
+          ~abort:(Stream.abort body) )
+       Stream.no_writer ) ;
+  Lwt.finalize
+    (fun () -> handler req)
+    (fun () ->
+      is_done := true ;
+      skip_rest () ;
+      Lwt.return_unit )
+
+(* like [Dream.body], which needs several times the body's size in memory *)
+let large_body req : bytes Lwt.t =
+  let stream = Dream.body_stream req in
+  let rec read chunks size =
+    match%lwt Dream.read stream with
+    | Some chunk ->
+        read (chunk :: chunks) (size + String.length chunk)
+    | None ->
+        let body = Bytes.create size in
+        let _ =
+          List.fold_left
+            (fun stop chunk ->
+              let start = stop - String.length chunk in
+              Bytes.blit_string chunk 0 body start (String.length chunk) ;
+              start )
+            size chunks
+        in
+        Lwt.return body
+  in
+  read [] 0
+
+let connection_closed : unit Lwt.t Dream.field = Dream.new_field ()
+
+(* like [Dream.websocket], for handlers that only send. [closed] is when the client
+   closes it or leaves, which makes [send] fail. what it sends before that isn't
+   kept, and its pings are answered *)
+let websocket req
+    (handler : closed:unit Lwt.t -> send:(bytes -> unit Lwt.t) -> unit Lwt.t) =
+  let open Dream_pure in
+  let closed, close = Lwt.wait () in
+  let is_closed _ = if Lwt.is_sleeping closed then Lwt.wakeup_later close () in
+  (* also if that's in the middle of a message *)
+  Option.iter
+    (fun closed -> Lwt.on_success closed is_closed)
+    (Dream.field req connection_closed) ;
+  let client_gone = Lwt.bind closed (fun () -> Lwt.fail Client_gone) in
+  (* only one message can wait to be sent in dream *)
+  let sending = Lwt_mutex.create () in
+  let send ws message =
+    Lwt.choose
+      [ client_gone
+      ; Lwt_mutex.with_lock sending (fun () ->
+            Dream.send ~text_or_binary:`Binary ws
+              (Bytes.unsafe_to_string message) ) ]
+  in
+  let send_pong ws payload =
+    Lwt_mutex.with_lock sending (fun () ->
+        let sent, resolver = Lwt.wait () in
+        let fail _ = Lwt.wakeup_later_exn resolver End_of_file in
+        Stream.pong ws payload 0 (Bigarray.Array1.dim payload)
+          ~close:fail ~exn:fail (fun () ->
+            Stream.flush ws ~close:fail ~exn:fail (Lwt.wakeup_later resolver) ) ;
+        sent )
+  in
+  (* only the last ping has to be answered, so while an answer is being sent, that's
+     the one that's kept *)
+  let unanswered = ref None and answering = ref Lwt.return_unit in
+  let rec answer_ping ws =
+    match !unanswered with
+    | Some payload ->
+        unanswered := None ;
+        let%lwt () = send_pong ws payload in
+        answer_ping ws
+    | None ->
+        Lwt.return_unit
+  in
+  let rec read ws =
+    let continue () = read ws in
+    Stream.read ws ~flush:continue ~close:is_closed ~exn:is_closed
+      ~data:(fun _ _ _ _ _ -> continue ())
+      ~pong:(fun _ _ _ -> continue ())
+      ~ping:(fun buffer offset length ->
+        (* the longest that's valid *)
+        if length > 125 then is_closed ()
+        else
+          (* the buffer is used again once this returns *)
+          let payload = Bigarray.(Array1.create char c_layout length) in
+          Bigarray.Array1.(blit (sub buffer offset length) payload) ;
+          unanswered := Some payload ;
+          if not (Lwt.is_sleeping !answering) then
+            answering :=
+              Lwt.catch
+                (fun () -> answer_ping ws)
+                (fun _ -> Lwt.return (is_closed ())) ;
+          continue () )
+  in
+  let close ?code ws =
+    (* which fails if the connection is closed already *)
+    try%lwt Dream.close_websocket ?code ws with Failure _ -> Lwt.return_unit
+  in
+  let%lwt res =
+    Dream.websocket ~close:false (fun ws ->
+        match%lwt handler ~closed ~send:(send ws) with
+        | () ->
+            close ws
+        | exception Client_gone ->
+            close ws
+        | exception exn ->
+            let%lwt () = close ws ~code:1005 in
+            raise exn )
+  in
+  Option.iter (fun (_, ws) -> read ws) (Message.get_websocket res) ;
+  Lwt.return res
+
 (* what [Dream.serve] does with a connection, for http without tls *)
 let handle_connection handler =
-  let error_handler = Dream__http.Error_handler.default in
-  let handle =
-    Dream__http.Http.(
-      no_tls.create_handler ~certificate_file:"" ~key_file:"" ~error_handler
-        ~handler:(built_in_middleware error_handler handler) )
-  in
+  let open Dream__http in
+  let error_handler = Error_handler.default in
+  let handler = Http.built_in_middleware error_handler handler in
   fun client socket ->
+    let closed, close = Lwt.wait () in
+    let handler req =
+      Dream.set_field req connection_closed closed ;
+      handler req
+    in
     let%lwt () =
       try%lwt
         (* some systems refuse this if the client has already gone *)
         ( try Lwt_unix.setsockopt socket TCP_NODELAY true
           with Unix.Unix_error _ -> () ) ;
-        handle client socket
+        Connection.handle
+          ~request_handler:
+            (Http.wrap_handler false error_handler handler socket)
+          ~error_handler:(Error_handler.httpaf error_handler)
+          client socket
       with exn ->
-        Dream__http.Error_handler.tls error_handler client exn ;
+        Error_handler.tls error_handler client exn ;
         Lwt.return_unit
     in
+    Lwt.wakeup_later close () ;
     if Lwt_unix.state socket = Closed then Lwt.return_unit
     else
       try%lwt Lwt_unix.close socket with Unix.Unix_error _ -> Lwt.return_unit
@@ -266,7 +436,7 @@ let handle_connection handler =
 let serve ~interface ~port handler =
   (* or a client that leaves could end the process *)
   (if Sys.unix then Sys.(set_signal sigpipe Signal_ignore)) ;
-  let handle_connection = handle_connection handler in
+  let handle_connection = handle_connection (limit_body handler) in
   let%lwt address =
     match%lwt Lwt_unix.getaddrinfo interface (string_of_int port) [] with
     | {ai_addr; _} :: _ ->

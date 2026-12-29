@@ -8,6 +8,8 @@ exception ForbiddenError of (string * string)
 
 exception NotFoundError of (string * string)
 
+exception PayloadTooLargeError
+
 exception NotImplementedError of string
 
 exception Redirect of string
@@ -24,6 +26,7 @@ let is_xrpc_error = function
   | AuthError _
   | ForbiddenError _
   | NotFoundError _
+  | PayloadTooLargeError
   | NotImplementedError _ ->
       true
   | _ ->
@@ -59,6 +62,8 @@ let printer = function
       Some (Printf.sprintf "Forbidden (%s): %s" error message)
   | NotFoundError (error, message) ->
       Some (Printf.sprintf "Not found (%s): %s" error message)
+  | PayloadTooLargeError ->
+      Some "Request body too large"
   | NotImplementedError message ->
       Some (Printf.sprintf "Not implemented: %s" message)
   | DpopAuthError error ->
@@ -89,6 +94,10 @@ let exn_to_response exn =
   | NotFoundError (error, message) ->
       Log.debug (fun log -> log "not found error: %s - %s" error message) ;
       format_response error message `Not_Found
+  | PayloadTooLargeError ->
+      Log.debug (fun log -> log "request body too large") ;
+      format_response "PayloadTooLarge" "request entity too large"
+        `Payload_Too_Large
   | NotImplementedError message ->
       Log.debug (fun log -> log "not implemented: %s" message) ;
       format_response "MethodNotImplemented" message `Not_Implemented
