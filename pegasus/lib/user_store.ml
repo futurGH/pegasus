@@ -993,6 +993,20 @@ let start_using_file t cid storage (decide : blob_usage -> string option) :
               in
               Lwt.return `Saved ) )
 
+(* hashes a bit at a time, so that a large blob doesn't hold up everything else *)
+let matches_cid (cid : Cid.t) data : bool Lwt.t =
+  let rec hash ctx off =
+    let len = min (Bytes.length data - off) 1_000_000 in
+    let ctx = Digestif.SHA256.feed_bytes ctx ~off ~len data in
+    if off + len >= Bytes.length data then
+      Lwt.return Digestif.SHA256.(to_raw_string (get ctx))
+    else
+      let%lwt () = Lwt.pause () in
+      hash ctx (off + len)
+  in
+  let%lwt digest = hash Digestif.SHA256.empty 0 in
+  Lwt.return (String.equal digest (Bytes.to_string cid.digest.contents))
+
 (* limits how many blobs are in memory at once *)
 let moves = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
 
@@ -1021,24 +1035,26 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
     | Ok None ->
         failed "its file is missing" ;
         Lwt.return `Not_moved
-    | Ok (Some data) when not (Cid.equal (Cid.create cid.codec data) cid) ->
-        failed "its file has the wrong contents" ;
-        Lwt.return `Not_moved
     | Ok (Some data) -> (
-      match%lwt write_file t cid storage data with
-      | Error e ->
-          failed "%s" (write_error_message e) ;
-          Lwt.return `Try_again
-      | Ok () -> (
-        match%lwt
-          start_using_file t cid storage (fun current ->
-              if current = usage then Some blob.mimetype else None )
-        with
-        | `Saved ->
-            Lwt.return `Moved
-        (* something changed in the meantime *)
-        | `Not_needed | `Lost ->
-            Lwt.return `Try_again ) ) )
+      match%lwt matches_cid cid data with
+      | false ->
+          failed "its file has the wrong contents" ;
+          Lwt.return `Not_moved
+      | true -> (
+        match%lwt write_file t cid storage data with
+        | Error e ->
+            failed "%s" (write_error_message e) ;
+            Lwt.return `Try_again
+        | Ok () -> (
+          match%lwt
+            start_using_file t cid storage (fun current ->
+                if current = usage then Some blob.mimetype else None )
+          with
+          | `Saved ->
+              Lwt.return `Moved
+          (* something changed in the meantime *)
+          | `Not_needed | `Lost ->
+              Lwt.return `Try_again ) ) ) )
 
 let move_blob_to_s3 t cid =
   move_blob t cid (function
@@ -1049,8 +1065,10 @@ let move_blob_to_s3 t cid =
     | _ ->
         None )
 
-(* how long a claimed file can take to be deleted, in ms *)
-let claim_duration = 5 * Util.Time.minute
+(* how long a claimed file can take to be deleted, in ms. s3 can still act on a
+   request that we gave up on, but refuses one that was signed more than 15 minutes
+   ago. that's half an hour if our clock is wrong, so this has to be a lot longer *)
+let claim_duration = 2 * Util.Time.hour
 
 let deletions = Lwt_pool.create 16 (fun () -> Lwt.return_unit)
 
@@ -1162,6 +1180,10 @@ let rec tidy state ~retry ~failures : unit Lwt.t =
     try%lwt
       let%lwt retry = move_blobs t ~all cids in
       let%lwt next_deletion = delete_unused_files t in
+      let%lwt _ =
+        if all then Blob_store.delete_old_temp_files ~did:t.did
+        else Lwt.return_ok ()
+      in
       Lwt.return (retry, not (Cid.Set.is_empty retry), next_deletion)
     with exn ->
       (* the account could be gone, or the disk could be full *)
@@ -1298,9 +1320,12 @@ let connect ?create did : t Lwt.t =
           | Some cached ->
               Lwt.return cached
           | None ->
-              let%lwt db =
-                Util.Sqlite.connect ?create ~write:true (db_location did)
-              in
+              let location = db_location did in
+              (* the pool itself can't create it. otherwise something that still
+                 uses the pool after the account was deleted would bring it back *)
+              if create = Some true then
+                Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+              let%lwt db = Util.Sqlite.connect ~write:true location in
               let%lwt () = Migrations.run_migrations User_store db in
               let%lwt backfilled = backfill_blob_refs db in
               let t = {did; db} in
@@ -1312,12 +1337,9 @@ let connect ?create did : t Lwt.t =
               Lwt.return t )
 
 let connect_readonly ?create did =
-  let location = db_location did in
-  if create = Some true then
-    Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
   (* runs the migrations, which can't be done without writing *)
   let%lwt _ = connect ?create did in
-  let%lwt db = Util.Sqlite.connect ?create ~write:false location in
+  let%lwt db = Util.Sqlite.connect ~write:false (db_location did) in
   Lwt.return {did; db}
 
 (* mst blocks; implements Writable_blockstore *)

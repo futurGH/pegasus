@@ -101,7 +101,7 @@ Blobs in S3 are stored in two places:
 - `blobs/{did}/{cid}` has the ones that public records use. `PDS_S3_CDN_URL` only needs access to these.
 - `blobs/private/{did}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave this folder out if you can, and make sure that the contents of the bucket can't be listed.
 
-With a CDN, a blob moves to the first folder when a public record starts to use it.
+With a CDN, a blob moves to the first folder when a public record starts to use it. Its file there is deleted once no public record uses it, so the S3 credentials need to be allowed to delete files. Without that, everything still works, but blobs that aren't public anymore can still be found through the CDN.
 
 ## libraries
 

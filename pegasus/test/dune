@@ -14,6 +14,8 @@
   test_space_uri
   test_space_store
   test_blob_files
+  test_s3_client
+  test_migrations
   test_migration_util
   test_oauth_sessions
   test_sync_blocks

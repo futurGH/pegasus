@@ -9,6 +9,7 @@ module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
 module Keyed_lock = Keyed_lock
+module S3_client = S3_client
 
 (* returns all blob refs in a record. also includes blobs that are malformed, but
    say what they refer to, since imported records can have those *)
@@ -108,17 +109,3 @@ let send_email_or_log ~(recipients : Letters.recipient list) ~subject
         Lwt.return (log_email ()) ) )
   | _ ->
       Lwt.return (log_email ())
-
-let s3_error_to_string : Aws_s3_lwt.S3.error -> string = function
-  | Redirect endpoint ->
-      "redirect to " ^ endpoint.host
-  | Throttled ->
-      "throttled"
-  | Unknown (code, msg) ->
-      Printf.sprintf "unknown error %d: %s" code msg
-  | Failed exn ->
-      Printf.sprintf "failed: %s" (Printexc.to_string exn)
-  | Forbidden ->
-      "forbidden"
-  | Not_found ->
-      "not found"

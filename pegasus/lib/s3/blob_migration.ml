@@ -59,7 +59,15 @@ let migrate_all () : unit Lwt.t =
             let%lwt () =
               Lwt_list.iter_s
                 (fun (actor : Data_store.Types.actor) ->
-                  let%lwt migrated, errors = migrate_user ~did:actor.did in
+                  let%lwt migrated, errors =
+                    try%lwt migrate_user ~did:actor.did
+                    with e ->
+                      (* the other accounts can still be migrated *)
+                      Log.err (fun log ->
+                          log "blob migration failed for %s: %s" actor.did
+                            (Printexc.to_string e) ) ;
+                      Lwt.return (0, 1)
+                  in
                   total_migrated := !total_migrated + migrated ;
                   total_errors := !total_errors + errors ;
                   Lwt.return_unit )

@@ -17,7 +17,7 @@ type moment = Before | After
 let objects : (string, string) Hashtbl.t = Hashtbl.create 16
 
 (* what goes wrong with a request, if anything *)
-type problem = Fails of moment | Never_returns of moment
+type problem = Fails of moment | Never_returns of moment | Is_late
 
 let problem : (string -> string -> problem option) ref = ref (fun _ _ -> None)
 
@@ -28,6 +28,9 @@ let requests = ref []
 (* what requests that never return wait for, until the server is gone *)
 let hung = ref (Lwt.wait ())
 
+(* requests that took too long, which can still do something later *)
+let late : (unit -> unit) Queue.t = Queue.create ()
+
 let request name key f =
   requests := (name, key) :: !requests ;
   let problem = !problem name key in
@@ -36,6 +39,9 @@ let request name key f =
     match problem with
     | None | Some (Fails After) | Some (Never_returns After) ->
         Some (f ())
+    | Some Is_late ->
+        Queue.add (fun () -> ignore (f ())) late ;
+        None
     | Some _ ->
         None
   in
@@ -44,7 +50,7 @@ let request name key f =
   | Some (Never_returns _), _ ->
       let%lwt () = fst !hung in
       Lwt.return_error "server is gone"
-  | Some (Fails _), _ | None, None ->
+  | Some (Fails _ | Is_late), _ | None, None ->
       Lwt.return_error "s3 is down"
   | None, Some result ->
       Lwt.return_ok result
@@ -108,6 +114,7 @@ let start_using store =
 (* [f] gets the main database, the store, and a function that restarts the server *)
 let with_store f () =
   Hashtbl.reset objects ;
+  Queue.clear late ;
   requests := [] ;
   (problem := fun _ _ -> None) ;
   (delay := fun _ -> Lwt.return_unit) ;
@@ -364,7 +371,21 @@ let test_life_with_cdn =
       let%lwt () = space_delete store "a" in
       let%lwt () = User_store.wait_for_tidying store in
       check int "gone" 0 (Hashtbl.length objects) ;
-      check_files "deleted" store )
+      let%lwt () = check_files "deleted" store in
+      (* large ones are hashed in parts *)
+      Lwt_list.iter_s
+        (fun size ->
+          let%lwt large =
+            upload store (String.init size Char.(fun i -> chr (i mod 251)))
+          in
+          let%lwt () = public_create "large" [large] in
+          let%lwt () = User_store.wait_for_tidying store in
+          let%lwt current = storage_of store large in
+          check storage (Printf.sprintf "%d bytes" size) (Some S3) current ;
+          let%lwt () = check_files (Printf.sprintf "%d bytes" size) store in
+          let%lwt () = public_delete "large" in
+          User_store.wait_for_tidying store )
+        [0; 999_999; 1_000_000; 1_000_001; 2_500_000] )
 
 (* without a cdn, everyone gets blobs from us, wherever they are *)
 let test_life_without_cdn =
@@ -744,6 +765,82 @@ let test_claimed_files =
       check bool "its own claim" false (has_file ()) ;
       check_files "deleted once" store )
 
+(* s3 can act on a request a while after we gave up on it, when the blob could be in
+   use again *)
+let test_late_delete =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let later minutes =
+        let%lwt () =
+          execute store.db
+            (Printf.sprintf
+               "UPDATE unused_file SET delete_after = delete_after - %d, \
+                claimed_until = claimed_until - %d"
+               (minutes * Util.Time.minute)
+               (minutes * Util.Time.minute) )
+        in
+        User_store.tidy_blobs store ;
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        User_store.wait_for_tidying store
+      in
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = settle store in
+      (problem :=
+         fun name key ->
+           if name = "delete" && key = public_key cid then Some Is_late
+           else None ) ;
+      let%lwt () = public_delete "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      check int "waited for s3" 1 (Queue.length late) ;
+      let%lwt _ = upload store "hello" in
+      let%lwt () = public_create "b" [cid] in
+      let is_readable name =
+        let%lwt blob = User_store.get_blob store cid in
+        check bool (name ^ ": readable") true (blob <> None) ;
+        Lwt.return_unit
+      in
+      (* s3 refuses a request that's more than 15 minutes old, or 30 if our clock is
+         wrong *)
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun name ->
+            let%lwt () = later 10 in
+            let%lwt current = storage_of store cid in
+            check bool (name ^ ": isn't there yet") true (is_private current) ;
+            is_readable name )
+          ["10 minutes"; "20 minutes"; "30 minutes"]
+      in
+      Queue.iter (fun request -> request ()) late ;
+      let%lwt () = is_readable "after the late request" in
+      (problem := fun _ _ -> None) ;
+      let%lwt () = settle store in
+      let%lwt current = storage_of store cid in
+      check storage "moved" (Some S3) current ;
+      check_files "at the end" store )
+
+let test_temp_files =
+  with_store (fun _ store _ ->
+      use_s3 ~upload:false ~cdn:false () ;
+      let%lwt _ = upload store "hello" in
+      let add name age =
+        let file = Filename.concat blobs_dir name in
+        Out_channel.with_open_bin file (fun oc ->
+            Out_channel.output_string oc "hel" ) ;
+        let time = Unix.gettimeofday () -. age in
+        Unix.utimes file time time
+      in
+      add ".blob-old.tmp" 4000. ;
+      add ".blob-new.tmp" 100. ;
+      add "something-else" 4000. ;
+      User_store.tidy_blobs ~all:true store ;
+      let%lwt () = User_store.wait_for_tidying store in
+      check (list string) "only the unfinished file is deleted"
+        (List.sort String.compare
+           [".blob-new.tmp"; "something-else"; Cid.to_string (cid_of "hello")] )
+        (List.sort String.compare (local_files ())) ;
+      Lwt.return_unit )
+
 (* another process can finish the same thing first, and there's only one public path *)
 let test_same_upload_elsewhere =
   with_store (fun _ store _ ->
@@ -993,6 +1090,8 @@ let () =
           ; ("failures", test_failures)
           ; ("crashes", test_crashes)
           ; ("files that are being deleted", test_claimed_files)
+          ; ("late delete", test_late_delete)
+          ; ("unfinished files", test_temp_files)
           ; ("uploaded elsewhere", test_same_upload_elsewhere)
           ; ("always readable", test_always_readable)
           ; ("changes while moving", test_changes_while_moving)

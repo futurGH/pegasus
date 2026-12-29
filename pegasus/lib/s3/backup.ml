@@ -12,7 +12,7 @@ let upload_to_s3 ~(config : Env.s3_config) ~file_path ~key : unit Lwt.t =
     Lwt_io.with_file ~mode:Lwt_io.Input file_path (fun ic -> Lwt_io.read ic)
   in
   let%lwt result =
-    Aws_s3_lwt.S3.put ~credentials:config.credentials_obj
+    Util.S3_client.put ~credentials:config.credentials_obj
       ~endpoint:config.endpoint_obj ~bucket:config.bucket ~key ~data ()
   in
   match result with
@@ -22,7 +22,7 @@ let upload_to_s3 ~(config : Env.s3_config) ~file_path ~key : unit Lwt.t =
   | Error e ->
       Log.err (fun log ->
           log "S3 backup upload failed for %s: %s" key
-            (Util.s3_error_to_string e) ) ;
+            (Util.S3_client.error_to_string e) ) ;
       Lwt.return_unit
 
 let backup_main_db ~config : unit Lwt.t =

@@ -1122,6 +1122,34 @@ let test_simultaneous_writes =
       Lwt.return_unit )
 
 (* a store that's from before spaces existed *)
+(* something can still have the store when the account's files are deleted *)
+let test_deleted_store () =
+  Lwt_main.run
+    (let did = "did:plc:deletedspacestoretest" in
+     let file = Util.Constants.user_db_filepath did in
+     let%lwt store = User_store.connect ~create:true did in
+     let%lwt () = User_store.wait_for_tidying store in
+     let%lwt _ = User_store.count_blobs store in
+     Hashtbl.remove User_store.pool_cache did ;
+     let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+     List.iter
+       (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+       [""; "-wal"; "-shm"] ;
+     let%lwt () =
+       match%lwt User_store.count_blobs store with
+       | _ ->
+           fail "shouldn't have a database"
+       | exception _ ->
+           Lwt.return_unit
+     in
+     check bool "the file doesn't come back" false (Sys.file_exists file) ;
+     match%lwt User_store.connect did with
+     | _ ->
+         fail "shouldn't exist"
+     | exception _ ->
+         check bool "or when it's opened" false (Sys.file_exists file) ;
+         Lwt.return_unit )
+
 let test_old_store () =
   Lwt_main.run
     (let did = "did:plc:oldspacestoretest" in
@@ -1215,4 +1243,5 @@ let () =
           ; ("not backfilled", test_not_backfilled)
           ; ("shared blobs", test_shared_blobs)
           ; ("simultaneous writes", test_simultaneous_writes)
-          ; ("old store", test_old_store) ] ) ]
+          ; ("old store", test_old_store)
+          ; ("deleted store", test_deleted_store) ] ) ]

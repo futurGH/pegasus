@@ -42,41 +42,39 @@ type s3 =
   ; delete: key:string -> (unit, string) Lwt_result.t
         (** fine if there's no such file *) }
 
-(* an upload or download that takes longer has failed. User_store.write_file relies
-   on this being much shorter than an hour *)
+(* User_store.write_file relies on this being much shorter than an hour *)
 let s3_transfer_timeout = 600.
 
-(* User_store.claim_unused_files relies on this being much shorter than 5 minutes *)
 let s3_delete_timeout = 60.
 
 let connect_s3
     ({credentials_obj= credentials; endpoint_obj= endpoint; bucket; _} :
       Env.s3_config ) : s3 =
   let run ~timeout ?not_found request =
-    match%lwt Lwt_unix.with_timeout timeout request with
+    match%lwt Util.S3_client.with_timeout timeout request with
     | Ok result ->
         Lwt.return_ok result
-    | Error Aws_s3_lwt.S3.Not_found when Option.is_some not_found ->
+    | Error Not_found when Option.is_some not_found ->
         Lwt.return_ok (Option.get not_found)
     | Error e ->
-        Lwt.return_error (Util.s3_error_to_string e)
+        Lwt.return_error (Util.S3_client.error_to_string e)
     | exception exn ->
         Lwt.return_error (Printexc.to_string exn)
   in
   { put=
       (fun ~key data ->
         run ~timeout:s3_transfer_timeout
-          (Aws_s3_lwt.S3.put ~credentials ~endpoint ~bucket ~key ~data)
+          (Util.S3_client.put ~credentials ~endpoint ~bucket ~key ~data)
         |> Lwt_result.map ignore )
   ; get=
       (fun ~key ->
         run ~timeout:s3_transfer_timeout ~not_found:None (fun () ->
-            Aws_s3_lwt.S3.get ~credentials ~endpoint ~bucket ~key ()
+            Util.S3_client.get ~credentials ~endpoint ~bucket ~key ()
             |> Lwt_result.map Option.some ) )
   ; delete=
       (fun ~key ->
         run ~timeout:s3_delete_timeout ~not_found:()
-          (Aws_s3_lwt.S3.delete ~credentials ~endpoint ~bucket ~key) ) }
+          (Util.S3_client.delete ~credentials ~endpoint ~bucket ~key) ) }
 
 type config =
   { s3: s3 option
@@ -124,14 +122,31 @@ let with_s3 f =
 let local_path ~did ~cid =
   Filename.concat (Util.Constants.user_blobs_location did) cid
 
+(* makes sure that the names of new files in it survive a power cut *)
+let sync_dir dir : unit =
+  let fd = Unix.openfile dir [O_RDONLY; O_CLOEXEC] 0 in
+  Fun.protect
+    ~finally:(fun () -> Unix.close fd)
+    (fun () ->
+      (* some file systems don't have this *)
+      try Unix.fsync fd with Unix.Unix_error (EINVAL, _, _) -> () )
+
+let temp_prefix = ".blob-"
+
 let put_local ~did ~cid data : unit =
   let file = local_path ~did ~cid:(Cid.to_string cid) in
   let dir = Filename.dirname file in
   Core_unix.mkdir_p dir ~perm:0o755 ;
-  let temp = Filename.temp_file ~temp_dir:dir ".blob-" ".tmp" in
+  let temp = Filename.temp_file ~temp_dir:dir temp_prefix ".tmp" in
   try
-    Out_channel.with_open_bin temp (fun oc -> Out_channel.output_bytes oc data) ;
-    Unix.rename temp file
+    (* the row that points to it can't get to the disk before it does, since a copy
+       in s3 could be deleted right after *)
+    Out_channel.with_open_bin temp (fun oc ->
+        Out_channel.output_bytes oc data ;
+        Out_channel.flush oc ;
+        Unix.fsync (Unix.descr_of_out_channel oc) ) ;
+    Unix.rename temp file ;
+    sync_dir dir
   with exn ->
     (try if Sys.file_exists temp then Sys.remove temp with _ -> ()) ;
     raise exn
@@ -152,6 +167,19 @@ let run_local f : ('a, string) Lwt_result.t =
       Lwt.return_ok result
   | exception exn ->
       Lwt.return_error (Printexc.to_string exn)
+
+(* unfinished ones, from when the server stopped while it was writing them *)
+let delete_old_temp_files ~did : (unit, string) Lwt_result.t =
+  let dir = Util.Constants.user_blobs_location did in
+  let hour_ago = Unix.gettimeofday () -. 3600. in
+  let delete name =
+    let file = Filename.concat dir name in
+    if String.starts_with ~prefix:temp_prefix name then
+      try if (Unix.stat file).st_mtime < hour_ago then Sys.remove file
+      with Unix.Unix_error _ | Sys_error _ -> ()
+  in
+  run_local (fun () ->
+      if Sys.file_exists dir then Array.iter delete (Sys.readdir dir) )
 
 let put ~did ~cid ~storage data : (unit, string) Lwt_result.t =
   let put_s3 key = with_s3 (fun s3 -> s3.put ~key (Bytes.to_string data)) in
