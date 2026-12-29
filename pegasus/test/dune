@@ -23,6 +23,7 @@
   test_identity_update
   test_reserved_keys
   test_disconnects
+  test_accounts
   test_access_control)
  (modules :standard \ test_proxy)
  (package pegasus)
@@ -46,7 +47,8 @@
      (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
       (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
        (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-        (run %{test})))))))))
+        (setenv PDS_CRAWLERS relay.invalid
+         (run %{test}))))))))))
 
 ; allows requests to private addresses
 
@@ -65,4 +67,5 @@
       (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
        (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-         (run %{test}))))))))))
+         (setenv PDS_CRAWLERS relay.invalid
+          (run %{test})))))))))))

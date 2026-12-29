@@ -750,7 +750,11 @@ let rec retry_backfill ~delay t : unit Lwt.t =
 
 (* a did becomes part of a file name. the only percent-encoded character dids need
    is the colon before a did:web's port *)
-let db_location did =
+(* most filesystems have a limit of 255 bytes. sqlite adds .db-journal *)
+let max_did_length = 244
+
+(* whether we can have an account with this did *)
+let is_supported_did did =
   let rec is_safe i =
     match did.[i] with
     | exception Invalid_argument _ ->
@@ -766,8 +770,10 @@ let db_location did =
     | _ ->
         false
   in
-  if Util.Syntax.is_did did && is_safe 0 then
-    Util.Constants.user_db_location did
+  String.length did <= max_did_length && Util.Syntax.is_did did && is_safe 0
+
+let db_location did =
+  if is_supported_did did then Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
 let connect ?create did : t Lwt.t =

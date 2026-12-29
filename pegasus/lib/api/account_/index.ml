@@ -123,6 +123,7 @@ let post_handler =
                       let new_handle =
                         List.assoc_opt "handle" fields
                         |> Option.value ~default:actor.handle
+                        |> String.trim |> String.lowercase_ascii
                       in
                       (* update handle if changed *)
                       let%lwt handle_result =
@@ -145,12 +146,21 @@ let post_handler =
                           render_page ~error:"Internal server error" ()
                       | Ok () ->
                           render_page ~success:"Changes saved." () )
-                  | Some "reactivate" ->
-                      let%lwt () =
-                        Server.ActivateAccount.activate_account ~did ctx.db
-                      in
-                      render_page ~success:"Your account has been reactivated."
-                        ()
+                  | Some "reactivate" -> (
+                    match%lwt
+                      Server.ActivateAccount.activate_account ~did ctx.db
+                    with
+                    | Ok () ->
+                        render_page
+                          ~success:"Your account has been reactivated." ()
+                    | Error NoRepo ->
+                        render_page
+                          ~error:
+                            ( "This account has no posts here yet, so it can't \
+                               be activated. If you're moving it here, finish \
+                               that first at " ^ Env.hostname
+                            ^ "/account/migrate." )
+                          () )
                   | Some "deactivate" ->
                       let%lwt _ =
                         Server.DeactivateAccount.deactivate_account ~did ctx.db
@@ -191,18 +201,22 @@ let post_handler =
                   | Some "request_email_change" -> (
                       let new_email =
                         List.assoc_opt "new_email" fields
-                        |> Option.value ~default:"" |> String.trim
-                        |> String.lowercase_ascii
+                        |> Option.value ~default:""
                       in
-                      if String.length new_email = 0 then
-                        render_page
-                          ~email_error:"Please enter a new email address." ()
-                      else if new_email = actor.email then
-                        render_page
-                          ~email_error:"That's already your email address." ()
-                      else
+                      match Identity_util.validate_email new_email with
+                      | None when String.trim new_email = "" ->
+                          render_page
+                            ~email_error:"Please enter a new email address." ()
+                      | None ->
+                          render_page
+                            ~email_error:"Please enter a valid email address."
+                            ()
+                      | Some new_email when new_email = actor.email ->
+                          render_page
+                            ~email_error:"That's already your email address." ()
+                      | Some new_email -> (
                         match%lwt
-                          Data_store.get_actor_by_identifier new_email ctx.db
+                          Data_store.get_actor_by_email new_email ctx.db
                         with
                         | Some _ ->
                             render_page ~email_error:"Email is already in use."
@@ -212,7 +226,7 @@ let post_handler =
                               Server.RequestEmailUpdate.request_email_update
                                 ~pending_email:new_email actor ctx.db
                             in
-                            render_page () )
+                            render_page () ) )
                   | Some "confirm_email_change" -> (
                       let token =
                         List.assoc_opt "token" fields
@@ -239,6 +253,10 @@ let post_handler =
                             ()
                       | Error Server.UpdateEmail.TokenRequired ->
                           render_page ~email_error:"Verification code required."
+                            ()
+                      | Error Server.UpdateEmail.InvalidEmail ->
+                          render_page
+                            ~email_error:"Please enter a valid email address."
                             () )
                   | Some "cancel_email_change" ->
                       let%lwt () =

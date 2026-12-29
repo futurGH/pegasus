@@ -83,7 +83,7 @@ let post_handler =
                     ; error= Some "Please enter your email address." }
               else
                 let%lwt () =
-                  match%lwt Data_store.get_actor_by_identifier email ctx.db with
+                  match%lwt Data_store.get_actor_by_login email ctx.db with
                   | Some actor ->
                       Server.RequestPasswordReset.request_password_reset actor
                         ctx.db

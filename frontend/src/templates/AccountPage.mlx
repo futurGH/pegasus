@@ -520,7 +520,8 @@ let[@react.component] make
                   <span
                     className="inline-flex items-center text-phoenix-100 \
                                text-sm">
-                    <CircleAlertIcon className="w-4 h-4 mr-2" /> (string error)
+                    <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
+                    (string error)
                   </span>
               | None ->
                   null )

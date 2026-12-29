@@ -23,10 +23,8 @@ let check_handle_handler =
             Dream.json @@ Yojson.Safe.to_string
             @@ check_handle_response_to_yojson
                  {valid= false; available= false; error= Some ("Handle " ^ e)}
-        | Ok () -> (
-            let%lwt existing =
-              Data_store.get_actor_by_identifier handle ctx.db
-            in
+        | Ok handle -> (
+            let%lwt existing = Data_store.get_actor_by_handle handle ctx.db in
             match existing with
             | Some _ ->
                 Dream.json @@ Yojson.Safe.to_string
@@ -74,8 +72,7 @@ let post_handler =
             else handle_input ^ hostname_suffix
           in
           let email =
-            List.assoc_opt "email" fields
-            |> Option.value ~default:"" |> String.lowercase_ascii
+            List.assoc_opt "email" fields |> Option.value ~default:""
           in
           let password =
             List.assoc_opt "password" fields |> Option.value ~default:""
@@ -98,6 +95,11 @@ let post_handler =
               Util.Html.render_page ~status:`Bad_Request ~title:"Sign Up"
                 (module Frontend.SignupPage)
                 ~props:{props with error= Some e}
+          | Error Server.CreateAccount.InvalidEmail ->
+              Util.Html.render_page ~status:`Bad_Request ~title:"Sign Up"
+                (module Frontend.SignupPage)
+                ~props:
+                  {props with error= Some "Please enter a valid email address."}
           | Error Server.CreateAccount.EmailAlreadyExists ->
               Util.Html.render_page ~status:`Bad_Request ~title:"Sign Up"
                 (module Frontend.SignupPage)
@@ -110,6 +112,10 @@ let post_handler =
                 ~props:
                   { props with
                     error= Some "An account with that handle already exists." }
+          | Error Server.CreateAccount.InvalidDid ->
+              Util.Html.render_page ~status:`Bad_Request ~title:"Sign Up"
+                (module Frontend.SignupPage)
+                ~props:{props with error= Some "Invalid DID."}
           | Error Server.CreateAccount.DidAlreadyExists ->
               Util.Html.render_page ~status:`Bad_Request ~title:"Sign Up"
                 (module Frontend.SignupPage)

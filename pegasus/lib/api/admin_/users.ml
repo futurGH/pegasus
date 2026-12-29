@@ -137,20 +137,23 @@ let post_handler =
                       if String.contains handle_input '.' then handle_input
                       else handle_input ^ hostname_suffix
                     in
-                    match Identity_util.validate_handle handle with
-                    | Error (InvalidFormat e)
-                    | Error (TooLong e)
-                    | Error (TooShort e) ->
+                    match
+                      ( Identity_util.validate_handle handle
+                      , Identity_util.validate_email email )
+                    with
+                    | Error (InvalidFormat e), _
+                    | Error (TooLong e), _
+                    | Error (TooShort e), _ ->
                         render_page ~error:("Handle " ^ e) ()
-                    | Ok _ -> (
-                      match%lwt
-                        Data_store.get_actor_by_identifier email ctx.db
-                      with
+                    | _, None ->
+                        render_page ~error:"Invalid email address." ()
+                    | Ok handle, Some email -> (
+                      match%lwt Data_store.get_actor_by_email email ctx.db with
                       | Some _ ->
                           render_page ~error:"Email already in use." ()
                       | None -> (
                         match%lwt
-                          Data_store.get_actor_by_identifier handle ctx.db
+                          Data_store.get_actor_by_handle handle ctx.db
                         with
                         | Some _ ->
                             render_page ~error:"Handle already in use." ()
@@ -179,30 +182,21 @@ let post_handler =
                                   Kleidos.K256.privkey_to_multikey signing_key
                                 in
                                 let%lwt () =
-                                  Data_store.create_actor ~did:new_did ~handle
-                                    ~email ~password ~signing_key:sk_priv_mk
+                                  Data_store.create_actor
+                                    ~deactivated_at:Data_store.being_created
+                                    ~did:new_did ~handle ~email ~password
+                                    ~signing_key:sk_priv_mk
                                     ~kem_key:
                                       (Kleidos.P256.privkey_to_multikey kem_key)
                                     ctx.db
                                 in
-                                let () =
-                                  Util.mkfile_p
-                                    (Util.Constants.user_db_filepath new_did)
-                                    ~perm:0o644
-                                in
                                 let%lwt repo =
-                                  Repository.load ~create:true new_did
+                                  Server.CreateAccount.set_up_new_account
+                                    ~did:new_did ctx.db
                                 in
-                                let%lwt _ =
-                                  Repository.put_initial_commit repo
-                                in
-                                let%lwt _ =
-                                  Sequencer.sequence_identity ctx.db
-                                    ~did:new_did ~handle ()
-                                in
-                                let%lwt _ =
-                                  Sequencer.sequence_account ctx.db ~did:new_did
-                                    ~active:true ()
+                                let%lwt () =
+                                  Server.CreateAccount.sequence_new_account
+                                    ~did:new_did ~handle repo ctx.db
                                 in
                                 render_page
                                   ~success:("Account created: " ^ handle)
@@ -225,16 +219,19 @@ let post_handler =
                   | Error (InternalServerError _) ->
                       render_page ~error:"Internal server error" () )
               | Some "change_email" -> (
-                  let email =
-                    List.assoc_opt "email" fields
-                    |> Option.value ~default:"" |> String.lowercase_ascii
-                  in
-                  match%lwt Data_store.get_actor_by_identifier email ctx.db with
+                match
+                  List.assoc_opt "email" fields
+                  |> Option.value ~default:"" |> Identity_util.validate_email
+                with
+                | None ->
+                    render_page ~error:"Invalid email address." ()
+                | Some email -> (
+                  match%lwt Data_store.get_actor_by_email email ctx.db with
                   | Some existing when existing.did <> did ->
                       render_page ~error:"Email already in use." ()
                   | _ ->
                       let%lwt () = Data_store.update_email ~did ~email ctx.db in
-                      render_page ~success:"Email updated." () )
+                      render_page ~success:"Email updated." () ) )
               | Some "change_password" ->
                   let password =
                     List.assoc_opt "password" fields |> Option.value ~default:""
@@ -258,11 +255,18 @@ let post_handler =
                     Server.DeactivateAccount.deactivate_account ~did ctx.db
                   in
                   render_page ~success:"Account deactivated." ()
-              | Some "reactivate" ->
-                  let%lwt () =
-                    Server.ActivateAccount.activate_account ~did ctx.db
-                  in
-                  render_page ~success:"Account reactivated." ()
+              | Some "reactivate" -> (
+                match%lwt
+                  Server.ActivateAccount.activate_account ~did ctx.db
+                with
+                | Ok () ->
+                    render_page ~success:"Account reactivated." ()
+                | Error NoRepo ->
+                    render_page
+                      ~error:
+                        "This account has no repo yet, so it can't be \
+                         activated. It might still be moving here."
+                      () )
               | Some "delete" ->
                   let%lwt _ = Server.DeleteAccount.delete_account ~did ctx.db in
                   render_page ~success:"Account deleted." ()

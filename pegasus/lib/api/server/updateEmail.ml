@@ -5,6 +5,7 @@ type update_email_error =
   | ExpiredToken
   | InvalidToken
   | NoEmailProvided
+  | InvalidEmail
 
 let update_email ?email ~token (actor : Data_store.Types.actor) db =
   let did = actor.did in
@@ -12,10 +13,14 @@ let update_email ?email ~token (actor : Data_store.Types.actor) db =
   let target_email =
     match email with Some e -> Some e | None -> actor.pending_email
   in
-  match target_email with
-  | None ->
+  match
+    (target_email, Option.bind target_email Identity_util.validate_email)
+  with
+  | None, _ ->
       Lwt.return_error NoEmailProvided
-  | Some email -> (
+  | Some _, None ->
+      Lwt.return_error InvalidEmail
+  | Some _, Some email -> (
     match actor.email_confirmed_at with
     | Some _ -> (
       (* email is confirmed, require valid token *)
@@ -41,7 +46,6 @@ let handler =
       Auth.assert_not_oauth auth ;
       let did = Auth.get_authed_did_exn auth in
       let%lwt {email; token; _} = Xrpc.parse_body req input_of_yojson in
-      let email = String.lowercase_ascii email in
       match%lwt Data_store.get_actor_by_identifier did db with
       | None ->
           Errors.internal_error ~msg:"actor not found" ()
@@ -57,4 +61,6 @@ let handler =
         | Error InvalidToken ->
             Errors.invalid_request ~name:"InvalidToken" "invalid token"
         | Error NoEmailProvided ->
-            Errors.invalid_request ~name:"InvalidRequest" "email is required" ) )
+            Errors.invalid_request ~name:"InvalidRequest" "email is required"
+        | Error InvalidEmail ->
+            Errors.invalid_request "invalid email address" ) )

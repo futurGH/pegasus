@@ -460,7 +460,8 @@ let latest_seq = Sequencer.DB.latest_seq
 let test_activate db old_pds client =
   let activate () =
     let%lwt seq = latest_seq db in
-    let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+    let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+    check bool "activated" true (Result.is_ok result) ;
     events_since db seq
   in
   let types = List.map (fun ({t; _} : Data_store.Types.firehose_event) -> t) in
@@ -505,13 +506,14 @@ let test_activate db old_pds client =
   let%lwt () = write [create "four"] in
   check_records "can be written to" ["four"; "three"; "two"]
 
-(* nothing has been copied yet, so there's no commit to sign *)
+(* nothing has been copied yet *)
 let test_activate_empty db =
   let%lwt () = create_actor db in
   let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+  check bool "refused" true (Result.is_error result) ;
   let%lwt {deactivated_at; _} = actor db in
-  check bool "active" true (deactivated_at = None) ;
+  check bool "active" false (deactivated_at = None) ;
   Lwt.return_unit
 
 let update_handle db handle =

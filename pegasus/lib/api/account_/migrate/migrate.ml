@@ -722,11 +722,8 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
           render_error ctx e
       | Ok service_auth_token -> (
           let email =
-            match session.email with
-            | Some e when Ops.is_email_address e ->
-                e
-            | _ ->
-                Printf.sprintf "%s@%s" did Env.hostname
+            Option.bind session.email Identity_util.validate_email
+            |> Option.value ~default:(Printf.sprintf "%s@%s" did Env.hostname)
           in
           let import ~handle ~new_password_hash =
             match%lwt Data_store.get_actor_by_identifier did ctx.db with

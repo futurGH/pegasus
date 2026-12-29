@@ -11,15 +11,35 @@ exception Rate_limit_exceeded of status
 
 type bucket = {mutable points: int; mutable window_start: float}
 
-type t = {duration_ms: int; max_points: int; buckets: (string, bucket) Hashtbl.t}
-
-let create ~duration_ms ~points =
-  {duration_ms; max_points= points; buckets= Hashtbl.create 256}
+type t =
+  { duration_ms: int
+  ; max_points: int
+  ; buckets: (string, bucket) Hashtbl.t
+  ; mutable cleaned_up_at: float }
 
 let now_ms () = Unix.gettimeofday () *. 1000.0
 
+let create ~duration_ms ~points =
+  { duration_ms
+  ; max_points= points
+  ; buckets= Hashtbl.create 256
+  ; cleaned_up_at= now_ms () }
+
+(* forgets the keys that haven't been used for a while *)
+let clean_up t ~now =
+  let is_over start = now -. start >= Float.of_int t.duration_ms in
+  if is_over t.cleaned_up_at then (
+    t.cleaned_up_at <- now ;
+    Hashtbl.filter_map_inplace
+      (fun _ bucket -> if is_over bucket.window_start then None else Some bucket)
+      t.buckets )
+
+let short_key key = if String.length key > 64 then Digest.string key else key
+
 let consume t ~key ~points =
   let now = now_ms () in
+  clean_up t ~now ;
+  let key = short_key key in
   let bucket =
     match Hashtbl.find_opt t.buckets key with
     | Some b ->
@@ -52,7 +72,7 @@ let consume t ~key ~points =
       ; ms_before_next
       ; consumed_points= t.max_points - bucket.points } )
 
-let reset t ~key = Hashtbl.remove t.buckets key
+let reset t ~key = Hashtbl.remove t.buckets (short_key key)
 
 let get_tightest_limit results =
   let rec loop acc = function

@@ -45,7 +45,8 @@ module Queries = struct
                 signing_key,
                 kem_key,
                 preferences,
-                created_at
+                created_at,
+                deactivated_at
               ) VALUES (
                 %string{did},
                 %string{handle},
@@ -54,19 +55,20 @@ module Queries = struct
                 %string{signing_key},
                 %string{kem_key},
                 %Json{preferences},
-                %int{created_at}
+                %int{created_at},
+                %int?{deactivated_at}
               )
         |sql}]
 
-  let get_actor_by_identifier id =
+  (* finds by whichever one is given *)
+  let get_actor =
     [%rapper
       get_opt
         {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
-              FROM actors WHERE did = %string{id} OR handle = %string{id} OR email = %string{id}
+              FROM actors WHERE did = %string?{did} OR handle = %string?{handle} OR email = %string?{email}
               LIMIT 1
         |sql}
         record_out]
-      id
 
   let get_actor_keys =
     [%rapper
@@ -105,7 +107,7 @@ module Queries = struct
               FROM actors
               WHERE did > %string{cursor}
               AND deactivated_at IS NULL
-              ORDER BY created_at DESC LIMIT %int{limit}
+              ORDER BY did ASC LIMIT %int{limit}
         |sql}
         record_out]
 
@@ -137,6 +139,13 @@ module Queries = struct
         {sql| UPDATE invite_codes SET remaining = remaining - 1
               WHERE code = %string{code} AND remaining > 0
               RETURNING @int{remaining}
+        |sql}]
+
+  let return_invite =
+    [%rapper
+      execute
+        {sql| UPDATE invite_codes SET remaining = remaining + 1
+              WHERE code = %string{code}
         |sql}]
 
   let list_invites =
@@ -400,7 +409,12 @@ let get_reserved_key_by_did ~purpose ~did db =
     ~purpose:(key_purpose_to_string purpose)
     db
 
-let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
+(* what [deactivated_at] is until a new account has a repo, which only takes a
+   moment, unless the server stops right then *)
+let being_created = 0
+
+let create_actor ?deactivated_at ~did ~handle ~email ~password ~signing_key
+    ~kem_key conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let now = Util.Time.now_ms () in
   (* the keys are published right after this *)
@@ -408,12 +422,14 @@ let create_actor ~did ~handle ~email ~password ~signing_key ~kem_key conn =
   @@ fun db ->
   Util.Sqlite.commit_to_disk db
     (Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
-       ~kem_key ~created_at:now
+       ~kem_key ~created_at:now ~deactivated_at
        ~preferences:(Yojson.Safe.from_string "[]") )
 
 (* for a did that already exists, and is moving here. uses the keys reserved for
-   it, which its owner may be about to publish. returns the signing key *)
-let create_migrating_actor ~did ~handle ~email ~password conn =
+   it, which its owner may be about to publish. returns the signing key. the
+   account isn't active yet, and its keys stay reserved until it is, so that it
+   gets the same ones if it has to be created again *)
+let create_migrating_actor ?deactivated_at ~did ~handle ~email ~password conn =
   let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
   let created_at = Util.Time.now_ms () in
   let find_or_generate_key purpose db =
@@ -435,17 +451,60 @@ let create_migrating_actor ~did ~handle ~email ~password conn =
       let* () =
         Queries.create_actor ~did ~handle ~email ~password_hash ~signing_key
           ~kem_key ~created_at
+          ~deactivated_at:
+            (Some (Option.value deactivated_at ~default:created_at))
           ~preferences:(Yojson.Safe.from_string "[]")
           db
       in
-      let* () = Queries.delete_reserved_keys_by_did ~did db in
       Lwt.return_ok signing_key )
 
+(* handles and email addresses are in lower case, except for a few that already
+   differed from another one only by case *)
+let or_in_lowercase find id =
+  let lowercase = String.lowercase_ascii id in
+  match%lwt find id with
+  | None when lowercase <> id ->
+      find lowercase
+  | actor ->
+      Lwt.return actor
+
+let get_actor_by_handle handle conn =
+  handle
+  |> or_in_lowercase (fun handle ->
+      Util.Sqlite.use_pool conn
+      @@ Queries.get_actor ~did:None ~handle:(Some handle) ~email:None )
+
+let get_actor_by_email email conn =
+  email
+  |> or_in_lowercase (fun email ->
+      Util.Sqlite.use_pool conn
+      @@ Queries.get_actor ~did:None ~handle:None ~email:(Some email) )
+
+(* an identifier is a did or a handle *)
 let get_actor_by_identifier id conn =
-  Util.Sqlite.use_pool conn @@ Queries.get_actor_by_identifier ~id
+  if String.starts_with ~prefix:"did:" id then
+    Util.Sqlite.use_pool conn
+    @@ Queries.get_actor ~did:(Some id) ~handle:None ~email:None
+  else get_actor_by_handle id conn
+
+(* people can log in with their did, handle or email address *)
+let get_actor_by_login id conn =
+  let first, second =
+    if String.contains id '@' then (get_actor_by_email, get_actor_by_identifier)
+    else (get_actor_by_identifier, get_actor_by_email)
+  in
+  match%lwt first id conn with
+  | Some actor ->
+      Lwt.return_some actor
+  | None ->
+      second id conn
 
 let activate_actor did conn =
-  Util.Sqlite.use_pool conn @@ Queries.activate_actor ~did
+  Util.Sqlite.use_pool conn (fun conn ->
+      Util.Sqlite.transact conn (fun () ->
+          let open Lwt_result.Syntax in
+          let* () = Queries.activate_actor ~did conn in
+          Queries.delete_reserved_keys_by_did ~did conn ) )
 
 let deactivate_actor did conn =
   let deactivated_at = Util.Time.now_ms () in
@@ -457,17 +516,8 @@ let delete_actor did conn =
 let update_actor_handle ~did ~handle conn =
   Util.Sqlite.use_pool conn @@ Queries.update_actor_handle ~did ~handle
 
-(* handles and email addresses are in lower case, except for a few addresses that
-   already differed from another one only by case *)
 let try_login ~id ~password conn =
-  let%lwt actor =
-    match%lwt get_actor_by_identifier id conn with
-    | Some actor ->
-        Lwt.return_some actor
-    | None ->
-        get_actor_by_identifier (String.lowercase_ascii id) conn
-  in
-  match actor with
+  match%lwt get_actor_by_login id conn with
   | None ->
       Lwt.return_none
   | Some actor -> (
@@ -496,6 +546,9 @@ let get_invite ~code conn =
 
 let use_invite ~code conn =
   Util.Sqlite.use_pool conn @@ Queries.use_invite ~code
+
+let return_invite ~code conn =
+  Util.Sqlite.use_pool conn @@ Queries.return_invite ~code
 
 let list_invites ?(limit = 100) conn =
   Util.Sqlite.use_pool conn @@ Queries.list_invites ~limit

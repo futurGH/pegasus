@@ -2,20 +2,17 @@
 
 let get_account_status = Server.CheckAccountStatus.get_account_status
 
-(* what the old PDS says is only used if it's an address *)
-let is_email_address email =
-  (not (String.exists (function '"' | '<' | ' ' -> true | _ -> false) email))
-  &&
-  match Emile.of_string email with
-  | Ok {name= None; _} ->
-      true
-  | Ok _ | Error _ ->
-      false
-
 let create_account ~email ~handle ~password ~did ~service_auth_token
     ?invite_code db =
   let open Lwt.Infix in
-  let email = String.lowercase_ascii email in
+  (* takes the place of an address the old PDS doesn't have *)
+  let email =
+    match Identity_util.validate_email email with
+    | Some email ->
+        email
+    | None ->
+        String.lowercase_ascii (did ^ "@" ^ Env.hostname)
+  in
   let%lwt verified =
     try%lwt
       Auth.verify_did_ownership ~nsid:"com.atproto.server.createAccount" ~did
@@ -32,6 +29,8 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
   match verified with
   | Error e ->
       Lwt.return_error e
+  | Ok () when not (User_store.is_supported_did did) ->
+      Lwt.return_error "This PDS can't host an account with this DID."
   | Ok () -> (
     match%lwt Data_store.get_actor_by_identifier did db with
     | Some existing when existing.deactivated_at <> None ->
@@ -42,14 +41,14 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
           "This account is still active on this PDS from before. Sign in here, \
            deactivate it on your account page, and then start again."
     | None -> (
-      match%lwt Data_store.get_actor_by_identifier handle db with
+      match%lwt Data_store.get_actor_by_handle handle db with
       | Some _ ->
           Lwt.return_error
             ( "The handle @" ^ handle
             ^ " is already taken on this PDS. You may need to use a different \
                handle." )
       | None -> (
-        match%lwt Data_store.get_actor_by_identifier email db with
+        match%lwt Data_store.get_actor_by_email email db with
         | Some _ ->
             Lwt.return_error "An account with this email already exists"
         | None -> (
@@ -78,10 +77,14 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
                 Lwt.return_error e
             | Ok () ->
                 let%lwt signing_key =
-                  Data_store.create_migrating_actor ~did ~handle ~email
-                    ~password db
+                  Server.CreateAccount.returning_invite
+                    ?invite_code:
+                      (if Env.invite_required then invite_code else None)
+                    db
+                    (fun () ->
+                      Data_store.create_migrating_actor ~did ~handle ~email
+                        ~password db )
                 in
-                let%lwt () = Data_store.deactivate_actor did db in
                 let () =
                   Util.mkfile_p
                     (Util.Constants.user_db_filepath did)
@@ -396,7 +399,7 @@ let update_handle ~did ~handle db =
   match%lwt
     Lwt.both
       (Data_store.get_actor_by_identifier did db)
-      (Data_store.get_actor_by_identifier handle db)
+      (Data_store.get_actor_by_handle handle db)
   with
   | None, _ ->
       Lwt.return_error "Account not found"
@@ -444,27 +447,18 @@ let update_login ~did ~email ~new_password_hash db =
   in
   let%lwt email_in_use =
     ignore_errors "email" ~default:None (fun () ->
-        let email = String.lowercase_ascii email in
-        let%lwt actor, owner =
-          Lwt.both
-            (Data_store.get_actor_by_identifier did db)
-            (Data_store.get_actor_by_identifier email db)
-        in
-        match (actor, owner) with
-        | Some actor, _
-          when String.lowercase_ascii actor.email = email
-               (* what's used when the old PDS doesn't tell us the address *)
-               || String.starts_with
-                    ~prefix:(String.lowercase_ascii did ^ "@")
-                    email
-               || not (is_email_address email) ->
-            Lwt.return_none
-        | Some _, Some _ ->
-            Lwt.return_some email
-        | Some _, None ->
-            let%lwt () = Data_store.update_email ~did ~email db in
-            Lwt.return_none
-        | None, _ ->
+        let%lwt actor = Data_store.get_actor_by_identifier did db in
+        (* there's no address if the old PDS didn't tell us one *)
+        match (actor, Identity_util.validate_email email) with
+        | Some actor, Some email
+          when String.lowercase_ascii actor.email <> email -> (
+          match%lwt Data_store.get_actor_by_email email db with
+          | Some _ ->
+              Lwt.return_some email
+          | None ->
+              let%lwt () = Data_store.update_email ~did ~email db in
+              Lwt.return_none )
+        | _ ->
             Lwt.return_none )
   in
   Lwt.return {password_updated; email_in_use}

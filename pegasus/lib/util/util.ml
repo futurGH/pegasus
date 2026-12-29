@@ -57,11 +57,67 @@ let sig_matches_some_did_key ~did_keys ~signature ~msg =
     did_keys
   <> None
 
+(* the address a request came from. some proxies include the port, like in
+   "1.2.3.4:567" or "[2600::1]:567" *)
 let request_ip req =
-  Dream.header req "X-Forwarded-For"
-  |> Option.value ~default:(Dream.client req)
-  |> String.split_on_char ',' |> List.hd |> String.split_on_char ':' |> List.hd
-  |> String.trim
+  let without_port s =
+    match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s
+  in
+  let parse s =
+    let s = String.trim s in
+    let ip =
+      match String.index_opt s ']' with
+      | Some i when s.[0] = '[' ->
+          Ipaddr.of_string (String.sub s 1 (i - 1))
+      | _ -> (
+        match Ipaddr.of_string s with
+        | Ok ip ->
+            Ok ip
+        | Error _ ->
+            Ipaddr.V4.of_string (without_port s)
+            |> Result.map (fun ip -> Ipaddr.V4 ip) )
+    in
+    match ip with
+    | Ok (V6 v6) ->
+        (* ipv4 addresses can be written as ipv6 *)
+        let v4 = Ipaddr.v4_of_v6 v6 in
+        Some (Option.fold v4 ~none:(Ipaddr.V6 v6) ~some:(fun ip -> Ipaddr.V4 ip))
+    | Ok ip ->
+        Some ip
+    | Error _ ->
+        None
+  in
+  let is_proxy ip =
+    List.exists (fun range -> Ipaddr.Prefix.mem ip range) Env.trusted_proxies
+  in
+  (* every proxy adds the address it got the request from at the end *)
+  let rec first_sender ip = function
+    | previous :: rest when is_proxy ip -> (
+      match parse previous with Some ip -> first_sender ip rest | None -> ip )
+    | _ ->
+        ip
+  in
+  let forwarded =
+    Dream.headers req "X-Forwarded-For"
+    |> List.concat_map (String.split_on_char ',')
+    |> List.rev
+  in
+  (* this always has a port, and no brackets *)
+  let client = without_port (Dream.client req) in
+  match parse client with
+  | Some ip ->
+      Ipaddr.to_string (first_sender ip forwarded)
+  | None ->
+      client
+
+(* what the addresses that one person can use have in common. for ipv6 that's the
+   first half, since most connections get at least that many *)
+let network_of_ip ip =
+  match Ipaddr.V6.of_string ip with
+  | Ok ip ->
+      Ipaddr.V6.Prefix.(to_string (prefix (make 64 ip)))
+  | Error _ ->
+      ip
 
 let str_contains ~affix str =
   let re = Str.regexp_string affix in

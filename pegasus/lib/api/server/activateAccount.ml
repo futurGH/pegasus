@@ -59,11 +59,37 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   in
   Lwt.return_ok prepared
 
+type activate_error = NoRepo
+
+(* an account that's still being moved here doesn't always have a repo yet *)
+let has_repo did =
+  if Sys.file_exists (Util.Constants.user_db_filepath did) then
+    let%lwt {commit; _} = Repository.load did in
+    Lwt.return (commit <> None)
+  else Lwt.return_false
+
 let activate_account ~did db =
-  activate_if ~did db ~prepare:Lwt.return_ok |> Lwt.map Result.get_ok
+  let%lwt () =
+    match%lwt Data_store.get_actor_by_identifier did db with
+    (* it was interrupted while it was being created *)
+    | Some {deactivated_at= Some since; _} when since = Data_store.being_created
+      -> (
+      try%lwt CreateAccount.create_repo did |> Lwt.map ignore
+      with exn ->
+        (* another request can have done it *)
+        if%lwt has_repo did then Lwt.return_unit else Lwt.reraise exn )
+    | _ ->
+        Lwt.return_unit
+  in
+  activate_if ~did db ~prepare:(fun () ->
+      if%lwt has_repo did then Lwt.return_ok () else Lwt.return_error NoRepo )
 
 let handler =
   Xrpc.handler ~auth:Bearer (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
-      let%lwt () = activate_account ~did ctx.db in
-      Dream.empty `OK )
+      match%lwt activate_account ~did ctx.db with
+      | Ok () ->
+          Dream.empty `OK
+      | Error NoRepo ->
+          Errors.invalid_request ~name:"RepoNotFound"
+            "import a repository before activating this account" )

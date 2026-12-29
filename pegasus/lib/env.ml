@@ -30,6 +30,47 @@ let port = getenv_opt "PDS_PORT" ~default:"8008" |> int_of_string
 
 let did = getenv_opt "PDS_DID" ~default:("did:web:" ^ hostname)
 
+(* the proxies whose X-Forwarded-For is used. these are the names and the default
+   that the reference pds has *)
+let parse_proxies list =
+  let expand = function
+    | "none" ->
+        []
+    | "loopback" ->
+        ["127.0.0.0/8"; "::1/128"]
+    | "linklocal" ->
+        ["169.254.0.0/16"; "fe80::/10"]
+    | "uniquelocal" ->
+        (* 100.64.0.0/10 is what some hosting providers use *)
+        [ "10.0.0.0/8"
+        ; "172.16.0.0/12"
+        ; "192.168.0.0/16"
+        ; "100.64.0.0/10"
+        ; "fc00::/7" ]
+    | address ->
+        [address]
+  in
+  let parse address =
+    match (Ipaddr.Prefix.of_string address, Ipaddr.of_string address) with
+    | Ok range, _ ->
+        range
+    | _, Ok ip ->
+        Ipaddr.Prefix.of_addr ip
+    | _ ->
+        failwith
+          ( "PDS_TRUSTED_PROXIES must be a comma-separated list of ip \
+             addresses, ranges like 10.0.0.0/8, loopback, linklocal and \
+             uniquelocal, or none; got " ^ address )
+  in
+  String.split_on_char ',' list
+  |> List.map String.trim
+  |> List.filter (fun address -> address <> "")
+  |> List.concat_map expand |> List.map parse
+
+let trusted_proxies =
+  getenv_opt "PDS_TRUSTED_PROXIES" ~default:"loopback,linklocal,uniquelocal"
+  |> parse_proxies
+
 let disable_ssrf_protection =
   getenv_opt "PDS_DISABLE_SSRF_PROTECTION" ~default:"false" = "true"
 
