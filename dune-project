@@ -35,7 +35,7 @@
  (package (name ppx_rapper_lwt)))
 
 (pin ; applied fix from anmonteiro/gluten#85, and futurGH/gluten#1
- (url "git+https://github.com/futurGH/gluten#6c676dbb01e5f0377c0a8fb4de36942567de5296")
+ (url "git+https://github.com/futurGH/gluten#e537d061200db06463c0bdff2e69a34eca0f5791")
  (package
   (name gluten-lwt)
   (version 0.5.2))

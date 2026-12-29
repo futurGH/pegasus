@@ -10,6 +10,6 @@
 (source
  (fetch
   (url
-   git+https://github.com/futurGH/gluten#6c676dbb01e5f0377c0a8fb4de36942567de5296)))
+   git+https://github.com/futurGH/gluten#e537d061200db06463c0bdff2e69a34eca0f5791)))
 
 (dev)
