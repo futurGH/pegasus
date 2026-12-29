@@ -25,8 +25,8 @@ let handler =
         match input.validate with
         | Some true -> (
           match%lwt
-            Record_validator.validate_record ~nsid:input.collection
-              ~record:input.record
+            Record_validator.(validate_record ~budget:(new_budget ()))
+              ~nsid:input.collection ~record:input.record
           with
           | Ok () ->
               Lwt.return "valid"

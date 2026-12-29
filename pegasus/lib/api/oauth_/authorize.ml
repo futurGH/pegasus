@@ -131,17 +131,13 @@ let get_handler =
                   | Some session when session.logged_in_dids = [] ->
                       login_redirect
                   | Some {current_did; logged_in_dids; _} -> (
-                      let%lwt did =
+                      (* only for this page, the website stays with the current one *)
+                      let did =
                         match req.login_hint with
                         | Some hint when List.mem hint logged_in_dids ->
-                            let%lwt () =
-                              if Some hint <> current_did then
-                                Session.Raw.set_current_did ctx.req hint
-                              else Lwt.return_unit
-                            in
-                            Lwt.return_some hint
+                            Some hint
                         | _ ->
-                            Lwt.return current_did
+                            current_did
                       in
                       let%lwt _, logged_in_users =
                         Session.list_logged_in_actors ctx.req ctx.db

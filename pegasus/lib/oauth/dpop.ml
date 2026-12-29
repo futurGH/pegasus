@@ -158,8 +158,8 @@ let verify_dpop_proof ~mthd ~url ~dpop_header ?access_token () =
       let open Yojson.Safe.Util in
       match String.split_on_char '.' jwt with
       | [header_b64; payload_b64; _] -> (
-          let header = Yojson.Safe.from_string (Jwt.b64_decode header_b64) in
-          let payload = Yojson.Safe.from_string (Jwt.b64_decode payload_b64) in
+          let header = Json_input.of_string (Jwt.b64_decode header_b64) in
+          let payload = Json_input.of_string (Jwt.b64_decode payload_b64) in
           let typ = header |> member "typ" |> to_string in
           if typ <> "dpop+jwt" then Error "invalid typ in dpop proof"
           else

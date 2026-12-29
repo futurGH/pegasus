@@ -22,13 +22,13 @@ let check = function
       Common.check_rkey rkey
 
 (* what to store, and the result once it has been *)
-let prepare ~did ~space ~validate ~next_rkey write :
+let prepare ~did ~space ~budget ~validate ~next_rkey write :
     (Space.Store.write * (Cid.t option -> results_item)) Lwt.t =
   let prepare_value ~collection ~rkey value =
     (* others get their turn in between, since large records take a while *)
     let%lwt () = Lwt.pause () in
     let%lwt {record; validation_status} =
-      Writes.prepare_value ~collection ~rkey ~validate value
+      Writes.prepare_value ~budget ~collection ~rkey ~validate value
     in
     let uri = Writes.record_uri space ~did ~collection ~rkey in
     Lwt.return (record, uri, validation_status)
@@ -78,8 +78,9 @@ let handler =
         last_rkey := Some rkey ;
         rkey
       in
+      let budget = Record_validator.new_budget () in
       let%lwt prepared =
-        Lwt_list.map_s (prepare ~did ~space ~validate ~next_rkey) writes
+        Lwt_list.map_s (prepare ~did ~space ~budget ~validate ~next_rkey) writes
       in
       let store_writes, results = List.split prepared in
       let%lwt commit =

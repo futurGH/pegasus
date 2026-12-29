@@ -29,7 +29,9 @@ let handler =
       let%lwt expected = Space.Store.read store find_write in
       let%lwt () = assert_allowed expected in
       let%lwt {record; validation_status} =
-        Writes.prepare_value ~collection ~rkey ~validate record
+        Writes.prepare_value
+          ~budget:(Record_validator.new_budget ())
+          ~collection ~rkey ~validate record
       in
       (* the record can be created or deleted by someone else meanwhile, and whether
          the other write is allowed can't be found out in a transaction *)

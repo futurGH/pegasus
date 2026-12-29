@@ -20,7 +20,7 @@ let consume_rate_limits ~did ~points =
 
 let handler ?(rate_limits = []) hdlr : Xrpc.init -> Dream.response Lwt.t =
   if Env.spaces_enabled then
-    Xrpc.handler ~auth:AccessToken ~rate_limits (fun ctx ->
+    Xrpc.handler ~auth:Authorization ~rate_limits (fun ctx ->
         let%lwt res = hdlr ctx in
         (* a cache in between must never give one account's answer to another *)
         Dream.set_header res "Cache-Control" "private" ;

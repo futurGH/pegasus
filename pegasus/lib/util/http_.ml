@@ -188,14 +188,16 @@ let fetch ?timeout ?max_size ?public_only ?headers ?body uri =
   in
   Lwt.return (Http.Response.status response, body)
 
-(* xrpc client for services chosen by users; records can be up to 1 MB, and take
-   up more space as json *)
-module Public_xrpc = Hermes.Client.Make (struct
+(* xrpc client for services chosen by users, whose responses can be up to
+   [max_size] bytes *)
+module Make_public_xrpc (Limit : sig
+  val max_size : int
+end) =
+Hermes.Client.Make (struct
   let request ?body ~headers meth uri =
     let%lwt response, body =
-      request_whole ~public_only:true
-        ~max_size:(5 * 1024 * 1024)
-        ?body ~headers meth uri
+      request_whole ~public_only:true ~max_size:Limit.max_size ?body ~headers
+        meth uri
     in
     Lwt.return (response, Cohttp_lwt.Body.of_string body)
 
@@ -203,6 +205,36 @@ module Public_xrpc = Hermes.Client.Make (struct
 
   let post ~headers ~body uri = request ~body ~headers `POST uri
 end)
+
+(* records can be up to 1 MB, and take up more space as json *)
+let max_record_size = 5 * 1024 * 1024
+
+module Public_xrpc = Make_public_xrpc (struct
+  let max_size = max_record_size
+end)
+
+(* whether a page of another website sent this request. browsers say so, others don't
+   need to *)
+let is_from_another_site req =
+  match (Dream.header req "Sec-Fetch-Site", Dream.header req "Origin") with
+  | Some site, _ ->
+      site <> "same-origin" && site <> "none"
+  | None, Some origin ->
+      (* a proxy can have changed one, or not know about the other *)
+      let own_origins =
+        match Dream.header req "Host" with
+        | Some host ->
+            [Env.host_endpoint; "https://" ^ host; "http://" ^ host]
+        | None ->
+            [Env.host_endpoint]
+      in
+      let origin = String.lowercase_ascii origin in
+      not
+        (List.exists
+           (fun own -> String.lowercase_ascii own = origin)
+           own_origins )
+  | None, None ->
+      false
 
 let copy_query req = Dream.all_queries req |> List.map (fun (k, v) -> (k, [v]))
 

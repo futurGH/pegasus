@@ -28,8 +28,10 @@
   test_reserved_keys
   test_disconnects
   test_limits
+  test_ttl_cache
+  test_page_requests
   test_access_control)
- (modules :standard \ test_proxy test_spaces)
+ (modules :standard \ test_proxy test_remote_records test_spaces)
  (package pegasus)
  (libraries
   aws-s3
@@ -40,6 +42,9 @@
   lwt.unix
   lwt_ppx
   alcotest
+  base64
+  digestif
+  mirage-crypto-ec
   sqlite3
   str)
  (preprocess
@@ -56,9 +61,9 @@
 
 ; allows requests to private addresses
 
-(test
- (name test_proxy)
- (modules test_proxy)
+(tests
+ (names test_proxy test_remote_records)
+ (modules test_proxy test_remote_records)
  (package pegasus)
  (libraries pegasus lwt lwt.unix lwt_ppx alcotest)
  (preprocess
@@ -71,7 +76,8 @@
       (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
        (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-         (run %{test}))))))))))
+         (setenv PDS_CRAWLERS relay.invalid
+          (run %{test})))))))))))
 
 ; has spaces turned on
 
@@ -90,4 +96,5 @@
       (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
        (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-         (run %{test}))))))))))
+         (setenv PDS_CRAWLERS relay.invalid
+          (run %{test})))))))))))

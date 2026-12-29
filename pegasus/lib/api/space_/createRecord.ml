@@ -13,7 +13,9 @@ let handler =
       let%lwt () = Common.assert_writes ctx space [(Create, collection)] in
       let rkey = Option.value rkey ~default:(Mist.Tid.now ()) in
       let%lwt {record; validation_status} =
-        Writes.prepare_value ~collection ~rkey ~validate record
+        Writes.prepare_value
+          ~budget:(Record_validator.new_budget ())
+          ~collection ~rkey ~validate record
       in
       let%lwt commit =
         Common.transact ctx ~did (fun tx ->
