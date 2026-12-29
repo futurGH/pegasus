@@ -123,7 +123,7 @@ let test_query_stream () =
     Mock_http.bytes_response ~content_type:"application/vnd.ipld.car"
       "chunked-car-data"
   in
-  let* (body, content_type), requests =
+  let* ({body; _}, content_type), requests =
     Test_utils.with_mock_responses [response] (fun (module C) client ->
         C.query_stream client "com.atproto.sync.getRepo"
           (`Assoc [("did", `String "did:plc:123")]) )
@@ -158,7 +158,7 @@ let test_query_stream_redirected () =
             ; status= None } ;
           Lwt.catch
             (fun () ->
-              let* body, content_type =
+              let* {body; _}, content_type =
                 C.query_stream ?get_redirected client "some.endpoint" (`Assoc [])
               in
               let* body = Cohttp_lwt.Body.to_string body in

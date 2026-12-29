@@ -3,16 +3,20 @@ type validate_handle_error =
   | TooShort of string
   | TooLong of string
 
+let own_suffix = "." ^ String.lowercase_ascii Env.hostname
+
+(* returns the handle the way it's saved *)
 let validate_handle handle =
-  (* if it's a custom domain, just check that it contains a period *)
-  if not (String.ends_with ~suffix:("." ^ Env.hostname) handle) then
+  let handle = Util.trim handle |> String.lowercase_ascii in
+  if not (String.ends_with ~suffix:own_suffix handle) then
     if not (String.contains handle '.') then
-      Error (InvalidFormat ("must end with " ^ "." ^ Env.hostname))
-    else Ok ()
+      Error (InvalidFormat ("must end with " ^ own_suffix))
+    else if not (Record_validator.is_handle handle) then
+      Error (InvalidFormat "must be a domain name, like example.com")
+    else Ok handle
   else
     let front =
-      String.sub handle 0
-        (String.length handle - (String.length Env.hostname + 1))
+      String.sub handle 0 (String.length handle - String.length own_suffix)
     in
     if String.contains front '.' then
       Error (InvalidFormat "can't contain periods")
@@ -22,8 +26,60 @@ let validate_handle handle =
           Error (TooShort "must be at least 3 characters")
       | l when l > 18 ->
           Error (TooLong "must be at most 18 characters")
+      | _ when not (Record_validator.is_handle handle) ->
+          Error
+            (InvalidFormat
+               "can only contain letters, numbers and hyphens, and can't start \
+                or end with a hyphen" )
       | _ ->
-          Ok ()
+          Ok handle
+
+(* a domain that email can be sent to. unlike in a handle, letters can be from any
+   script *)
+let is_email_domain domain =
+  let is_label label =
+    let len = String.length label in
+    len > 0 && len <= 63
+    && label.[0] <> '-'
+    && label.[len - 1] <> '-'
+    && String.for_all
+         (function
+           | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '\128' .. '\255' ->
+               true
+           | _ ->
+               false )
+         label
+  in
+  let labels = String.split_on_char '.' domain in
+  List.length labels > 1
+  && List.for_all is_label labels
+  (* or it's an ip address *)
+  && not
+       (String.for_all
+          (function '0' .. '9' | '.' -> true | _ -> false)
+          domain )
+
+(* returns the address the way it's saved, or none if email can't be sent to it *)
+let validate_email email =
+  let email = Util.trim email |> String.lowercase_ascii in
+  let is_plain =
+    match Util.utf_8_chars email with
+    | Some chars ->
+        List.for_all
+          (fun (_, char) ->
+            not
+              ( Util.is_invisible char
+              || List.mem char (List.map Uchar.of_char ['('; ')'; '<'; '>']) ) )
+          chars
+    | None ->
+        false
+  in
+  match (Emile.of_string email, String.split_on_char '@' email) with
+  | Ok {name= None; domain= `Domain _, []; _}, [_; domain]
+    when String.length email <= 254 && is_plain && is_email_domain domain ->
+      Some email
+  | _ ->
+      None
 
 let normalize_endpoint s =
   let uri = Uri.of_string s in
@@ -83,13 +139,13 @@ let update_handle_error_to_string = function
 let cannot_change_handle =
   "The handle can't be changed here: " ^ Plc.cannot_sign_next ^ "."
 
-let update_handle ?plc_endpoint ~did ~handle db =
+(* [handle] is what validate_handle returned *)
+let change_handle ?plc_endpoint ~did ~handle db =
   let is_taken () =
-    Data_store.get_actor_by_identifier handle db
+    Data_store.get_actor_by_handle handle db
     |> Lwt.map (function
       | Some (owner : Data_store.Types.actor) ->
-          (* accounts are also found by their email address, which isn't a handle *)
-          owner.did <> did || owner.handle <> handle
+          owner.did <> did
       | None ->
           false )
   in
@@ -107,11 +163,12 @@ let update_handle ?plc_endpoint ~did ~handle db =
     ("at://" ^ handle)
     :: List.filter
          (fun name ->
+           let name = String.lowercase_ascii name in
            name <> "at://" ^ handle
-           && name <> "at://" ^ prev_handle
+           && name <> "at://" ^ String.lowercase_ascii prev_handle
            && not
                 ( String.starts_with ~prefix:"at://" name
-                && String.ends_with ~suffix:("." ^ Env.hostname) name ) )
+                && String.ends_with ~suffix:own_suffix name ) )
          also_known_as
   in
   (* [renamed] is whether the handle was changed here already *)
@@ -162,6 +219,27 @@ let update_handle ?plc_endpoint ~did ~handle db =
                    (Printf.sprintf "failed to submit plc operation: %d %s"
                       status msg ) ) ) )
   in
+  Plc.with_update_lock did
+  @@ fun () ->
+  if%lwt is_taken () then Lwt.return_error HandleTaken
+  else
+    let%lwt {handle= prev_handle; _} =
+      Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
+    in
+    let%lwt plc_result =
+      if String.starts_with ~prefix:"did:plc:" did then
+        update_plc ~prev_handle ()
+      else update_actor ()
+    in
+    match plc_result with
+    | Error e ->
+        Lwt.return_error e
+    | Ok () ->
+        let () = Id_resolver.Did.forget did in
+        let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
+        Lwt.return_ok ()
+
+let update_handle ?plc_endpoint ~did ~handle db =
   match validate_handle handle with
   | Error (InvalidFormat e) ->
       Lwt.return_error (InvalidFormat e)
@@ -169,23 +247,5 @@ let update_handle ?plc_endpoint ~did ~handle db =
       Lwt.return_error (TooShort e)
   | Error (TooLong e) ->
       Lwt.return_error (TooLong e)
-  | Ok () -> (
-      Plc.with_update_lock did
-      @@ fun () ->
-      if%lwt is_taken () then Lwt.return_error HandleTaken
-      else
-        let%lwt {handle= prev_handle; _} =
-          Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
-        in
-        let%lwt plc_result =
-          if String.starts_with ~prefix:"did:plc:" did then
-            update_plc ~prev_handle ()
-          else update_actor ()
-        in
-        match plc_result with
-        | Error e ->
-            Lwt.return_error e
-        | Ok () ->
-            let () = Id_resolver.Did.forget did in
-            let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-            Lwt.return_ok () )
+  | Ok handle ->
+      change_handle ?plc_endpoint ~did ~handle db

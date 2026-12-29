@@ -42,9 +42,55 @@ let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
 (* how many bytes can still be written to the disk that [path] is on *)
 external free_space : string -> int = "pegasus_free_space"
 
+(* doesn't touch a file that exists. closing a database that's in use would drop the
+   locks that sqlite has on it *)
 let mkfile_p path ~perm =
-  Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
-  Core_unix.openfile ~mode:[O_CREAT; O_WRONLY] ~perm path |> Core_unix.close
+  if not (Sys.file_exists path) then (
+    Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
+    Core_unix.openfile ~mode:[O_CREAT; O_WRONLY] ~perm path |> Core_unix.close )
+
+(* spaces, and characters that can't be seen. they can come along when something is
+   copied from a web page *)
+let is_invisible char =
+  match Uchar.to_int char with
+  | 0xad | 0x61c | 0x1680 | 0x180e | 0x3000 | 0xfeff ->
+      true
+  | code ->
+      code <= 0x20
+      || (code >= 0x7f && code <= 0xa0)
+      || (code >= 0x2000 && code <= 0x200f)
+      || (code >= 0x2028 && code <= 0x202f)
+      || (code >= 0x205f && code <= 0x206f)
+
+(* the characters of [s] and where they start; none if it isn't valid utf-8 *)
+let utf_8_chars s =
+  let rec go acc i =
+    if i >= String.length s then Some (List.rev acc)
+    else
+      let decoded = String.get_utf_8_uchar s i in
+      if Uchar.utf_decode_is_valid decoded then
+        go
+          ((i, Uchar.utf_decode_uchar decoded) :: acc)
+          (i + Uchar.utf_decode_length decoded)
+      else None
+  in
+  go [] 0
+
+(* like String.trim, but for all of those *)
+let trim s =
+  match utf_8_chars s with
+  | None ->
+      String.trim s
+  | Some chars -> (
+      let visible =
+        List.filter (fun (_, char) -> not (is_invisible char)) chars
+      in
+      match visible with
+      | [] ->
+          ""
+      | (first, _) :: _ ->
+          let last, char = List.nth visible (List.length visible - 1) in
+          String.sub s first (last + Uchar.utf_8_byte_length char - first) )
 
 let sig_matches_some_did_key ~did_keys ~signature ~msg =
   List.find_opt
@@ -59,11 +105,70 @@ let sig_matches_some_did_key ~did_keys ~signature ~msg =
     did_keys
   <> None
 
+(* the address a request came from. some proxies include the port, like in
+   "1.2.3.4:567" or "[2600::1]:567" *)
 let request_ip req =
-  Dream.header req "X-Forwarded-For"
-  |> Option.value ~default:(Dream.client req)
-  |> String.split_on_char ',' |> List.hd |> String.split_on_char ':' |> List.hd
-  |> String.trim
+  let without_port s =
+    match String.rindex_opt s ':' with Some i -> String.sub s 0 i | None -> s
+  in
+  let parse s =
+    let s = String.trim s in
+    let ip =
+      match String.index_opt s ']' with
+      | Some i when s.[0] = '[' ->
+          Ipaddr.of_string (String.sub s 1 (i - 1))
+      | _ -> (
+        match Ipaddr.of_string s with
+        | Ok ip ->
+            Ok ip
+        | Error _ ->
+            Ipaddr.V4.of_string (without_port s)
+            |> Result.map (fun ip -> Ipaddr.V4 ip) )
+    in
+    match ip with
+    | Ok (V6 v6) ->
+        (* ipv4 addresses can be written as ipv6 *)
+        let v4 = Ipaddr.v4_of_v6 v6 in
+        Some (Option.fold v4 ~none:(Ipaddr.V6 v6) ~some:(fun ip -> Ipaddr.V4 ip))
+    | Ok ip ->
+        Some ip
+    | Error _ ->
+        None
+  in
+  let is_proxy ip =
+    List.exists (fun range -> Ipaddr.Prefix.mem ip range) Env.trusted_proxies
+  in
+  (* every proxy adds the address it got the request from at the end *)
+  let rec first_sender ip = function
+    | previous :: rest when is_proxy ip -> (
+      match parse previous with Some ip -> first_sender ip rest | None -> ip )
+    | _ ->
+        ip
+  in
+  let forwarded =
+    Dream.headers req "X-Forwarded-For"
+    |> List.concat_map (String.split_on_char ',')
+    |> List.rev
+  in
+  (* this always has a port, and no brackets *)
+  let client = without_port (Dream.client req) in
+  match parse client with
+  | Some ip ->
+      Ipaddr.to_string (first_sender ip forwarded)
+  | None ->
+      client
+
+(* what the addresses that one person can use have in common. for ipv6 that's the
+   first half, since most connections get at least that many *)
+let network_of_ip ip =
+  match Ipaddr.V6.of_string ip with
+  | Ok ip ->
+      Ipaddr.V6.Prefix.(to_string (prefix (make 64 ip)))
+  | Error _ ->
+      ip
+
+(* what limits for a sender count by *)
+let request_network req = network_of_ip (request_ip req)
 
 let str_contains ~affix str =
   let re = Str.regexp_string affix in

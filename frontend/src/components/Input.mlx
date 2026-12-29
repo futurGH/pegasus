@@ -13,7 +13,7 @@ let initial_value value defaultValue =
 let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
     ?(sr_only = false) ?value ?defaultValue ?placeholder ?autoComplete ?pattern
     ?inputMode ?(required = false) ?(disabled = false) ?trailing
-    ?(showIndicator = true) ?onChange () =
+    ?(showIndicator = true) ?onChange ?onKeyDown () =
   let id = Option.value id ~default:name in
   let value, defaultValue = initial_value value defaultValue in
   let placeholder = if label <> None && sr_only then label else placeholder in
@@ -31,6 +31,7 @@ let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
       ?value
       ?defaultValue
       ?onChange
+      ?onKeyDown
       className="block min-w-0 grow text-mist-100 placeholder:text-mist-80 \
                  placeholder:font-medium focus-visible:outline-none"
     />

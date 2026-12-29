@@ -19,6 +19,7 @@ let received = ref []
 let services_routes =
   Dream.router
     [ Dream.post "/xrpc/**" (fun req ->
+          Util.Http.allow_body req ~max_size:Env.blob_upload_limit ;
           let%lwt body = Dream.body req in
           received := body :: !received ;
           Dream.json ~status:`Accepted (string_of_int (String.length body)) )
@@ -116,6 +117,21 @@ let test_whole parts port =
   let%lwt response = read_response socket in
   check bool response true (String.starts_with response ~prefix:"HTTP/1.1 202") ;
   check (list string) "passed on" [whole] !received ;
+  Lwt_unix.close socket
+
+(* services can also take files *)
+let test_file port =
+  received := [] ;
+  let file = String.make 10_000_000 'a' in
+  let%lwt socket = connect port in
+  let output = Lwt_io.of_fd ~mode:Output ~close:Lwt.return socket in
+  let%lwt () =
+    Lwt_io.write output (request ~headers:["Content-Length: 10000000"] () ^ file)
+  in
+  let%lwt () = Lwt_io.flush output in
+  let%lwt response = read_response socket in
+  check bool response true (String.starts_with response ~prefix:"HTTP/1.1 202") ;
+  check bool "passed on" true (!received = [file]) ;
   Lwt_unix.close socket
 
 (* some of these leave before the time limit, and some are still there then *)
@@ -236,6 +252,8 @@ let test_redirected_blob _port =
           ^ Option.fold mimetype ~none:"" ~some:(fun type' -> " " ^ type') )
     | Error (Unavailable e) ->
         Lwt.return e
+    | Error Too_large ->
+        Lwt.return "too large"
     | Error (Wait_until time) ->
         Lwt.return (Printf.sprintf "wait %.0f" (time -. Unix.gettimeofday ()))
   in
@@ -299,7 +317,7 @@ let () =
         ; test "in parts" (test_whole [with_length (); half; half])
         ; test "in chunks"
             (test_whole [chunked (); half_chunked; half_chunked; "0\r\n\r\n"])
-        ] )
+        ; test "a file" test_file ] )
     ; ( "not passed on"
       , [ test "no body" (test_cut_short (with_length ()))
         ; test "half a body" (test_cut_short (with_length () ^ half))

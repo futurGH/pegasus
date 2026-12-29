@@ -148,6 +148,36 @@ let explain_error exn : string option =
   | _ ->
       None
 
+(* whether it failed because the database is damaged, or from a newer version, so that
+   it'd fail again *)
+let is_unusable exn =
+  let is_unusable : Caqti_error.msg -> bool = function
+    | Caqti_driver_sqlite3.Error_msg {errcode= CORRUPT | NOTADB; _} ->
+        true
+    (* there's no code if it already fails to prepare the query *)
+    | Caqti_error.Msg msg ->
+        List.exists
+          (fun reason -> Re.execp (Re.compile (Re.str reason)) msg)
+          [ "file is not a database"
+          ; "malformed"
+          ; "unsupported file format"
+          ; "no such column" ]
+    | _ ->
+        false
+  in
+  match exn with
+  | Caqti_error.Exn (`Decode_rejected _) ->
+      true
+  | Caqti_error.Exn
+      ( `Request_failed {msg; _}
+      | `Response_failed {msg; _}
+      | `Post_connect (`Request_failed {msg; _} | `Response_failed {msg; _})
+      | `Connect_failed {msg; _}
+      | `Connect_rejected {msg; _} ) ->
+      is_unusable msg
+  | _ ->
+      false
+
 (* gives [f] an sqlite handle for a copy of a database that nothing is using, which it
    can only read from. if there's a -wal file with changes next to it, sqlite leaves
    a -shm file there too. it doesn't matter, and removing it would harm a database that

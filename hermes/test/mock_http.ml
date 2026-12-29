@@ -15,14 +15,14 @@ type response =
 
 type handler = request -> response Lwt.t
 
-let make_cohttp_response (r : response) : Hermes.Http_backend.response =
-  let resp =
+let make_cohttp_response (r : response) : Hermes.Http_backend.exchange =
+  let response =
     Cohttp.Response.make ~status:r.status
       ~headers:(Cohttp.Header.of_list r.headers)
       ()
   in
   let body = Cohttp_lwt.Body.of_string r.body in
-  (resp, body)
+  {response; body; close= (fun () -> Lwt.return_unit)}
 
 (** create a mock HTTP backend with a handler *)
 module Make (Config : sig

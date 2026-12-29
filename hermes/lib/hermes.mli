@@ -16,6 +16,52 @@ type session =
   ; active: bool option
   ; status: string option }
 
+module Http_backend : sig
+  type exchange =
+    { response: Cohttp.Response.t
+    ; body: Cohttp_lwt.Body.t
+    ; close: unit -> unit Lwt.t
+          (** for when the rest of the body isn't needed. at its end, this
+              happens by itself *)
+    }
+
+  module type S = sig
+    val get : headers:Cohttp.Header.t -> Uri.t -> exchange Lwt.t
+
+    val post :
+         headers:Cohttp.Header.t
+      -> body:Cohttp_lwt.Body.t
+      -> Uri.t
+      -> exchange Lwt.t
+  end
+
+  exception Response_too_large of string
+
+  exception Response_cut_off of string
+
+  val start :
+       ?ctx:Cohttp_lwt_unix.Net.ctx
+    -> ?idle_timeout:int
+    -> ?unread_timeout:int
+    -> ?max_header_size:int
+    -> ?max_size:int
+    -> ?body:Cohttp_lwt.Body.t
+    -> headers:Cohttp.Header.t
+    -> Cohttp.Code.meth
+    -> Uri.t
+    -> exchange Lwt.t
+  (** Makes a request over a connection of its own. The connection is closed when
+      the body has been read to its end, when [close] is called, when the server
+      keeps a read of the body waiting for [idle_timeout] seconds, or when
+      nothing reads the body for [unread_timeout] seconds. [max_header_size] and
+      [max_size] limit the number of bytes received before the body, and in
+      total. Waiting for the start of the response has no time limit; cancel the
+      promise to stop. Reading the body fails with [Response_cut_off] if the
+      connection ends before the body does, or if a chunk of it isn't valid. *)
+
+  module Default : S
+end
+
 type client
 
 type credential_manager
@@ -87,15 +133,15 @@ val query_bytes : client -> string -> Yojson.Safe.t -> (bytes * string) Lwt.t
 
 val query_stream :
      ?get_redirected:
-       (   headers:Cohttp.Header.t
-        -> Uri.t
-        -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+       (headers:Cohttp.Header.t -> Uri.t -> Http_backend.exchange Lwt.t)
   -> client
   -> string
   -> Yojson.Safe.t
-  -> (Cohttp_lwt.Body.t * string) Lwt.t
+  -> (Http_backend.exchange * string) Lwt.t
 (** [get_redirected] is used if the service redirects to somewhere else, and gets
-    the request's headers without the session. without it, a redirect is an error *)
+    the request's headers without the session. without it, a redirect is an error.
+
+    the exchange has to be closed if not all of its body is read *)
 
 val procedure_bytes :
      client
@@ -130,51 +176,6 @@ module Jwt : sig
   val is_expired : ?buffer_seconds:int -> string -> bool
 
   val get_expiration : string -> int option
-end
-
-module Http_backend : sig
-  type response = Cohttp.Response.t * Cohttp_lwt.Body.t
-
-  module type S = sig
-    val get : headers:Cohttp.Header.t -> Uri.t -> response Lwt.t
-
-    val post :
-         headers:Cohttp.Header.t
-      -> body:Cohttp_lwt.Body.t
-      -> Uri.t
-      -> response Lwt.t
-  end
-
-  exception Response_too_large of string
-
-  exception Response_cut_off of string
-
-  type exchange =
-    { response: Cohttp.Response.t
-    ; body: Cohttp_lwt.Body.t
-    ; close: unit -> unit Lwt.t }
-
-  val start :
-       ?ctx:Cohttp_lwt_unix.Net.ctx
-    -> ?idle_timeout:int
-    -> ?unread_timeout:int
-    -> ?max_header_size:int
-    -> ?max_size:int
-    -> ?body:Cohttp_lwt.Body.t
-    -> headers:Cohttp.Header.t
-    -> Cohttp.Code.meth
-    -> Uri.t
-    -> exchange Lwt.t
-  (** Makes a request over a connection of its own. The connection is closed when
-      the body has been read to its end, when [close] is called, when the server
-      keeps a read of the body waiting for [idle_timeout] seconds, or when
-      nothing reads the body for [unread_timeout] seconds. [max_header_size] and
-      [max_size] limit the number of bytes received before the body, and in
-      total. Waiting for the start of the response has no time limit; cancel the
-      promise to stop. Reading the body fails with [Response_cut_off] if the
-      connection ends before the body does, or if a chunk of it isn't valid. *)
-
-  module Default : S
 end
 
 module Client : sig
@@ -215,13 +216,11 @@ module Client : sig
 
     val query_stream :
          ?get_redirected:
-           (   headers:Cohttp.Header.t
-            -> Uri.t
-            -> (Cohttp.Response.t * Cohttp_lwt.Body.t) Lwt.t )
+           (headers:Cohttp.Header.t -> Uri.t -> Http_backend.exchange Lwt.t)
       -> t
       -> string
       -> Yojson.Safe.t
-      -> (Cohttp_lwt.Body.t * string) Lwt.t
+      -> (Http_backend.exchange * string) Lwt.t
 
     val procedure_bytes :
          t

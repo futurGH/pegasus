@@ -481,11 +481,13 @@ let test_create_account_with_did db =
       ~token:(token ~lxm:"com.atproto.repo.uploadBlob" ())
       ()
   in
-  (* setting up the repo needs the server's own database, which isn't there in
-     tests, so only check that the account was made *)
-  let%lwt _, created = create ~token:(token ()) () in
-  check bool "did owner's token" true created ;
-  Lwt.return_unit
+  (* repositories always use the main database *)
+  Data_store.pool := Some db ;
+  Lwt.finalize
+    (fun () -> expect "did owner's token" (200, true) ~token:(token ()) ())
+    (fun () ->
+      Data_store.pool := None ;
+      Lwt.return_unit )
 
 let test_status_scope_expands () =
   let scope = "account:status?action=manage" in

@@ -292,8 +292,10 @@ let validate_operation ~handle ?signing_key (op : signed_operation) =
               && List.assoc_opt "atproto" op.verification_methods
                  <> actor_pubkey
             then Error "incorrect atproto signing key"
-            else if List.hd op.also_known_as <> "at://" ^ handle then
-              Error "incorrect handle"
+            else if
+              String.lowercase_ascii (List.hd op.also_known_as)
+              <> String.lowercase_ascii ("at://" ^ handle)
+            then Error "incorrect handle"
             else Ok () )
   | Tombstone _ ->
       Ok ()
