@@ -159,15 +159,31 @@ let copy db_uri ~file : string option Lwt.t =
               find_damage target )
             () ) )
 
+(* stays above 0, which closing a pool waits with. closing doesn't wake anyone who
+   still waits, so it has to come last *)
+let next_priority = ref 1e15
+
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
+  (* those who wait get their turn in the order they came in. with the same
+     priority they'd have no order *)
+  let priority = !next_priority in
+  next_priority := priority -. 1. ;
+  (* the pool doesn't support cancellation, so a caller that gives up still waits
+     for its turn, but then does nothing with it *)
+  let gave_up = ref false in
+  let f conn = if !gave_up then Lwt.fail Lwt.Canceled else f conn in
   match%lwt
-    Lwt_unix.with_timeout timeout (fun () -> Caqti_lwt_unix.Pool.use f pool)
+    Lwt_unix.with_timeout timeout (fun () ->
+        Lwt.no_cancel (Caqti_lwt_unix.Pool.use ~priority f pool) )
   with
   | Ok res ->
       Lwt.return res
   | Error e ->
       raise (Caqti_error.Exn e)
+  | exception exn ->
+      gave_up := true ;
+      Lwt.reraise exn
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)

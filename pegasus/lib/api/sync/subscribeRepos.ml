@@ -1,13 +1,17 @@
+let parse_cursor = function
+  | None | Some "" ->
+      None
+  | Some s -> (
+    match int_of_string_opt s with
+    | Some cursor ->
+        Some (max 0 cursor)
+    | None ->
+        Errors.invalid_request "cursor must be an integer" )
+
 let handler =
   Xrpc.handler (fun {req; db; _} ->
+      let cursor = parse_cursor (Dream.query req "cursor") in
       Dream.websocket (fun ws ->
-          let cursor =
-            match Dream.query req "cursor" with
-            | Some s ->
-                Some (max 0 (Option.value (int_of_string_opt s) ~default:0))
-            | None ->
-                None
-          in
           let closed = ref false in
           let send (bytes : bytes) =
             if !closed then Lwt.fail Exit
@@ -37,4 +41,10 @@ let handler =
           in
           Lwt.catch
             (fun () -> Lwt.pick [stream (); wait_for_close ()])
-            (fun _exn -> Lwt.return_unit) ) )
+            (function
+              | Exit ->
+                  Lwt.return_unit
+              | exn ->
+                  Log.warn (fun log ->
+                      log "firehose stream failed: %s" (Printexc.to_string exn) ) ;
+                  Lwt.return_unit ) ) )
