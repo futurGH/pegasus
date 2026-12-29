@@ -281,7 +281,7 @@ let sync ?signing_keys old_pds client db state =
           {Repository.current= old_pds.key; earlier= (fun () -> Lwt.return [])} )
   in
   old_pds.downloads <- 0 ;
-  Ops.sync_repo ~signing_keys state client db
+  Ops.sync_repo ~signing_keys ~address:"1.2.3.4" state client db
 
 (* returns the new state, which is what a move goes on with *)
 let check_sync ?signing_keys ?(downloads = 0) name old_pds client db state
@@ -829,7 +829,7 @@ let test_missing_blobs db =
   in
   let%lwt pages = pages_after "" in
   check (list string) "a page at a time" sorted pages ;
-  let%lwt all = Ops.list_all_missing_blobs ~did in
+  let%lwt all = Ops.list_all_missing_blobs ~did |> Lwt.map Result.get_ok in
   check (list string) "all of them" sorted (List.sort String.compare all) ;
   Lwt.return_unit
 
@@ -846,7 +846,7 @@ let test_blob_limit _db old_pds client =
   let%lwt {db= us; _} = Repository.load did in
   let import () =
     old_pds.downloads <- 0 ;
-    Ops.import_blobs_batch ~did
+    Ops.import_blobs_batch ~address:"1.2.3.4" ~did
       ~cids:(gone :: List.map fst old_pds.blobs)
       client
   in
@@ -883,14 +883,14 @@ let test_slow_blobs _db old_pds client =
   Lwt.finalize
     (fun () ->
       let%lwt {imported; last_tried; problem; _} =
-        Ops.import_blobs_batch ~did ~cids:all client
+        Ops.import_blobs_batch ~address:"1.2.3.4" ~did ~cids:all client
       in
       check int "the ones it had time for" 12 imported ;
       check string "says where to go on" (List.nth all 11) last_tried ;
       check bool "says why" true (problem = Some No_answer) ;
       let cids = List.filter (fun cid -> cid > last_tried) all in
       let%lwt {imported; last_tried; _} =
-        Ops.import_blobs_batch ~did ~cids client
+        Ops.import_blobs_batch ~address:"1.2.3.4" ~did ~cids client
       in
       check int "the rest" 8 imported ;
       check string "all are done" (List.nth all 19) last_tried ;
@@ -907,12 +907,77 @@ let test_same_blobs _db old_pds client =
   old_pds.downloads <- 0 ;
   let cids = List.map fst old_pds.blobs in
   let%lwt batches =
-    Lwt_list.map_p (fun _ -> Ops.import_blobs_batch ~did ~cids client) [1; 2; 3]
+    Lwt_list.map_p
+      (fun _ -> Ops.import_blobs_batch ~address:"1.2.3.4" ~did ~cids client)
+      [1; 2; 3]
   in
   check (list int) "copied" [0; 0; 10]
     ( List.map (fun {Ops.imported; _} -> imported) batches
     |> List.sort Int.compare ) ;
   check int "each file is only asked for once" 10 old_pds.downloads ;
+  Lwt.return_unit
+
+(* somebody with many moves from a slow PDS can't keep everyone else waiting *)
+let test_turns () =
+  Lwt_main.run
+    (let turns = Ops.Turns.create () in
+     let running = ref [] in
+     let finish, finished = Lwt.wait () in
+     let start address =
+       Ops.Turns.take turns ~address (fun () ->
+           running := address :: !running ;
+           finish )
+     in
+     let check_running name expected =
+       check (list string) name expected (List.sort String.compare !running)
+     in
+     let first = List.init 5 (fun _ -> start "a") in
+     check_running "one address" ["a"; "a"] ;
+     let second = List.init 2 (fun _ -> start "b") in
+     check_running "two addresses" ["a"; "a"; "b"; "b"] ;
+     let third = start "c" in
+     check_running "no more than four" ["a"; "a"; "b"; "b"] ;
+     let failing =
+       Ops.Turns.take turns ~address:"d" (fun () -> Lwt.fail Not_found)
+     in
+     Lwt.wakeup finished () ;
+     let%lwt () = Lwt.join ((third :: first) @ second) in
+     check_running "everyone gets a turn"
+       ["a"; "a"; "a"; "a"; "a"; "b"; "b"; "c"] ;
+     let%lwt () = try%lwt failing with Not_found -> Lwt.return_unit in
+     check int "nothing is left" 0 (Hashtbl.length turns.addresses) ;
+     Lwt.return_unit )
+
+(* which requests don't count towards the limit *)
+let test_gets_on () =
+  let check name expected ~files ~bytes ~has_stopped =
+    check bool name expected
+      (Api.Account_.Migrate.gets_on {files; bytes; has_stopped})
+  in
+  check "nothing" false ~files:0 ~bytes:0 ~has_stopped:false ;
+  check "one file" true ~files:1 ~bytes:1 ~has_stopped:false ;
+  check "one file, then silence" false ~files:1 ~bytes:1 ~has_stopped:true ;
+  check "many files" true ~files:10 ~bytes:10 ~has_stopped:true ;
+  check "a large file" true ~files:1 ~bytes:1_000_000 ~has_stopped:true
+
+(* the account was saved, but not its database *)
+let test_without_database db old_pds client =
+  let%lwt state = new_state db in
+  let%lwt () =
+    User_store.with_closed did (fun () ->
+        User_store.delete_files did ;
+        Lwt.return_unit )
+  in
+  let%lwt _ =
+    check_sync "gets one" ~downloads:1 old_pds client db state imported
+  in
+  let%lwt () = check_records "has the repo" ["three"; "two"] in
+  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+  let%lwt _ =
+    check_sync "deleted" old_pds client db state
+      "This account isn't on this PDS anymore. Please start over."
+  in
+  check (list string) "a deleted account doesn't" [] (database_files ()) ;
   Lwt.return_unit
 
 (* a move that makes progress gets its requests back *)
@@ -1020,7 +1085,11 @@ let () =
           , `Quick
           , with_db (with_former_account test_same_blobs) )
         ; ("only counts requests without progress", `Quick, test_request_limit)
-        ] )
+        ; ("knows which requests get on", `Quick, test_gets_on)
+        ; ("moves take turns", `Quick, test_turns)
+        ; ( "without a database"
+          , `Quick
+          , with_db (with_former_account test_without_database) ) ] )
     ; ( "deleting"
       , [ ("during writes", `Quick, with_db test_deleted_during_writes)
         ; ("during reads", `Quick, with_db test_deleted_during_reads)
