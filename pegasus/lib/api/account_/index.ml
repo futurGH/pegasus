@@ -54,18 +54,47 @@ let get_handler =
                   ; error= None
                   ; success= None } ) )
 
+(* the page's dialogs show this as their error *)
+let refuse reason = Errors.invalid_request reason
+
+(* the dialogs send their requests without leaving the page. the other forms load
+   it again *)
+let is_from_dialog = function
+  | None | Some ("save" | "reactivate" | "deactivate") ->
+      false
+  | Some _ ->
+      true
+
 let post_handler =
   Xrpc.handler (fun ctx ->
+      let%lwt form = Dream.form ctx.req in
+      let action =
+        match form with
+        | `Ok fields
+        | `Expired (fields, _)
+        | `Wrong_session fields
+        | `Invalid_token fields
+        | `Missing_token fields
+        | `Many_tokens fields ->
+            List.assoc_opt "action" fields
+        | `Wrong_content_type ->
+            None
+      in
+      let sign_in () =
+        if is_from_dialog action then
+          refuse "You're signed out. Reload the page to sign in again."
+        else Dream.redirect ctx.req "/account/login"
+      in
       match%lwt Session.Raw.get_current_did ctx.req with
       | None ->
-          Dream.redirect ctx.req "/account/login"
+          sign_in ()
       | Some did -> (
           let%lwt current_user, logged_in_users =
             Session.list_logged_in_actors ctx.req ctx.db
           in
           match%lwt Data_store.get_actor_by_identifier did ctx.db with
           | None ->
-              Dream.redirect ctx.req "/account/login"
+              sign_in ()
           | Some actor -> (
               let current_user =
                 Option.value
@@ -74,8 +103,6 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              (* the page's dialogs show this as their error *)
-              let refuse reason = Errors.invalid_request reason in
               let render_page ?error ?success () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
@@ -110,176 +137,177 @@ let post_handler =
                     ; error
                     ; success }
               in
-              match%lwt Dream.form ctx.req with
+              match form with
               | `Ok fields -> (
-                  let action = List.assoc_opt "action" fields in
-                  match action with
-                  | Some "save" -> (
-                      let new_handle =
-                        List.assoc_opt "handle" fields
-                        |> Option.value ~default:actor.handle
-                        |> String.trim |> String.lowercase_ascii
-                      in
-                      (* update handle if changed *)
-                      let%lwt handle_result =
-                        if new_handle <> actor.handle then
-                          Identity_util.update_handle ~did ~handle:new_handle
-                            ctx.db
-                        else Lwt.return_ok ()
-                      in
-                      match handle_result with
-                      | Error (InvalidFormat e)
-                      | Error (TooLong e)
-                      | Error (TooShort e) ->
-                          render_page ~error:("Handle " ^ e) ()
-                      | Error HandleTaken ->
-                          render_page ~error:"Handle already taken" ()
-                      | Error CannotSign ->
-                          render_page ~error:Identity_util.cannot_change_handle
-                            ()
-                      | Error (InternalServerError _) ->
-                          render_page ~error:"Internal server error" ()
-                      | Ok () ->
-                          render_page ~success:"Changes saved." () )
-                  | Some "reactivate" -> (
+                match action with
+                | Some "save" -> (
+                    let new_handle =
+                      List.assoc_opt "handle" fields
+                      |> Option.value ~default:actor.handle
+                      |> String.trim |> String.lowercase_ascii
+                    in
+                    (* update handle if changed *)
+                    let%lwt handle_result =
+                      if new_handle <> actor.handle then
+                        Identity_util.update_handle ~did ~handle:new_handle
+                          ctx.db
+                      else Lwt.return_ok ()
+                    in
+                    match handle_result with
+                    | Error (InvalidFormat e)
+                    | Error (TooLong e)
+                    | Error (TooShort e) ->
+                        render_page ~error:("Handle " ^ e) ()
+                    | Error HandleTaken ->
+                        render_page ~error:"Handle already taken" ()
+                    | Error CannotSign ->
+                        render_page ~error:Identity_util.cannot_change_handle ()
+                    | Error (InternalServerError _) ->
+                        render_page ~error:"Internal server error" ()
+                    | Ok () ->
+                        render_page ~success:"Changes saved." () )
+                | Some "reactivate" -> (
+                  match%lwt
+                    Server.ActivateAccount.activate_account ~did ctx.db
+                  with
+                  | Ok () ->
+                      render_page ~success:"Your account has been reactivated."
+                        ()
+                  | Error e ->
+                      render_page
+                        ~error:
+                          (Server.ActivateAccount.activate_error_to_string e)
+                        () )
+                | Some "deactivate" ->
+                    let%lwt _ =
+                      Server.DeactivateAccount.deactivate_account ~did ctx.db
+                    in
+                    let%lwt () = Session.Raw.clear_session ctx.req in
+                    Dream.redirect ctx.req "/account/login"
+                | Some "request_delete" ->
+                    let%lwt () =
+                      Server.RequestAccountDelete.request_account_delete actor
+                        ctx.db
+                    in
+                    render_page ()
+                | Some "confirm_delete" -> (
+                    let token =
+                      List.assoc_opt "token" fields |> Option.value ~default:""
+                    in
                     match%lwt
-                      Server.ActivateAccount.activate_account ~did ctx.db
+                      Auth_code.check ~purpose:Delete_account ~code:token ~did
+                        ctx.db
                     with
                     | Ok () ->
-                        render_page
-                          ~success:"Your account has been reactivated." ()
-                    | Error NoRepo ->
-                        render_page
-                          ~error:
-                            ( "This account has no posts here yet, so it can't \
-                               be activated. If you're moving it here, finish \
-                               that first at " ^ Env.hostname
-                            ^ "/account/migrate." )
-                          () )
-                  | Some "deactivate" ->
-                      let%lwt _ =
-                        Server.DeactivateAccount.deactivate_account ~did ctx.db
-                      in
-                      let%lwt () = Session.Raw.clear_session ctx.req in
-                      Dream.redirect ctx.req "/account/login"
-                  | Some "request_delete" ->
-                      let%lwt () =
-                        Server.RequestAccountDelete.request_account_delete actor
-                          ctx.db
-                      in
-                      render_page ()
-                  | Some "confirm_delete" -> (
-                      let token =
-                        List.assoc_opt "token" fields
-                        |> Option.value ~default:""
-                      in
+                        let%lwt _ =
+                          Server.DeleteAccount.delete_account ~did ctx.db
+                        in
+                        let%lwt () = Session.Raw.clear_session ctx.req in
+                        Dream.redirect ctx.req "/account/login"
+                    | Error _ ->
+                        refuse "Invalid or expired confirmation code." )
+                | Some "cancel_delete" ->
+                    let%lwt () =
+                      Auth_code.clear ~purpose:Delete_account ~did ctx.db
+                    in
+                    render_page ()
+                | Some "request_email_change" -> (
+                    let new_email =
+                      List.assoc_opt "new_email" fields
+                      |> Option.value ~default:""
+                    in
+                    match Identity_util.validate_email new_email with
+                    | None when String.trim new_email = "" ->
+                        refuse "Please enter a new email address."
+                    | None ->
+                        refuse "Please enter a valid email address."
+                    | Some new_email when new_email = actor.email ->
+                        refuse "That's already your email address."
+                    | Some new_email -> (
                       match%lwt
-                        Auth_code.check ~purpose:Delete_account ~code:token ~did
-                          ctx.db
+                        Data_store.get_actor_by_email new_email ctx.db
                       with
-                      | Ok () ->
-                          let%lwt _ =
-                            Server.DeleteAccount.delete_account ~did ctx.db
-                          in
-                          let%lwt () = Session.Raw.clear_session ctx.req in
-                          Dream.redirect ctx.req "/account/login"
-                      | Error _ ->
-                          refuse "Invalid or expired confirmation code." )
-                  | Some "cancel_delete" ->
-                      let%lwt () =
-                        Auth_code.clear ~purpose:Delete_account ~did ctx.db
-                      in
-                      render_page ()
-                  | Some "request_email_change" -> (
-                      let new_email =
-                        List.assoc_opt "new_email" fields
-                        |> Option.value ~default:""
-                      in
-                      match Identity_util.validate_email new_email with
-                      | None when String.trim new_email = "" ->
-                          refuse "Please enter a new email address."
+                      | Some _ ->
+                          refuse "Email is already in use."
                       | None ->
-                          refuse "Please enter a valid email address."
-                      | Some new_email when new_email = actor.email ->
-                          refuse "That's already your email address."
-                      | Some new_email -> (
-                        match%lwt
-                          Data_store.get_actor_by_email new_email ctx.db
-                        with
-                        | Some _ ->
-                            refuse "Email is already in use."
-                        | None ->
-                            let%lwt _token_required =
-                              Server.RequestEmailUpdate.request_email_update
-                                ~pending_email:new_email actor ctx.db
-                            in
-                            render_page () ) )
-                  | Some "confirm_email_change" -> (
-                      let token =
-                        List.assoc_opt "token" fields
-                        |> Option.value ~default:"" |> String.trim
-                      in
-                      match%lwt
-                        match%lwt
-                          Auth_code.check ~purpose:Update_email ~code:token ~did
-                            ctx.db
-                        with
-                        | Ok () ->
-                            Server.UpdateEmail.update_email ~token:(Some token)
-                              actor ctx.db
-                        | Error _ ->
-                            Lwt.return_error Server.UpdateEmail.InvalidToken
-                      with
-                      | Ok _ ->
-                          render_page ~success:"Email address updated." ()
-                      | Error Server.UpdateEmail.ExpiredToken
-                      | Error Server.UpdateEmail.InvalidToken
-                      | Error Server.UpdateEmail.NoEmailProvided ->
-                          refuse "Invalid or expired verification code."
-                      | Error Server.UpdateEmail.TokenRequired ->
-                          refuse "Verification code required."
-                      | Error Server.UpdateEmail.InvalidEmail ->
-                          refuse "Please enter a valid email address." )
-                  | Some "cancel_email_change" ->
-                      let%lwt () =
-                        Data_store.set_pending_email ~did ~pending_email:None
-                          ctx.db
-                      in
-                      let%lwt () =
-                        Auth_code.clear ~purpose:Update_email ~did ctx.db
-                      in
-                      render_page ()
-                  | Some "request_email_confirmation" -> (
+                          let%lwt _token_required =
+                            Server.RequestEmailUpdate.request_email_update
+                              ~pending_email:new_email actor ctx.db
+                          in
+                          render_page () ) )
+                | Some "confirm_email_change" -> (
+                    let token =
+                      List.assoc_opt "token" fields
+                      |> Option.value ~default:"" |> String.trim
+                    in
                     match%lwt
-                      Server.RequestEmailConfirmation.request_email_confirmation
-                        actor ctx.db
-                    with
-                    | Ok () ->
-                        render_page ()
-                    | Error Server.RequestEmailConfirmation.AlreadyConfirmed ->
-                        refuse "Email is already confirmed." )
-                  | Some "confirm_email_confirmation" -> (
-                      let token =
-                        List.assoc_opt "token" fields
-                        |> Option.value ~default:"" |> String.trim
-                      in
                       match%lwt
-                        Server.ConfirmEmail.confirm_email ~email:actor.email
-                          ~token actor ctx.db
+                        Auth_code.check ~purpose:Update_email ~code:token ~did
+                          ctx.db
                       with
                       | Ok () ->
-                          render_page ~success:"Email confirmed." ()
-                      | Error Server.ConfirmEmail.ExpiredToken
-                      | Error Server.ConfirmEmail.InvalidToken ->
-                          refuse "Invalid or expired confirmation code."
-                      | Error Server.ConfirmEmail.EmailMismatch ->
-                          refuse "Email mismatch." )
-                  | Some "cancel_email_confirmation" ->
-                      let%lwt () =
-                        Auth_code.clear ~purpose:Confirm_email ~did ctx.db
-                      in
+                          Server.UpdateEmail.update_email ~token:(Some token)
+                            actor ctx.db
+                      | Error _ ->
+                          Lwt.return_error Server.UpdateEmail.InvalidToken
+                    with
+                    | Ok _ ->
+                        render_page ~success:"Email address updated." ()
+                    | Error Server.UpdateEmail.ExpiredToken
+                    | Error Server.UpdateEmail.InvalidToken
+                    | Error Server.UpdateEmail.NoEmailProvided ->
+                        refuse "Invalid or expired verification code."
+                    | Error Server.UpdateEmail.TokenRequired ->
+                        refuse "Verification code required."
+                    | Error Server.UpdateEmail.InvalidEmail ->
+                        refuse "Please enter a valid email address." )
+                | Some "cancel_email_change" ->
+                    let%lwt () =
+                      Data_store.set_pending_email ~did ~pending_email:None
+                        ctx.db
+                    in
+                    let%lwt () =
+                      Auth_code.clear ~purpose:Update_email ~did ctx.db
+                    in
+                    render_page ()
+                | Some "request_email_confirmation" -> (
+                  match%lwt
+                    Server.RequestEmailConfirmation.request_email_confirmation
+                      actor ctx.db
+                  with
+                  | Ok () ->
                       render_page ()
-                  | _ ->
-                      render_page ~error:"Invalid action." () )
+                  | Error Server.RequestEmailConfirmation.AlreadyConfirmed ->
+                      refuse "Email is already confirmed." )
+                | Some "confirm_email_confirmation" -> (
+                    let token =
+                      List.assoc_opt "token" fields
+                      |> Option.value ~default:"" |> String.trim
+                    in
+                    match%lwt
+                      Server.ConfirmEmail.confirm_email ~email:actor.email
+                        ~token actor ctx.db
+                    with
+                    | Ok () ->
+                        render_page ~success:"Email confirmed." ()
+                    | Error Server.ConfirmEmail.ExpiredToken
+                    | Error Server.ConfirmEmail.InvalidToken ->
+                        refuse "Invalid or expired confirmation code."
+                    | Error Server.ConfirmEmail.EmailMismatch ->
+                        refuse "Email mismatch." )
+                | Some "cancel_email_confirmation" ->
+                    let%lwt () =
+                      Auth_code.clear ~purpose:Confirm_email ~did ctx.db
+                    in
+                    render_page ()
+                | _ ->
+                    render_page ~error:"Invalid action." () )
+              (* its token is only valid for an hour, and for one session *)
+              | _ when is_from_dialog action ->
+                  refuse "This page is out of date. Reload it and try again."
               | _ ->
-                  render_page ~error:"Invalid form submission." () ) ) )
+                  render_page
+                    ~error:
+                      "That page was out of date, so nothing was changed. \
+                       Please try again."
+                    () ) ) )

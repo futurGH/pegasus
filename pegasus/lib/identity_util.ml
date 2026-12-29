@@ -7,7 +7,7 @@ let own_suffix = "." ^ String.lowercase_ascii Env.hostname
 
 (* returns the handle the way it's saved *)
 let validate_handle handle =
-  let handle = String.trim handle |> String.lowercase_ascii in
+  let handle = Util.trim handle |> String.lowercase_ascii in
   if not (String.ends_with ~suffix:own_suffix handle) then
     if not (String.contains handle '.') then
       Error (InvalidFormat ("must end with " ^ own_suffix))
@@ -61,21 +61,59 @@ let is_email_domain domain =
 
 (* returns the address the way it's saved, or none if email can't be sent to it *)
 let validate_email email =
-  let email = String.trim email |> String.lowercase_ascii in
-  let is_plain = function
-    | '\000' .. ' ' | '\127' | '(' | ')' | '<' | '>' ->
+  let email = Util.trim email |> String.lowercase_ascii in
+  let is_plain =
+    match Util.utf_8_chars email with
+    | Some chars ->
+        List.for_all
+          (fun (_, char) ->
+            not
+              ( Util.is_invisible char
+              || List.mem char (List.map Uchar.of_char ['('; ')'; '<'; '>']) ) )
+          chars
+    | None ->
         false
-    | _ ->
-        true
   in
   match (Emile.of_string email, String.split_on_char '@' email) with
   | Ok {name= None; domain= `Domain _, []; _}, [_; domain]
-    when String.length email <= 254
-         && String.for_all is_plain email
-         && is_email_domain domain ->
+    when String.length email <= 254 && is_plain && is_email_domain domain ->
       Some email
   | _ ->
       None
+
+let normalize_endpoint s =
+  let uri = Uri.of_string s in
+  let scheme = Uri.scheme uri |> Option.map String.lowercase_ascii in
+  let host = Uri.host uri |> Option.map String.lowercase_ascii in
+  let port =
+    match (scheme, Uri.port uri) with
+    | Some "https", Some 443 | Some "http", Some 80 ->
+        None
+    | _, port ->
+        port
+  in
+  Uri.make ?scheme ?host ?port ~path:"" () |> Uri.to_string
+
+let is_this_pds endpoint =
+  normalize_endpoint endpoint = normalize_endpoint Env.host_endpoint
+
+type location =
+  | Here
+  | Elsewhere of string option  (** the endpoint of its pds, if it has one *)
+
+(* where the DID document says the account is *)
+let locate ?(resolve = Id_resolver.Did.resolve ~skip_cache:true) did :
+    (location, string) Lwt_result.t =
+  match%lwt resolve did with
+  | Error e ->
+      Lwt.return_error e
+  | Ok doc ->
+      Lwt.return_ok
+        ( match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
+        | Some endpoint when is_this_pds endpoint ->
+            Here
+        | endpoint ->
+            Elsewhere endpoint )
 
 type update_handle_error =
   | InvalidFormat of string

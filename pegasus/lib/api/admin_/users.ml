@@ -122,7 +122,7 @@ let post_handler =
                   in
                   let handle_input =
                     List.assoc_opt "handle" fields
-                    |> Option.value ~default:"" |> String.trim
+                    |> Option.value ~default:"" |> Util.trim
                   in
                   let password =
                     List.assoc_opt "password" fields |> Option.value ~default:""
@@ -270,11 +270,22 @@ let post_handler =
                 with
                 | Ok () ->
                     render_page ~success:"Account reactivated." ()
-                | Error NoRepo ->
+                | Error e ->
+                    let reason =
+                      match e with
+                      | NoRepo ->
+                          "has no repo yet. It might still be moving here."
+                      | Elsewhere pds ->
+                          "belongs to "
+                          ^ Option.value pds ~default:"another PDS"
+                          ^ " now."
+                      | UnknownLocation ->
+                          "can't be looked up right now. Please try again in a \
+                           few minutes."
+                    in
                     render_page
                       ~error:
-                        "This account has no repo yet, so it can't be \
-                         activated. It might still be moving here."
+                        ("This account wasn't activated, because it " ^ reason)
                       () )
               | Some "delete" ->
                   let%lwt _ = Server.DeleteAccount.delete_account ~did ctx.db in

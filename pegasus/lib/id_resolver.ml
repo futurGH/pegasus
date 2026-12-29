@@ -140,7 +140,9 @@ module Did = struct
       | Some services ->
           List.find_map
             (fun (s : service) ->
-              if s.id = fragment then Some (get_service_endpoint s) else None )
+              if s.id = fragment || s.id = t.id ^ fragment then
+                Some (get_service_endpoint s)
+              else None )
             services
 
     let get_verification_key t fragment =

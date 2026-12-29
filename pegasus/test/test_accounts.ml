@@ -123,6 +123,7 @@ let test_login db =
   let%lwt () = expect "twin@example.invalid" lower in
   let%lwt () = expect "Twin@example.invalid" upper in
   let%lwt () = expect "TWIN@example.invalid" lower in
+  let%lwt () = expect " twin@example.invalid\xc2\xa0" lower in
   expect "LOWER.invalid" lower
 
 let test_public_endpoints db =
@@ -252,6 +253,29 @@ let test_email_format () =
     ; "someone@1password.com"
     ; "someone@xn--bcher-kva.example"
     ; "s\xc3\xb6meone@b\xc3\xbccher.example" ] ;
+  List.iter
+    (fun space ->
+      check (option string)
+        (Printf.sprintf "%S around it" space)
+        (Some "someone@example.com")
+        (Identity_util.validate_email
+           (space ^ " someone@example.com" ^ space ^ space) ) ;
+      check bool "around a handle" true
+        ( Identity_util.validate_handle (space ^ "example.com" ^ space)
+        = Ok "example.com" ) ;
+      check (option string)
+        (Printf.sprintf "%S in it" space)
+        None
+        (Identity_util.validate_email ("some" ^ space ^ "one@example.com")) )
+    [ "\xc2\xa0"
+    ; "\xc2\x85"
+    ; "\xc2\xad"
+    ; "\xe2\x80\x8b"
+    ; "\xe2\x80\xa8"
+    ; "\xe2\x80\xae"
+    ; "\xe2\x81\xa0"
+    ; "\xe3\x80\x80"
+    ; "\xef\xbb\xbf" ] ;
   check_all
     (fun _ -> None)
     [ ""
@@ -273,6 +297,8 @@ let test_email_format () =
     ; "someone@example.com, other@example.com"
     ; "someone@example.com\r\nBcc: other@example.com"
     ; "someone\x00@example.com"
+    ; "some\xffone@example.com"
+    ; "\xc2\xa0\xe2\x80\x8b"
     ; "someone@[127.0.0.1]"
     ; "someone@127.0.0.1"
     ; "someone@localhost"
@@ -398,6 +424,33 @@ let test_failed_after_activation db =
   in
   let%lwt actor = Data_store.get_actor_by_identifier did db in
   check found "an active account isn't removed" (Some did) (did_of actor) ;
+  Lwt.return_unit
+
+(* it can still be finished by its owner *)
+let test_failed_removal db =
+  let did = next_did () in
+  let%lwt invite_code = invite db in
+  let%lwt () =
+    exec db
+      "CREATE TRIGGER keep BEFORE DELETE ON actors BEGIN SELECT RAISE(ABORT, \
+       'disk full'); END"
+  in
+  let path = user_db_path did in
+  Util.mkfile_p path ~perm:0o644 ;
+  Sys.remove path ;
+  Sys.mkdir path 0o755 ;
+  let%lwt () =
+    match%lwt create ~did ~invite_code db with
+    | _ ->
+        fail "expected an error"
+    | exception _ ->
+        Lwt.return_unit
+  in
+  Sys.rmdir path ;
+  let%lwt actor = Data_store.get_actor_by_identifier did db in
+  check found "it's still there" (Some did) (did_of actor) ;
+  let%lwt remaining_uses = remaining db invite_code in
+  check (option int) "with its invite" (Some 0) remaining_uses ;
   Lwt.return_unit
 
 let test_taken db =
@@ -606,6 +659,23 @@ let write_file path content =
   output_string channel content ;
   close_out channel
 
+let with_too_many_files f =
+  let open Core_unix.RLimit in
+  let limits = get num_file_descriptors in
+  set num_file_descriptors {limits with cur= Limit 128L} ;
+  let rec use_all files =
+    match Unix.openfile "/dev/null" [O_RDONLY; O_CLOEXEC] 0 with
+    | file ->
+        use_all (file :: files)
+    | exception Unix.Unix_error (EMFILE, _, _) ->
+        files
+  in
+  let files = use_all [] in
+  Lwt.finalize f (fun () ->
+      List.iter Unix.close files ;
+      set num_file_descriptors limits ;
+      Lwt.return_unit )
+
 let test_unreadable db =
   let create name =
     let did = next_did () in
@@ -626,23 +696,130 @@ let test_unreadable db =
   Util.mkfile_p (user_db_path unfinished) ~perm:0o644 ;
   let%lwt repos = list_repos db in
   check page "damaged ones are left out" ([fine], None) repos ;
-  (* something that can pass, like when too many files are open *)
-  let path = user_db_path fine in
-  let away = path ^ "-away" in
-  Sys.rename path away ;
-  Sys.mkdir path 0o755 ;
+  (* a problem that can pass *)
   let%lwt status, _ =
-    call db Api.Sync.ListRepos.handler
-      (request "/xrpc/com.atproto.sync.listRepos")
+    with_too_many_files (fun () ->
+        call db Api.Sync.ListRepos.handler
+          (request "/xrpc/com.atproto.sync.listRepos") )
   in
-  Sys.rmdir path ;
-  Sys.rename away path ;
   check int "fails rather than leaving it out" 500 status ;
   let%lwt repos = list_repos db in
   check page "it's listed the next time" ([fine], None) repos ;
+  (* files that someone has to repair *)
+  let%lwt replaced = create "replaced" in
+  remove_db_files (user_db_path replaced) ;
+  Sys.mkdir (user_db_path replaced) 0o755 ;
+  let%lwt newer = create "newer" in
+  let%lwt newer_db = User_store.connect newer in
+  let%lwt () =
+    exec newer_db.db "ALTER TABLE repo_commit RENAME COLUMN data TO content"
+  in
+  let%lwt repos = list_repos db in
+  check page "neither are these" ([fine], None) repos ;
+  let%lwt () = User_store.with_closed newer Lwt.return in
+  let%lwt repos = list_repos db in
+  check page "nor when they're closed" ([fine], None) repos ;
+  Sys.rmdir (user_db_path replaced) ;
   List.iter
     (fun did -> remove_db_files (user_db_path did))
-    [damaged; odd; odd_text] ;
+    [damaged; odd; odd_text; newer] ;
+  Lwt.return_unit
+
+let document ?(service_id = Fun.const "#atproto_pds") ?endpoint did =
+  let services =
+    Option.to_list endpoint
+    |> List.map (fun endpoint ->
+        `Assoc
+          [ ("id", `String (service_id did))
+          ; ("type", `String "AtprotoPersonalDataServer")
+          ; ("serviceEndpoint", `String endpoint) ] )
+  in
+  `Assoc [("id", `String did); ("service", `List services)]
+  |> Id_resolver.Did.Document.of_yojson
+
+let lives_here did = Lwt.return (document did ~endpoint:Env.host_endpoint)
+
+let test_location () =
+  let locate document =
+    Lwt_main.run
+      (Identity_util.locate "did:web:someone.invalid" ~resolve:(fun did ->
+           Lwt.return (document did) ) )
+  in
+  let is_here name expected document =
+    check bool name true (locate document = Ok expected)
+  in
+  is_here "here" Here (document ~endpoint:Env.host_endpoint) ;
+  is_here "written differently" Here
+    (document
+       ~endpoint:("HTTPS://" ^ String.uppercase_ascii Env.hostname ^ ":443/") ) ;
+  is_here "with the whole id" Here
+    (document ~endpoint:Env.host_endpoint ~service_id:(fun did ->
+         did ^ "#atproto_pds" ) ) ;
+  List.iter
+    (fun endpoint ->
+      is_here endpoint (Elsewhere (Some endpoint)) (document ~endpoint) )
+    [ "https://other.invalid"
+    ; "http://" ^ Env.hostname
+    ; Env.host_endpoint ^ ":8443"
+    ; Env.host_endpoint ^ ".invalid"
+    ; "" ] ;
+  is_here "nowhere" (Elsewhere None) (document ?endpoint:None) ;
+  is_here "another service" (Elsewhere None)
+    (document ~endpoint:Env.host_endpoint ~service_id:(Fun.const "#other")) ;
+  check bool "unknown" true
+    (Result.is_error (locate (fun _ -> Error "timeout")))
+
+(* another server says what happens to its posts *)
+let test_activate_elsewhere db =
+  let did = next_did () in
+  let%lwt () = create_ok ~did db in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt seq = Data_store.latest_firehose_seq db in
+  let refused name expected resolve =
+    let%lwt result =
+      Api.Server.ActivateAccount.activate_account ~resolve ~did db
+    in
+    check bool name true (result = Error expected) ;
+    let%lwt actor = Data_store.get_actor_by_identifier did db in
+    check bool "it stays inactive" true
+      ((Option.get actor).deactivated_at <> None) ;
+    let%lwt now = Data_store.latest_firehose_seq db in
+    check (option int) "nobody is told" seq now ;
+    Lwt.return_unit
+  in
+  let elsewhere = "https://other.invalid" in
+  let open Api.Server.ActivateAccount in
+  let%lwt () =
+    refused "moved away" (Elsewhere (Some elsewhere)) (fun did ->
+        Lwt.return (document did ~endpoint:elsewhere) )
+  in
+  let%lwt () =
+    refused "unknown" UnknownLocation (fun _ -> Lwt.return_error "timeout")
+  in
+  let%lwt result = activate_account ~resolve:lives_here ~did db in
+  check bool "moved back" true (result = Ok ()) ;
+  Lwt.return_unit
+
+(* the server stopped before the database was created. the pages need to load, so that
+   its owner can activate it *)
+let test_interrupted_early db =
+  let did = next_did () in
+  let%lwt () = create_ok ~did db in
+  let%lwt () = User_store.with_closed did Lwt.return in
+  remove_db_files (user_db_path did) ;
+  let%lwt () =
+    exec db
+      (Printf.sprintf "UPDATE actors SET deactivated_at = 0 WHERE did = '%s'"
+         did )
+  in
+  let%lwt avatar = Session.find_avatar did in
+  check (option string) "no picture" None avatar ;
+  let%lwt result =
+    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+  in
+  check bool "activated" true (result = Ok ()) ;
+  let%lwt repos = list_repos db in
+  check page "and listed" ([did], None) repos ;
   Lwt.return_unit
 
 (* deactivated accounts are the ones that this is for *)
@@ -654,7 +831,11 @@ let test_activate_request db =
     call db handler
       (request "/xrpc/test" ~headers:[("Authorization", "Bearer " ^ token)])
   in
-  let activate = call Api.Server.ActivateAccount.handler in
+  let activate =
+    call
+      (Xrpc.handler ~auth:BearerOrDeactivated
+         (Api.Server.ActivateAccount.respond ~resolve:lives_here) )
+  in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt status, _ = activate refresh in
   check int "not with a refresh token" 400 status ;
@@ -684,14 +865,18 @@ let test_reserved_keys_are_forgotten db =
   let%lwt _ = Api.Server.CreateAccount.create_repo did in
   let%lwt is_reserved = reserved () in
   check bool "reserved until it's active" true is_reserved ;
-  let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result =
+    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+  in
   check bool "activated" true (Result.is_ok result) ;
   let%lwt is_reserved = reserved () in
   check bool "only the account has it now" false is_reserved ;
   Lwt.return_unit
 
 let test_activation db =
-  let activate did = Api.Server.ActivateAccount.activate_account ~did db in
+  let activate did =
+    Api.Server.ActivateAccount.activate_account ~resolve:lives_here ~did db
+  in
   let is_active did =
     let%lwt actor = Data_store.get_actor_by_identifier did db in
     Lwt.return ((Option.get actor).deactivated_at = None)
@@ -862,6 +1047,22 @@ let test_limits_by_network db =
   check int "another network" 200 other ;
   Lwt.return_unit
 
+(* a handler can look at a limit itself *)
+let test_limit_in_handler db =
+  let handler =
+    Xrpc.handler (fun _ ->
+        raise
+          (Rate_limiter.Rate_limit_exceeded
+             { limit= 1
+             ; duration_ms= 1000
+             ; remaining_points= 0
+             ; ms_before_next= 1000
+             ; consumed_points= 2 } ) )
+  in
+  let%lwt status, _ = call db handler (request "/xrpc/com.example.limited") in
+  check int "too many" 429 status ;
+  Lwt.return_unit
+
 let test_forgets_old_keys () =
   let limiter = Rate_limiter.create ~duration_ms:200 ~points:1 in
   let consume key =
@@ -906,6 +1107,7 @@ let () =
         ; ( "unless it's active already"
           , `Quick
           , with_db test_failed_after_activation )
+        ; ("unless it can't be removed", `Quick, with_db test_failed_removal)
         ; ("with something that's taken", `Quick, with_db test_taken)
         ; ("at the same time", `Quick, with_db test_simultaneous_creation)
         ; ("with the same names", `Quick, with_db test_simultaneous_names)
@@ -916,6 +1118,9 @@ let () =
         ; ("some can't be read", `Quick, with_db test_unreadable) ] )
     ; ( "activate"
       , [ ("needs a repo", `Quick, with_db test_activation)
+        ; ("find the pds", `Quick, test_location)
+        ; ("not if it moved away", `Quick, with_db test_activate_elsewhere)
+        ; ("without a database", `Quick, with_db test_interrupted_early)
         ; ("when deactivated", `Quick, with_db test_activate_request)
         ; ( "forgets reserved keys"
           , `Quick
@@ -925,4 +1130,5 @@ let () =
         ; ("know their proxies", `Quick, test_trusted_proxies)
         ; ("find the network", `Quick, test_networks)
         ; ("are by network", `Quick, with_db test_limits_by_network)
+        ; ("can be in a handler", `Quick, with_db test_limit_in_handler)
         ; ("don't remember everything", `Quick, test_forgets_old_keys) ] ) ]

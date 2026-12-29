@@ -99,21 +99,7 @@ let check_unfinished (state : t) db :
   | Some actor ->
       Lwt.return_ok actor
 
-let normalize_endpoint s =
-  let uri = Uri.of_string s in
-  let scheme = Uri.scheme uri |> Option.map String.lowercase_ascii in
-  let host = Uri.host uri |> Option.map String.lowercase_ascii in
-  let port =
-    match (scheme, Uri.port uri) with
-    | Some "https", Some 443 | Some "http", Some 80 ->
-        None
-    | _, port ->
-        port
-  in
-  Uri.make ?scheme ?host ?port ~path:"" () |> Uri.to_string
-
-let is_this_pds endpoint =
-  normalize_endpoint endpoint = normalize_endpoint Env.host_endpoint
+let is_this_pds = Identity_util.is_this_pds
 
 type identity =
   | Here

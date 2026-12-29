@@ -131,16 +131,20 @@ let explain_error exn : string option =
   | _ ->
       None
 
-(* whether it failed because the database is damaged, so it'd fail again *)
-let is_damage exn =
-  let is_damage : Caqti_error.msg -> bool = function
+(* whether it failed because the database is damaged, or from a newer version, so that
+   it'd fail again *)
+let is_unusable exn =
+  let is_unusable : Caqti_error.msg -> bool = function
     | Caqti_driver_sqlite3.Error_msg {errcode= CORRUPT | NOTADB; _} ->
         true
     (* there's no code if it already fails to prepare the query *)
     | Caqti_error.Msg msg ->
         List.exists
           (fun reason -> Re.execp (Re.compile (Re.str reason)) msg)
-          ["file is not a database"; "malformed"]
+          [ "file is not a database"
+          ; "malformed"
+          ; "unsupported file format"
+          ; "no such column" ]
     | _ ->
         false
   in
@@ -153,7 +157,7 @@ let is_damage exn =
       | `Post_connect (`Request_failed {msg; _} | `Response_failed {msg; _})
       | `Connect_failed {msg; _}
       | `Connect_rejected {msg; _} ) ->
-      is_damage msg
+      is_unusable msg
   | _ ->
       false
 

@@ -1692,9 +1692,7 @@ let connect ?create ?(is_migration = false) did : t Lwt.t =
               (* the pool itself can't create it. otherwise something that still
                  uses the pool after the account was deleted would bring it back *)
               let file = Util.Constants.user_db_filepath did in
-              (* closing it would drop any locks that sqlite has on it *)
-              if create = Some true && not (Sys.file_exists file) then
-                Util.mkfile_p file ~perm:0o644 ;
+              if create = Some true then Util.mkfile_p file ~perm:0o644 ;
               let%lwt db = Util.Sqlite.connect ~write:true location in
               let%lwt () = Migrations.run_migrations User_store db in
               let%lwt backfilled = backfill_blob_refs db in
@@ -1865,63 +1863,100 @@ let get_commit t : (Cid.t * signed_commit) option Lwt.t =
   let%lwt commit = Util.Sqlite.use_pool t.db Queries.get_commit in
   Lwt.return @@ Option.map decode_commit commit
 
+(* why the server can't use the files of an account's database, if they're the
+   problem. someone has to change them then *)
+let find_file_problem did : string option =
+  let file = Util.Constants.user_db_filepath did in
+  let check path =
+    match Unix.stat path with
+    | {st_kind= S_REG; _} -> (
+      match Unix.access path [R_OK; W_OK] with
+      | () ->
+          None
+      | exception Unix.Unix_error ((EACCES | EPERM), _, _) ->
+          Some (path ^ " can't be read and written")
+      | exception Unix.Unix_error _ ->
+          None )
+    | _ ->
+        Some (path ^ " isn't a file")
+    | exception Unix.Unix_error _ ->
+        None
+  in
+  List.find_map check [file; file ^ "-wal"; file ^ "-shm"]
+
 (* the latest commit, for looking at many accounts. [connect] keeps a database open,
    and there can be more accounts than files that can be open at once.
 
-   none if there's no repo, or if it's damaged. it fails if there's another problem,
-   which might be gone the next time *)
+   none if there's no repo, or if it can't be read until someone repairs it. it fails
+   if there's another problem, which might be gone the next time *)
 let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
   let has_file () =
     is_supported_did did
     && Sys.file_exists (Util.Constants.user_db_filepath did)
   in
   let read_file () =
-    if not (has_file ()) then Lwt.return_none
-    else
-      let uri =
-        Uri.add_query_params' (db_location did)
-          [("create", "false"); ("write", "true")]
-      in
-      Util.Sqlite.with_connection uri (fun conn ->
-          let open Lwt_result.Syntax in
-          (* the server might have stopped before it was set up *)
-          let* tables = Queries.count_tables ~name:"repo_commit" conn in
-          if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
+    let uri =
+      Uri.add_query_params' (db_location did)
+        [("create", "false"); ("write", "true")]
+    in
+    Util.Sqlite.with_connection uri (fun conn ->
+        let open Lwt_result.Syntax in
+        (* the server might have stopped before it was set up *)
+        let* tables = Queries.count_tables ~name:"repo_commit" conn in
+        if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
   in
   let read () =
-    (* so that the account isn't deleted and created again until it's closed.
-       closing deletes the -wal file, which would be the one of the new database *)
-    match%lwt
-      with_connect_lock did (fun () ->
-          match Hashtbl.find_opt pool_cache did with
-          | Some t ->
-              Lwt.return_error t
-          | None ->
-              Lwt.map Result.ok (read_file ()) )
-    with
-    | Ok commit ->
-        Lwt.return commit
-    | Error t ->
-        Util.Sqlite.use_pool t.db Queries.get_commit
+    try%lwt
+      match%lwt
+        (* so that the account isn't deleted and created again until it's closed.
+           closing deletes the -wal file, which would be the one of the new
+           database *)
+        with_connect_lock did (fun () ->
+            match (Hashtbl.find_opt pool_cache did, find_file_problem did) with
+            | Some t, _ ->
+                Lwt.return_ok (`Open t)
+            | None, Some problem ->
+                Lwt.return_error problem
+            | None, None ->
+                let%lwt commit = read_file () in
+                Lwt.return_ok (`Read commit) )
+      with
+      | Ok (`Open t) ->
+          Util.Sqlite.use_pool t.db Queries.get_commit |> Lwt.map Result.ok
+      | Ok (`Read commit) ->
+          Lwt.return_ok commit
+      | Error problem ->
+          Lwt.return_error problem
+    with exn when Util.Sqlite.is_unusable exn ->
+      Lwt.return_error
+        (Option.value
+           (Util.Sqlite.explain_error exn)
+           ~default:(Printexc.to_string exn) )
   in
-  let warn reason =
-    Log.warn (fun log -> log "%s has %s" did reason) ;
+  let skip_empty () =
+    Log.warn (fun log -> log "%s isn't listed, because it has no repo" did) ;
     Lwt.return_none
   in
-  match%lwt read () with
-  | None ->
-      warn "no repo"
-  | Some commit -> (
-    match decode_commit commit with
-    | commit ->
-        Lwt.return_some commit
-    | exception _ ->
-        warn "a damaged commit" )
-  | exception exn when Util.Sqlite.is_damage exn ->
-      warn "a damaged database"
-  (* it was just deleted *)
-  | exception _ when not (has_file ()) ->
-      warn "no repo"
+  let skip_broken problem =
+    Log.err (fun log -> log "%s isn't listed: %s" did problem) ;
+    Lwt.return_none
+  in
+  if not (has_file ()) then skip_empty ()
+  else
+    match%lwt read () with
+    | Ok None ->
+        skip_empty ()
+    | Ok (Some commit) -> (
+      match decode_commit commit with
+      | commit ->
+          Lwt.return_some commit
+      | exception _ ->
+          skip_broken "its commit is damaged" )
+    | Error problem ->
+        skip_broken problem
+    (* it was just deleted *)
+    | exception _ when not (has_file ()) ->
+        skip_empty ()
 
 (* like get_blocks, but also finds the current signed commit, which lives in
    repo_commit rather than the mst block table; used to serve sync.getBlocks *)

@@ -30,6 +30,7 @@ let handler =
       let%lwt {identifier; password; auth_factor_token; _} =
         Xrpc.parse_body req input_of_yojson
       in
+      let identifier = Util.trim identifier in
       (* apply rate limits after parsing body so we can create key from identifier *)
       let key =
         String.lowercase_ascii identifier

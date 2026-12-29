@@ -14,21 +14,6 @@ type create_account_error =
 
 type create_account_result = {did: string; handle: string}
 
-(* the invite code can be used again if [f] fails *)
-let returning_invite ?invite_code db f =
-  try%lwt f ()
-  with exn ->
-    let backtrace = Printexc.get_raw_backtrace () in
-    let%lwt () =
-      match invite_code with
-      | Some code -> (
-        try%lwt Data_store.return_invite ~code db
-        with e -> Lwt.return (Errors.log_exn e) )
-      | None ->
-          Lwt.return_unit
-    in
-    Printexc.raise_with_backtrace exn backtrace
-
 (* an empty one, unless the account has one already *)
 let create_repo did =
   Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
@@ -41,8 +26,9 @@ let create_repo did =
   Lwt.return repo
 
 (* for an account that was just added, which isn't active until it has a repo. if
-   this fails, the account is removed, and the person can try again *)
-let set_up_new_account ~did db =
+   this fails, the account is removed, and the person can try again with the same
+   [invite_code] *)
+let set_up_new_account ?invite_code ~did db =
   let had_db = Sys.file_exists (Util.Constants.user_db_filepath did) in
   let remove () =
     User_store.with_account_lock did
@@ -53,7 +39,7 @@ let set_up_new_account ~did db =
         (* the account goes last, because someone can create it again after that *)
         User_store.with_closed did (fun () ->
             if not had_db then User_store.delete_files did ;
-            Data_store.delete_actor did db )
+            Data_store.delete_actor ?unused_invite:invite_code did db )
     | _ ->
         (* it was activated in the meantime *)
         Lwt.return_unit
@@ -197,10 +183,7 @@ let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
                 | Error e ->
                     Lwt.return_error e
                 | Ok () ->
-                    let%lwt repo =
-                      returning_invite ?invite_code db (fun () ->
-                          set_up_new_account ~did db )
-                    in
+                    let%lwt repo = set_up_new_account ?invite_code ~did db in
                     let%lwt () = sequence_new_account ~did ~handle repo db in
                     Lwt.return_ok {did; handle} ) ) ) ) )
 
@@ -226,7 +209,7 @@ let handler =
       | Error InviteCodeRequired ->
           Errors.invalid_request ~name:"InvalidInviteCode"
             "no invite code provided"
-      | Error InvalidInviteCode ->
+      | Error InvalidInviteCode | Error InviteUseFailure ->
           Errors.invalid_request ~name:"InvalidInviteCode" "invalid invite code"
       | Error (InvalidHandle e) ->
           Errors.invalid_request ~name:"InvalidHandle" e
@@ -242,8 +225,6 @@ let handler =
           Errors.invalid_request "an account with that did already exists"
       | Error (PlcError e) ->
           failwith e
-      | Error InviteUseFailure ->
-          failwith "failed to use invite code"
       | Ok {did; handle} ->
           let access_jwt, refresh_jwt = Jwt.generate_jwt did in
           Dream.json @@ Yojson.Safe.to_string

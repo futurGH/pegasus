@@ -41,9 +41,55 @@ let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
 (* how many bytes can still be written to the disk that [path] is on *)
 external free_space : string -> int = "pegasus_free_space"
 
+(* doesn't touch a file that exists. closing a database that's in use would drop the
+   locks that sqlite has on it *)
 let mkfile_p path ~perm =
-  Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
-  Core_unix.openfile ~mode:[O_CREAT; O_WRONLY] ~perm path |> Core_unix.close
+  if not (Sys.file_exists path) then (
+    Core_unix.mkdir_p (Filename.dirname path) ~perm:0o755 ;
+    Core_unix.openfile ~mode:[O_CREAT; O_WRONLY] ~perm path |> Core_unix.close )
+
+(* spaces, and characters that can't be seen. they can come along when something is
+   copied from a web page *)
+let is_invisible char =
+  match Uchar.to_int char with
+  | 0xad | 0x61c | 0x1680 | 0x180e | 0x3000 | 0xfeff ->
+      true
+  | code ->
+      code <= 0x20
+      || (code >= 0x7f && code <= 0xa0)
+      || (code >= 0x2000 && code <= 0x200f)
+      || (code >= 0x2028 && code <= 0x202f)
+      || (code >= 0x205f && code <= 0x206f)
+
+(* the characters of [s] and where they start; none if it isn't valid utf-8 *)
+let utf_8_chars s =
+  let rec go acc i =
+    if i >= String.length s then Some (List.rev acc)
+    else
+      let decoded = String.get_utf_8_uchar s i in
+      if Uchar.utf_decode_is_valid decoded then
+        go
+          ((i, Uchar.utf_decode_uchar decoded) :: acc)
+          (i + Uchar.utf_decode_length decoded)
+      else None
+  in
+  go [] 0
+
+(* like String.trim, but for all of those *)
+let trim s =
+  match utf_8_chars s with
+  | None ->
+      String.trim s
+  | Some chars -> (
+      let visible =
+        List.filter (fun (_, char) -> not (is_invisible char)) chars
+      in
+      match visible with
+      | [] ->
+          ""
+      | (first, _) :: _ ->
+          let last, char = List.nth visible (List.length visible - 1) in
+          String.sub s first (last + Uchar.utf_8_byte_length char - first) )
 
 let sig_matches_some_did_key ~did_keys ~signature ~msg =
   List.find_opt

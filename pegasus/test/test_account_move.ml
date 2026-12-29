@@ -31,6 +31,21 @@ let create_account db =
   let%lwt _ = Repository.put_initial_commit repo in
   Lwt.return_unit
 
+(* its identity has been moved here already *)
+let activate_account db =
+  let resolve did =
+    `Assoc
+      [ ("id", `String did)
+      ; ( "service"
+        , `List
+            [ `Assoc
+                [ ("id", `String "#atproto_pds")
+                ; ("type", `String "AtprotoPersonalDataServer")
+                ; ("serviceEndpoint", `String Env.host_endpoint) ] ] ) ]
+    |> Id_resolver.Did.Document.of_yojson |> Lwt.return
+  in
+  Api.Server.ActivateAccount.activate_account ~resolve ~did db
+
 let actor db = Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
 
 (* repositories always use the main database, so these tests do too *)
@@ -467,7 +482,7 @@ let latest_seq = Sequencer.DB.latest_seq
 let test_activate db old_pds client =
   let activate () =
     let%lwt seq = latest_seq db in
-    let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+    let%lwt result = activate_account db in
     check bool "activated" true (Result.is_ok result) ;
     events_since db seq
   in
@@ -540,7 +555,7 @@ let test_interrupted_activation db old_pds client =
   in
   let%lwt failed =
     try%lwt
-      let%lwt _ = Api.Server.ActivateAccount.activate_account ~did db in
+      let%lwt _ = activate_account db in
       Lwt.return_false
     with _ -> Lwt.return_true
   in
@@ -565,7 +580,7 @@ let test_interrupted_activation db old_pds client =
 let test_activate_empty db =
   let%lwt () = create_actor db in
   let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt result = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result = activate_account db in
   check bool "refused" true (Result.is_error result) ;
   let%lwt {deactivated_at; _} = actor db in
   check bool "active" false (deactivated_at = None) ;

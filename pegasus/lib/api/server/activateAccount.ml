@@ -60,7 +60,27 @@ let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
   in
   Lwt.return_ok prepared
 
-type activate_error = NoRepo
+type activate_error =
+  | NoRepo
+  | Elsewhere of string option  (** the pds that the identity points to *)
+  | UnknownLocation
+
+(* for people *)
+let activate_error_to_string = function
+  | NoRepo ->
+      "This account has no posts here yet, so it can't be activated. If you're \
+       moving it here, finish that first at " ^ Env.hostname
+      ^ "/account/migrate."
+  | Elsewhere pds ->
+      let host = Option.bind pds (fun pds -> Uri.host (Uri.of_string pds)) in
+      Printf.sprintf
+        "This account belongs to %s now, so it can't be activated here. To \
+         move it here, go to %s/account/migrate."
+        (Option.value host ~default:"another PDS")
+        Env.hostname
+  | UnknownLocation ->
+      "We couldn't check whether this account still belongs to this PDS. \
+       Please try again in a few minutes."
 
 (* an account that's still being moved here doesn't always have a repo yet *)
 let has_repo did =
@@ -69,7 +89,7 @@ let has_repo did =
     Lwt.return (commit <> None)
   else Lwt.return_false
 
-let activate_account ~did db =
+let activate_account ?resolve ~did db =
   let%lwt () =
     match%lwt Data_store.get_actor_by_identifier did db with
     (* it was interrupted while it was being created *)
@@ -83,14 +103,29 @@ let activate_account ~did db =
         Lwt.return_unit
   in
   activate_if ~did db ~prepare:(fun () ->
-      if%lwt has_repo did then Lwt.return_ok () else Lwt.return_error NoRepo )
+      if%lwt has_repo did then (
+        match%lwt Identity_util.locate ?resolve did with
+        | Ok Here ->
+            Lwt.return_ok ()
+        | Ok (Elsewhere pds) ->
+            Lwt.return_error (Elsewhere pds)
+        | Error e ->
+            Log.warn (fun log ->
+                log "failed to look up %s to activate it: %s" did e ) ;
+            Lwt.return_error UnknownLocation )
+      else Lwt.return_error NoRepo )
 
-let handler =
-  Xrpc.handler ~auth:BearerOrDeactivated (fun ctx ->
-      let did = Auth.get_authed_did_exn ctx.auth in
-      match%lwt activate_account ~did ctx.db with
-      | Ok () ->
-          Dream.empty `OK
-      | Error NoRepo ->
-          Errors.invalid_request ~name:"RepoNotFound"
-            "import a repository before activating this account" )
+let respond ?resolve (ctx : Xrpc.context) =
+  let did = Auth.get_authed_did_exn ctx.auth in
+  match%lwt activate_account ?resolve ~did ctx.db with
+  | Ok () ->
+      Dream.empty `OK
+  | Error NoRepo ->
+      Errors.invalid_request ~name:"RepoNotFound"
+        "import a repository before activating this account"
+  | Error (Elsewhere _) ->
+      Errors.invalid_request "the account's did doesn't point to this pds"
+  | Error UnknownLocation ->
+      Errors.internal_error ~msg:"failed to resolve the account's did" ()
+
+let handler = Xrpc.handler ~auth:BearerOrDeactivated (fun ctx -> respond ctx)

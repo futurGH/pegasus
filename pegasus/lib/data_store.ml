@@ -553,8 +553,17 @@ let deactivate_actor did conn =
   let deactivated_at = Util.Time.now_ms () in
   Util.Sqlite.use_pool conn @@ Queries.deactivate_actor ~did ~deactivated_at
 
-let delete_actor did conn =
-  Util.Sqlite.use_pool conn @@ Queries.delete_actor ~did
+(* [unused_invite] can be used again then *)
+let delete_actor ?unused_invite did conn =
+  Util.Sqlite.transaction ~immediate:true conn (fun db ->
+      let open Util.Syntax in
+      let$! () = Queries.delete_actor ~did db in
+      match unused_invite with
+      | Some code ->
+          let$! () = Queries.return_invite ~code db in
+          Lwt.return_unit
+      | None ->
+          Lwt.return_unit )
 
 let update_actor_handle ~did ~handle conn =
   Util.Sqlite.use_pool conn @@ Queries.update_actor_handle ~did ~handle
@@ -586,9 +595,6 @@ let create_invite ~code ~did ~remaining conn =
 
 let get_invite ~code conn =
   Util.Sqlite.use_pool conn @@ Queries.get_invite ~code
-
-let return_invite ~code conn =
-  Util.Sqlite.use_pool conn @@ Queries.return_invite ~code
 
 let list_invites ?(limit = 100) conn =
   Util.Sqlite.use_pool conn @@ Queries.list_invites ~limit

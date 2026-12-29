@@ -90,6 +90,14 @@ let[@react.component] make
                  ~default:"An error occurred. Please try again." ) ) ;
         Js.Promise.resolve () )
   in
+  let showError = function
+    | Some error ->
+        <span className="inline-flex items-center text-phoenix-100 text-sm">
+          <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" /> (string error)
+        </span>
+    | None ->
+        null
+  in
   let fileInputRef : Dom.element Js.nullable React.ref =
     useRef Js.Nullable.null
   in
@@ -262,8 +270,11 @@ let[@react.component] make
                                   <p className="text-mist-100">
                                     (string
                                        ( "Enter the verification code sent to "
-                                       ^ Option.value emailPendingAddress
-                                           ~default:"your new email"
+                                       ^ ( if email_confirmed then
+                                             "your current address, " ^ email
+                                           else
+                                             Option.value emailPendingAddress
+                                               ~default:"your new email" )
                                        ^ "." ) )
                                   </p>
                                   <Input
@@ -277,18 +288,7 @@ let[@react.component] make
                                                  setEmailTokenInput (fun _ ->
                                                      (Event.Form.target e)##value ) )
                                   />
-                                  ( match emailErrorState with
-                                  | Some err ->
-                                      <span
-                                        className="inline-flex items-center \
-                                                   text-phoenix-100 text-sm">
-                                        <CircleAlertIcon
-                                          className="w-4 h-4 mr-2 shrink-0"
-                                        />
-                                        (string err)
-                                      </span>
-                                  | None ->
-                                      null )
+                                  (showError emailErrorState)
                                   <div className="flex flex-row gap-x-3 mt-2">
                                     <Button
                                       type_="submit" disabled=emailLoading>
@@ -326,18 +326,7 @@ let[@react.component] make
                                                  setNewEmailInput (fun _ ->
                                                      (Event.Form.target e)##value ) )
                                   />
-                                  ( match emailErrorState with
-                                  | Some err ->
-                                      <span
-                                        className="inline-flex items-center \
-                                                   text-phoenix-100 text-sm">
-                                        <CircleAlertIcon
-                                          className="w-4 h-4 mr-2 shrink-0"
-                                        />
-                                        (string err)
-                                      </span>
-                                  | None ->
-                                      null )
+                                  (showError emailErrorState)
                                   <div className="flex flex-row gap-x-3 mt-2">
                                     <Button
                                       type_="submit" disabled=emailLoading>
@@ -470,19 +459,20 @@ let[@react.component] make
                                                setConfirmEmailTokenInput
                                                  (fun _ ->
                                                    (Event.Form.target e)##value ) )
+                                  onKeyDown=(fun e ->
+                                                (* or it'd save the handle *)
+                                                if
+                                                  Event.Keyboard.key e = "Enter"
+                                                then (
+                                                  Event.Keyboard.preventDefault e ;
+                                                  if not confirmEmailLoading then
+                                                    submitConfirmEmailForm
+                                                      "confirm_email_confirmation"
+                                                      [| ( "token"
+                                                         , confirmEmailTokenInput
+                                                         ) |] ) )
                                 />
-                                ( match confirmEmailError with
-                                | Some err ->
-                                    <span
-                                      className="inline-flex items-center \
-                                                 text-phoenix-100 text-sm">
-                                      <CircleAlertIcon
-                                        className="w-4 h-4 mr-2 shrink-0"
-                                      />
-                                      (string err)
-                                    </span>
-                                | None ->
-                                    null )
+                                (showError confirmEmailError)
                                 <div className="flex flex-row gap-x-3">
                                   <Button
                                     type_="button"
@@ -509,7 +499,7 @@ let[@react.component] make
                                   </Button>
                                 </div>
                               </div>
-                            else null )
+                            else showError confirmEmailError )
                         </div>]
                   </ClientOnly>
                 else null )
@@ -790,18 +780,7 @@ let[@react.component] make
                                                    setDeleteTokenInput (fun _ ->
                                                        (Event.Form.target e)##value ) )
                                     />
-                                    ( match deleteErrorState with
-                                    | Some err ->
-                                        <span
-                                          className="inline-flex items-center \
-                                                     text-phoenix-100 text-sm">
-                                          <CircleAlertIcon
-                                            className="w-4 h-4 mr-2 shrink-0"
-                                          />
-                                          (string err)
-                                        </span>
-                                    | None ->
-                                        null )
+                                    (showError deleteErrorState)
                                     <div className="flex flex-row gap-x-3 mt-2">
                                       <Button
                                         kind=`Danger
@@ -835,6 +814,7 @@ let[@react.component] make
                                           confirmation code will be sent to \
                                           your email." )
                                     </p>
+                                    (showError deleteErrorState)
                                     <div className="flex flex-row gap-x-3 mt-2">
                                       <Button
                                         kind=`Danger
