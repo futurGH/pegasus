@@ -12,7 +12,7 @@ Use these in order. With Docker, put `docker compose exec pds` in front of them.
 
 1. `pegasus kem-keys check` is a dry run. It looks up every account in the PLC directory and shows which ones need a key, which ones can't get one, and why. It changes nothing. Add `--operations` to see exactly what would be submitted.
 2. `pegasus kem-keys generate` makes the missing keys and saves them. Nothing is published.
-3. Back up `pegasus.db`, while the server is stopped or with `sqlite3 pegasus.db ".backup <file>"`, so that it can't change halfway. Then run `pegasus kem-keys check-backup <file>` on the copy to see that every key is in it.
+3. Stop the server and copy `pegasus.db`, along with `pegasus.db-wal` if there is one. Start the server again, then run `pegasus kem-keys check-backup <file>` on the copy to see that every key is in it. If `pegasus.db-wal` was copied too, it has to be next to the copy, with the same name and `-wal` at the end.
 4. `pegasus kem-keys publish <account>` publishes the key of one account. Start with a throwaway account, then your own. After each of these steps, check that the accounts still resolve, can post, and appear on the firehose.
 5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
 6. `pegasus kem-keys publish --all` does the rest.

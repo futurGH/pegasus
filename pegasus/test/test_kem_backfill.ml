@@ -1087,6 +1087,30 @@ let test_backup ~endpoint:_ directory =
   check accounts "other key" (Ok ["bob.invalid"]) bob ;
   check (list string) "nothing left behind" ["copy.db"]
     (Array.to_list (Sys.readdir dir)) ;
+  (* copied as it is, with the latest changes in another file *)
+  Sys.remove copy ;
+  let copy_file suffix =
+    let contents =
+      In_channel.with_open_bin (db_path ^ suffix) In_channel.input_all
+    in
+    Out_channel.with_open_bin (copy ^ suffix) (fun file ->
+        Out_channel.output_string file contents )
+  in
+  let%lwt checkpointed = Util.Sqlite.checkpoint db in
+  check bool "checkpointed" true checkpointed ;
+  let carol = new_account directory "carol" in
+  let%lwt _ = Kem_backfill.generate_keys db in
+  copy_file "" ;
+  let%lwt only = missing copy in
+  check accounts "without its wal" (Ok ["carol.invalid"]) only ;
+  copy_file "-wal" ;
+  let%lwt none = missing copy in
+  check accounts "with its wal" (Ok []) none ;
+  let%lwt held = held_key carol in
+  check bool "has a key" true (held <> None) ;
+  Array.iter
+    (fun file -> Sys.remove (Filename.concat dir file))
+    (Sys.readdir dir) ;
   let write contents =
     Out_channel.with_open_bin copy (fun file ->
         Out_channel.output_string file contents )

@@ -41,11 +41,33 @@ let accounts = function 1 -> "1 account" | n -> string_of_int n ^ " accounts"
 
 let name (actor : actor) = Printf.sprintf "%s (%s)" actor.handle actor.did
 
+(* the last program to close the database deletes its -wal file. if something in
+   the server has read the database file without going through sqlite, sqlite
+   can't tell that the server still has it open, and takes us for the last one.
+   whatever the server saves after that is lost once it stops. so this holds on to
+   the database until we exit, which leaves all of its files where they are *)
+let held_open = ref None
+
+let hold_open path =
+  match
+    let database = Sqlite3.db_open ~mode:`NO_CREATE path in
+    held_open := Some database ;
+    Sqlite3.busy_timeout database 5000 ;
+    (* it only counts as being in use after something was read from it *)
+    Sqlite3.exec database "SELECT count(*) FROM sqlite_master"
+    |> Sqlite3.Rc.check
+  with
+  | () ->
+      ()
+  | exception (Sqlite3.Error e | Sqlite3.SqliteError e) ->
+      stop "The database at %s can't be read: %s" path e
+
 let connect () =
   Mirage_crypto_rng_unix.use_default () ;
   let path = Util.Constants.pegasus_db_filepath in
   if not (Sys.file_exists path) then
     stop "There's no database at %s. Is PDS_DATA_DIR set correctly?" path ;
+  hold_open path ;
   Data_store.connect ()
 
 let find_account id db =
@@ -196,9 +218,9 @@ let generate () =
   else say "Made keys for %s. They haven't been published." (accounts count) ;
   say
     "\n\
-     Next, back up %s. If a key is lost after it was published, nobody can use \
-     that account's spaces until it gets a new one. To check your copy: \
-     pegasus kem-keys check-backup <file>"
+     Next, back up %s. Stop the server while you copy it. If a key is lost \
+     after it was published, nobody can use that account's spaces until it \
+     gets a new one. To check your copy: pegasus kem-keys check-backup <file>"
     Util.Constants.pegasus_db_filepath ;
   Lwt.return_unit
 
