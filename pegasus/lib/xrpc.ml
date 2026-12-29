@@ -310,6 +310,17 @@ let forwarded_headers response =
       ; "atproto-content-labelers"
       ; "retry-after" ]
 
+(* in seconds, for receiving a request's body, and then for getting a response *)
+let proxy_timeout = ref 30.0
+
+(* a time limit doesn't stop [Dream.body], which can still return after it has
+   passed. if the client has left by then, what it returns is incomplete, so
+   nothing that uses the body can be under the same limit *)
+let proxied_body req =
+  try%lwt Lwt_unix.with_timeout !proxy_timeout (fun () -> Dream.body req)
+  with Lwt_unix.Timeout ->
+    Errors.internal_error ~msg:"timed out waiting for the request body" ()
+
 let service_proxy ?lxm ?aud (ctx : context) =
   let {did; service_did; fragment; token_aud; token_lxm} =
     prepare_service_proxy ?lxm ?aud ctx
@@ -347,16 +358,21 @@ let service_proxy ?lxm ?aud (ctx : context) =
       in
       let%lwt {response= res; body; close} =
         try%lwt
-          Lwt_unix.with_timeout 30.0 (fun () ->
-              match Dream.method_ ctx.req with
-              | `GET ->
-                  Util.Http.get uri ~headers ~public_only:true ~idle_timeout:30
-              | `POST ->
-                  let%lwt req_body = Dream.body ctx.req in
-                  Util.Http.post uri ~headers ~public_only:true ~idle_timeout:30
-                    ~body:(Body.of_string req_body)
-              | _ ->
-                  Errors.invalid_request "unsupported method" )
+          let%lwt send =
+            match Dream.method_ ctx.req with
+            | `GET ->
+                Lwt.return (fun () ->
+                    Util.Http.get uri ~headers ~public_only:true
+                      ~idle_timeout:30 )
+            | `POST ->
+                let%lwt req_body = proxied_body ctx.req in
+                Lwt.return (fun () ->
+                    Util.Http.post uri ~headers ~public_only:true
+                      ~idle_timeout:30 ~body:(Body.of_string req_body) )
+            | _ ->
+                Errors.invalid_request "unsupported method"
+          in
+          Lwt_unix.with_timeout !proxy_timeout send
         with
         | Lwt_unix.Timeout ->
             Errors.internal_error ~msg:"proxy request timed out" ()
