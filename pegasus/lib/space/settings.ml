@@ -178,6 +178,35 @@ let create tx space policy : change Lwt.t =
   let%lwt writes = publish_policy tx space policy in
   Lwt.return {writes; points= 0; exclusions= 0}
 
+(* what a space was like on the server that it's moving from takes the place of whatever
+   is here. [writers] are sorted by their dids *)
+let import (tx : Store.tx) space policy ~members ~writers ~latest_rev :
+    change Lwt.t =
+  let%lwt () = Store.import_space tx space ~policy:(Policy.to_yojson policy) in
+  let%lwt () = Store.delete_members tx space in
+  let%lwt () =
+    Store.in_batches members ~max_length:1000 ~max_size:max_int
+      ~size:(Fun.const 0)
+    |> Lwt_seq.iter_s (Store.put_members tx space)
+  in
+  (* what the other server knew about a repo is what the repo's server had told it. nobody
+     who writes to the space can be allowed to get in the way of moving it, so something
+     that this server wouldn't have believed is left out, until they write again. if only
+     their clock was wrong, they'd have to wait for that time before they're heard *)
+  let writers =
+    Lwt_seq.filter_map
+      (fun (writer : Store.imported_writer) ->
+        if Bytes.length writer.data <> Lthash.digest_length then None
+        else if Clock.is_in_future writer.repo_rev then
+          Some {writer with repo_rev= Mist.Tid.now ()}
+        else Some writer )
+      writers
+  in
+  let%lwt () = Store.import_writers tx space writers ~latest:latest_rev in
+  let%lwt policy_writes = publish_policy tx space policy in
+  let%lwt member_writes = publish_members tx space policy in
+  Lwt.return {writes= policy_writes @ member_writes; points= 0; exclusions= 0}
+
 (* the list of members belongs to the policy that has one. it's gone once there's
    another kind of policy, and doesn't come back with the first *)
 let update (tx : Store.tx) space policy : change Lwt.t =

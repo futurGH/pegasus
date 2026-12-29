@@ -1,7 +1,8 @@
 open Lexicons.Com.Atproto.Server.GetServiceAuth.Main
 
 let handler =
-  Xrpc.handler ~auth:Authorization (fun {req; auth; db; _} ->
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true
+    (fun {req; auth; db; _} ->
       let did = Auth.get_authed_did_exn auth in
       let aud, lxm =
         match (Dream.query req "aud", Dream.query req "lxm") with
@@ -20,6 +21,11 @@ let handler =
           ("cannot request a service auth token for protected method " ^ lxm) ;
       let%lwt signing_multikey =
         match%lwt Data_store.get_actor_by_identifier did db with
+        (* all that one needs is a new server *)
+        | Some {deactivated_at= Some _; _}
+          when lxm <> Lexicons.Com.Atproto.Server.CreateAccount.Main.nsid ->
+            Errors.invalid_request ~name:"AccountDeactivated"
+              "account is deactivated"
         | Some {signing_key; _} ->
             Lwt.return signing_key
         | None ->

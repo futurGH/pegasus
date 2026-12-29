@@ -17,6 +17,13 @@ type space =
   | Active of {policy: Yojson.Safe.t; created_at: int}
   | Deleted of {deleted_at: int}
 
+(** from another server *)
+type imported_record =
+  { path: string
+  ; cid: Cid.t
+  ; data: bytes
+  ; blobs: Cid.t list  (** that it uses, without duplicates *) }
+
 type record =
   { path: string  (** collection/rkey *)
   ; cid: Cid.t
@@ -53,6 +60,10 @@ type writer_state =
   | Written of {rev: Tid.t; data: bytes}
       (** [data] is the lthash of the repo's records, like in a commit *)
   | Removed
+
+(** what the authority of a space knew about a repo in it on another server *)
+type imported_writer =
+  {did: string; repo_rev: Tid.t; data: bytes; space_rev: Tid.t}
 
 (** what the authority of a space knows about a repo in it *)
 type writer =
@@ -211,15 +222,93 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
+  (* the ones that weren't removed, in the order of their dids *)
+  let list_present_writers_with_state =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @string{repo_rev}, @Octets{data},
+                @string{space_rev}
+              FROM space_writer
+              WHERE space = %string{space} AND did > %string{after}
+              AND removed_at IS NULL
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  let get_present_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @string{repo_rev}, @Octets{data},
+                @string{space_rev}
+              FROM space_writer
+              WHERE space = %string{space}
+              AND did IN (SELECT value FROM json_each(%string{dids}))
+              AND removed_at IS NULL
+        |sql}]
+
+  let list_other_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did} FROM space_writer
+              WHERE space = %string{space}
+              AND did > %string{after} AND did <= %string{upto}
+              AND removed_at IS NULL
+              AND did NOT IN (SELECT value FROM json_each(%string{dids}))
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  (* [data] is the one of each of them, one after another *)
+  let import_writers =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_writer (space, did, repo_rev, space_rev, data)
+              SELECT %string{space}, json_extract(value, '$[0]'),
+                json_extract(value, '$[1]'), json_extract(value, '$[2]'),
+                substr(%Octets{data}, 32 * key + 1, 32)
+              FROM json_each(%string{writers}) WHERE TRUE
+              ON CONFLICT (space, did) DO UPDATE SET
+                space_rev = excluded.space_rev, repo_rev = excluded.repo_rev,
+                data = excluded.data, removed_at = NULL
+        |sql}]
+
+  let get_duplicate_space_rev space =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{space_rev} FROM space_writer
+              WHERE space = %string{space}
+              GROUP BY space_rev HAVING count(*) > 1
+              LIMIT 1
+        |sql}]
+      ~space
+
+  (* the ones that changed last *)
+  let list_latest_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did}, @string{repo_rev}, @Octets{data},
+                @string{space_rev}, @int?{removed_at}
+              FROM space_writer
+              WHERE space = %string{space}
+              ORDER BY space_rev DESC
+              LIMIT %int{limit}
+        |sql}]
+
+  (* starts with the ones that are listed. an update can't be told to, and would go through
+     all of them for each writer that the space has *)
   let remove_writers =
     [%rapper
       execute
-        {sql| UPDATE space_writer
-              SET space_rev = json_extract(listed.value, '$[1]'),
-                removed_at = %int{removed_at}
+        {sql| INSERT INTO space_writer (space, did, space_rev, repo_rev, data,
+                removed_at)
+              SELECT space, did, json_extract(listed.value, '$[1]'), repo_rev,
+                data, %int{removed_at}
               FROM json_each(%string{writers}) AS listed
+              CROSS JOIN space_writer
               WHERE space_writer.space = %string{space}
               AND space_writer.did = json_extract(listed.value, '$[0]')
+              ON CONFLICT (space, did) DO UPDATE SET
+                space_rev = excluded.space_rev, removed_at = excluded.removed_at
         |sql}]
 
   let remove_writer =
@@ -358,6 +447,9 @@ module Queries = struct
               ON CONFLICT (space) DO UPDATE SET rev = excluded.rev,
                 hash = excluded.hash
         |sql}]
+
+  let list_repos =
+    [%rapper get_many {sql| SELECT @string{space} FROM space_repo |sql}] ()
 
   let delete_repo space =
     [%rapper
@@ -504,6 +596,36 @@ module Queries = struct
               AND path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
 
+  (* [data] is the one of each of them, one after another. a record says how much of it
+     comes before its own *)
+  let import_records =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_record (space, path, cid, data, rev, indexed_at)
+              SELECT %string{space}, json_extract(value, '$[0]'),
+                json_extract(value, '$[1]'),
+                substr(%Octets{data}, json_extract(value, '$[2]') + 1,
+                  json_extract(value, '$[3]')),
+                %string{rev}, %int{indexed_at}
+              FROM json_each(%string{records}) WHERE TRUE
+              ON CONFLICT (space, path) DO UPDATE SET cid = excluded.cid,
+                data = excluded.data, rev = excluded.rev,
+                indexed_at = excluded.indexed_at
+        |sql}]
+
+  (* everything in a range, with its end, except for what's at [paths] or in one of the
+     collections [keep] *)
+  let delete_other_records =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_record
+              WHERE space = %string{space}
+              AND path > %string{after} AND path <= %string{upto}
+              AND path NOT IN (SELECT value FROM json_each(%string{paths}))
+              AND substr(path, 1, instr(path, '/') - 1)
+                NOT IN (SELECT value FROM json_each(%string{keep}))
+        |sql}]
+
   let delete_records =
     [%rapper
       execute
@@ -539,6 +661,19 @@ module Queries = struct
         {sql| DELETE FROM space_record_blob
               WHERE space = %string{space}
               AND path IN (SELECT value FROM json_each(%string{paths}))
+              RETURNING @CID{blob_cid}
+        |sql}]
+
+  (* like [delete_other_records] *)
+  let delete_other_blob_refs =
+    [%rapper
+      get_many
+        {sql| DELETE FROM space_record_blob
+              WHERE space = %string{space}
+              AND path > %string{after} AND path <= %string{upto}
+              AND path NOT IN (SELECT value FROM json_each(%string{paths}))
+              AND substr(path, 1, instr(path, '/') - 1)
+                NOT IN (SELECT value FROM json_each(%string{keep}))
               RETURNING @CID{blob_cid}
         |sql}]
 
@@ -683,6 +818,17 @@ let release_blobs tx cids =
 
 let space_not_found () =
   Errors.invalid_request ~name:"SpaceNotFound" "space not found"
+
+(* the collection and rkey of a record *)
+let split_path path =
+  match String.split_on_char '/' path with
+  | [collection; rkey]
+    when Util.Syntax.is_nsid collection && Util.Syntax.is_record_key rkey ->
+      Some (collection, rkey)
+  | _ ->
+      None
+
+let is_path path = Option.is_some (split_path path)
 
 (* the paths of a collection's records are between these. a zero is what comes after
    a slash *)
@@ -861,6 +1007,15 @@ let list_ops_that_fit ?since ?after ?(with_data = true) conn space ~limit
     in
     Lwt.return (List.take limit ops, List.length ops <= limit)
 
+(* the spaces of others that the account has a repo in *)
+let list_spaces_of_others (store : User_store.t) conn :
+    Space_uri.space list Lwt.t =
+  let$! spaces = Queries.list_repos conn in
+  Lwt.return
+    ( List.filter_map Space_uri.parse_space spaces
+    |> List.filter (fun (space : Space_uri.space) ->
+        space.authority <> store.did ) )
+
 let list_blobs ?(cursor = "") conn space ~limit : Cid.t list Lwt.t =
   let$! cids =
     Queries.list_blobs
@@ -938,6 +1093,20 @@ let create_space tx space ~policy : unit Lwt.t =
         Queries.put_space
           ~uri:(Space_uri.space_to_string space)
           ~policy ~created_at:(Util.Time.now_ms ()) tx.conn
+      in
+      Lwt.return_unit
+
+(* the space of someone who's moving here. it could already be here, from before *)
+let import_space tx space ~policy : unit Lwt.t =
+  assert_authority tx space ;
+  let uri = Space_uri.space_to_string space in
+  match%lwt get_space tx.conn space with
+  | Some (Active _) ->
+      let$! () = Queries.update_policy ~uri ~policy tx.conn in
+      Lwt.return_unit
+  | Some (Deleted _) | None ->
+      let$! () =
+        Queries.put_space ~uri ~policy ~created_at:(Util.Time.now_ms ()) tx.conn
       in
       Lwt.return_unit
 
@@ -1111,6 +1280,11 @@ let get_writer_rev conn space ~did : Tid.t option Lwt.t =
   in
   Lwt.return rev
 
+let writer_of_row (did, rev, data, space_rev, removed_at) : writer =
+  { did
+  ; state= (if removed_at = None then Written {rev; data} else Removed)
+  ; space_rev }
+
 (* in the order of their changes. [cursor] is the space's rev at the last one on the
    previous page *)
 let list_writers ?(cursor = "") conn space ~limit : writer list Lwt.t =
@@ -1119,12 +1293,21 @@ let list_writers ?(cursor = "") conn space ~limit : writer list Lwt.t =
       ~space:(Space_uri.space_to_string space)
       ~after:cursor ~limit conn
   in
+  Lwt.return (List.map writer_of_row rows)
+
+(* the ones that are still part of the space, in the order of their dids. [cursor] is the
+   last one on the previous page *)
+let list_present_writers ?(cursor = "") conn space ~limit :
+    imported_writer list Lwt.t =
+  let$! rows =
+    Queries.list_present_writers_with_state
+      ~space:(Space_uri.space_to_string space)
+      ~after:cursor ~limit conn
+  in
   Lwt.return
     (List.map
-       (fun (did, rev, data, space_rev, removed_at) ->
-         { did
-         ; state= (if removed_at = None then Written {rev; data} else Removed)
-         ; space_rev } )
+       (fun (did, repo_rev, data, space_rev) : imported_writer ->
+         {did; repo_rev; data; space_rev} )
        rows )
 
 (* does nothing for those who aren't writers *)
@@ -1276,6 +1459,17 @@ let note_change tx (space : Space_uri.space) ({rev; hash} : repo) : unit Lwt.t =
   else (
     tx.changed_elsewhere <- space :: tx.changed_elsewhere ;
     Lwt.return_unit )
+
+(* the account's own spaces have to exist before it can have a repo in them. whether
+   others do is up to somebody else *)
+let assert_space_exists tx (space : Space_uri.space) : unit Lwt.t =
+  if space.authority <> tx.store.did then Lwt.return_unit
+  else
+    match%lwt get_space tx.conn space with
+    | Some (Active _) ->
+        Lwt.return_unit
+    | Some (Deleted _) | None ->
+        space_not_found ()
 
 type encoded = {cid: Cid.t; data: bytes; blobs: Cid.t list}
 
@@ -1497,15 +1691,7 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
         Lwt.return_unit
       else assert_blobs_are_private tx
     in
-    let%lwt () =
-      if space.authority <> tx.store.did then Lwt.return_unit
-      else
-        match%lwt get_space conn space with
-        | Some (Active _) ->
-            Lwt.return_unit
-        | Some (Deleted _) | None ->
-            space_not_found ()
-    in
+    let%lwt () = assert_space_exists tx space in
     let%lwt current = get_repo conn space in
     let rev = Tid.next (Option.map (fun ({rev; _} : repo) -> rev) current) in
     let hash =
@@ -1582,3 +1768,299 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
       let repo = {rev; hash} in
       let%lwt () = note_change tx space repo in
       Lwt.return_some repo
+
+(* imports of what an account had on another server *)
+
+(* [items] a few at a time: at most [max_length], or [max_size] bytes *)
+let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
+  let rec take batch length total items () =
+    if length >= max_length || total >= max_size then
+      Lwt.return (Lwt_seq.Cons (List.rev batch, take [] 0 0 items))
+    else
+      match%lwt items () with
+      | Lwt_seq.Cons (item, rest) ->
+          take (item :: batch) (length + 1) (total + size item) rest ()
+      | Nil when length = 0 ->
+          Lwt.return Lwt_seq.Nil
+      | Nil ->
+          Lwt.return (Lwt_seq.Cons (List.rev batch, Lwt_seq.empty))
+  in
+  take [] 0 0 items
+
+(* calls [save] with every batch of [items], which are sorted by [key], and with the
+   range of keys that nothing else in it can have: they come after [after], and not after
+   [upto]. the last range has no items *)
+let iter_ranges ~key ~size items (save : after:string -> upto:string -> _) :
+    unit Lwt.t =
+  let rec go after batches =
+    match%lwt batches () with
+    | Lwt_seq.Nil ->
+        save ~after ~upto:(snd all_paths) []
+    | Cons (batch, rest) ->
+        let upto = key (List.nth batch (List.length batch - 1)) in
+        let%lwt () = save ~after ~upto batch in
+        go upto rest
+  in
+  go ""
+    (in_batches items ~max_length:!writes_per_batch ~max_size:(1024 * 1024)
+       ~size )
+
+(* saves [records] at once, whatever is at their paths *)
+let put_imported_records tx space ~rev ~indexed_at
+    (records : imported_record list) : unit Lwt.t =
+  let uri = Space_uri.space_to_string space in
+  let _, rows =
+    List.fold_left_map
+      (fun start ({path; cid; data; _} : imported_record) ->
+        let length = Bytes.length data in
+        ( start + length
+        , `List
+            [`String path; `String (Cid.to_string cid); `Int start; `Int length]
+        ) )
+      0 records
+  in
+  let$! () =
+    Queries.import_records ~space:uri ~rev ~indexed_at
+      ~records:(Yojson.Safe.to_string (`List rows))
+      ~data:
+        (Bytes.concat Bytes.empty
+           (List.map (fun ({data; _} : imported_record) -> data) records) )
+      tx.conn
+  in
+  let refs =
+    List.concat_map
+      (fun ({path; blobs; _} : imported_record) ->
+        tx.changed_blobs <- List.rev_append blobs tx.changed_blobs ;
+        List.map
+          (fun blob -> `List [`String path; `String (Cid.to_string blob)])
+          blobs )
+      records
+  in
+  if List.is_empty refs then Lwt.return_unit
+  else
+    let$! () =
+      Queries.put_blob_refs ~space:uri
+        ~refs:(Yojson.Safe.to_string (`List refs))
+        tx.conn
+    in
+    Lwt.return_unit
+
+(* replaces the account's repo in a space with [records], which are sorted by their
+   paths. what's in one of the collections [keep] stays as it is, and can't be one of
+   them. the log goes, so anyone who's reading the repo has to start over.
+
+   the blobs that they use don't have to be here yet, since they're only uploaded after
+   this. [previous] is the last rev that the repo had on the other server *)
+let import_records tx (space : Space_uri.space) ~keep ~previous
+    (records : imported_record Lwt_seq.t) : repo Lwt.t =
+  if not (Space_uri.is_space space) then invalid_arg "invalid space" ;
+  let conn = tx.conn in
+  let uri = Space_uri.space_to_string space in
+  let%lwt () = assert_space_exists tx space in
+  let%lwt () = assert_blobs_are_private tx in
+  let%lwt current = get_repo conn space in
+  let rev =
+    Tid.next (max previous (Option.map (fun ({rev; _} : repo) -> rev) current))
+  in
+  let hash = Lthash.create () in
+  let add path cid = Lthash.add hash (path ^ "/" ^ Cid.to_string cid) in
+  let put_repo () =
+    Queries.put_repo ~space:uri ~rev ~hash:(Lthash.to_state hash) conn
+  in
+  (* records can only be added to a repo that exists *)
+  let$! () = put_repo () in
+  let indexed_at = Util.Time.now_ms () in
+  let paths_of = List.map (fun ({path; _} : imported_record) -> path) in
+  let save ~after ~upto records =
+    let%lwt stored = get_record_cids conn space (paths_of records) in
+    let unchanged, changed =
+      List.partition
+        (fun ({path; cid; _} : imported_record) ->
+          add path cid ;
+          Option.fold
+            (String_map.find_opt path stored)
+            ~none:false ~some:(Cid.equal cid) )
+        records
+    in
+    let keep = json_strings keep in
+    let$! blobs =
+      Queries.delete_other_blob_refs ~space:uri ~after ~upto ~keep
+        ~paths:(json_strings (paths_of unchanged))
+        conn
+    in
+    release_blobs tx blobs ;
+    let$! () =
+      Queries.delete_other_records ~space:uri ~after ~upto ~keep
+        ~paths:(json_strings (paths_of records))
+        conn
+    in
+    if List.is_empty changed then Lwt.return_unit
+    else put_imported_records tx space ~rev ~indexed_at changed
+  in
+  let%lwt () =
+    iter_ranges records save
+      ~key:(fun ({path; _} : imported_record) -> path)
+      ~size:(fun ({data; _} : imported_record) -> Bytes.length data)
+  in
+  let rec add_kept collection cursor =
+    let limit = 1000 in
+    let%lwt kept =
+      list_records conn space ~collection ?cursor ~with_data:false ~limit
+    in
+    List.iter (fun ({path; cid; _} : record) -> add path cid) kept ;
+    if List.compare_length_with kept limit < 0 then Lwt.return_unit
+    else
+      add_kept collection
+        (Option.map (fun ({path; _} : record) -> path) (Mist.Util.last kept))
+  in
+  let%lwt () =
+    Lwt_list.iter_s (fun collection -> add_kept collection None) keep
+  in
+  let$! () = Queries.clear_ops uri conn in
+  let$! () = put_repo () in
+  let repo = {rev; hash} in
+  let%lwt () = note_change tx space repo in
+  Lwt.return repo
+
+(* makes [writers], which are sorted by their dids, the only ones of a space. [latest] is
+   the last rev that the space had on the other server.
+
+   apps ask for what's newer than the last rev that they know, which can be from there or
+   from here. so whatever can be new to some of them gets a new rev, and everything else
+   keeps the one that it has *)
+let import_writers tx (space : Space_uri.space) ~latest
+    (writers : imported_writer Lwt_seq.t) : unit Lwt.t =
+  assert_authority tx space ;
+  let conn = tx.conn in
+  let uri = Space_uri.space_to_string space in
+  let%lwt before = get_space_rev conn space in
+  let last_rev = ref (max before latest) in
+  let next_rev () =
+    let rev = Tid.next !last_rev in
+    last_rev := Some rev ;
+    rev
+  in
+  let removed_at = Util.Time.now_ms () in
+  (* what's known about the account's own repo comes from the repo, if it's here *)
+  let%lwt own_repo = get_repo conn space in
+  let is_own did = Option.is_some own_repo && did = space.authority in
+  let rec remove_others ~after ~upto dids =
+    let limit = 250 in
+    let$! others =
+      Queries.list_other_writers ~space:uri ~after ~upto
+        ~dids:(json_strings dids) ~limit conn
+    in
+    let removed =
+      List.filter_map
+        (fun did ->
+          if is_own did then None
+          else Some (`List [`String did; `String (next_rev ())]) )
+        others
+    in
+    let$! () =
+      Queries.remove_writers ~space:uri ~removed_at
+        ~writers:(Yojson.Safe.to_string (`List removed))
+        conn
+    in
+    match Mist.Util.last others with
+    | Some last when List.compare_length_with others limit >= 0 ->
+        remove_others ~after:last ~upto dids
+    | _ ->
+        Lwt.return_unit
+  in
+  let save ~after ~upto (writers : imported_writer list) =
+    let dids = List.map (fun ({did; _} : imported_writer) -> did) writers in
+    let%lwt () = remove_others ~after ~upto dids in
+    let$! present =
+      Queries.get_present_writers ~space:uri ~dids:(json_strings dids) conn
+    in
+    let find_present did =
+      List.find_map
+        (fun (known, repo_rev, data, space_rev) ->
+          if known = did then
+            Some ({did; repo_rev; data; space_rev} : imported_writer)
+          else None )
+        present
+    in
+    let changed =
+      List.filter_map
+        (fun ({did; repo_rev; data; space_rev} as writer : imported_writer) ->
+          match find_present did with
+          | _ when is_own did ->
+              None
+          (* apps know what the other server had up to [latest], but not this *)
+          | Some known when known.repo_rev > repo_rev ->
+              if Some known.space_rev > latest then None
+              else Some {known with space_rev= next_rev ()}
+          (* apps can have asked for what's newer than a rev between the two *)
+          | Some known
+            when known.repo_rev = repo_rev
+                 && Bytes.equal known.data data
+                 && known.space_rev >= space_rev ->
+              None
+          | _ when Option.fold before ~none:true ~some:(( > ) space_rev) ->
+              Some writer
+          | _ ->
+              Some {writer with space_rev= next_rev ()} )
+        writers
+    in
+    if List.is_empty changed then Lwt.return_unit
+    else
+      let$! () =
+        Queries.import_writers ~space:uri
+          ~writers:
+            (Yojson.Safe.to_string
+               (`List
+                  (List.map
+                     (fun ({did; repo_rev; space_rev; _} : imported_writer) ->
+                       `List [`String did; `String repo_rev; `String space_rev] )
+                     changed ) ) )
+          ~data:
+            (Bytes.concat Bytes.empty
+               (List.map (fun ({data; _} : imported_writer) -> data) changed) )
+          conn
+      in
+      Lwt.return_unit
+  in
+  let%lwt () =
+    iter_ranges writers save
+      ~key:(fun ({did; _} : imported_writer) -> did)
+      ~size:(Fun.const 0)
+  in
+  let$! duplicate = Queries.get_duplicate_space_rev uri conn in
+  if Option.is_some duplicate then
+    Errors.invalid_request ~name:"InvalidSpaceMeta"
+      "two writers have the same spaceRev" ;
+  let$! latest = Queries.list_latest_writers ~space:uri ~limit:2 conn in
+  (* apps that are registered here only need to hear of the last change. it shows them if
+     they've missed others, and they ask for all of them *)
+  let is_new ({space_rev; _} : writer) = Some space_rev > before in
+  ( match List.map writer_of_row latest with
+  | writer :: rest when is_new writer ->
+      let previous =
+        match rest with
+        | [other] when is_new other ->
+            Some other.space_rev
+        | _ ->
+            before
+      in
+      add_update tx space writer ~previous
+  | _ ->
+      () ) ;
+  match own_repo with
+  | None ->
+      Lwt.return_unit
+  | Some {rev; hash} ->
+      let data = Lthash.digest hash in
+      let$! known =
+        Queries.get_present_writers ~space:uri
+          ~dids:(json_strings [space.authority])
+          conn
+      in
+      if
+        List.exists
+          (fun (_, known_rev, known_data, _) ->
+            known_rev = rev && Bytes.equal known_data data )
+          known
+      then Lwt.return_unit
+      else put_writer tx space ~did:space.authority ~rev ~data

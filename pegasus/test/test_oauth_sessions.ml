@@ -275,6 +275,8 @@ let test_clock_change db =
   let%lwt () =
     check_access "access token" (rewrite (get "access_token") earlier)
   in
+  (* without what changing this later does *)
+  let%lwt () = execute "DROP TRIGGER end_sessions" in
   let%lwt () =
     execute
       (Printf.sprintf "UPDATE actors SET created_at = %d"

@@ -9,8 +9,9 @@ let request_account_delete (actor : Data_store.Types.actor) db =
 
 let calc_key_did ctx = Some (Auth.get_authed_did_exn ctx.Xrpc.auth)
 
+(* also for an account whose move here wasn't finished, or it couldn't start again *)
 let handler =
-  Xrpc.handler ~auth:Authorization
+  Xrpc.handler ~auth:Authorization ~allow_deactivated:true
     ~rate_limits:
       [ Route
           { duration_ms= Util.Time.day

@@ -1832,7 +1832,7 @@ let test_snapshots _ =
   check int "as it is" 1 (List.length pairs) ;
   nothing_left ~files ()
 
-(* nobody gets the rest after that *)
+(* nobody else gets the rest after that *)
 let test_inactive_accounts db =
   let files = open_files () in
   let%lwt () = fill (writes large ~size:900_000) in
@@ -1845,7 +1845,16 @@ let test_inactive_accounts db =
   with_ref Archive.check_interval 0. (fun () ->
       let%lwt downloads = start () in
       let%lwt () = Data_store.deactivate_actor did db in
-      let%lwt () = Lwt.join (check_cut_off downloads) in
+      (* the account itself may need it to move *)
+      let own, others =
+        List.partition (fun (what, _) -> what = "their own") downloads
+      in
+      let%lwt () = Lwt.join (check_cut_off others) in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (what, download) -> check_complete what large download)
+          own
+      in
       let%lwt () = nothing_left ~readers:2 ~files () in
       let%lwt () = Data_store.activate_actor did db in
       let%lwt downloads = start () in

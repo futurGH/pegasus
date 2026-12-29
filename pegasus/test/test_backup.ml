@@ -104,7 +104,7 @@ let create_actor ?(created_at = 0) ?(deactivated = false) ds did =
       (Data_store.Queries.create_actor ~did ~handle:(name ^ ".invalid")
          ~email:(name ^ "@example.invalid")
          ~password_hash:"hash" ~signing_key:"signing key" ~kem_key:"kem key"
-         ~created_at ~preferences:(`List []) )
+         ~created_at ~deactivated_at:None ~preferences:(`List []) )
   in
   if deactivated then Data_store.deactivate_actor did ds else Lwt.return_unit
 

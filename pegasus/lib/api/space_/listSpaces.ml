@@ -2,7 +2,7 @@ open Lexicons.Com.Atproto.Space.ListSpaces
 open Main
 
 let handler =
-  Common.handler (fun ctx ->
+  Common.handler ~allow_deactivated:true (fun ctx ->
       let {space_did; space_type; limit; cursor} =
         Xrpc.parse_query ctx.req params_of_yojson
       in

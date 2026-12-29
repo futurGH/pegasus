@@ -96,6 +96,169 @@ let[@react.component] make
   let fileInputRef : Dom.element Js.nullable React.ref =
     useRef Js.Nullable.null
   in
+  let deleteDialog =
+    <ClientOnly
+      fallback=(<Button kind=`Danger className="flex-1">
+                  (string "delete account")
+                </Button>)>
+      [%browser_only
+        fun () ->
+          let module Aria = ReactAria in
+          let submitDeleteForm action fields =
+            setDeleteLoading (fun _ -> true) ;
+            setDeleteErrorState (fun _ -> None) ;
+            let body =
+              Fetch.BodyInit.make
+                ( Webapi.Url.URLSearchParams.makeWithArray
+                    (Array.append
+                       [| ("dream.csrf", csrf_token)
+                        ; ("did", current_user.did)
+                        ; ("action", action) |]
+                       fields )
+                |> Webapi.Url.URLSearchParams.toString )
+            in
+            let _ =
+              request
+                (Fetch.RequestInit.make ~method_:Post ~body
+                   ~headers:
+                     (Fetch.HeadersInit.makeWithArray
+                        [|("Content-Type", "application/x-www-form-urlencoded")|] )
+                   () )
+              |> Js.Promise.then_ (fun response ->
+                  setDeleteLoading (fun _ -> false) ;
+                  if Fetch.Response.ok response then
+                    match action with
+                    | "request_delete" ->
+                        setDeletePendingState (fun _ -> true) ;
+                        Js.Promise.resolve ()
+                    | "confirm_delete" ->
+                        Webapi.Dom.(Window.setLocation window "/account/login") ;
+                        Js.Promise.resolve ()
+                    | "cancel_delete" ->
+                        setDeletePendingState (fun _ -> false) ;
+                        setDeleteModalOpen (fun _ -> false) ;
+                        Js.Promise.resolve ()
+                    | _ ->
+                        Js.Promise.resolve ()
+                  else (
+                    setDeleteErrorState (fun _ ->
+                        Some "An error occurred. Please try again." ) ;
+                    Js.Promise.resolve () ) )
+              |> Js.Promise.catch (fun e ->
+                  Js.Console.error (Obj.magic e) ;
+                  setDeleteLoading (fun _ -> false) ;
+                  setDeleteErrorState (fun _ ->
+                      Some "An error occurred. Please try again." ) ;
+                  Js.Promise.resolve () )
+            in
+            ()
+          in
+          <Aria.DialogTrigger defaultOpen=delete_pending>
+            <Aria.Pressable>
+              <Button
+                kind=`Danger
+                className="flex-1"
+                onClick=(fun _ -> setDeleteModalOpen (fun _ -> true))>
+                (string "delete account")
+              </Button>
+            </Aria.Pressable>
+            <Aria.ModalOverlay
+              className="fixed inset-0 z-50 bg-mist-80/80 flex items-center \
+                         justify-center"
+              isDismissable=(not deletePendingState)
+              isOpen=deleteModalOpen
+              onOpenChange=(fun o -> setDeleteModalOpen (fun _ -> o))>
+              <Aria.Modal
+                className="bg-feather-100 border border-mist-60 rounded-xl \
+                           px-6 pb-6 pt-5 w-full max-w-sm mx-4 shadow-xl">
+                <Aria.Dialog className="outline-none">
+                  <Aria.Heading
+                    slot="title"
+                    className="text-lg font-serif text-mana-200 mb-2">
+                    (string "delete account")
+                  </Aria.Heading>
+                  ( if deletePendingState then
+                      <form
+                        className="flex flex-col gap-y-3"
+                        onSubmit=(fun e ->
+                                   Event.Form.preventDefault e ;
+                                   submitDeleteForm "confirm_delete"
+                                     [|("token", deleteTokenInput)|] )>
+                        <p className="text-mist-100 text-sm">
+                          (string
+                             "Enter the confirmation code sent to your email." )
+                        </p>
+                        <Input
+                          name="token"
+                          label="Confirmation code"
+                          placeholder="A1B2C-3D4E5"
+                          required=true
+                          showIndicator=false
+                          value=deleteTokenInput
+                          onChange=(fun e ->
+                                       setDeleteTokenInput (fun _ ->
+                                           (Event.Form.target e)##value ) )
+                        />
+                        ( match deleteErrorState with
+                        | Some err ->
+                            <span
+                              className="inline-flex items-center \
+                                         text-phoenix-100 text-sm">
+                              <CircleAlertIcon className="w-4 h-4 mr-2" />
+                              (string err)
+                            </span>
+                        | None ->
+                            null )
+                        <div className="flex flex-row gap-x-3 mt-2">
+                          <Button
+                            kind=`Danger type_="submit" disabled=deleteLoading>
+                            (string
+                               ( if deleteLoading then "deleting..."
+                                 else "confirm" ) )
+                          </Button>
+                          <Button
+                            kind=`Secondary
+                            type_="button"
+                            disabled=deleteLoading
+                            onClick=(fun _ ->
+                                      submitDeleteForm "cancel_delete" [||] )>
+                            (string "cancel")
+                          </Button>
+                        </div>
+                      </form>
+                    else
+                      <form
+                        className="flex flex-col gap-y-3"
+                        onSubmit=(fun e ->
+                                   Event.Form.preventDefault e ;
+                                   submitDeleteForm "request_delete" [||] )>
+                        <p className="text-mist-100">
+                          (string
+                             "This action is irreversible. A confirmation code \
+                              will be sent to your email." )
+                        </p>
+                        <div className="flex flex-row gap-x-3 mt-2">
+                          <Button
+                            kind=`Danger type_="submit" disabled=deleteLoading>
+                            (string
+                               ( if deleteLoading then "sending..."
+                                 else "send code" ) )
+                          </Button>
+                          <Button
+                            kind=`Tertiary
+                            onClick=(fun _ ->
+                                      setDeleteModalOpen (fun _ -> false) )
+                            className="text-mist-100 hover:text-mana-100">
+                            (string "cancel")
+                          </Button>
+                        </div>
+                      </form> )
+                </Aria.Dialog>
+              </Aria.Modal>
+            </Aria.ModalOverlay>
+          </Aria.DialogTrigger>]
+    </ClientOnly>
+  in
   <div
     className="w-full h-full max-w-[816px] px-8 pt-16 mx-auto flex flex-col \
                md:flex-row gap-8">
@@ -131,6 +294,18 @@ let[@react.component] make
                 (string "reactivate account")
               </Button>
             </form>
+            <section className="mt-8">
+              <h2 className="text-xl font-serif text-mana-200 mb-1">
+                (string "danger zone")
+              </h2>
+              <p className="text-mist-100 mb-4">
+                (string
+                   "Deleting your account will permanently remove everything \
+                    it has on this PDS. If it's on another PDS too, nothing \
+                    changes there." )
+              </p>
+              <div className="flex flex-row mt-2">deleteDialog</div>
+            </section>
           </div>
         else
           <div>
@@ -694,184 +869,7 @@ let[@react.component] make
                     (string "deactivate account")
                   </Button>
                 </form>
-                <ClientOnly
-                  fallback=(<Button kind=`Danger className="flex-1">
-                              (string "delete account")
-                            </Button>)>
-                  [%browser_only
-                    fun () ->
-                      let module Aria = ReactAria in
-                      let submitDeleteForm action fields =
-                        setDeleteLoading (fun _ -> true) ;
-                        setDeleteErrorState (fun _ -> None) ;
-                        let body =
-                          Fetch.BodyInit.make
-                            ( Webapi.Url.URLSearchParams.makeWithArray
-                                (Array.append
-                                   [| ("dream.csrf", csrf_token)
-                                    ; ("did", current_user.did)
-                                    ; ("action", action) |]
-                                   fields )
-                            |> Webapi.Url.URLSearchParams.toString )
-                        in
-                        let _ =
-                          request
-                            (Fetch.RequestInit.make ~method_:Post ~body
-                               ~headers:
-                                 (Fetch.HeadersInit.makeWithArray
-                                    [| ( "Content-Type"
-                                       , "application/x-www-form-urlencoded" )
-                                    |] )
-                               () )
-                          |> Js.Promise.then_ (fun response ->
-                              setDeleteLoading (fun _ -> false) ;
-                              if Fetch.Response.ok response then
-                                match action with
-                                | "request_delete" ->
-                                    setDeletePendingState (fun _ -> true) ;
-                                    Js.Promise.resolve ()
-                                | "confirm_delete" ->
-                                    Webapi.Dom.(
-                                      Window.setLocation window "/account/login" ) ;
-                                    Js.Promise.resolve ()
-                                | "cancel_delete" ->
-                                    setDeletePendingState (fun _ -> false) ;
-                                    setDeleteModalOpen (fun _ -> false) ;
-                                    Js.Promise.resolve ()
-                                | _ ->
-                                    Js.Promise.resolve ()
-                              else (
-                                setDeleteErrorState (fun _ ->
-                                    Some "An error occurred. Please try again." ) ;
-                                Js.Promise.resolve () ) )
-                          |> Js.Promise.catch (fun e ->
-                              Js.Console.error (Obj.magic e) ;
-                              setDeleteLoading (fun _ -> false) ;
-                              setDeleteErrorState (fun _ ->
-                                  Some "An error occurred. Please try again." ) ;
-                              Js.Promise.resolve () )
-                        in
-                        ()
-                      in
-                      <Aria.DialogTrigger defaultOpen=delete_pending>
-                        <Aria.Pressable>
-                          <Button
-                            kind=`Danger
-                            className="flex-1"
-                            onClick=(fun _ -> setDeleteModalOpen (fun _ -> true))>
-                            (string "delete account")
-                          </Button>
-                        </Aria.Pressable>
-                        <Aria.ModalOverlay
-                          className="fixed inset-0 z-50 bg-mist-80/80 flex \
-                                     items-center justify-center"
-                          isDismissable=(not deletePendingState)
-                          isOpen=deleteModalOpen
-                          onOpenChange=(fun o -> setDeleteModalOpen (fun _ -> o))>
-                          <Aria.Modal
-                            className="bg-feather-100 border border-mist-60 \
-                                       rounded-xl px-6 pb-6 pt-5 w-full \
-                                       max-w-sm mx-4 shadow-xl">
-                            <Aria.Dialog className="outline-none">
-                              <Aria.Heading
-                                slot="title"
-                                className="text-lg font-serif text-mana-200 \
-                                           mb-2">
-                                (string "delete account")
-                              </Aria.Heading>
-                              ( if deletePendingState then
-                                  <form
-                                    className="flex flex-col gap-y-3"
-                                    onSubmit=(fun e ->
-                                               Event.Form.preventDefault e ;
-                                               submitDeleteForm "confirm_delete"
-                                                 [|("token", deleteTokenInput)|] )>
-                                    <p className="text-mist-100 text-sm">
-                                      (string
-                                         "Enter the confirmation code sent to \
-                                          your email." )
-                                    </p>
-                                    <Input
-                                      name="token"
-                                      label="Confirmation code"
-                                      placeholder="A1B2C-3D4E5"
-                                      required=true
-                                      showIndicator=false
-                                      value=deleteTokenInput
-                                      onChange=(fun e ->
-                                                   setDeleteTokenInput (fun _ ->
-                                                       (Event.Form.target e)##value ) )
-                                    />
-                                    ( match deleteErrorState with
-                                    | Some err ->
-                                        <span
-                                          className="inline-flex items-center \
-                                                     text-phoenix-100 text-sm">
-                                          <CircleAlertIcon
-                                            className="w-4 h-4 mr-2"
-                                          />
-                                          (string err)
-                                        </span>
-                                    | None ->
-                                        null )
-                                    <div className="flex flex-row gap-x-3 mt-2">
-                                      <Button
-                                        kind=`Danger
-                                        type_="submit"
-                                        disabled=deleteLoading>
-                                        (string
-                                           ( if deleteLoading then "deleting..."
-                                             else "confirm" ) )
-                                      </Button>
-                                      <Button
-                                        kind=`Secondary
-                                        type_="button"
-                                        disabled=deleteLoading
-                                        onClick=(fun _ ->
-                                                  submitDeleteForm
-                                                    "cancel_delete" [||] )>
-                                        (string "cancel")
-                                      </Button>
-                                    </div>
-                                  </form>
-                                else
-                                  <form
-                                    className="flex flex-col gap-y-3"
-                                    onSubmit=(fun e ->
-                                               Event.Form.preventDefault e ;
-                                               submitDeleteForm "request_delete"
-                                                 [||] )>
-                                    <p className="text-mist-100">
-                                      (string
-                                         "This action is irreversible. A \
-                                          confirmation code will be sent to \
-                                          your email." )
-                                    </p>
-                                    <div className="flex flex-row gap-x-3 mt-2">
-                                      <Button
-                                        kind=`Danger
-                                        type_="submit"
-                                        disabled=deleteLoading>
-                                        (string
-                                           ( if deleteLoading then "sending..."
-                                             else "send code" ) )
-                                      </Button>
-                                      <Button
-                                        kind=`Tertiary
-                                        onClick=(fun _ ->
-                                                  setDeleteModalOpen (fun _ ->
-                                                      false ) )
-                                        className="text-mist-100 \
-                                                   hover:text-mana-100">
-                                        (string "cancel")
-                                      </Button>
-                                    </div>
-                                  </form> )
-                            </Aria.Dialog>
-                          </Aria.Modal>
-                        </Aria.ModalOverlay>
-                      </Aria.DialogTrigger>]
-                </ClientOnly>
+                deleteDialog
               </div>
             </section>
           </div> )
