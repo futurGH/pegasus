@@ -9,6 +9,17 @@ let getenv_opt name ~default =
   | _ ->
       default
 
+(* a size in bytes *)
+let size name ~default =
+  match
+    int_of_string_opt (getenv_opt name ~default:(string_of_int default))
+  with
+  | Some size when size > 0 ->
+      size
+  | _ ->
+      failwith
+        (Printf.sprintf "%s has to be a number of bytes, like %d" name default)
+
 let log_level =
   match getenv_opt "PDS_LOG_LEVEL" ~default:"info" with
   | "debug" ->
@@ -38,6 +49,11 @@ let spaces_enabled = getenv_opt "PDS_SPACES_ENABLED" ~default:"false" = "true"
 
 let invite_required =
   getenv_opt "PDS_INVITE_CODE_REQUIRED" ~default:"true" = "true"
+
+let blob_upload_limit = size "PDS_BLOB_UPLOAD_LIMIT" ~default:(300 * 1024 * 1024)
+
+let max_repo_import_size =
+  size "PDS_MAX_REPO_IMPORT_SIZE" ~default:(1024 * 1024 * 1024)
 
 let rotation_key =
   getenv "PDS_ROTATION_KEY_MULTIBASE" |> Kleidos.parse_multikey_str

@@ -262,7 +262,6 @@ let fetch_repo ~did client =
       let body_stream = Cohttp_lwt.Body.to_stream body in
       let started = Unix.gettimeofday () in
       let total = ref 0 in
-      let max_repo_bytes = 1024 * 1024 * 1024 in
       let too_slow () =
         Lwt.fail_with
           "your current PDS is sending it too slowly. Please try again later."
@@ -277,8 +276,10 @@ let fetch_repo ~did client =
         | None ->
             Lwt.return Lwt_seq.Nil
         | Some chunk ->
-            if String.length chunk > max_repo_bytes - !total then
-              Lwt.fail_with "repository export exceeds 1 GiB safety limit"
+            if String.length chunk > Env.max_repo_import_size - !total then
+              Lwt.fail_with
+                "it's larger than this server allows. Its admin can raise the \
+                 limit."
             else (
               total := !total + String.length chunk ;
               let elapsed = Unix.gettimeofday () -. started in
@@ -296,8 +297,11 @@ let fetch_repo ~did client =
   with exn ->
     Lwt.return_error (describe_failure "Downloading your repository failed" exn)
 
+exception Blob_too_large
+
 type blob_error =
   | Unavailable of string
+  | Too_large  (** for this server *)
   | Wait_until of float
       (** the old PDS has a limit on requests, and doesn't send more before that *)
 
@@ -333,15 +337,14 @@ let fetch_blob ~did ~cid client :
             (`Assoc [("did", `String did); ("cid", `String cid)]) )
     in
     let stream = Cohttp_lwt.Body.to_stream body in
-    let max_blob_bytes = 250 * 1024 * 1024 in
     let buffer = Buffer.create 65_536 in
     let rec read () =
       match%lwt Lwt_stream.get stream with
       | None ->
           Lwt.return_unit
       | Some chunk ->
-          if String.length chunk > max_blob_bytes - Buffer.length buffer then
-            Lwt.fail_with "blob exceeds 250 MiB safety limit"
+          if String.length chunk > Env.blob_upload_limit - Buffer.length buffer
+          then Lwt.fail Blob_too_large
           else (
             Buffer.add_string buffer chunk ;
             read () )
@@ -352,6 +355,8 @@ let fetch_blob ~did ~cid client :
   with
   | Hermes.Xrpc_error {status= 429; _} ->
       Lwt.return_error (Wait_until (get_wait_until client))
+  | Blob_too_large ->
+      Lwt.return_error Too_large
   | exn ->
       Lwt.return_error
         (Unavailable (describe_failure ("Failed to fetch blob " ^ cid) exn))

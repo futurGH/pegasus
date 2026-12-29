@@ -341,7 +341,7 @@ let proxy_timeout = ref 30.0
    nothing that uses the body can be under the same limit *)
 let proxied_body req =
   (* these can also be files, for services that take uploads *)
-  Util.Http.allow_body req ~max_size:max_int ;
+  Util.Http.allow_body req ~max_size:Env.blob_upload_limit ;
   try%lwt
     Lwt_unix.with_timeout !proxy_timeout (fun () ->
         Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )

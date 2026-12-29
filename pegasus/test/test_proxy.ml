@@ -172,6 +172,8 @@ let test_redirected_blob _port =
           ^ Option.fold mimetype ~none:"" ~some:(fun type' -> " " ^ type') )
     | Error (Unavailable e) ->
         Lwt.return e
+    | Error Too_large ->
+        Lwt.return "too large"
     | Error (Wait_until time) ->
         Lwt.return (Printf.sprintf "wait %.0f" (time -. Unix.gettimeofday ()))
   in

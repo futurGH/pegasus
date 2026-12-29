@@ -343,6 +343,11 @@ let import_blobs_batch ~address ~did ~cids client =
       | Error (Wait_until time) ->
           wait_until := Some time ;
           Lwt.return_false
+      | Error Too_large ->
+          Log.warn (fun log ->
+              log "migration %s: blob %s is larger than PDS_BLOB_UPLOAD_LIMIT"
+                did cid_str ) ;
+          Lwt.return_false
       | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
           attempt (remaining - 1)
