@@ -91,10 +91,10 @@ let[@react.component] make
         Js.Promise.resolve () )
   in
   let showError = function
-    | Some error ->
+    | Some error -> (
         <span className="inline-flex items-center text-phoenix-100 text-sm">
           <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" /> (string error)
-        </span>
+        </span> )
     | None ->
         null
   in
@@ -425,8 +425,7 @@ let[@react.component] make
                           <span
                             className="-mt-1.5 inline-flex items-center \
                                        text-mist-80 text-sm">
-                            <CircleAlertIcon
-                              className="w-4 h-4 mr-2 shrink-0"
+                            <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0"
                             />
                             (string
                                ( "Your email address isn't confirmed "
@@ -456,21 +455,19 @@ let[@react.component] make
                                   showIndicator=false
                                   value=confirmEmailTokenInput
                                   onChange=(fun e ->
-                                               setConfirmEmailTokenInput
-                                                 (fun _ ->
-                                                   (Event.Form.target e)##value ) )
+                                             setConfirmEmailTokenInput (fun _ ->
+                                                 (Event.Form.target e)##value ) )
                                   onKeyDown=(fun e ->
-                                                (* or it'd save the handle *)
-                                                if
-                                                  Event.Keyboard.key e = "Enter"
-                                                then (
-                                                  Event.Keyboard.preventDefault e ;
-                                                  if not confirmEmailLoading then
-                                                    submitConfirmEmailForm
-                                                      "confirm_email_confirmation"
-                                                      [| ( "token"
-                                                         , confirmEmailTokenInput
-                                                         ) |] ) )
+                                              (* or it'd save the handle *)
+                                              if Event.Keyboard.key e = "Enter"
+                                              then (
+                                                Event.Keyboard.preventDefault e ;
+                                                if not confirmEmailLoading then
+                                                  submitConfirmEmailForm
+                                                    "confirm_email_confirmation"
+                                                    [| ( "token"
+                                                       , confirmEmailTokenInput
+                                                       ) |] ) )
                                 />
                                 (showError confirmEmailError)
                                 <div className="flex flex-row gap-x-3">

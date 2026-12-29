@@ -627,13 +627,14 @@ let test_list_repos db =
   (* the same when their databases aren't open, and they stay closed *)
   let close did = User_store.with_closed did Lwt.return in
   let%lwt () = Lwt_list.iter_s close (no_commit :: dids) in
+  (* on macos, the -wal file stays when a database is closed *)
+  let count_open_files () = Array.length (Sys.readdir "/dev/fd") in
+  let open_files = count_open_files () in
   let%lwt all = list_repos db in
   check page "from closed databases" (dids, None) all ;
-  let is_open did =
-    Hashtbl.mem User_store.pool_cache did
-    || Sys.file_exists (user_db_path did ^ "-wal")
-  in
-  check bool "they're closed again" false (List.exists is_open dids) ;
+  check int "they're closed again" open_files (count_open_files ()) ;
+  check bool "and not kept" false
+    (List.exists (Hashtbl.mem User_store.pool_cache) dids) ;
   let rec collect cursor acc pages =
     let query =
       "?limit=2" ^ Option.fold ~none:"" ~some:(( ^ ) "&cursor=") cursor
