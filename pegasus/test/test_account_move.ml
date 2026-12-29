@@ -888,10 +888,10 @@ let test_blob_limit _db old_pds client =
 let test_slow_blobs _db old_pds client =
   add_blobs old_pds 20 ;
   old_pds.blobs_left <- 100 ;
-  old_pds.blob_delay <- 0.2 ;
+  old_pds.blob_delay <- 1. ;
   let all = List.map fst old_pds.blobs |> List.sort String.compare in
   let max_batch_duration = !Ops.max_batch_duration in
-  Ops.max_batch_duration := 0.3 ;
+  Ops.max_batch_duration := 1.5 ;
   Lwt.finalize
     (fun () ->
       let%lwt {imported; last_tried; problem; _} =
