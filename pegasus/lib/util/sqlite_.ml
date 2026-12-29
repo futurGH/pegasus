@@ -73,69 +73,90 @@ let with_connection db_uri f =
 (* the file that a database is in. caqti decodes the path like this too *)
 let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
 
-(* the first problem that sqlite finds in a database, if it's damaged.
+let uri_of_file file =
+  Uri.make ~scheme:"sqlite3" ~path:(Uri.pct_encode ~component:`Path file) ()
 
-   uses caqti because Sqlite3.db_close can crash the whole process: if the handle isn't
-   used after it, the garbage collector can close it a second time *)
-let find_damage file : string option Lwt.t =
+(* gives [f] an sqlite handle, and closes it afterwards. nothing is changed about the
+   database's settings.
+
+   caqti closes the handle because Sqlite3.db_close can crash the whole process: if the
+   handle isn't used after it, the garbage collector can close it a second time *)
+let with_handle ~create db_uri (f : Sqlite3.db -> 'a Lwt.t) : 'a Lwt.t =
   let uri =
-    Uri.make ~scheme:"sqlite3" ~host:""
-      ~path:(Uri.pct_encode ~component:`Path file)
-      ~query:[("create", ["false"]); ("write", ["true"])]
-      ()
+    Uri.add_query_params' db_uri
+      [("create", string_of_bool create); ("write", "true")]
   in
   match%lwt
-    with_connection uri (fun conn ->
+    Caqti_lwt_unix.with_connection uri (fun conn ->
         let module C = (val conn : Caqti_lwt.CONNECTION) in
-        let open Caqti_request.Infix in
-        let open Caqti_type in
-        C.find ((unit ->! string) ~oneshot:true "PRAGMA quick_check(1)") () )
+        match C.driver_connection with
+        | Some (Caqti_driver_sqlite3.Driver_connection db) ->
+            Lwt.map Result.ok (f db)
+        | _ ->
+            failwith "not an sqlite database" )
   with
-  | "ok" ->
-      Lwt.return_none
-  | problem ->
-      Lwt.return_some problem
-  | exception Caqti_error.Exn (#Caqti_error.call_or_retrieve as e) ->
-      Lwt.return_some (Caqti_error.show e)
+  | Ok result ->
+      Lwt.return result
+  | Error e ->
+      raise (Caqti_error.Exn e)
+
+(* the first problem that sqlite finds in a database, if it's damaged *)
+let find_damage db : string option =
+  let answer = ref "no answer" in
+  match
+    Sqlite3.exec_not_null_no_headers db "PRAGMA integrity_check(1)"
+      ~cb:(fun row -> answer := row.(0) )
+  with
+  | OK when !answer = "ok" ->
+      None
+  | OK ->
+      (* the first line can be a heading *)
+      Some
+        ( String.split_on_char '\n' !answer
+        |> List.filter (fun line -> not (String.starts_with ~prefix:"***" line))
+        |> String.concat ", " )
+  | CORRUPT | NOTADB ->
+      Some (Sqlite3.errmsg db)
+  | _ ->
+      (* something else is wrong, like a full disk *)
+      failwith (Sqlite3.errmsg db)
 
 (* writes a complete copy of a database to [file], as it was at one point in time.
-   the database can be in use while this runs. [check_size] gets the largest size in
-   bytes that the copy can have, and can raise an exception to stop it. returns the
-   first problem that sqlite finds in the copy, if it's damaged.
+   the database can be in use while this runs. returns the first problem that sqlite
+   finds in the copy, if it's damaged.
 
    nothing else should read a database's files. the .db file doesn't have the
    changes that are still in the -wal file, and closing it drops the locks that
    sqlite has on it. another process can then delete the -wal file while it's
    still being written to *)
-let copy ?(check_size = fun (_ : int) -> ()) db_uri ~file : string option Lwt.t
-    =
-  let uri =
-    Uri.add_query_params' db_uri [("create", "false"); ("write", "true")]
-  in
-  let%lwt () =
-    with_connection uri (fun conn ->
-        let module C = (val conn : Caqti_lwt.CONNECTION) in
-        let open Lwt_result.Syntax in
-        let open Caqti_request.Infix in
-        let open Caqti_type in
-        let* size =
-          C.find
-            ((unit ->! int) ~oneshot:true
-               "SELECT page_count * page_size FROM pragma_page_count(), \
-                pragma_page_size()" )
-            ()
-        in
-        check_size size ;
-        C.exec ((string ->. unit) ~oneshot:true "VACUUM INTO ?") file )
-  in
-  (* this also turns on wal mode, which the copy doesn't have yet. a read-only
-     connection can't do that, so it couldn't open the copy otherwise *)
-  find_damage file
-
-let remove_files file =
-  List.iter
-    (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
-    [""; "-wal"; "-shm"; "-journal"]
+let copy db_uri ~file : string option Lwt.t =
+  with_handle ~create:false db_uri (fun source ->
+      with_handle ~create:true (uri_of_file file) (fun target ->
+          Lwt_preemptive.detach
+            (fun () ->
+              Sqlite3.busy_timeout source 5000 ;
+              (* or it doesn't read files that are shorter than they should be *)
+              ( match Sqlite3.exec source "PRAGMA writable_schema=ON" with
+              | OK ->
+                  ()
+              | _ ->
+                  failwith (Sqlite3.errmsg source) ) ;
+              (* copies page by page, so damage in a few of them doesn't stop it like
+                 VACUUM INTO *)
+              let backup =
+                Sqlite3.Backup.init ~dst:target ~dst_name:"main" ~src:source
+                  ~src_name:"main"
+              in
+              let result = Sqlite3.Backup.step backup (-1) in
+              (* finish reads the handle while the garbage collector can be running in
+                 another thread. it would crash if that moves or frees the handle, but
+                 handles don't move after a minor collection *)
+              Gc.minor () ;
+              ignore (Sqlite3.Backup.finish backup) ;
+              ignore (Sys.opaque_identity backup) ;
+              if result <> DONE then failwith (Sqlite3.errmsg target) ;
+              find_damage target )
+            () ) )
 
 let use_pool ?(timeout = 60.0) pool
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =

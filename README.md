@@ -101,19 +101,20 @@ The PDS can be configured to back up server data to and/or store blobs in S3(-co
 Every backup has a complete copy of the main database and of each account's database, including deactivated accounts. A few things to know:
 
 - Blobs that are stored locally aren't backed up, and neither are your environment variables. You need the same `PDS_ROTATION_KEY_MULTIBASE` and `PDS_JWK_MULTIBASE` to restore a backup, so keep a copy of them somewhere safe.
-- Old backups are never deleted. You can set up a lifecycle rule in your bucket that deletes files in `backups/` after some time.
+- Old backups are never deleted. You can set up a lifecycle rule in your bucket that deletes files in `backups/` after some time. Add one that aborts incomplete multipart uploads too, because stopping the PDS during an upload can leave one behind.
 - A copy is made in `PDS_DATA_DIR` before it's uploaded, so there has to be enough free disk space for a copy of your largest database, plus the same again or 100 MB, whichever is less.
-- The PDS logs `S3 backup completed` when everything was uploaded, and `S3 backup is incomplete` or `S3 backup stopped` with the reasons when it wasn't.
+- The PDS logs `S3 backup completed` when everything was uploaded, and `S3 backup is incomplete` or `S3 backup stopped` with the reasons when it wasn't. It doesn't make backups while it has no accounts.
 
 To restore a backup:
 
 1. Stop the PDS.
 2. Move everything in `PDS_DATA_DIR` except for `blobs/` somewhere else. Files that end in `-wal` or `-shm` belong to the old databases, and would damage the restored ones.
-3. Download the latest `backups/pegasus-{time}-{random}.db` to `{PDS_DATA_DIR}/pegasus.db`. Times are in UTC.
-4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` to `{PDS_DATA_DIR}/store/{account}.db`.
-5. Start the PDS.
+3. Download the latest `backups/pegasus-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/pegasus.db`. Times are in UTC. Newer backups can be missing accounts if the PDS kept running after something went wrong.
+4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/store/{account}.db`. `{account}` is a DID with `_` instead of `:`.
+5. If an account has a `did:web` with a port, put the colon before the port back, like in `store/did_web_example.com:8080.db`.
+6. Start the PDS.
 
-If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one before those instead.
+If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one.
 
 To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else.
 

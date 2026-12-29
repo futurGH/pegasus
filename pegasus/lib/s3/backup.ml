@@ -138,21 +138,46 @@ let upload_file
 
 let temp_prefix = ".backup-"
 
+let remove_dir dir =
+  let ignore_errors f x = try f x with Sys_error _ -> () in
+  ignore_errors
+    (fun dir ->
+      Sys.readdir dir
+      |> Array.iter (fun name ->
+          ignore_errors Sys.remove (Filename.concat dir name) ) )
+    dir ;
+  ignore_errors Sys.rmdir dir
+
 (* a copy stays behind if we're stopped in the middle of a backup *)
 let remove_old_copies () =
   Sys.readdir Util.Constants.data_dir
   |> Array.iter (fun name ->
       if String.starts_with ~prefix:temp_prefix name then
-        try Sys.remove (Filename.concat Util.Constants.data_dir name)
-        with Sys_error _ -> () )
+        remove_dir (Filename.concat Util.Constants.data_dir name) )
 
 let exn_to_string = function
   | Caqti_error.Exn e ->
       Caqti_error.show e
-  | Failure message ->
+  | Failure message | Sqlite3.Error message ->
       message
   | exn ->
       Printexc.to_string exn
+
+(* the largest size that a copy of a database can have. it's 0 if there's no database *)
+let database_size file =
+  let size file =
+    match Unix.LargeFile.stat file with
+    | {st_size; _} ->
+        Int64.to_int st_size
+    | exception Unix.Unix_error (ENOENT, _, _) ->
+        0
+  in
+  (* deleting an account leaves its -wal file behind *)
+  match size file with
+  | 0 ->
+      0
+  | n ->
+      n + size (file ^ "-wal")
 
 (* a full disk would make the server's own writes fail too, so a copy always leaves as
    much space as it takes, or 100 MB if it's large *)
@@ -166,26 +191,33 @@ let check_free_space size =
          ((size + mb - 1) / mb)
          (free / mb) )
 
-type failure = Copying of string | Uploading of string
+type failure = Missing | Copying of string | Uploading of string
 
 type backup = {key: string; damage: string option}
 
 (* a damaged database is uploaded too, as most of it can still be fine. its name says
    so, and older backups are kept, because every backup has its own name *)
 let backup_db ~(upload : upload) ~name db_uri : (backup, failure) Lwt_result.t =
+  let size () = database_size (Util.Sqlite.file_of_uri db_uri) in
+  let copying_failed exn =
+    if size () = 0 then Lwt.return_error Missing
+    else Lwt.return_error (Copying (exn_to_string exn))
+  in
   match
-    Filename.temp_file ~temp_dir:Util.Constants.data_dir temp_prefix ".db"
+    if size () = 0 then failwith "no database" ;
+    check_free_space (size ()) ;
+    (* only we can open this folder *)
+    Filename.temp_dir ~temp_dir:Util.Constants.data_dir temp_prefix ""
   with
   | exception exn ->
-      Lwt.return_error (Copying (exn_to_string exn))
-  | file ->
+      copying_failed exn
+  | dir ->
       Lwt.finalize
         (fun () ->
-          match%lwt
-            Util.Sqlite.copy db_uri ~file ~check_size:check_free_space
-          with
+          let file = Filename.concat dir "copy.db" in
+          match%lwt Util.Sqlite.copy db_uri ~file with
           | exception exn ->
-              Lwt.return_error (Copying (exn_to_string exn))
+              copying_failed exn
           | damage -> (
               let key =
                 Printf.sprintf "backups/%s-%s%s.db" name (backup_name ())
@@ -198,108 +230,179 @@ let backup_db ~(upload : upload) ~name db_uri : (backup, failure) Lwt_result.t =
                   Lwt.return_error (Uploading e)
               | exception exn ->
                   Lwt.return_error (Uploading (exn_to_string exn)) ) )
-        (fun () ->
-          Util.Sqlite.remove_files file ;
-          Lwt.return_unit )
+        (fun () -> remove_dir dir ; Lwt.return_unit)
 
 (* s3 is probably down or refusing everything after this many failed uploads in a
    row. trying every other account could take hours *)
 let max_failed_uploads = 3
 
 type result =
-  { uploaded: int
+  { uploaded: int  (** without the damaged ones *)
+  ; damaged: int
   ; failed: int
+  ; missing: int  (** accounts without a database *)
   ; skipped: int  (** because too many uploads had failed before *) }
 
-let backup_all ~(upload : upload) : result Lwt.t =
-  let%lwt ds = Data_store.connect () in
+type account = Did of string | File of string
+
+(* from their files if the main database is too damaged to list them *)
+let list_accounts ds : account list Lwt.t =
+  match%lwt Data_store.list_dids ds with
+  | dids ->
+      Lwt.return (List.map (fun did -> Did did) dids)
+  | exception exn ->
+      let dir = Filename.concat Util.Constants.data_dir "store" in
+      Log.err (fun log ->
+          log "S3 backup can't list accounts, using every database in %s: %s"
+            dir (exn_to_string exn) ) ;
+      Sys.readdir dir |> Array.to_list
+      |> List.filter (String.ends_with ~suffix:".db")
+      |> List.sort String.compare
+      |> List.map (fun name -> File (Filename.concat dir name))
+      |> Lwt.return
+
+let backup_all ~(upload : upload) ds : result Lwt.t =
   remove_old_copies () ;
   let uploaded = ref 0 in
+  let damaged = ref 0 in
   let failed = ref 0 in
+  let missing = ref 0 in
   let failed_in_a_row = ref 0 in
-  let backup ?(can_be_missing = false) ~name db_uri =
-    let file = Util.Sqlite.file_of_uri db_uri in
-    match%lwt backup_db ~upload ~name db_uri with
+  let report ~name db_uri = function
     | Ok {key; damage= None} ->
         incr uploaded ;
         failed_in_a_row := 0 ;
-        Log.info (fun log -> log "S3 backup uploaded: %s" key) ;
-        Lwt.return_unit
+        Log.info (fun log -> log "S3 backup uploaded: %s" key)
     | Ok {key; damage= Some damage} ->
-        incr failed ;
+        incr damaged ;
         failed_in_a_row := 0 ;
         Log.err (fun log ->
-            log "S3 backup uploaded: %s, but %s is damaged: %s" key file damage ) ;
-        Lwt.return_unit
-    | Error (Copying _) when can_be_missing && not (Sys.file_exists file) ->
-        Log.warn (fun log -> log "S3 backup skipped %s: no database" name) ;
-        Lwt.return_unit
+            log "S3 backup uploaded: %s, but %s is damaged: %s" key
+              (Util.Sqlite.file_of_uri db_uri)
+              damage )
+    | Error Missing ->
+        incr missing ;
+        Log.err (fun log ->
+            log "S3 backup is missing %s: no database in %s" name
+              (Util.Sqlite.file_of_uri db_uri) )
     | Error (Copying e) ->
         incr failed ;
-        Log.err (fun log -> log "S3 backup failed to copy %s: %s" name e) ;
-        Lwt.return_unit
+        Log.err (fun log -> log "S3 backup failed to copy %s: %s" name e)
     | Error (Uploading e) ->
         incr failed ;
         incr failed_in_a_row ;
-        Log.err (fun log -> log "S3 backup failed to upload %s: %s" name e) ;
-        Lwt.return_unit
+        Log.err (fun log -> log "S3 backup failed to upload %s: %s" name e)
   in
-  let backup_account did =
-    match User_store.db_location did with
+  let is_deleted = function
+    | File _ ->
+        Lwt.return_true
+    | Did did -> (
+      match%lwt Data_store.get_actor_by_identifier did ds with
+      | actor ->
+          Lwt.return (Option.is_none actor)
+      | exception _ ->
+          Lwt.return_false )
+  in
+  let rec backup_account ?(tries = 2) account =
+    match
+      match account with
+      | Did did ->
+          User_store.db_location did
+      | File file ->
+          Util.Sqlite.uri_of_file file
+    with
     | exception exn ->
         incr failed ;
         Log.err (fun log ->
-            log "S3 backup failed to find the database of %s: %s" did
+            log "S3 backup failed to find the database of an account: %s"
               (exn_to_string exn) ) ;
         Lwt.return_unit
-    | db_uri ->
+    | db_uri -> (
         (* some s3 servers refuse names with a colon, because of how the library signs
            them. only dids with a port have one here *)
         let name =
           Filename.(remove_extension (basename (Util.Sqlite.file_of_uri db_uri)))
           |> String.map (function ':' -> '_' | c -> c)
         in
-        (* it's missing if the account was deleted just now, or if creating it failed
-           halfway *)
-        backup ~can_be_missing:true ~name:("store/" ^ name) db_uri
+        let name = "store/" ^ name in
+        match%lwt backup_db ~upload ~name db_uri with
+        | Error Missing ->
+            if%lwt is_deleted account then (
+              Log.info (fun log ->
+                  log "S3 backup skipped %s: it was just deleted" name ) ;
+              Lwt.return_unit )
+            else if tries > 1 then
+              (* the account can be so new that its database isn't there yet *)
+              let%lwt () = Lwt_unix.sleep 0.1 in
+              backup_account ~tries:(tries - 1) account
+            else (
+              report ~name db_uri (Error Missing) ;
+              Lwt.return_unit )
+        | result ->
+            report ~name db_uri result ; Lwt.return_unit )
   in
   let rec backup_accounts = function
     | [] ->
         Lwt.return 0
-    | dids when !failed_in_a_row >= max_failed_uploads ->
-        Lwt.return (List.length dids)
-    | did :: dids ->
-        let%lwt () = backup_account did in
-        backup_accounts dids
+    | accounts when !failed_in_a_row >= max_failed_uploads ->
+        Lwt.return (List.length accounts)
+    | account :: accounts ->
+        let%lwt () = backup_account account in
+        backup_accounts accounts
   in
   (* first, so that every account in it has its own backup too *)
-  let%lwt () = backup ~name:"pegasus" Util.Constants.pegasus_db_location in
-  let%lwt dids = Data_store.list_dids ds in
-  let%lwt skipped = backup_accounts dids in
-  Lwt.return {uploaded= !uploaded; failed= !failed; skipped}
+  let main = Util.Constants.pegasus_db_location in
+  let%lwt () =
+    Lwt.map
+      (report ~name:"pegasus" main)
+      (backup_db ~upload ~name:"pegasus" main)
+  in
+  let%lwt accounts = list_accounts ds in
+  let%lwt skipped = backup_accounts accounts in
+  Lwt.return
+    { uploaded= !uploaded
+    ; damaged= !damaged
+    ; failed= !failed
+    ; missing= !missing
+    ; skipped }
 
 let do_backup config : unit Lwt.t =
-  Log.info (fun log -> log "starting S3 backup") ;
-  match%lwt backup_all ~upload:(upload_file config) with
-  | {uploaded; failed= 0; skipped= 0} ->
-      Log.info (fun log ->
-          log "S3 backup completed, %d databases uploaded" uploaded ) ;
-      Lwt.return_unit
-  | {uploaded; failed; skipped= 0} ->
-      Log.err (fun log ->
-          log "S3 backup is incomplete: %d databases uploaded, %d failed"
-            uploaded failed ) ;
-      Lwt.return_unit
-  | {uploaded; failed; skipped} ->
-      Log.err (fun log ->
-          log
-            "S3 backup stopped after %d failed uploads in a row: %d databases \
-             uploaded, %d failed, %d not tried"
-            max_failed_uploads uploaded failed skipped ) ;
-      Lwt.return_unit
-  | exception exn ->
-      Log.err (fun log -> log "S3 backup failed: %s" (exn_to_string exn)) ;
-      Lwt.return_unit
+  let run () =
+    let%lwt ds = Data_store.connect () in
+    match%lwt Lwt_result.catch (fun () -> Data_store.list_dids ds) with
+    | Ok [] ->
+        (* it would be the latest backup if a server has lost its databases and starts
+           with new ones *)
+        Log.info (fun log -> log "S3 backup skipped: there are no accounts") ;
+        Lwt.return_unit
+    | _ ->
+        Log.info (fun log -> log "starting S3 backup") ;
+        let%lwt {uploaded; damaged; failed; missing; skipped} =
+          backup_all ~upload:(upload_file config) ds
+        in
+        let details =
+          [ (uploaded, "uploaded")
+          ; (damaged, "damaged but uploaded")
+          ; (failed, "failed")
+          ; (missing, "missing")
+          ; (skipped, "not tried") ]
+          |> List.filter (fun (count, _) -> count > 0)
+          |> List.map (fun (count, what) -> Printf.sprintf "%d %s" count what)
+          |> String.concat ", "
+        in
+        if damaged + failed + missing + skipped = 0 then
+          Log.info (fun log -> log "S3 backup completed: %s" details)
+        else if skipped > 0 then
+          Log.err (fun log ->
+              log "S3 backup stopped after %d failed uploads in a row: %s"
+                max_failed_uploads details )
+        else Log.err (fun log -> log "S3 backup is incomplete: %s" details) ;
+        Lwt.return_unit
+  in
+  try%lwt run ()
+  with exn ->
+    Log.err (fun log -> log "S3 backup failed: %s" (exn_to_string exn)) ;
+    Lwt.return_unit
 
 let queue_backups () : unit Lwt.t =
   match Env.s3_config with
