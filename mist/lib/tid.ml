@@ -86,6 +86,16 @@ let now () : t =
   |> Int64.of_float
   |> of_timestamp_us ~clockid:(Random.int_in_range ~min:0 ~max:1023)
 
+(* the current time, unless that isn't after [previous] *)
+let next (previous : t option) : t =
+  let now = now () in
+  match previous with
+  | Some previous when previous >= now ->
+      let timestamp, clockid = to_timestamp_us previous in
+      of_timestamp_us ~clockid (Int64.succ timestamp)
+  | _ ->
+      now
+
 let of_string (s : string) : t = ensure_valid s ; s
 
 let to_string (s : t) : string = s

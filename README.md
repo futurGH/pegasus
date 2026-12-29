@@ -96,11 +96,19 @@ The PDS can be configured to back up server data to and/or store blobs in S3(-co
 - `PDS_S3_ENDPOINT`, `PDS_S3_REGION`, `PDS_S3_BUCKET`, `PDS_S3_ACCESS_KEY`, `PDS_S3_SECRET_KEY` — S3 configuration.
 - `PDS_S3_CDN_URL` — You may optionally set this to redirect `getBlob` requests to `{PDS_S3_CDN_URL}/blobs/{did}/{cid}`. When unset, blobs will be fetched either from local storage or from S3, depending on `PDS_S3_BLOBS_ENABLED`.
 
+Blobs in S3 are stored in two places:
+
+- `blobs/{did}/{cid}` has the ones that public records use. `PDS_S3_CDN_URL` only needs access to these.
+- `blobs/private/{did}/{cid}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave `blobs/private/` out if you can, and make sure that nobody else can list the contents of the bucket.
+
+With a CDN, a blob moves to the first folder when a public record starts to use it. Its file there is deleted once no public record uses it, so the S3 credentials need to be allowed to delete files. Without that, everything still works, but blobs that aren't public anymore can still be found through the CDN.
+
 #### <a id="s3-backups"></a>Backups
 
 Every backup has a complete copy of the main database and of each account's database, including deactivated accounts. A few things to know:
 
 - Blobs that are stored locally aren't backed up, and neither are your environment variables. You need the same `PDS_ROTATION_KEY_MULTIBASE` and `PDS_JWK_MULTIBASE` to restore a backup, so keep a copy of them somewhere safe.
+- Blobs in S3 aren't copied into backups. If you restore one, blobs that were deleted after it was made are missing. Blobs that were only moved can still be found, as long as the S3 credentials are allowed to list files.
 - Old backups are never deleted. You can set up a lifecycle rule in your bucket that deletes files in `backups/` after some time. Add one that aborts incomplete multipart uploads too, because stopping the PDS during an upload can leave one behind.
 - A copy is made in `PDS_DATA_DIR` before it's uploaded, so there has to be enough free disk space for a copy of your largest database, plus the same again or 100 MB, whichever is less.
 - The PDS logs `S3 backup completed` when everything was uploaded, and `S3 backup is incomplete` or `S3 backup stopped` with the reasons when it wasn't. It doesn't make backups while it has no accounts.
@@ -112,11 +120,14 @@ To restore a backup:
 3. Download the latest `backups/pegasus-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/pegasus.db`. Times are in UTC. Newer backups can be missing accounts if the PDS kept running after something went wrong.
 4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/store/{account}.db`. `{account}` is a DID with `_` instead of `:`.
 5. If an account has a `did:web` with a port, put the colon before the port back, like in `store/did_web_example.com:8080.db`.
-6. Start the PDS.
+6. If any blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`), and run it again if it reports errors. It finds blobs that were moved after the backup was made, and deletes files that were waiting to be deleted. Until you do this, the PDS doesn't move or delete anything in S3. Don't go back to the databases from step 2 afterwards. Files that were uploaded after the backup was made stay in the bucket.
+7. Start the PDS.
 
 If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one.
 
-To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else.
+To try out a backup while the PDS is still running, use a different `PDS_DATA_DIR`, and leave out all of the `PDS_S3_*` settings, even if blobs are stored in S3. Those blobs won't load then. **Two servers must never use the same bucket**, because each of them deletes and backs up files without knowing about the other.
+
+To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else. If any of its blobs are stored in S3, run `pegasus migrate-blobs {did}` before you start it again.
 
 ## libraries
 

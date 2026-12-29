@@ -310,6 +310,15 @@ module TwoFactorForm = struct
     </div>
 end
 
+let describe_wait seconds =
+  if seconds < 45 then "less than a minute"
+  else if seconds < 90 then "about a minute"
+  else if seconds < 90 * 60 then
+    Printf.sprintf "about %d minutes" ((seconds + 30) / 60)
+  else Printf.sprintf "about %d hours" ((seconds + 1800) / 3600)
+
+let it_or_them n = if n = 1 then "it" else "them"
+
 module BlobProgress = struct
   let[@react.component] make ~csrf_token ~did ~blobs_imported ~blobs_failed
       ~blobs_wait () =
@@ -348,6 +357,7 @@ module BlobProgress = struct
           in
           let timer_id = Js.Global.setInterval ~f:tick 1000 in
           Some (fun () -> Js.Global.clearInterval timer_id) ) ;
+    let is_long_wait = blobs_wait > 10 * 60 && seconds_left > 0 in
     let progress =
       if blobs_failed > 0 then
         Printf.sprintf "%d files copied, %d to go" blobs_imported blobs_failed
@@ -362,10 +372,19 @@ module BlobProgress = struct
                  (Printf.sprintf
                     "Only so many files can be copied at a time. This \
                      continues by itself in %s, so please keep this page open."
-                    ( if seconds_left <= 60 then "less than a minute"
-                      else Printf.sprintf "%d minutes" ((seconds_left + 59) / 60)
-                    ) ) )
+                    (describe_wait seconds_left) ) )
             </p>
+            ( if is_long_wait then
+                <p className="text-sm text-mist-100 mt-2">
+                  (string
+                     (Printf.sprintf
+                        "If you don't want to wait, you can continue without \
+                         %s. Nothing is lost on your current PDS, and your \
+                         account there stays active, so that you can still get \
+                         %s."
+                        (it_or_them blobs_failed) (it_or_them blobs_failed) ) )
+                </p>
+              else null )
           </div>
         else
           <div role="status" className="flex flex-col items-center py-6">
@@ -383,19 +402,30 @@ module BlobProgress = struct
       <form ref=(ReactDOM.Ref.domRef (Obj.magic form_ref))>
         <FormFields csrf_token action="continue_blobs" ?did />
       </form>
+      ( if is_long_wait then
+          <form className="w-full mt-2">
+            <FormFields csrf_token action="continue_without_blobs" ?did />
+            <Button
+              type_="submit"
+              formMethod="post"
+              kind=`Secondary
+              className="w-full">
+              (string ("continue without " ^ it_or_them blobs_failed))
+            </Button>
+          </form>
+        else null )
       ( if seconds_left > 0 then
           <CancelMigration csrf_token ?did label="Cancel migration" />
         else null )
     </div>
 end
 
-let it_or_them n = if n = 1 then "it" else "them"
-
 let count_files n =
   if n = 1 then "1 media file is" else Printf.sprintf "%d media files are" n
 
 module BlobFailuresView = struct
-  let[@react.component] make ~csrf_token ~did ~blobs_failed () =
+  let[@react.component] make ~csrf_token ~did ~blobs_failed ~blobs_untried
+      ~blob_problem () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -409,14 +439,30 @@ module BlobFailuresView = struct
           <h2 className="font-medium text-phoenix-100 mb-2">
             (string "Some media could not be copied")
           </h2>
+          <p className="text-sm text-mist-100 mb-2">
+            (string
+               ( count_files blobs_failed ^ " still missing"
+               ^ ( if blobs_untried > 0 then
+                     Printf.sprintf ", and %d of them haven't been tried yet."
+                       blobs_untried
+                   else "." )
+               ^
+               match blob_problem with
+               | Some "too_many_requests" ->
+                   " Your current PDS doesn't send more right now, because it \
+                    has had too many requests."
+               | Some _ ->
+                   " Your current PDS doesn't answer when we ask for them."
+               | None ->
+                   "" ) )
+          </p>
           <p className="text-sm text-mist-100">
             (string
                (Printf.sprintf
-                  "%s still missing. Your account on your current PDS is safe. \
-                   You can try again, or continue without %s. Your account \
-                   there then stays active, so that you can still get %s."
-                  (count_files blobs_failed) (it_or_them blobs_failed)
-                  (it_or_them blobs_failed) ) )
+                  "Nothing is lost on your current PDS. You can try again now \
+                   or later, or continue without %s. Your account there then \
+                   stays active, so that you can still get %s."
+                  (it_or_them blobs_failed) (it_or_them blobs_failed) ) )
           </p>
         </div>
         <form className="w-full mb-3" onSubmit=handle_submit>
@@ -497,13 +543,11 @@ module PlcTokenForm = struct
     let is_resending, set_is_resending = React.useState (fun () -> false) in
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
+    let messages =
+      [|"Copying your latest changes..."; "Updating your identity..."|]
+    in
     <div>
-      ( if is_submitting then
-          <LoadingSpinner
-            messages=[| "Copying your latest changes..."
-                      ; "Updating your identity..." |]
-          />
-        else null )
+      (if is_submitting then <LoadingSpinner messages /> else null)
       <div className=(if is_submitting then "hidden" else "")>
         <p className="text-mist-100 mb-4">
           (string
@@ -556,6 +600,9 @@ module UpdateDidView = struct
   let[@react.component] make ~csrf_token ~did ~document () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
+    let messages =
+      [|"Copying your latest changes..."; "Checking your did.json..."|]
+    in
     let {domain; endpoint; signing_key} = document in
     let value label text =
       <div className="mb-3">
@@ -566,12 +613,7 @@ module UpdateDidView = struct
       </div>
     in
     <div>
-      ( if is_submitting then
-          <LoadingSpinner
-            messages=[| "Copying your latest changes..."
-                      ; "Checking your did.json..." |]
-          />
-        else null )
+      (if is_submitting then <LoadingSpinner messages /> else null)
       <div className=(if is_submitting then "hidden" else "")>
         <p className="text-mist-100 mb-4 wrap-anywhere">
           (string
@@ -733,6 +775,8 @@ type props =
   ; blobs_imported: int [@default 0]
   ; blobs_failed: int [@default 0]
   ; blobs_wait: int [@default 0]
+  ; blobs_untried: int [@default 0]
+  ; blob_problem: string option [@default None]
   ; did_document: did_document option [@default None]
   ; old_account_deactivated: bool [@default false]
   ; old_account_deactivation_error: string option [@default None]
@@ -757,6 +801,8 @@ let[@react.component] make
        ; blobs_imported
        ; blobs_failed
        ; blobs_wait
+       ; blobs_untried
+       ; blob_problem
        ; did_document
        ; old_account_deactivated
        ; old_account_deactivation_error
@@ -842,7 +888,9 @@ let[@react.component] make
     | ImportingData ->
         <BlobProgress csrf_token did blobs_imported blobs_failed blobs_wait />
     | BlobFailures ->
-        <BlobFailuresView csrf_token did blobs_failed />
+        <BlobFailuresView
+          csrf_token did blobs_failed blobs_untried blob_problem
+        />
     | EnterPlcToken ->
         <PlcTokenForm csrf_token did />
     | UpdateDid -> (

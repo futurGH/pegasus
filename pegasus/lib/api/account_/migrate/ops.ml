@@ -254,12 +254,12 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
       | _, None ->
           import () )
 
-(* why the rest of a batch wasn't tried *)
-type stopped =
-  | Rate_limited of {wait_until: float}
-  | Too_slow of {last_tried: string}
-
-type blob_batch = {imported: int; stopped: stopped option}
+type blob_batch =
+  { imported: int
+  ; last_tried: string  (** the ones after it weren't *)
+  ; problem: State.blob_problem option
+  ; wait_until: float option
+        (** if there were too many requests, when to go on *) }
 
 (* seconds until no more blobs are asked for. other people wait for their turn, and
    browsers don't wait forever *)
@@ -277,80 +277,62 @@ let import_blobs_batch ~did ~cids client =
   let is_late () = Unix.gettimeofday () > until in
   let wait_until = ref None in
   let last_tried = ref "" in
-  let is_too_slow = ref false in
   let fetch_one cid_str =
     let rec attempt remaining =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
       | Error (Wait_until time) ->
           wait_until := Some time ;
-          Lwt.return_none
+          Lwt.return_false
       | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
           attempt (remaining - 1)
       | Error (Unavailable e) ->
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
-          Lwt.return_none
+          Lwt.return_false
       | Ok (data, mimetype) -> (
         match Cid.of_string cid_str with
         | Error e ->
             Log.warn (fun log ->
                 log "migration %s: source returned invalid blob CID %s: %s" did
                   cid_str e ) ;
-            Lwt.return_none
+            Lwt.return_false
         | Ok cid -> (
             let actual = Cid.create cid.codec data in
             if not (Cid.equal actual cid) then (
               Log.warn (fun log ->
                   log "migration %s: blob contents do not match CID %s" did
                     cid_str ) ;
-              Lwt.return_none )
+              Lwt.return_false )
             else
               try%lwt
-                let%lwt storage = Blob_store.put ~did ~cid ~data in
-                Lwt.return_some
-                  (cid, mimetype, Blob_store.storage_to_string storage)
+                let%lwt _ = User_store.put_blob user_db cid mimetype data in
+                Lwt.return_true
               with exn ->
                 Log.warn (fun log ->
                     log "migration %s: failed to store blob %s: %s" did cid_str
                       (Printexc.to_string exn) ) ;
-                Lwt.return_none ) )
+                Lwt.return_false ) )
     in
     Lwt_pool.use pool (fun () ->
-        if !wait_until <> None then Lwt.return_none
-        else if is_late () then (
-          is_too_slow := true ;
-          Lwt.return_none )
+        if !wait_until <> None || is_late () then Lwt.return_false
         else (
           last_tried := cid_str ;
           attempt 3 ) )
   in
-  let%lwt stored = Lwt_list.map_p fetch_one cids in
-  let stored = List.filter_map Fun.id stored in
-  let%lwt imported =
-    try%lwt
-      let%lwt () = User_store.put_blobs user_db stored in
-      Lwt.return (List.length stored)
-    with exn ->
-      Log.err (fun log ->
-          log "migration %s: failed to index blob batch: %s" did
-            (Printexc.to_string exn) ) ;
-      Lwt.return 0
-  in
+  let%lwt stored = Lwt_list.filter_p fetch_one cids in
+  let imported = List.length stored in
   Log.info (fun log ->
       log "migration %s: blob batch complete imported=%d missing=%d" did
         imported
         (List.length cids - imported) ) ;
-  let stopped =
-    match !wait_until with
-    | Some wait_until ->
-        Some (Rate_limited {wait_until})
-    | None when !is_too_slow ->
-        Some (Too_slow {last_tried= !last_tried})
-    | None ->
-        None
+  let problem : State.blob_problem option =
+    if !wait_until <> None then Some Too_many_requests
+    else if is_late () then Some No_answer
+    else None
   in
-  Lwt.return {imported; stopped}
+  Lwt.return
+    {imported; last_tried= !last_tried; problem; wait_until= !wait_until}
 
 let list_missing_blobs ~did ~limit ~cursor =
   try%lwt
@@ -383,10 +365,10 @@ let check_account_status ~did =
     Lwt.return_error
       ("Failed to check account status: " ^ Printexc.to_string exn)
 
-let count_missing_blobs ~did =
+let count_missing_blobs ?cursor ~did () =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
-    let%lwt count = User_store.count_missing_blobs us in
+    let%lwt count = User_store.count_missing_blobs ?cursor us in
     Lwt.return_ok count
   with exn ->
     Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)

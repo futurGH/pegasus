@@ -29,12 +29,17 @@ let describe_failure ?(pds = "current PDS") what exn =
             else reason
           in
           Printf.sprintf "%s. Your %s says: \"%s\"." what pds reason
-      | None -> (
-        match Util.Syntax.display_text ~max_length:64 error with
-        | Some error ->
-            Printf.sprintf "%s: %d %s." what status error
-        | None ->
-            Printf.sprintf "%s: %d." what status ) )
+      | None ->
+          let error =
+            match Util.Syntax.display_text ~max_length:64 error with
+            | Some error when error <> "UnknownError" ->
+                Printf.sprintf "%d %s" status error
+            | _ ->
+                string_of_int status
+          in
+          Printf.sprintf "%s. Your %s answered with an error (%s).%s" what pds
+            error
+            (if status >= 500 then " Try again in a few minutes." else "") )
   | exn ->
       Log.warn (fun log ->
           log "migration: %s: %s" what (Printexc.to_string exn) ) ;
@@ -158,7 +163,7 @@ let create_session ~service ~identifier ~password ?auth_factor_token () =
     | Hermes.Xrpc_error {status= 400; error= "InvalidRequest"; _} ->
         Lwt.return (AuthError "Invalid credentials")
     | exn ->
-        Lwt.return (AuthError (describe_failure "Authentication failed" exn)) )
+        Lwt.return (AuthError (describe_failure "Signing in failed" exn)) )
 
 let get_service_auth client =
   try%lwt
@@ -170,7 +175,7 @@ let get_service_auth client =
     in
     Lwt.return_ok res.token
   with exn ->
-    Lwt.return_error (describe_failure "Failed to get service auth" exn)
+    Lwt.return_error (describe_failure "We couldn't start the migration" exn)
 
 let get_recommended_credentials client =
   try%lwt
@@ -180,7 +185,10 @@ let get_recommended_credentials client =
     Lwt.return_ok res
   with exn ->
     Lwt.return_error
-      (describe_failure "Failed to get recommended credentials" exn)
+      (describe_failure
+         "We couldn't prepare the identity update, so your account hasn't \
+          moved yet"
+         exn )
 
 let request_plc_signature client =
   try%lwt
@@ -189,7 +197,11 @@ let request_plc_signature client =
     in
     Lwt.return_ok ()
   with exn ->
-    Lwt.return_error (describe_failure "Failed to request PLC signature" exn)
+    Lwt.return_error
+      (describe_failure "We couldn't request a confirmation code" exn)
+
+let is_about_token text =
+  Util.str_contains ~affix:"token" (String.lowercase_ascii text)
 
 let sign_plc_operation ~token ~(credentials : Plc.credentials) client =
   try%lwt
@@ -206,8 +218,18 @@ let sign_plc_operation ~token ~(credentials : Plc.credentials) client =
         ~also_known_as:credentials.also_known_as ~services client
     in
     Lwt.return_ok res.operation
-  with exn ->
-    Lwt.return_error (describe_failure "Failed to sign PLC operation" exn)
+  with
+  | Hermes.Xrpc_error {status= 400; error; message}
+    when is_about_token error
+         || Option.fold ~none:false ~some:is_about_token message ->
+      Lwt.return_error
+        "That code didn't work. Check it, or request a new one below."
+  | exn ->
+      Lwt.return_error
+        (describe_failure
+           "We couldn't get the identity update signed, so your account hasn't \
+            moved yet"
+           exn )
 
 let get_latest_commit ~did client =
   try%lwt
@@ -220,6 +242,9 @@ let get_latest_commit ~did client =
 let max_silence = ref 60.
 
 let max_repo_duration = 1800.
+
+(* bytes per second *)
+let min_repo_speed = 20_000.
 
 let fetch_repo ~did client =
   try%lwt
@@ -265,14 +290,15 @@ let fetch_repo ~did client =
               if
                 elapsed > max_repo_duration
                 || elapsed > !max_silence
-                   && float_of_int !total < 1000. *. elapsed
+                   && float_of_int !total < min_repo_speed *. elapsed
               then too_slow ()
               else
                 Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, stream))
               )
       in
       Lwt.return_ok stream
-  with exn -> Lwt.return_error (describe_failure "Failed to fetch repo" exn)
+  with exn ->
+    Lwt.return_error (describe_failure "Downloading your repository failed" exn)
 
 type blob_error =
   | Unavailable of string
@@ -366,7 +392,7 @@ let get_plc_data ~did =
             uri
         in
         let status = Cohttp.Code.code_of_status status in
-        if status = 200 then
+        if status = 200 then (
           try
             let json = Yojson.Safe.from_string body_str in
             let open Yojson.Safe.Util in
@@ -374,7 +400,7 @@ let get_plc_data ~did =
               json |> member "rotationKeys" |> to_list |> List.map to_string
             in
             if rotation_keys = [] then
-              Lwt.return_error "PLC directory returned no rotation keys"
+              Lwt.return_error "The PLC directory returned no rotation keys."
             else
               let handle =
                 json |> member "alsoKnownAs" |> to_list
@@ -383,20 +409,29 @@ let get_plc_data ~did =
               in
               Lwt.return_ok {rotation_keys; handle}
           with exn ->
+            Log.warn (fun log ->
+                log "migration %s: invalid PLC directory response: %s" did
+                  (Printexc.to_string exn) ) ;
             Lwt.return_error
-              ("Invalid PLC directory response: " ^ Printexc.to_string exn)
+              "The PLC directory sent something that we don't understand." )
         else if remaining > 1 && (status = 429 || status >= 500) then
           let%lwt () = Lwt_unix.sleep 0.2 in
           attempt (remaining - 1)
         else
           Lwt.return_error
-            (Printf.sprintf "PLC directory request failed with status %d" status)
+            (Printf.sprintf
+               "The PLC directory answered with an error (%d). Try again in a \
+                few minutes."
+               status )
       with exn ->
         if remaining > 1 then
           let%lwt () = Lwt_unix.sleep 0.2 in
           attempt (remaining - 1)
-        else
+        else (
+          Log.warn (fun log ->
+              log "migration %s: PLC directory request failed: %s" did
+                (Printexc.to_string exn) ) ;
           Lwt.return_error
-            ("PLC directory request failed: " ^ Printexc.to_string exn)
+            "We couldn't reach the PLC directory. Try again in a few minutes." )
     in
     attempt 3

@@ -21,6 +21,18 @@ module Blob : Rapper.CUSTOM with type t = bytes = struct
     Caqti_type.(custom ~encode ~decode string)
 end
 
+(* unlike Blob, which sqlite stores as text *)
+module Octets : Rapper.CUSTOM with type t = bytes = struct
+  type t = bytes
+
+  let t =
+    Caqti_type.(
+      custom
+        ~encode:(fun data -> Ok (Bytes.to_string data))
+        ~decode:(fun data -> Ok (Bytes.of_string data))
+        octets )
+end
+
 module Json : Rapper.CUSTOM with type t = Yojson.Safe.t = struct
   type t = Yojson.Safe.t
 

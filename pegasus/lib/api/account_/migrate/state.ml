@@ -13,6 +13,9 @@ type local_repo =
       (** [here] and [there] are the numbers of records *)
 [@@deriving yojson]
 
+(* why the old PDS stopped sending blobs *)
+type blob_problem = Too_many_requests | No_answer [@@deriving yojson]
+
 type t =
   { did: string
   ; handle: string
@@ -25,6 +28,14 @@ type t =
         (** where to go on looking for blobs that aren't here yet *)
   ; blobs_wait_until: int [@default 0]
         (** the old PDS doesn't send more before that, as a unix time *)
+  ; blob_problem: blob_problem option [@default None]
+        (** if the old PDS stopped the last time without having sent any *)
+  ; blobs_stalled: int [@default 0]
+        (** how many times in a row that has happened *)
+  ; blobs_refused: bool [@default false]
+        (** the old PDS had too many requests for some that the cursor has passed *)
+  ; blobs_tried: bool [@default false]  (** each of them, at least once *)
+  ; blobs_untried: int [@default 0]
   ; plc_requested: bool
         (** only the identity is left to update, by the person entering their
             code or editing their did.json *)

@@ -626,6 +626,28 @@ let announce_all_pending ds : unit Lwt.t =
           (Printexc.to_string exn) ) ;
     Lwt.return_unit
 
+(* exports take turns to read the next blocks, but not to send them. queries in
+   several threads at once slow each other down, and everything else that needs the
+   database. two at once hardly do, and keep a slow disk busy enough *)
+let export_turns = Lwt_pool.create 2 Lwt.return
+
+(* in seconds. an export that needs longer goes on without a turn. otherwise a file
+   that can't be read for a while would hold up all others *)
+let max_export_turn = 1.
+
+let with_export_turn f =
+  let%lwt result =
+    Lwt_pool.use export_turns (fun () ->
+        let result = f () in
+        let is_done =
+          try%lwt Lwt.map ignore (Lwt.no_cancel result)
+          with _ -> Lwt.return_unit
+        in
+        let%lwt () = Lwt.pick [is_done; Lwt_unix.sleep max_export_turn] in
+        Lwt.return (fun () -> result) )
+  in
+  result ()
+
 let export_car t : Car.stream Lwt.t =
   let%lwt root, commit =
     match%lwt User_store.get_commit t.db with
@@ -641,7 +663,7 @@ let export_car t : Car.stream Lwt.t =
   if Cid.create Dcbor commit_block <> root then
     failwith "commit does not match stored cid" ;
   (* the idea is to read ahead to collect record cids to reduce db calls to fetch records *)
-  let batch_size = 100 in
+  let batch_size = ref 25 in
   let ordered_stream = Mst.to_ordered_stream mst in
   (* read up to n items from stream, returning (items, remaining_stream) *)
   let rec read_ahead n stream acc =
@@ -656,20 +678,36 @@ let export_car t : Car.stream Lwt.t =
   let leaf_cids_of items =
     List.filter_map (function Mist.Mst.Leaf cid -> Some cid | _ -> None) items
   in
+  (* up to 100, unless the records are large *)
+  let adjust_batch_size records =
+    let bytes =
+      List.fold_left (fun n (_, data) -> n + Bytes.length data) 0 records
+    in
+    if bytes > 4_000_000 then batch_size := max 1 (!batch_size / 2)
+    else if bytes < 1_000_000 then batch_size := min 100 (!batch_size * 2)
+  in
   (* state: (buffer of items to yield, cache of fetched records, remaining stream) *)
   let blocks_stream : (Cid.t * bytes) Lwt_seq.t =
     let rec step (buffer, cache, stream) =
       match (buffer : Mist.Mst.ordered_item list) with
       | [] -> (
           (* buffer empty, try to read more *)
-          let%lwt items, stream' = read_ahead batch_size stream [] in
+          let%lwt items, stream', records =
+            with_export_turn (fun () ->
+                (* or those who are waiting for the connection would never get it *)
+                let%lwt () = Lwt.pause () in
+                let%lwt items, stream' = read_ahead !batch_size stream [] in
+                (* batch fetch all leaf records in this chunk *)
+                let%lwt records =
+                  User_store.get_records_by_cids t.db (leaf_cids_of items)
+                in
+                Lwt.return (items, stream', records) )
+          in
           match items with
           | [] ->
               Lwt.return_none
           | _ ->
-              (* batch fetch all leaf records in this chunk *)
-              let leaf_cids = leaf_cids_of items in
-              let%lwt records = User_store.get_records_by_cids t.db leaf_cids in
+              adjust_batch_size records ;
               let cache' =
                 List.fold_left
                   (fun acc (cid, data) -> Block_map.set cid data acc)
@@ -897,6 +935,7 @@ let import_car ?(signing_keys = published_signing_keys)
           t.commit <- Some (root, commit) ;
           Lwt.return_unit )
     in
+    User_store.tidy_blobs ~all:true t.db ;
     Lwt.return_ok t
   with exn -> Lwt.return_error exn
 

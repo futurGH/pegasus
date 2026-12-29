@@ -499,6 +499,22 @@ let get_actor_by_login id conn =
   | None ->
       second id conn
 
+(* saves [events] for the firehose in the same step, and returns their numbers *)
+let activate_actor_with_events ~events did conn : int list Lwt.t =
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Util.Syntax in
+      let$! () = Queries.activate_actor ~did db in
+      let rec save seqs = function
+        | [] ->
+            Lwt.return_ok (List.rev seqs)
+        | (t, time, data) :: rest ->
+            let$! seq = Queries.firehose_insert ~time ~t ~data db in
+            save (seq :: seqs) rest
+      in
+      save [] events )
+
 let activate_actor did conn =
   Util.Sqlite.use_pool conn (fun conn ->
       Util.Sqlite.transact conn (fun () ->
