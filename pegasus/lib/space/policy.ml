@@ -18,6 +18,16 @@ let normalize (policy : Yojson.Safe.t) : Yojson.Safe.t =
   | _ ->
       Errors.invalid_request "invalid policy"
 
+(* whether [did] may read everything in a space that has this policy, which is one that
+   [normalize] returned. none is someone who hasn't said who they are *)
+let allows_read (policy : Yojson.Safe.t) (space : Util.Space_uri.space) ~did =
+  match policy with
+  | `Assoc fields
+    when List.assoc_opt "$type" fields = Some (`String personalspace) ->
+      did = Some space.authority
+  | _ ->
+      false
+
 (* a policy can ask for itself and the list of members to be shown to readers, as
    records in the authority's repo. only the server writes these *)
 let published_collections =

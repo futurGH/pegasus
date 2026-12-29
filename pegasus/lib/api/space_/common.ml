@@ -18,12 +18,14 @@ let consume_rate_limits ~did ~points =
     (fun name -> ignore (Xrpc.consume_shared_rate_limit ~name ~key:did ~points))
     ["space-write-hour"; "space-write-day"]
 
-let handler ?(rate_limits = []) hdlr : Xrpc.init -> Dream.response Lwt.t =
+(* a cache must never give one account's answer to another *)
+let handler ?(auth : Auth.Verifiers.t = AccessToken) ?(rate_limits = [])
+    ?(cache_control = "private") hdlr : Xrpc.init -> Dream.response Lwt.t =
   if Env.spaces_enabled then
-    Xrpc.handler ~auth:AccessToken ~rate_limits (fun ctx ->
+    Xrpc.handler ~auth ~rate_limits (fun ctx ->
         let%lwt res = hdlr ctx in
-        (* a cache in between must never give one account's answer to another *)
-        Dream.set_header res "Cache-Control" "private" ;
+        Dream.set_header res "Cache-Control" cache_control ;
+        Dream.add_header res "Vary" "Authorization" ;
         Lwt.return res )
   else fun {req; db} ->
     match Dream.header req "atproto-proxy" with
@@ -35,7 +37,11 @@ let handler ?(rate_limits = []) hdlr : Xrpc.init -> Dream.response Lwt.t =
           (Errors.NotImplementedError
              "this server doesn't have spaces turned on" )
 
-let respond json = Dream.json (Yojson.Safe.to_string json)
+let respond ?headers json = Dream.json ?headers (Yojson.Safe.to_string json)
+
+(* for pages with records, in bytes as they're stored. a page has fewer than it was
+   asked for if they'd be larger than this together *)
+let max_page_size = 2 * 1024 * 1024
 
 (* input *)
 
@@ -84,6 +90,26 @@ let parse_cid cid : Cid.t =
       cid
   | Error _ ->
       Errors.invalid_request "invalid cid"
+
+(* the collection and rkey of a record *)
+let split_path path =
+  match String.split_on_char '/' path with
+  | [collection; rkey]
+    when Util.Syntax.is_nsid collection && Util.Syntax.is_record_key rkey ->
+      Some (collection, rkey)
+  | _ ->
+      None
+
+(* has to be called with each record on a page. others get their turn in between, since
+   large records take a while *)
+let pauses () : bytes option -> unit Lwt.t =
+  let unpaused = ref 0 in
+  fun data ->
+    unpaused := !unpaused + Option.fold data ~none:0 ~some:Bytes.length ;
+    if !unpaused < 65536 then Lwt.return_unit
+    else (
+      unpaused := 0 ;
+      Lwt.pause () )
 
 let record_to_yojson data =
   Mist.Lex.repo_record_to_yojson (Mist.Lex.of_cbor data)
@@ -137,16 +163,37 @@ let assert_own_repo (ctx : Xrpc.context) repo : string =
     Errors.forbidden "repo has to be the account that you're signed in to" ;
   did
 
-(* the store that has [repo], to read from it. to anyone else, it's as if the account
-   had no repo in the space *)
+let repo_not_found repo =
+  Errors.invalid_request ~name:"RepoNotFound"
+    ("could not find a repo for " ^ repo)
+
+(* the store that has [repo], to read from it. that's for the account itself, and for
+   those who the space's authority gave a credential. to anyone else, it's as if the
+   account had no repo in the space *)
 let open_repo (ctx : Xrpc.context) space ~repo : User_store.t Lwt.t =
   check_did repo ;
-  let did = Auth.get_authed_did_exn ctx.auth in
-  if repo <> did then
-    Errors.invalid_request ~name:"RepoNotFound"
-      ("could not find a repo for " ^ repo) ;
-  assert_scope ctx space ReadOwnRepo ;
-  User_store.connect did
+  match ctx.auth with
+  | SpaceCredential credential -> (
+      (* the verifier has already checked this, but with its own look at the query *)
+      if
+        credential.space <> Space_uri.space_to_string space
+        || credential.audience <> repo
+      then
+        Errors.invalid_request ~name:"InvalidCredential"
+          "the space credential is for something else" ;
+      match%lwt Data_store.get_actor_by_identifier repo ctx.db with
+      | Some {deactivated_at= None; _} ->
+          User_store.connect repo
+      | Some _ ->
+          Errors.invalid_request ~name:"RepoDeactivated"
+            ("repository " ^ repo ^ " is deactivated")
+      | None ->
+          repo_not_found repo )
+  | _ ->
+      let did = Auth.get_authed_did_exn ctx.auth in
+      if repo <> did then repo_not_found repo ;
+      assert_scope ctx space ReadOwnRepo ;
+      User_store.connect did
 
 (* writing *)
 

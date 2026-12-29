@@ -1,20 +1,8 @@
 open Lexicons.Com.Atproto.Space.ListRecords
 open Main
 
-(* in bytes, as they're stored. a page has fewer records than it was asked for if
-   they'd be larger than this together *)
-let max_page_size = 2 * 1024 * 1024
-
-let split_path path =
-  match String.split_on_char '/' path with
-  | [collection; rkey]
-    when Util.Syntax.is_nsid collection && Util.Syntax.is_record_key rkey ->
-      Some (collection, rkey)
-  | _ ->
-      None
-
 let handler =
-  Common.handler (fun ctx ->
+  Common.handler ~auth:SpaceRead (fun ctx ->
       let {space; repo; collection; limit; cursor; exclude_values} =
         Xrpc.parse_query ctx.req params_of_yojson
       in
@@ -25,23 +13,14 @@ let handler =
       (* the path of the last record *)
       let cursor =
         Common.parse_cursor
-          (fun path -> Option.map (Fun.const path) (split_path path))
+          (fun path -> Option.map (Fun.const path) (Common.split_path path))
           cursor
       in
-      let with_data = exclude_values <> Some true in
       let%lwt records, is_last =
         Space.Store.read store (fun conn ->
-            let%lwt count =
-              if with_data then
-                Space.Store.count_records_that_fit ?collection ?cursor conn
-                  space ~limit ~max_size:max_page_size
-              else Lwt.return limit
-            in
-            let%lwt records =
-              Space.Store.list_records ?collection ?cursor ~reverse:true
-                ~with_data conn space ~limit:count
-            in
-            Lwt.return (records, List.length records < count) )
+            Space.Store.list_records_that_fit ?collection ?cursor ~reverse:true
+              ~with_data:(exclude_values <> Some true)
+              conn space ~limit ~max_size:Common.max_page_size )
       in
       let cursor =
         if is_last then None
@@ -50,17 +29,10 @@ let handler =
             (fun ({path; _} : Space.Store.record) -> path)
             (Mist.Util.last records)
       in
-      let unpaused = ref 0 in
+      let pause = Common.pauses () in
       let view ({path; cid; data; _} : Space.Store.record) : record Lwt.t =
-        (* others get their turn in between, since large records take a while *)
-        unpaused := !unpaused + Option.fold data ~none:0 ~some:Bytes.length ;
-        let%lwt () =
-          if !unpaused < 65536 then Lwt.return_unit
-          else (
-            unpaused := 0 ;
-            Lwt.pause () )
-        in
-        let collection, rkey = Option.get (split_path path) in
+        let%lwt () = pause data in
+        let collection, rkey = Option.get (Common.split_path path) in
         Lwt.return
           { collection
           ; rkey

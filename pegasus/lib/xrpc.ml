@@ -113,7 +113,8 @@ let add_dpop_nonce_if_needed res =
       else ""
     in
     match Dream.header res "Access-Control-Expose-Headers" with
-    | Some header when Util.str_contains ~affix:"DPoP-Nonce" header ->
+    | Some header
+      when to_expose = "" || Util.str_contains ~affix:"DPoP-Nonce" header ->
         ()
     | Some header ->
         Dream.set_header res "Access-Control-Expose-Headers"

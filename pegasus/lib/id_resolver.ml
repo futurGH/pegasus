@@ -218,4 +218,14 @@ module Did = struct
             Lwt.return_ok doc
         | Error err ->
             Lwt.return_error err )
+
+  (* the key that signs an account's repo and tokens, as a multikey *)
+  let get_signing_key ?skip_cache did : (string, string) result Lwt.t =
+    match%lwt resolve ?skip_cache did with
+    | Ok doc ->
+        Document.get_verification_key doc "#atproto"
+        |> Option.to_result ~none:"no #atproto key in the did document"
+        |> Lwt.return
+    | Error e ->
+        Lwt.return_error e
 end

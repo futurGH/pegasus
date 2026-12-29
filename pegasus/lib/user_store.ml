@@ -1736,6 +1736,18 @@ let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
           Hashtbl.replace readers did reader ;
           Lwt.return (store, close reader) )
 
+(* a connection that keeps seeing the database as it is now, and what closes it. while
+   it's open, sqlite can't start its wal over, which grows with every write *)
+let open_snapshot t : (Caqti_lwt.connection * (unit -> unit Lwt.t)) Lwt.t =
+  let%lwt conn, close = Util.Sqlite.open_connection (db_location t.did) in
+  let module C = (val conn : Caqti_lwt.CONNECTION) in
+  match%lwt C.start () with
+  | Ok () ->
+      Lwt.return (conn, close)
+  | Error e ->
+      let%lwt () = close () in
+      raise (Caqti_error.Exn e)
+
 (* mst blocks; implements Writable_blockstore *)
 
 let get_bytes t cid : Blob.t option Lwt.t =

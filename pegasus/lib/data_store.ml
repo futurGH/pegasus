@@ -346,6 +346,44 @@ module Queries = struct
     [%rapper
       execute
         {sql| INSERT INTO revoked_tokens (did, jti, revoked_at) VALUES (%string{did}, %string{jti}, %int{now}) |sql}]
+
+  (* tokens for spaces. these times are in seconds *)
+  let use_space_token =
+    [%rapper
+      get_opt
+        {sql| INSERT INTO space_used_token (key, expires_at)
+              VALUES (%string{key}, %int{expires_at})
+              ON CONFLICT DO NOTHING
+              RETURNING @string{key}
+        |sql}]
+
+  let delete_expired_space_tokens =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_used_token WHERE expires_at < %int{now} |sql}]
+
+  let get_revoked_space_credential =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{expires_at} FROM space_revoked_credential
+              WHERE space = %string{space} AND jti = %string{jti}
+        |sql}]
+
+  let revoke_space_credential =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_revoked_credential (space, jti, expires_at)
+              VALUES (%string{space}, %string{jti}, %int{expires_at})
+              ON CONFLICT DO UPDATE
+                SET expires_at = max(expires_at, excluded.expires_at)
+        |sql}]
+
+  let delete_expired_space_credentials =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_revoked_credential
+              WHERE expires_at < %int{now}
+        |sql}]
 end
 
 type t = Util.Sqlite.caqti_pool
@@ -620,3 +658,44 @@ let is_token_revoked conn ~did ~jti =
 let revoke_token conn ~did ~jti =
   Util.Sqlite.use_pool conn
   @@ Queries.revoke_token ~did ~jti ~now:(Util.Time.now_ms ())
+
+(* tokens for spaces *)
+
+(* false if it was called with this key before. remembers it until [until], which is
+   in seconds *)
+let use_space_token ~key ~until conn : bool Lwt.t =
+  let%lwt is_new =
+    Util.Sqlite.use_pool conn (fun conn ->
+        Util.Sqlite.transact ~immediate:true conn (fun () ->
+            let open Lwt_result.Syntax in
+            let now = Util.Time.now_s () in
+            let* () = Queries.delete_expired_space_tokens ~now conn in
+            Queries.use_space_token ~key ~expires_at:until conn ) )
+  in
+  Lwt.return (Option.is_some is_new)
+
+let is_space_credential_revoked ~space ~jti conn : bool Lwt.t =
+  let%lwt revoked =
+    Util.Sqlite.use_pool conn
+    @@ Queries.get_revoked_space_credential ~space ~jti
+  in
+  Lwt.return (Option.is_some revoked)
+
+(* [until] is when all of them will have expired, in seconds *)
+let revoke_space_credentials ~space ~until jtis conn : unit Lwt.t =
+  Util.Sqlite.use_pool conn (fun conn ->
+      Util.Sqlite.transact ~immediate:true conn (fun () ->
+          let open Util.Syntax in
+          let now = Util.Time.now_s () in
+          let$! () = Queries.delete_expired_space_credentials ~now conn in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun jti ->
+                let$! () =
+                  Queries.revoke_space_credential ~space ~jti ~expires_at:until
+                    conn
+                in
+                Lwt.return_unit )
+              jtis
+          in
+          Lwt.return_ok () ) )

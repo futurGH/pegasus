@@ -1,7 +1,7 @@
 open Lexicons.Com.Atproto.Space.ListBlobs.Main
 
 let handler =
-  Common.handler (fun ctx ->
+  Common.handler ~auth:SpaceRead (fun ctx ->
       let {space; repo; limit; cursor} : params =
         Xrpc.parse_query ctx.req params_of_yojson
       in
