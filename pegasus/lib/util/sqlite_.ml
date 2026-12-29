@@ -48,6 +48,12 @@ let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =
       [("create", string_of_bool create); ("write", string_of_bool write)]
   in
   let pool_config = Caqti_pool_config.create ~max_size:16 ~max_idle_size:4 () in
+  (* otherwise it uses a new connection from time to time. an export that's going on
+     would then fail if the account has been deleted *)
+  let pool_config =
+    if write then pool_config
+    else Caqti_pool_config.(set max_use_count None pool_config)
+  in
   match
     Caqti_lwt_unix.connect_pool ~pool_config ~post_connect:_init_connection uri
   with

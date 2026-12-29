@@ -140,12 +140,21 @@ module Queries = struct
       get_opt
         {sql| SELECT @CID{cid}, @Blob{data}, @string{since} FROM records WHERE path = %string{path} |sql}]
 
+  (* one record for each cid. accounts can have thousands of records with the same
+     content, and going through all of them each time would take seconds *)
   let get_records_by_cids cids =
     [%rapper
       get_many
-        {sql| SELECT @CID{cid}, @Blob{data} FROM records WHERE cid IN (%list{%CID{cids}}) |sql}
+        {sql| SELECT @CID{records.cid}, @Blob{records.data}
+              FROM (SELECT DISTINCT value FROM json_each(%string{cids})) AS wanted
+              JOIN records ON records.rowid = (
+                SELECT rowid FROM records WHERE cid = wanted.value LIMIT 1
+              )
+        |sql}
         record_out]
-      ~cids
+      ~cids:
+        (Yojson.Safe.to_string
+           (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
 
   let list_records =
     [%rapper
@@ -801,6 +810,46 @@ let connect_readonly ?create did =
   let%lwt _ = connect ?create did in
   let%lwt db = Util.Sqlite.connect ?create ~write:false location in
   Lwt.return {did; db}
+
+type reader = {store: t; reads_from: t; mutable users: int}
+
+let readers : (string, reader) Hashtbl.t = Hashtbl.create 64
+
+let reader_locks = Util.Keyed_lock.create ()
+
+(* a read-only store for a download of the whole repo, which would hold up
+   everything else if it used the account's only connection, and what closes it.
+   simultaneous downloads share it: sqlite can't close a database's files while it
+   has other connections, so if each had its own, all of them would stay open *)
+let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
+  let with_lock f = Util.Keyed_lock.with_lock reader_locks did f in
+  let close reader () =
+    with_lock (fun () ->
+        reader.users <- reader.users - 1 ;
+        if reader.users > 0 then Lwt.return_unit
+        else (
+          ( match Hashtbl.find_opt readers did with
+          | Some current when current == reader ->
+              Hashtbl.remove readers did
+          | _ ->
+              () ) ;
+          (* a query that someone gave up on can still be running. it's closed
+             later then *)
+          Lwt.choose
+            [Caqti_lwt_unix.Pool.drain reader.store.db; Lwt_unix.sleep 5.] ) )
+  in
+  with_lock (fun () ->
+      let%lwt current = connect did in
+      match Hashtbl.find_opt readers did with
+      (* or it reads from a database that has been deleted since *)
+      | Some reader when reader.reads_from == current ->
+          reader.users <- reader.users + 1 ;
+          Lwt.return (reader.store, close reader)
+      | _ ->
+          let%lwt store = connect_readonly did in
+          let reader = {store; reads_from= current; users= 1} in
+          Hashtbl.replace readers did reader ;
+          Lwt.return (store, close reader) )
 
 (* mst blocks; implements Writable_blockstore *)
 
