@@ -430,16 +430,18 @@ let request ~challenge ~response =
 
 let test_passkeys db =
   let private_key, public_key = Mirage_crypto_ec.P256.Dsa.generate () in
-  let start_register ?signed_in_as () =
+  let start_register ?(signed_in_as = did) () =
     let%lwt status, options =
-      call db `GET "/account/passkeys/register/options" ?signed_in_as
+      call db `GET ~signed_in_as
+        ("/account/passkeys/register/options?did=" ^ signed_in_as)
         Api.Account_.Passkeys.register_options_handler
     in
     check int "options" 200 status ;
     Lwt.return (get_challenge options)
   in
-  let register ?signed_in_as ~challenge response =
-    call db `POST "/account/passkeys/register/verify" ?signed_in_as
+  let register ?(signed_in_as = did) ~challenge response =
+    call db `POST ~signed_in_as
+      ("/account/passkeys/register/verify?did=" ^ signed_in_as)
       ~headers:[json]
       ~body:(request ~challenge ~response)
       Api.Account_.Passkeys.register_verify_handler

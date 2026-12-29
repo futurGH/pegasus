@@ -100,6 +100,17 @@ let[@react.component] make
   (* success/error state *)
   let successMessage, setSuccessMessage = useState (fun () -> success) in
   let errorMessage, setErrorMessage = useState (fun () -> error) in
+  (* the browser can use another account by now. this loads the page for that one *)
+  let%browser_only request path init =
+    Fetch.fetchWithInit
+      (path ^ "?did=" ^ Js.Global.encodeURIComponent current_user.did)
+      init
+    |> Js.Promise.then_ (fun response ->
+        ( if Fetch.Response.status response = 401 then
+            Webapi.Dom.(
+              Window.setLocation window "/account/security?wrong_page=1" ) ) ;
+        Js.Promise.resolve response )
+  in
   let _ =
     React.useEffect0 (fun () ->
         setWebauthnSupported (fun _ -> WebAuthn.browserSupportsWebAuthn ()) ;
@@ -121,7 +132,7 @@ let[@react.component] make
       | Some err ->
           <span
             className="inline-flex items-center text-phoenix-100 text-sm my-2">
-            <CircleAlertIcon className="w-4 h-4 mr-2" /> (string err)
+            <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" /> (string err)
           </span>
       | None ->
           null )
@@ -141,6 +152,7 @@ let[@react.component] make
         </p>
         <form className="flex flex-col gap-y-2">
           <input type_="hidden" name="dream.csrf" value=csrf_token />
+          <input type_="hidden" name="did" value=current_user.did />
           <input type_="hidden" name="action" value="change_password" />
           <Input
             name="current_password"
@@ -205,7 +217,8 @@ let[@react.component] make
                 setAddingPasskey (fun _ -> true) ;
                 setPasskeyError (fun _ -> None) ;
                 let _ =
-                  Fetch.fetch "/account/passkeys/register/options"
+                  request "/account/passkeys/register/options"
+                    (Fetch.RequestInit.make ())
                   |> Js.Promise.then_ (fun response ->
                       if Fetch.Response.ok response then
                         Fetch.Response.json response
@@ -231,7 +244,7 @@ let[@react.component] make
                                     ( if passkeyName = "" then "Passkey"
                                       else passkeyName ) ) |] )
                       in
-                      Fetch.fetchWithInit "/account/passkeys/register/verify"
+                      request "/account/passkeys/register/verify"
                         (Fetch.RequestInit.make ~method_:Post
                            ~body:(Fetch.BodyInit.make (Js.Json.stringify body))
                            ~headers:
@@ -242,7 +255,7 @@ let[@react.component] make
                       setAddingPasskey (fun _ -> false) ;
                       if Fetch.Response.ok response then begin
                         setPasskeyName (fun _ -> "") ;
-                        Fetch.fetch "/account/passkeys"
+                        request "/account/passkeys" (Fetch.RequestInit.make ())
                         |> Js.Promise.then_ (fun r -> Fetch.Response.json r)
                         |> Js.Promise.then_ (fun json ->
                             let pks : passkey_display list =
@@ -267,7 +280,7 @@ let[@react.component] make
               in
               let deletePasskey id =
                 let _ =
-                  Fetch.fetchWithInit
+                  request
                     ("/account/passkeys/" ^ string_of_int id)
                     (Fetch.RequestInit.make ~method_:Delete ())
                   |> Js.Promise.then_ (fun response ->
@@ -374,6 +387,7 @@ let[@react.component] make
           </p>
           <form className="w-full sm:w-1/2">
             <input type_="hidden" name="dream.csrf" value=csrf_token />
+            <input type_="hidden" name="did" value=current_user.did />
             <input
               type_="hidden"
               name="action"
@@ -411,7 +425,8 @@ let[@react.component] make
                   setTotpLoading (fun _ -> true) ;
                   setTotpError (fun _ -> None) ;
                   let _ =
-                    Fetch.fetch "/account/security/totp/setup"
+                    request "/account/security/totp/setup"
+                      (Fetch.RequestInit.make ())
                     |> Js.Promise.then_ (fun response ->
                         if Fetch.Response.ok response then
                           Fetch.Response.json response
@@ -448,7 +463,7 @@ let[@react.component] make
                       (Js.Dict.fromArray [|("code", Js.Json.string totpCode)|])
                   in
                   let _ =
-                    Fetch.fetchWithInit "/account/security/totp/verify"
+                    request "/account/security/totp/verify"
                       (Fetch.RequestInit.make ~method_:Post
                          ~body:(Fetch.BodyInit.make (Js.Json.stringify body))
                          ~headers:
@@ -496,7 +511,7 @@ let[@react.component] make
                 let disableTotp () =
                   setTotpLoading (fun _ -> true) ;
                   let _ =
-                    Fetch.fetchWithInit "/account/security/totp/disable"
+                    request "/account/security/totp/disable"
                       (Fetch.RequestInit.make ~method_:Post
                          ~headers:
                            (Fetch.HeadersInit.makeWithArray
@@ -702,7 +717,7 @@ let[@react.component] make
                                   else securityKeyName ) ) |] )
                   in
                   let _ =
-                    Fetch.fetchWithInit "/account/security/keys/setup"
+                    request "/account/security/keys/setup"
                       (Fetch.RequestInit.make ~method_:Post
                          ~body:(Fetch.BodyInit.make (Js.Json.stringify body))
                          ~headers:
@@ -769,7 +784,7 @@ let[@react.component] make
                              [|("code", Js.Json.string securityKeyCode)|] )
                       in
                       let _ =
-                        Fetch.fetchWithInit
+                        request
                           ( "/account/security/keys/" ^ string_of_int id
                           ^ "/verify" )
                           (Fetch.RequestInit.make ~method_:Post
@@ -831,7 +846,7 @@ let[@react.component] make
                     match securityKeyId with
                     | Some id ->
                         let _ =
-                          Fetch.fetchWithInit
+                          request
                             ("/account/security/keys/" ^ string_of_int id)
                             (Fetch.RequestInit.make ~method_:Delete ())
                         in
@@ -849,7 +864,7 @@ let[@react.component] make
                 in
                 let deleteKey id =
                   let _ =
-                    Fetch.fetchWithInit
+                    request
                       ("/account/security/keys/" ^ string_of_int id)
                       (Fetch.RequestInit.make ~method_:Delete ())
                     |> Js.Promise.then_ (fun response ->
@@ -888,7 +903,7 @@ let[@react.component] make
                               ; ("code2", Js.Json.string resyncCode2) |] )
                       in
                       let _ =
-                        Fetch.fetchWithInit
+                        request
                           ( "/account/security/keys/" ^ string_of_int id
                           ^ "/resync" )
                           (Fetch.RequestInit.make ~method_:Post
@@ -1207,8 +1222,7 @@ let[@react.component] make
                     let regenerateCodes () =
                       setRegeneratingCodes (fun _ -> true) ;
                       let _ =
-                        Fetch.fetchWithInit
-                          "/account/security/backup-codes/regenerate"
+                        request "/account/security/backup-codes/regenerate"
                           (Fetch.RequestInit.make ~method_:Post
                              ~headers:
                                (Fetch.HeadersInit.makeWithArray

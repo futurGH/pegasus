@@ -30,6 +30,7 @@
   test_limits
   test_ttl_cache
   test_page_requests
+  test_account_sessions
   test_access_control)
  (modules
   :standard
