@@ -66,6 +66,13 @@ let str_contains ~affix str =
     true
   with Not_found -> false
 
+(* 128 random bits, in hex *)
+let random_token () =
+  Mirage_crypto_rng_unix.getrandom 16
+  |> String.to_seq
+  |> Seq.map (fun c -> Printf.sprintf "%02x" (Char.code c))
+  |> List.of_seq |> String.concat ""
+
 let make_code () =
   let () = Mirage_crypto_rng_unix.use_default () in
   let token =
