@@ -26,28 +26,21 @@ let request_timeout = ref 300.
 
 let retry_delay = ref 2.
 
-(* tries again after failures that could be temporary. a request that took too long
-   isn't tried again, because its connection can stay open *)
-let request (send : unit -> ('a, Aws_s3_lwt.S3.error) Lwt_result.t) :
+(* tries again after failures that could be temporary, unless it took too long
+   already *)
+let request (send : unit -> ('a, Util.S3_client.error) Lwt_result.t) :
     ('a, string) Lwt_result.t =
   let rec go tries =
-    let fail ~temporary message =
-      if temporary && tries < 3 then
-        let%lwt () = Lwt_unix.sleep (!retry_delay *. float_of_int tries) in
-        go (tries + 1)
-      else Lwt.return_error message
-    in
-    match%lwt Lwt_unix.with_timeout !request_timeout send with
+    match%lwt Util.S3_client.with_timeout !request_timeout send with
     | Ok result ->
         Lwt.return_ok result
-    | Error ((Forbidden | Not_found | Redirect _) as e) ->
-        fail ~temporary:false (Util.s3_error_to_string e)
-    | Error ((Throttled | Unknown _ | Failed _) as e) ->
-        fail ~temporary:true (Util.s3_error_to_string e)
-    | exception Lwt_unix.Timeout ->
-        fail ~temporary:false "S3 took too long to answer"
-    | exception exn ->
-        fail ~temporary:true (Printexc.to_string exn)
+    | Error (Failed Lwt_unix.Timeout) ->
+        Lwt.return_error "S3 took too long to answer"
+    | Error (Throttled | Unknown _ | Failed _) when tries < 3 ->
+        let%lwt () = Lwt_unix.sleep (!retry_delay *. float_of_int tries) in
+        go (tries + 1)
+    | Error e ->
+        Lwt.return_error (Util.S3_client.error_to_string e)
   in
   go 1
 
@@ -68,7 +61,7 @@ let upload_file
     ({credentials_obj= credentials; endpoint_obj= endpoint; bucket; _} :
       Env.s3_config ) : upload =
  fun ~key ~file ->
-  let module S3 = Aws_s3_lwt.S3 in
+  let module S3 = Util.S3_client in
   let size = (Unix.LargeFile.stat file).st_size |> Int64.to_int in
   let part_size = max min_part_size ((size + max_parts - 1) / max_parts) in
   let upload_parts upload =
@@ -221,7 +214,14 @@ let backup_db ~(upload : upload) ~name db_uri : (backup, failure) Lwt_result.t =
       Lwt.finalize
         (fun () ->
           let file = Filename.concat dir "copy.db" in
-          match%lwt Util.Sqlite.copy db_uri ~file with
+          match%lwt
+            match%lwt Util.Sqlite.copy db_uri ~file with
+            | None ->
+                let%lwt () = User_store.prepare_backup file in
+                Lwt.return_none
+            | damage ->
+                Lwt.return damage
+          with
           | exception exn ->
               copying_failed exn
           | damage -> (

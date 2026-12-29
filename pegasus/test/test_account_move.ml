@@ -723,6 +723,81 @@ let test_deleted_during_reads db =
   check (list string) "nothing is left" [] (database_files ()) ;
   Lwt.return_unit
 
+(* a download of the repo has its own connection, which can stay open for longer than
+   the account is there *)
+let test_deleted_during_download db =
+  let count (store : User_store.t) =
+    let%lwt cids = User_store.get_all_record_cids store in
+    Lwt.return (List.length cids)
+  in
+  let%lwt () = create_account db in
+  let%lwt () = write [create "one"; create "two"] in
+  let%lwt old, close_old = User_store.open_reader did in
+  let%lwt n = count old in
+  check int "before" 2 n ;
+  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+  check (list string) "nothing is left" [] (database_files ()) ;
+  let%lwt n = count old in
+  check int "can be finished" 2 n ;
+  let%lwt () = create_account db in
+  let%lwt () = write [create "three"] in
+  let%lwt current, close_current = User_store.open_reader did in
+  let%lwt n = count current in
+  check int "reads from the new one" 1 n ;
+  let%lwt () = close_old () in
+  let%lwt () = write [create "four"] in
+  let%lwt n = count current in
+  check int "still does after that" 2 n ;
+  let%lwt () = close_current () in
+  (* as after a restart *)
+  let%lwt () = User_store.with_closed did Lwt.return in
+  check_records "is saved" ["four"; "three"]
+
+(* old files of blobs are deleted in the background, which mustn't bring the
+   database back, or go on for an account that's gone *)
+let test_deleted_during_tidying db =
+  let data i = Bytes.of_string (Printf.sprintf "blob %d" i) in
+  let cid i = Cid.create Raw (data i) in
+  let rec stopped attempts =
+    if not (Hashtbl.mem User_store.tidying did) then Lwt.return_unit
+    else if attempts = 0 then fail "still tidying"
+    else
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      stopped (attempts - 1)
+  in
+  let delete_after pauses =
+    let%lwt () = create_account db in
+    let%lwt {db= us; _} = Repository.load did in
+    let blobs = List.init 5 cid in
+    let%lwt () =
+      Lwt_list.iteri_s
+        (fun i cid ->
+          User_store.put_blob us cid "text/plain" (data i) |> Lwt.map ignore )
+        blobs
+    in
+    (* it waits for an hour before it deletes this one *)
+    let%lwt _ = User_store.write_file us (cid 5) Local (data 5) in
+    let%lwt () = Lwt_list.iter_s (User_store.delete_blob us) blobs in
+    let%lwt () =
+      if pauses < 0 then User_store.wait_for_tidying us
+      else Lwt_list.iter_s Lwt.pause (List.init pauses ignore)
+    in
+    check bool "is tidying" true (Hashtbl.mem User_store.tidying did) ;
+    let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+    let%lwt () = stopped 500 in
+    check (list string) "nothing is left" [] (database_files ()) ;
+    check bool "no blobs" false
+      (Sys.file_exists (Util.Constants.user_blobs_location did)) ;
+    Lwt.return_unit
+  in
+  let%lwt () = Lwt_list.iter_s delete_after (List.init 20 pred) in
+  let%lwt () = create_account db in
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt _ = User_store.put_blob us (cid 0) "text/plain" (data 0) in
+  let%lwt blob = User_store.get_blob us (cid 0) in
+  check bool "can be used again" true (Option.is_some blob) ;
+  Lwt.return_unit
+
 let test_missing_blobs db =
   let cids =
     List.init 5 (fun i -> Cid.create Raw (Bytes.of_string (string_of_int i)))
@@ -910,5 +985,9 @@ let () =
           , with_db (with_former_account test_slow_blobs) ) ] )
     ; ( "deleting"
       , [ ("during writes", `Quick, with_db test_deleted_during_writes)
-        ; ("during reads", `Quick, with_db test_deleted_during_reads) ] )
+        ; ("during reads", `Quick, with_db test_deleted_during_reads)
+        ; ("during a download", `Quick, with_db test_deleted_during_download)
+        ; ( "while old files are deleted"
+          , `Quick
+          , with_db test_deleted_during_tidying ) ] )
     ; ("state", [("from an older version", `Quick, test_state)]) ]

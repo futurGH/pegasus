@@ -48,6 +48,12 @@ let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =
       [("create", string_of_bool create); ("write", string_of_bool write)]
   in
   let pool_config = Caqti_pool_config.create ~max_size:16 ~max_idle_size:4 () in
+  (* otherwise it uses a new connection from time to time. an export that's going on
+     would then fail if the account has been deleted *)
+  let pool_config =
+    if write then pool_config
+    else Caqti_pool_config.(set max_use_count None pool_config)
+  in
   match
     Caqti_lwt_unix.connect_pool ~pool_config ~post_connect:_init_connection uri
   with
@@ -281,6 +287,37 @@ let transact ?(immediate = false) conn fn : ('a, 'e) Lwt_result.t =
              (Caqti_error.Msg (Printexc.to_string e)) ) )
   | Error e ->
       Lwt.return_error e
+
+(* runs [f] in a transaction of its own and returns the result. unlike with
+   transact, an exception from [f] is raised again as it was. [f] can't use the pool
+   as well, which might only have this one connection. [to_disk] makes sure that this
+   and every earlier commit survives a power cut *)
+let transaction ?timeout ?immediate ?(to_disk = false) pool
+    (f : Caqti_lwt.connection -> 'a Lwt.t) : 'a Lwt.t =
+  let result = ref None in
+  let run conn =
+    result := None ;
+    transact ?immediate conn (fun () ->
+        match%lwt f conn with
+        | value ->
+            result := Some (Ok value) ;
+            Lwt.return_ok ()
+        | exception exn ->
+            result := Some (Error exn) ;
+            Lwt.reraise exn )
+  in
+  match%lwt
+    use_pool ?timeout pool (fun conn ->
+        if to_disk then commit_to_disk conn run else run conn )
+  with
+  | () ->
+      Lwt.return (Result.get_ok (Option.get !result))
+  | exception exn -> (
+    match !result with
+    | Some (Error original) ->
+        Lwt.reraise original
+    | _ ->
+        Lwt.reraise exn )
 
 (* moves everything from the wal to the database file, and empties the wal. false
    if another connection was in the way *)

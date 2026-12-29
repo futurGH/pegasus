@@ -279,57 +279,46 @@ let import_blobs_batch ~did ~cids client =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
       | Error (Wait_until time) ->
           wait_until := Some time ;
-          Lwt.return_none
+          Lwt.return_false
       | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
           attempt (remaining - 1)
       | Error (Unavailable e) ->
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
-          Lwt.return_none
+          Lwt.return_false
       | Ok (data, mimetype) -> (
         match Cid.of_string cid_str with
         | Error e ->
             Log.warn (fun log ->
                 log "migration %s: source returned invalid blob CID %s: %s" did
                   cid_str e ) ;
-            Lwt.return_none
+            Lwt.return_false
         | Ok cid -> (
             let actual = Cid.create cid.codec data in
             if not (Cid.equal actual cid) then (
               Log.warn (fun log ->
                   log "migration %s: blob contents do not match CID %s" did
                     cid_str ) ;
-              Lwt.return_none )
+              Lwt.return_false )
             else
               try%lwt
-                let%lwt storage = Blob_store.put ~did ~cid ~data in
-                Lwt.return_some
-                  (cid, mimetype, Blob_store.storage_to_string storage)
+                let%lwt _ = User_store.put_blob user_db cid mimetype data in
+                Lwt.return_true
               with exn ->
                 Log.warn (fun log ->
                     log "migration %s: failed to store blob %s: %s" did cid_str
                       (Printexc.to_string exn) ) ;
-                Lwt.return_none ) )
+                Lwt.return_false ) )
     in
     Lwt_pool.use pool (fun () ->
-        if !wait_until <> None || is_late () then Lwt.return_none
+        if !wait_until <> None || is_late () then Lwt.return_false
         else (
           last_tried := cid_str ;
           attempt 3 ) )
   in
-  let%lwt stored = Lwt_list.map_p fetch_one cids in
-  let stored = List.filter_map Fun.id stored in
-  let%lwt imported =
-    try%lwt
-      let%lwt () = User_store.put_blobs user_db stored in
-      Lwt.return (List.length stored)
-    with exn ->
-      Log.err (fun log ->
-          log "migration %s: failed to index blob batch: %s" did
-            (Printexc.to_string exn) ) ;
-      Lwt.return 0
-  in
+  let%lwt stored = Lwt_list.filter_p fetch_one cids in
+  let imported = List.length stored in
   Log.info (fun log ->
       log "migration %s: blob batch complete imported=%d missing=%d" did
         imported

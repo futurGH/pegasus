@@ -509,7 +509,6 @@ let test_unknown_refs =
 (* everything that writes to the store waits for its turn *)
 let test_turns =
   with_repo (fun _ store ->
-      let%lwt a = upload store "a" in
       let%lwt b = upload store "b" in
       let%lwt repo = Repository.load did in
       let turn, end_turn = Lwt.wait () in
@@ -517,9 +516,7 @@ let test_turns =
       let writers =
         [ ("apply_writes", write_ [create "one"])
         ; ("put_blob", upload store "c" |> Lwt.map ignore)
-        ; ("put_blobs", User_store.put_blobs store [(a, "text/html", "local")])
         ; ("delete_blob", User_store.delete_blob store b)
-        ; ("update_blob_storage", User_store.update_blob_storage store a Local)
         ; ( "rebuild_mst"
           , Repository.rebuild_mst repo
             |> Lwt.map Result.get_ok |> Lwt.map ignore ) ]
@@ -799,27 +796,16 @@ let test_account_changes =
         let uploader =
           Lwt_result.catch (fun () -> upload store "late upload")
         in
-        let importer =
-          Lwt_result.catch (fun () ->
-              let cid = blob_cid "late import" in
-              let%lwt _ =
-                Blob_store.put ~did ~cid ~data:(Bytes.of_string "late import")
-              in
-              User_store.put_blobs store [(cid, "text/plain", "local")] )
-        in
         let%lwt () = Lwt_unix.sleep 0.1 in
         let waits = Lwt.is_sleeping in
-        let all_wait =
-          waits change && waits writer && waits uploader && waits importer
-        in
+        let all_wait = waits change && waits writer && waits uploader in
         Lwt.wakeup_later end_turn () ;
         let%lwt () = holder in
         check bool "all of them wait" true all_wait ;
         let%lwt () = change in
         let%lwt writer = writer in
         let%lwt uploader = uploader in
-        let%lwt importer = importer in
-        Lwt.return (writer, uploader, importer)
+        Lwt.return (writer, uploader)
       in
       let refused name error = function
         | Error (Errors.InvalidRequestError (actual, _)) ->
@@ -831,7 +817,7 @@ let test_account_changes =
       in
       let%lwt () = write_ [create "one"] in
       let%lwt before = commit_events db |> Lwt.map List.length in
-      let%lwt writer, uploader, importer =
+      let%lwt writer, uploader =
         waiting (fun () ->
             Api.Server.DeactivateAccount.deactivate_account ~did db
             |> Lwt.map ignore )
@@ -839,20 +825,18 @@ let test_account_changes =
       refused "deactivated: write" "RepoDeactivated" writer ;
       (* an account that's moving here isn't active yet *)
       check bool "deactivated: upload" true (Result.is_ok uploader) ;
-      check bool "deactivated: import" true (Result.is_ok importer) ;
       let%lwt after = commit_events db |> Lwt.map List.length in
       check int "deactivated: no commits" before after ;
       let%lwt () = Data_store.activate_actor did db in
       let%lwt () = write_ [create "two"] in
       let%lwt () = check_in_step "activated" store in
       let%lwt () = check_events "activated" db store in
-      let%lwt writer, uploader, importer =
+      let%lwt writer, uploader =
         waiting (fun () ->
             Api.Server.DeleteAccount.delete_account ~did db |> Lwt.map ignore )
       in
       refused "deleted: write" "RepoNotFound" writer ;
       refused "deleted: upload" "RepoNotFound" uploader ;
-      refused "deleted: import" "RepoNotFound" importer ;
       check bool "deleted: no blobs" false (Sys.file_exists blobs_dir) ;
       let%lwt uploader = Lwt_result.catch (fun () -> upload store "later") in
       refused "deleted before: upload" "RepoNotFound" uploader ;
@@ -861,27 +845,6 @@ let test_account_changes =
       check string "nothing comes after its last event" "#account"
         (List.nth events (List.length events - 1)) ;
       Lwt.return_unit )
-
-let test_s3_timeout () =
-  Lwt_main.run
-    (let started = Unix.gettimeofday () in
-     let%lwt () =
-       match%lwt
-         Blob_store.with_s3_timeout 0.05 (fun () -> Lwt_unix.sleep 3.)
-       with
-       | () ->
-           fail "should have given up"
-       | exception Failure _ ->
-           Lwt.return_unit
-     in
-     check bool "gives up" true (Unix.gettimeofday () -. started < 1.) ;
-     let%lwt result =
-       Blob_store.with_s3_timeout 3. (fun () ->
-           let%lwt () = Lwt_unix.sleep 0.05 in
-           Lwt.return 1 )
-     in
-     check int "answer" 1 result ;
-     Lwt.return_unit )
 
 (* the locks don't keep out other processes, like the rebuild-mst command *)
 let test_other_process =
@@ -1088,5 +1051,4 @@ let () =
         ; test_case "whole repo" `Quick test_whole_repo ] )
     ; ( "locks"
       , [ test_case "one at a time" `Quick test_locks
-        ; test_case "replaced" `Quick test_replaced_lock
-        ; test_case "s3 timeout" `Quick test_s3_timeout ] ) ]
+        ; test_case "replaced" `Quick test_replaced_lock ] ) ]
