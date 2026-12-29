@@ -33,6 +33,9 @@ let did = getenv_opt "PDS_DID" ~default:("did:web:" ^ hostname)
 let disable_ssrf_protection =
   getenv_opt "PDS_DISABLE_SSRF_PROTECTION" ~default:"false" = "true"
 
+(* off until everything that spaces need is there *)
+let spaces_enabled = getenv_opt "PDS_SPACES_ENABLED" ~default:"false" = "true"
+
 let invite_required =
   getenv_opt "PDS_INVITE_CODE_REQUIRED" ~default:"true" = "true"
 
