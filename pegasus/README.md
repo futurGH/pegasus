@@ -25,6 +25,7 @@ pegasus/lib/
 ├── env.ml            # Environment configuration
 ├── id_resolver.ml    # Identity resolution
 ├── jwt.ml            # JWT token handling
+├── kem_backfill.ml   # Adding KEM keys to existing accounts
 ├── plc.ml            # PLC directory client
 ├── rate_limiter.ml   # Rate limiting
 ├── repository.ml     # Repository operations

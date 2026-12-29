@@ -296,7 +296,8 @@ let serve () =
   let%lwt db = Data_store.connect ~create:true () in
   S3.Backup.start () ;
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
-  Dream.serve ~interface:"0.0.0.0" ~port:Env.port
+  Kem_backfill.start db ;
+  Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger
        ; Dream.set_secret (Env.jwt_key |> Kleidos.privkey_to_multikey)
@@ -357,6 +358,8 @@ commands:
   migrate-blobs            migrate all local blobs to S3
   migrate-blobs <did>      migrate blobs for a specific user to S3
   rebuild-mst <did>        rebuild MST from records table (recovery tool)
+  kem-keys                 add the key that spaces need to existing accounts;
+                           see kem-keys --help
 
 see also: gen-keys
 |}
@@ -377,6 +380,8 @@ let () =
       Lwt_main.run (migrate_blobs ~did ())
   | ["rebuild-mst"; did] ->
       Lwt_main.run (rebuild_mst ~did ())
+  | "kem-keys" :: args ->
+      Kem_keys.run args
   | ["help"] | ["--help"] | ["-h"] ->
       print_usage ()
   | cmd :: _ ->

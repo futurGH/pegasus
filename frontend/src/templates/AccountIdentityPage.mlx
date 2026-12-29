@@ -13,6 +13,7 @@ type props =
   ; csrf_token: string
   ; is_plc: bool
   ; credentials_json: string option [@default None]
+  ; did_web_keys_json: string option [@default None]
   ; error: string option [@default None]
   ; success: string option [@default None] }
 [@@deriving json]
@@ -24,6 +25,7 @@ let[@react.component] make
        ; csrf_token
        ; is_plc
        ; credentials_json
+       ; did_web_keys_json
        ; error
        ; success } :
         props ) () =
@@ -44,10 +46,27 @@ let[@react.component] make
         (string "identity")
       </h1>
       ( if not is_plc then
-          <p className="text-mist-100">
-            (string
-               "Identity management is only available for did:plc accounts." )
-          </p>
+          match did_web_keys_json with
+          | None ->
+              <p className="text-mist-100">
+                (string
+                   "Identity management is only available for did:plc accounts." )
+              </p>
+          | Some keys ->
+              <div>
+                <p className="text-mist-100 mb-4">
+                  (string
+                     "Your account uses did:web, so only you can change its \
+                      DID document. This server needs these keys to be in it, \
+                      next to anything else that you have there:" )
+                </p>
+                <pre
+                  className="w-full p-3 font-mono text-sm bg-feather-100 \
+                             border border-mist-60 rounded-xl text-mana-200 \
+                             whitespace-pre-wrap break-all select-all">
+                  (string keys)
+                </pre>
+              </div>
         else
           <div>
             <p className="text-mist-100 mb-4">
@@ -137,7 +156,7 @@ let[@react.component] make
                         <span
                           className="inline-flex items-center text-phoenix-100 \
                                      text-sm">
-                          <CircleAlertIcon className="w-4 h-4 mr-2" />
+                          <CircleAlertIcon className="w-4 h-4 mr-2 shrink-0" />
                           (string err)
                         </span>
                     | None ->
