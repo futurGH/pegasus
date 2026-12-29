@@ -475,8 +475,8 @@ let test_handles =
       Lwt.return_unit )
 
 let test_failures () =
-  let describe ?message status error =
-    Api.Account_.Migrate.describe_failure "Failed"
+  let describe ?pds ?message status error =
+    Api.Account_.Migrate.describe_failure ?pds "Failed"
       (Hermes.Xrpc_error {status; error; message})
   in
   List.iter
@@ -490,6 +490,10 @@ let test_failures () =
     ; ( "Failed: 404 UnknownError."
       , describe 404 "UnknownError" ~message:"<html>not found</html>" )
     ; ("Failed: 503 Down.", describe 503 "Down" ~message:"internal details")
+    ; ( "Failed. Your old PDS has had too many requests in a short time. Try \
+         again in a few minutes."
+      , describe 429 "RateLimitExceeded" ~pds:"old PDS"
+          ~message:"Rate Limit Exceeded" )
     ; ("Failed: 400 a b.", describe 400 "a\n\u{202e}b")
     ; ("Failed: 400.", describe 400 "\n") ]
 

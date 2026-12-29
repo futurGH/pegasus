@@ -102,7 +102,16 @@ let friendly_exception = function
   | exn ->
       Printexc.to_string exn
 
-(* returns the rev of the repo that's here now *)
+let describe_commit ({commit; _} : Repository.t) =
+  Option.map
+    (fun (cid, commit) -> (Cid.to_string cid, commit.User_store.Types.rev))
+    commit
+
+let get_local_commit did =
+  try%lwt Repository.load did |> Lwt.map describe_commit
+  with _ -> Lwt.return_none
+
+(* returns the cid and rev of the commit that's here now *)
 let import_repo ?signing_keys ?before_replacing ~did car_stream =
   let started = Unix.gettimeofday () in
   let%lwt result =
@@ -120,20 +129,7 @@ let import_repo ?signing_keys ?before_replacing ~did car_stream =
       Log.err (fun log ->
           log "migration %s: repository import failed after %.3fs: %s" did
             elapsed (Printexc.to_string e) ) ) ;
-  Lwt.return
-    (Result.map
-       (fun ({commit; _} : Repository.t) ->
-         Option.map (fun (_, commit) -> commit.User_store.Types.rev) commit )
-       result )
-
-let get_local_commit did =
-  try%lwt
-    let%lwt {commit; _} = Repository.load did in
-    Lwt.return
-      (Option.map
-         (fun (cid, commit) -> (Cid.to_string cid, commit.User_store.Types.rev))
-         commit )
-  with _ -> Lwt.return_none
+  Lwt.return (Result.map describe_commit result)
 
 let count_local_records did =
   try%lwt
@@ -146,7 +142,7 @@ let count_local_records did =
    nothing else tells that apart from the person having deleted them *)
 let is_much_smaller ~here ~there = 2 * there < here
 
-exception Much_smaller of {here: int; there: int}
+exception Much_smaller of State.local_repo
 
 type sync_result =
   | Unchanged of State.t
@@ -169,6 +165,9 @@ let signing_keys ~old_signing_key did =
   | _ ->
       Lwt.return keys
 
+(* a repo is kept in memory until all of it is there *)
+let repo_imports = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
+
 (* makes the repo that's here the same as the one on the old PDS, unless the person
    chose to keep it *)
 let sync_repo ?signing_keys:keys (state : State.t) client db :
@@ -177,13 +176,6 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
   let signing_keys =
     Option.value keys
       ~default:(signing_keys ~old_signing_key:state.old_signing_key)
-  in
-  let ask ~here ~there =
-    let%lwt head =
-      get_local_commit did
-      |> Lwt.map (Option.fold ~none:"" ~some:(fun (cid, _) -> cid))
-    in
-    Lwt.return_ok (Undecided {state with local_repo= Ask {here; there; head}})
   in
   (* it can take minutes until all of the repo has arrived. by then, the account
      could have been moved, used and deleted from another browser *)
@@ -198,27 +190,36 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
     ( match state.imported_rev with
     | Some imported when commit.rev < imported ->
         failwith
-          "your old PDS sent an older copy than it did before. Please try \
+          "your current PDS sent an older copy than it did before. Please try \
            again in a moment."
     | _ ->
         () ) ;
     if state.local_repo = Undecided then
       let%lwt here = count_local_records did in
       if is_much_smaller ~here ~there:record_count then
-        Lwt.fail (Much_smaller {here; there= record_count})
+        let%lwt commit = get_local_commit did in
+        let head = Option.fold ~none:"" ~some:fst commit in
+        Lwt.fail (Much_smaller (Ask {here; there= record_count; head}))
       else Lwt.return_unit
     else Lwt.return_unit
   in
   let import () =
+    Lwt_pool.use repo_imports
+    @@ fun () ->
     match%lwt Remote.fetch_repo ~did client with
     | Error e ->
         Lwt.return_error (Failed e)
     | Ok car_stream -> (
       match%lwt import_repo ~signing_keys ~before_replacing ~did car_stream with
-      | Ok imported_rev ->
-          Lwt.return_ok (Imported {state with local_repo= Replace; imported_rev})
-      | Error (Much_smaller {here; there}) ->
-          ask ~here ~there
+      | Ok commit ->
+          Lwt.return_ok
+            (Imported
+               { state with
+                 local_repo= Replace
+               ; imported_rev= Option.map snd commit
+               ; head= Option.map fst commit } )
+      | Error (Much_smaller local_repo) ->
+          Lwt.return_ok (Undecided {state with local_repo})
       | Error e ->
           Lwt.return_error
             (Failed ("Failed to import repository: " ^ friendly_exception e)) )
@@ -230,106 +231,123 @@ let sync_repo ?signing_keys:keys (state : State.t) client db :
       let%lwt local = get_local_commit did in
       match (state.local_repo, local) with
       | Keep {head}, Some (cid, _) when cid = head ->
-          Lwt.return_ok (Unchanged state)
+          Lwt.return_ok (Unchanged {state with head= Some head})
       | Keep _, _ ->
           Lwt.return_error Kept_copy_gone
-      | local_repo, _ -> (
-          let%lwt there =
-            match%lwt Remote.get_latest_commit ~did client with
-            | Ok cid ->
-                Lwt.return_some cid
-            | Error e ->
-                Log.warn (fun log -> log "migration %s: %s" did e) ;
-                Lwt.return_none
-          in
-          match local with
-          | Some (cid, rev) when Some cid = there ->
-              Lwt.return_ok
-                (Unchanged
-                   {state with local_repo= Replace; imported_rev= Some rev} )
-          | _ when local_repo <> Undecided ->
-              import ()
-          | _ -> (
-              let%lwt here = count_local_records did in
-              (* if this fails, they're counted once the repo has arrived *)
-              let%lwt there =
-                if here = 0 then Lwt.return_none
-                else
-                  match%lwt Remote.count_records client with
-                  | Ok there ->
-                      Lwt.return_some there
-                  | Error e ->
-                      Log.warn (fun log -> log "migration %s: %s" did e) ;
-                      Lwt.return_none
-              in
-              match there with
-              | Some there when is_much_smaller ~here ~there ->
-                  ask ~here ~there
-              | _ ->
-                  import () ) ) )
+      | _, Some (cid, rev) -> (
+        match%lwt Remote.get_latest_commit ~did client with
+        | Ok there when there = cid ->
+            Lwt.return_ok
+              (Unchanged
+                 { state with
+                   local_repo= Replace
+                 ; imported_rev= Some rev
+                 ; head= Some cid } )
+        | Ok _ ->
+            import ()
+        | Error e ->
+            Log.warn (fun log -> log "migration %s: %s" did e) ;
+            import () )
+      | _, None ->
+          import () )
+
+(* why the rest of a batch wasn't tried *)
+type stopped =
+  | Rate_limited of {wait_until: float}
+  | Too_slow of {last_tried: string}
+
+type blob_batch = {imported: int; stopped: stopped option}
+
+(* seconds until no more blobs are asked for. other people wait for their turn, and
+   browsers don't wait forever *)
+let max_batch_duration = ref 30.
+
+let blob_imports = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
 
 let import_blobs_batch ~did ~cids client =
+  Lwt_pool.use blob_imports
+  @@ fun () ->
   let%lwt user_db = User_store.connect ~create:true did in
   let cids = List.sort_uniq String.compare cids in
   let pool = Lwt_pool.create 6 (fun () -> Lwt.return_unit) in
+  let until = Unix.gettimeofday () +. !max_batch_duration in
+  let is_late () = Unix.gettimeofday () > until in
+  let wait_until = ref None in
+  let last_tried = ref "" in
+  let is_too_slow = ref false in
   let fetch_one cid_str =
     let rec attempt remaining =
       match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
-      | Error _ when remaining > 1 ->
+      | Error (Wait_until time) ->
+          wait_until := Some time ;
+          Lwt.return_none
+      | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
           attempt (remaining - 1)
-      | Error e ->
+      | Error (Unavailable e) ->
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
-          Lwt.return_error cid_str
+          Lwt.return_none
       | Ok (data, mimetype) -> (
         match Cid.of_string cid_str with
         | Error e ->
             Log.warn (fun log ->
                 log "migration %s: source returned invalid blob CID %s: %s" did
                   cid_str e ) ;
-            Lwt.return_error cid_str
+            Lwt.return_none
         | Ok cid -> (
             let actual = Cid.create cid.codec data in
             if not (Cid.equal actual cid) then (
               Log.warn (fun log ->
                   log "migration %s: blob contents do not match CID %s" did
                     cid_str ) ;
-              Lwt.return_error cid_str )
+              Lwt.return_none )
             else
               try%lwt
                 let%lwt storage = Blob_store.put ~did ~cid ~data in
-                Lwt.return_ok
+                Lwt.return_some
                   (cid, mimetype, Blob_store.storage_to_string storage)
               with exn ->
                 Log.warn (fun log ->
                     log "migration %s: failed to store blob %s: %s" did cid_str
                       (Printexc.to_string exn) ) ;
-                Lwt.return_error cid_str ) )
+                Lwt.return_none ) )
     in
-    Lwt_pool.use pool (fun () -> attempt 3)
+    Lwt_pool.use pool (fun () ->
+        if !wait_until <> None then Lwt.return_none
+        else if is_late () then (
+          is_too_slow := true ;
+          Lwt.return_none )
+        else (
+          last_tried := cid_str ;
+          attempt 3 ) )
   in
-  let%lwt results = Lwt_list.map_p fetch_one cids in
-  let stored = List.filter_map Result.to_option results in
-  let imported = List.length stored in
-  let failed = List.length cids - imported in
-  match%lwt
-    Lwt.catch
-      (fun () ->
-        let%lwt () = User_store.put_blobs user_db stored in
-        Lwt.return_ok () )
-      (fun exn -> Lwt.return_error exn)
-  with
-  | Ok () ->
-      Log.info (fun log ->
-          log "migration %s: blob batch complete imported=%d failed=%d" did
-            imported failed ) ;
-      Lwt.return (imported, failed)
-  | Error exn ->
+  let%lwt stored = Lwt_list.map_p fetch_one cids in
+  let stored = List.filter_map Fun.id stored in
+  let%lwt imported =
+    try%lwt
+      let%lwt () = User_store.put_blobs user_db stored in
+      Lwt.return (List.length stored)
+    with exn ->
       Log.err (fun log ->
           log "migration %s: failed to index blob batch: %s" did
             (Printexc.to_string exn) ) ;
-      Lwt.return (0, List.length cids)
+      Lwt.return 0
+  in
+  Log.info (fun log ->
+      log "migration %s: blob batch complete imported=%d missing=%d" did
+        imported
+        (List.length cids - imported) ) ;
+  let stopped =
+    match !wait_until with
+    | Some wait_until ->
+        Some (Rate_limited {wait_until})
+    | None when !is_too_slow ->
+        Some (Too_slow {last_tried= !last_tried})
+    | None ->
+        None
+  in
+  Lwt.return {imported; stopped}
 
 let list_missing_blobs ~did ~limit ~cursor =
   try%lwt
@@ -370,8 +388,9 @@ let count_missing_blobs ~did =
   with exn ->
     Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)
 
-(* an account that was here before can have a new handle by now. returns the one
-   to use, which is the one from before if the DID document has none *)
+(* an account that was here before can have a new handle by now, and it can change
+   until the identity moves. returns the one to use, which is the one from before
+   if the DID document has none, or one that couldn't be chosen here *)
 let update_handle ~did ~handle db =
   let handle = String.lowercase_ascii handle in
   match%lwt
@@ -382,7 +401,9 @@ let update_handle ~did ~handle db =
   | None, _ ->
       Lwt.return_error "Account not found"
   | Some actor, _
-    when actor.handle = handle || not (Record_validator.is_handle handle) ->
+    when actor.handle = handle
+         || (not (Record_validator.is_handle handle))
+         || Result.is_error (Identity_util.validate_handle handle) ->
       Lwt.return_ok actor.handle
   | _, Some _ ->
       Lwt.return_error

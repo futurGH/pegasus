@@ -3,11 +3,19 @@ open React
 (* putting this inline messes with ocamlformat-mlx *)
 let req_marker = " *"
 
+(* defaultValue only means something to react, so the server sends it as the value *)
+let initial_value value defaultValue = (value, defaultValue) [@@platform js]
+
+let initial_value value defaultValue =
+  ((if value = None then defaultValue else value), None)
+[@@platform native]
+
 let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
     ?(sr_only = false) ?value ?defaultValue ?placeholder ?autoComplete ?pattern
     ?inputMode ?(required = false) ?(disabled = false) ?trailing
     ?(showIndicator = true) ?onChange () =
   let id = Option.value id ~default:name in
+  let value, defaultValue = initial_value value defaultValue in
   let placeholder = if label <> None && sr_only then label else placeholder in
   let input =
     <input

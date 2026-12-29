@@ -22,10 +22,15 @@ let session_to_yojson_with_pds ~old_pds session =
   in
   Hermes.session_to_yojson session_with_pds
 
-let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?identifier
-    ?old_pds ?invite_code ?(old_account_deactivated = false)
-    ?old_account_deactivation_error ?(notices = []) ?error ?message step =
+(* these skip the plc token step and get activated right after the data import *)
+let is_did_web did = String.starts_with ~prefix:"did:web:" did
+
+let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?actor ?did
+    ?handle ?identifier ?old_pds ?invite_code ?blobs_failed
+    ?(old_account_deactivated = false) ?old_account_deactivation_error
+    ?(notices = []) ?error ?message step =
   let get f = Option.map f state in
+  let get_or value f = if value = None then get f else value in
   let records_here, records_there =
     match state with
     | Some {local_repo= Ask {here; there; _}; _} ->
@@ -38,16 +43,30 @@ let render (ctx : Xrpc.context) ?status ?(state : State.t option) ?identifier
     ; invite_required= Env.invite_required
     ; hostname= Env.hostname
     ; step
-    ; did= get (fun {did; _} -> did)
-    ; handle= get (fun {handle; _} -> handle)
-    ; old_pds= (if old_pds = None then get (fun s -> s.old_pds) else old_pds)
+    ; did= get_or did (fun {did; _} -> did)
+    ; handle= get_or handle (fun {handle; _} -> handle)
+    ; old_pds= get_or old_pds (fun {old_pds; _} -> old_pds)
     ; identifier
     ; invite_code
     ; blobs_imported=
         get (fun {blobs_imported; _} -> blobs_imported)
         |> Option.value ~default:0
     ; blobs_failed=
-        get (fun {blobs_failed; _} -> blobs_failed) |> Option.value ~default:0
+        get_or blobs_failed (fun {blobs_failed; _} -> blobs_failed)
+        |> Option.value ~default:0
+    ; blobs_wait=
+        get (fun {blobs_wait_until; _} ->
+            max 0 (blobs_wait_until - int_of_float (Unix.gettimeofday ())) )
+        |> Option.value ~default:0
+    ; did_document=
+        Option.map
+          (fun ({did; signing_key; _} : Data_store.Types.actor) ->
+            let key = Plc.did_key_of_multikey signing_key in
+            { Frontend.MigratePage.domain=
+                String.sub did 8 (String.length did - 8)
+            ; endpoint= Env.host_endpoint
+            ; signing_key= String.sub key 8 (String.length key - 8) } )
+          actor
     ; old_account_deactivated
     ; old_account_deactivation_error
     ; notices
@@ -86,6 +105,44 @@ let resume_from_state (state : State.t) =
       let%lwt client = Hermes.resume manager ~session () in
       Lwt.return_ok client
 
+(* where an unfinished move is *)
+let show_step ctx ~(actor : Data_store.Types.actor) ?status ?error ?message
+    (state : State.t) =
+  match state with
+  | {local_repo= Ask _; _} ->
+      render ctx ?status ~state ?error ?message "choose_repo"
+  | {plc_requested= true; did; _} when is_did_web did ->
+      render ctx ?status ~state ~actor ?error ?message "update_did"
+  | {plc_requested= true; _} ->
+      render ctx ?status ~state ?error ?message "enter_plc_token"
+  | {blob_failures_blocked= true; _} ->
+      render ctx ?status ~state ?error ?message "blob_failures"
+  | _ ->
+      (* goes on by itself, so there's nothing to explain *)
+      render ctx ?status ~state "importing_data"
+
+let get_moved_account did db =
+  match%lwt Data_store.get_actor_by_identifier did db with
+  | Some ({deactivated_at= None; _} as actor) when actor.did = did -> (
+    match%lwt State.check_identity ~actor with
+    | Ok Here ->
+        Lwt.return_some actor
+    | _ ->
+        Lwt.return_none )
+  | _ ->
+      Lwt.return_none
+
+(* [is_theirs] is whether this browser is known to belong to the account's owner *)
+let show_finished ctx ~is_theirs ({did; handle; _} : Data_store.Types.actor) =
+  let%lwt blobs_failed =
+    if is_theirs then
+      Ops.count_missing_blobs ~did |> Lwt.map (Result.value ~default:0)
+    else Lwt.return 0
+  in
+  render ctx ~did ~handle ~blobs_failed
+    ~notices:["If you're asked to sign in, use the password from your old PDS."]
+    "complete"
+
 (* the move can have been finished in the meantime, from another browser or by the
    same form being sent twice. that's what the person should hear about then, and
    not why this request failed *)
@@ -95,45 +152,66 @@ let unless_finished (ctx : Xrpc.context) (state : State.t) f =
       f actor
   | Error e -> (
       let%lwt () = State.clear ctx.req in
-      let%lwt here =
-        match%lwt Data_store.get_actor_by_identifier state.did ctx.db with
-        | Some ({deactivated_at= None; _} as actor) -> (
-          match%lwt State.check_identity ~actor with
-          | Ok Here ->
-              Lwt.return_some actor
-          | _ ->
-              Lwt.return_none )
-        | _ ->
-            Lwt.return_none
-      in
-      match here with
-      | Some {handle; _} ->
-          render ctx ~state:{state with handle}
-            ~notices:
-              ["If you're asked to sign in, use the password from your old PDS."]
-            "complete"
+      match%lwt get_moved_account state.did ctx.db with
+      | Some actor ->
+          show_finished ctx ~is_theirs:true actor
       | None ->
           render_error ctx e )
 
-(* for a step that continues an unfinished move *)
-let with_state (ctx : Xrpc.context) f =
+(* for a step that continues an unfinished move. every form says which account it's
+   for, because there's only one unfinished move per browser, and another tab can
+   have started one for another account *)
+let with_state (ctx : Xrpc.context) fields f =
+  let did = List.assoc_opt "did" fields in
   match State.get ctx.req with
-  | None ->
-      render_error ctx
-        "There's no unfinished migration in this browser. If yours has just \
-         completed, you can sign in. Otherwise, please start over."
+  | None -> (
+      let%lwt moved =
+        match did with
+        | Some did ->
+            get_moved_account did ctx.db
+        | None ->
+            Lwt.return_none
+      in
+      match moved with
+      | Some actor ->
+          let%lwt is_theirs = Session.is_logged_in ctx.req actor.did in
+          show_finished ctx ~is_theirs actor
+      | None ->
+          render_error ctx
+            "There's no unfinished migration in this browser. If yours has \
+             just completed, you can sign in. Otherwise, please start over." )
   | Some state -> (
       unless_finished ctx state
-      @@ fun _ ->
-      match%lwt resume_from_state state with
-      | Error e ->
-          render_error ctx e
-      | Ok old_client ->
-          f ~old_client state )
+      @@ fun actor ->
+      if did <> Some state.did then
+        let error =
+          if did = None then
+            "That page was out of date, so nothing was changed. Please \
+             continue here."
+          else
+            Printf.sprintf
+              "You've started moving another account in this browser, so the \
+               one on that page can't be continued. This is where @%s is."
+              state.handle
+        in
+        match state with
+        | {local_repo= Ask _; _}
+        | {plc_requested= true; _}
+        | {blob_failures_blocked= true; _} ->
+            show_step ctx ~actor ~status:`Bad_Request ~error state
+        | _ ->
+            (* the page for copying files continues by itself *)
+            render_error ctx ~state ~step:"error" error
+      else
+        match%lwt resume_from_state state with
+        | Error e ->
+            render_error ctx e
+        | Ok old_client ->
+            f ~old_client state )
 
 (* the same, but only once it's clear which copy of the repo to use *)
-let with_chosen_repo ctx f =
-  with_state ctx
+let with_chosen_repo ctx fields f =
+  with_state ctx fields
   @@ fun ~old_client (state : State.t) ->
   match state.local_repo with
   | Ask _ ->
@@ -145,28 +223,17 @@ let validate_authenticated_session ~did (session : Hermes.session) =
   if session.did = did then Ok ()
   else Error "The authenticated account does not match the resolved identity"
 
-(* these skip the plc token step and get activated right after the data import *)
-let is_did_web did = String.starts_with ~prefix:"did:web:" did
-
-(* what the person has to change in their did.json, if it isn't right yet *)
-let describe_did_web ~(actor : Data_store.Types.actor)
-    (identity : State.identity) =
-  let domain = String.sub actor.did 8 (String.length actor.did - 8) in
-  let without_prefix key = String.sub key 8 (String.length key - 8) in
-  let key = without_prefix (Plc.did_key_of_multikey actor.signing_key) in
+(* what's wrong with the did.json of an account that's waiting for it *)
+let describe_did_web (identity : (State.identity, string) result) =
   match identity with
-  | Here_with_other_key _ ->
-      Printf.sprintf
-        "The .well-known/did.json at %s points to this PDS now, but its \
-         #atproto key isn't the right one yet. Please set its \
-         publicKeyMultibase to %s, then try again."
-        domain key
-  | Here | Elsewhere ->
-      Printf.sprintf
-        "Your account uses did:web which requires manual configuration. Please \
-         update your .well-known/did.json at %s to point to this PDS (%s) and \
-         set the publicKeyMultibase of its #atproto key to %s, then try again."
-        domain Env.host_endpoint key
+  | Ok (Here_with_other_key _) ->
+      "It points to this PDS now, but the key isn't the right one yet."
+  | Ok (Here | Elsewhere) ->
+      "It doesn't point to this PDS yet. If you've just changed it, wait a \
+       moment and check again."
+  | Error _ ->
+      "We couldn't load it. Check that it's online and valid JSON, and try \
+       again."
 
 (* what's here if the identity of an account that's supposed to move here already
    points to this PDS *)
@@ -188,7 +255,14 @@ let describe_account_here did db =
 (* the ones that are left from an earlier stay stay as they are if this fails *)
 let copy_preferences (ctx : Xrpc.context) ~old_client (state : State.t) :
     State.t Lwt.t =
-  match%lwt Remote.fetch_preferences old_client with
+  match%lwt
+    match state.local_repo with
+    | Keep _ ->
+        (* they go with the copy that the person went back to *)
+        Lwt.return_error ()
+    | _ ->
+        Remote.fetch_preferences old_client |> Lwt_result.map_error ignore
+  with
   | Ok prefs ->
       let%lwt () =
         Data_store.put_preferences ~did:state.did
@@ -196,131 +270,32 @@ let copy_preferences (ctx : Xrpc.context) ~old_client (state : State.t) :
           ctx.db
       in
       Lwt.return {state with preferences_copied= true}
-  | Error _ ->
+  | Error () ->
       Lwt.return state
-
-(* where a move that was interrupted after the identity was updated ends up too *)
-let finish (ctx : Xrpc.context) ~old_client (state : State.t) =
-  let did = state.did in
-  unless_finished ctx state
-  @@ fun _ ->
-  let%lwt () =
-    match%lwt Ops.check_account_status ~did with
-    | Ok status ->
-        Log.info (fun log ->
-            log "migration %s: activating account, imported_blobs=%d/%d" did
-              status.imported_blobs status.expected_blobs ) ;
-        Lwt.return_unit
-    | Error e ->
-        Log.warn (fun log ->
-            log "migration %s: failed to check status before activation: %s" did
-              e ) ;
-        Lwt.return_unit
-  in
-  let%lwt {password_updated; email_in_use} =
-    Ops.update_login ~did ~email:state.email
-      ~new_password_hash:state.new_password_hash ctx.db
-  in
-  match%lwt Server.ActivateAccount.activate_account ~did ctx.db with
-  | exception exn ->
-      Log.err (fun log ->
-          log "migration %s: failed to activate account: %s" did
-            (Printexc.to_string exn) ) ;
-      let%lwt () = save ctx ~old_client {state with plc_requested= false} in
-      render_error ctx ~state ~step:"error"
-        "Your identity points to this PDS now, but your account couldn't be \
-         activated here."
-  | () ->
-      let%lwt () = Session.log_in_did ctx.req did in
-      let%lwt () = State.clear ctx.req in
-      let%lwt deactivation_result =
-        if state.blobs_failed = 0 then Remote.deactivate_account old_client
-        else Lwt.return_error "Skipped because some media is still missing"
-      in
-      let old_account_deactivated, old_account_deactivation_error =
-        match deactivation_result with
-        | Ok () ->
-            (true, None)
-        | Error e ->
-            Log.warn (fun log ->
-                log "migration %s: failed to deactivate old account: %s" did e ) ;
-            (false, Some e)
-      in
-      let%lwt email =
-        Data_store.get_actor_by_identifier did ctx.db
-        |> Lwt.map (Option.map (fun {Data_store.Types.email; _} -> email))
-      in
-      let notices =
-        List.filter_map Fun.id
-          [ ( if password_updated then
-                Some
-                  "From now on, sign in here with the password from your old \
-                   PDS. It replaces the one you had on this PDS before."
-              else None )
-          ; ( match (email_in_use, email) with
-            | Some in_use, Some email ->
-                Some
-                  (Printf.sprintf
-                     "Your email address here is still %s, because another \
-                      account on this PDS uses %s."
-                     email in_use )
-            | _ ->
-                None )
-          ; ( if state.preferences_copied then None
-              else
-                Some
-                  "We couldn't copy your app preferences, like muted words and \
-                   saved feeds, from your old PDS. Please check them in the \
-                   apps you use." ) ]
-      in
-      render ctx ~state ~old_account_deactivated ?old_account_deactivation_error
-        ~notices "complete"
-
-(* once everything has been copied, what's left is to update the identity *)
-let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
-  let%lwt state = copy_preferences ctx ~old_client state in
-  let state = {state with blob_failures_blocked= false} in
-  unless_finished ctx state
-  @@ fun actor ->
-  match%lwt State.check_identity ~actor with
-  | Ok Here ->
-      finish ctx ~old_client state
-  | identity when is_did_web state.did ->
-      let identity = Result.value identity ~default:State.Elsewhere in
-      let state = {state with plc_requested= false} in
-      let%lwt () = save ctx ~old_client state in
-      render ctx ~state ~error:(describe_did_web ~actor identity) "error"
-  | _ ->
-      let state = {state with plc_requested= true} in
-      let%lwt result = Remote.request_plc_signature old_client in
-      let%lwt () = save ctx ~old_client state in
-      let message, error =
-        match result with
-        | Ok () ->
-            ( "Data import complete! Check your email for a PLC confirmation \
-               code."
-            , None )
-        | Error e ->
-            Log.warn (fun log ->
-                log "migration %s: failed to request PLC signature: %s"
-                  state.did e ) ;
-            ( "Data import complete!"
-            , Some
-                ("We couldn't request the confirmation code automatically. " ^ e)
-            )
-      in
-      render ctx ~state ~message ?error "enter_plc_token"
 
 let show_missing_blobs ctx ~old_client (state : State.t) =
   let state =
     { state with
-      blobs_cursor= ""
-    ; plc_requested= false
+      plc_requested= false
     ; blob_failures_blocked= true
     ; missing_accepted= false }
   in
   let%lwt () = save ctx ~old_client state in
   render ctx ~state "blob_failures"
+
+(* the page goes on by itself, once the old PDS sends more *)
+let show_blob_progress ctx ~old_client ?wait_until (state : State.t) =
+  let blobs_wait_until =
+    Option.fold ~none:0 ~some:(fun t -> int_of_float (ceil t)) wait_until
+  in
+  let state =
+    { state with
+      blobs_wait_until
+    ; plc_requested= false
+    ; blob_failures_blocked= false }
+  in
+  let%lwt () = save ctx ~old_client state in
+  render ctx ~state "importing_data"
 
 (* copies blobs until there are none left, and then goes on with [next]. a request
    only does this for a while, because browsers don't wait forever. it shouldn't be
@@ -333,43 +308,47 @@ let rec import_blobs ?(until = Unix.gettimeofday () +. 15.) ctx ~old_client
     let* cids =
       Ops.list_missing_blobs ~did ~limit:50 ~cursor:state.blobs_cursor
     in
-    let%lwt imported, _failed =
-      if cids = [] then Lwt.return (0, 0)
+    let%lwt ({imported; stopped} : Ops.blob_batch) =
+      if cids = [] then Lwt.return {Ops.imported= 0; stopped= None}
       else Ops.import_blobs_batch old_client ~did ~cids
     in
     let* remaining = Ops.count_missing_blobs ~did in
-    match Mist.Util.last cids with
-    | None ->
-        Lwt.return_ok (imported, remaining, None)
-    | Some cursor ->
+    let state =
+      { state with
+        blobs_imported= state.blobs_imported + imported
+      ; blobs_failed= remaining }
+    in
+    match (stopped, Mist.Util.last cids) with
+    | _, _ when remaining = 0 ->
+        Lwt.return_ok (`Done {state with blobs_cursor= ""})
+    | Some (Rate_limited {wait_until}), _ ->
+        Lwt.return_ok (`Wait (state, wait_until))
+    | Some (Too_slow {last_tried}), _ ->
+        let state = {state with blobs_cursor= last_tried} in
+        (* the person can wait for the others, or go on without them *)
+        Lwt.return_ok (if imported = 0 then `Some_missing state else `More state)
+    | None, None ->
+        Lwt.return_ok (`Some_missing {state with blobs_cursor= ""})
+    | None, Some cursor ->
         let* rest = Ops.list_missing_blobs ~did ~limit:1 ~cursor in
         Lwt.return_ok
-          (imported, remaining, if rest = [] then None else Some cursor)
+          ( if rest = [] then `Some_missing {state with blobs_cursor= ""}
+            else `More {state with blobs_cursor= cursor} )
   in
   match result with
   | Error e ->
       let%lwt () = save ctx ~old_client state in
       render_error ctx ~state ~step:"error" e
-  | Ok (imported, remaining, cursor) -> (
-      let state =
-        { state with
-          blobs_imported= state.blobs_imported + imported
-        ; blobs_failed= remaining
-        ; blobs_cursor= Option.value cursor ~default:"" }
-      in
-      match cursor with
-      | _ when remaining = 0 ->
-          next {state with blobs_cursor= ""}
-      | Some _ when Unix.gettimeofday () < until ->
-          import_blobs ~until ctx ~old_client state ~next
-      | Some _ ->
-          let state =
-            {state with plc_requested= false; blob_failures_blocked= false}
-          in
-          let%lwt () = save ctx ~old_client state in
-          render ctx ~state "importing_data"
-      | None ->
-          show_missing_blobs ctx ~old_client state )
+  | Ok (`Done state) ->
+      next state
+  | Ok (`Wait (state, wait_until)) ->
+      show_blob_progress ctx ~old_client ~wait_until state
+  | Ok (`Some_missing state) ->
+      show_missing_blobs ctx ~old_client state
+  | Ok (`More state) when Unix.gettimeofday () < until ->
+      import_blobs ~until ctx ~old_client state ~next
+  | Ok (`More state) ->
+      show_blob_progress ctx ~old_client state
 
 (* like import_blobs, but in a single request, because the person has already
    entered their code. [known] are the ones they chose to go on without *)
@@ -386,24 +365,35 @@ let import_new_blobs ctx ~old_client ~known (state : State.t) ~next =
   if List.length cids > 500 then
     import_blobs ctx ~old_client {state with blobs_cursor= ""} ~next
   else
-    let%lwt imported =
+    let%lwt imported, stopped =
       Lwt_list.fold_left_s
-        (fun total cids ->
-          let%lwt imported, _failed =
-            Ops.import_blobs_batch old_client ~did ~cids
-          in
-          Lwt.return (total + imported) )
-        0
+        (fun (total, stopped) cids ->
+          if stopped <> None then Lwt.return (total, stopped)
+          else
+            let%lwt {imported; stopped} =
+              Ops.import_blobs_batch old_client ~did ~cids
+            in
+            Lwt.return (total + imported, stopped) )
+        (0, None)
         (User_store.Bulk.chunk_list 50 cids)
     in
     let%lwt remaining, still_missing = list_new () in
     let state =
       { state with
         blobs_imported= state.blobs_imported + imported
-      ; blobs_failed= remaining }
+      ; blobs_failed= remaining
+      ; blobs_cursor= "" }
     in
-    if still_missing = [] then next state
-    else show_missing_blobs ctx ~old_client state
+    let continue = {state with missing_accepted= false} in
+    match stopped with
+    | _ when still_missing = [] ->
+        next state
+    | Some (Rate_limited {wait_until}) ->
+        show_blob_progress ctx ~old_client ~wait_until continue
+    | Some (Too_slow _) when imported > 0 ->
+        show_blob_progress ctx ~old_client continue
+    | _ ->
+        show_missing_blobs ctx ~old_client state
 
 let choose_repo ctx ~old_client state =
   let%lwt () = save ctx ~old_client state in
@@ -416,21 +406,10 @@ let kept_copy_gone ctx ~old_client (state : State.t) =
     "The copy on this PDS has been replaced in the meantime, so you can't go \
      back to it. Try again to continue with the one from your current PDS."
 
-let import_data ctx ~old_client (state : State.t) ~on_error =
-  match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
-  | Ok (Unchanged state | Imported state) ->
-      import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
-  | Ok (Undecided state) ->
-      choose_repo ctx ~old_client state
-  | Error Kept_copy_gone ->
-      kept_copy_gone ctx ~old_client state
-  | Error (Failed e) ->
-      unless_finished ctx state (fun _ -> on_error e)
-
 (* the old PDS stays in use while the person waits for their code or updates their
    DID document. this copies what changed there before the identity moves, because
    nothing is copied after that *)
-let with_latest_changes ctx ~old_client ~step ~is_here (state : State.t) ~next =
+let with_latest_changes ctx ~old_client ~is_here (state : State.t) ~next =
   let%lwt known =
     if state.missing_accepted then Ops.list_all_missing_blobs ~did:state.did
     else Lwt.return []
@@ -446,17 +425,21 @@ let with_latest_changes ctx ~old_client ~step ~is_here (state : State.t) ~next =
       kept_copy_gone ctx ~old_client state
   | Error (Failed e) ->
       unless_finished ctx state
-      @@ fun _ ->
+      @@ fun actor ->
       let%lwt () = save ctx ~old_client state in
-      render_error ctx ~state ~step
-        ( if is_here then
-            "Your identity points to this PDS now, but we couldn't copy the \
-             latest changes from your old PDS. Try again in a moment. If your \
-             old PDS is gone for good, you can also sign in here and \
-             reactivate your account without them. " ^ e
-          else
-            "We couldn't copy the latest changes from your old PDS, so your \
-             account hasn't moved yet. " ^ e )
+      let error =
+        if is_here then
+          "Your identity points to this PDS now, but we couldn't copy the \
+           latest changes from your old PDS. Try again in a moment. If your \
+           old PDS is gone for good, you can also sign in here and reactivate \
+           your account without them. " ^ e
+        else
+          "We couldn't copy the latest changes from your current PDS, so your \
+           account hasn't moved yet. " ^ e
+      in
+      if state.plc_requested then
+        show_step ctx ~actor ~status:`Bad_Request ~error state
+      else render_error ctx ~state ~step:"error" error
 
 let is_identity_here (state : State.t) db =
   match%lwt Data_store.get_actor_by_identifier state.did db with
@@ -465,71 +448,263 @@ let is_identity_here (state : State.t) db =
   | Some actor ->
       State.check_identity ~actor |> Lwt.map (( = ) (Ok State.Here))
 
+let complete (ctx : Xrpc.context) ~old_client (state : State.t)
+    ({password_updated; email_in_use} : Ops.login_update) =
+  let did = state.did in
+  let%lwt () = Session.log_in_did ctx.req did in
+  let%lwt () = State.clear ctx.req in
+  let%lwt old_account_deactivated, old_account_deactivation_error =
+    (* the missing media can still be recovered from there *)
+    if state.blobs_failed > 0 then Lwt.return (false, None)
+    else
+      match%lwt Remote.deactivate_account old_client with
+      | Ok () ->
+          Lwt.return (true, None)
+      | Error e ->
+          Log.warn (fun log ->
+              log "migration %s: failed to deactivate old account: %s" did e ) ;
+          Lwt.return (false, Some e)
+  in
+  let%lwt email =
+    Data_store.get_actor_by_identifier did ctx.db
+    |> Lwt.map (Option.map (fun {Data_store.Types.email; _} -> email))
+  in
+  let is_kept = match state.local_repo with Keep _ -> true | _ -> false in
+  let notices =
+    List.filter_map Fun.id
+      [ ( if password_updated then
+            Some
+              "From now on, sign in here with the password from your old PDS. \
+               It replaces the one you had on this PDS before."
+          else None )
+      ; ( match (email_in_use, email) with
+        | Some in_use, Some email ->
+            Some
+              (Printf.sprintf
+                 "Your email address here is still %s, because another account \
+                  on this PDS uses %s."
+                 email in_use )
+        | _ ->
+            None )
+      ; ( if state.preferences_copied || is_kept then None
+          else
+            Some
+              "We couldn't copy your app preferences, like muted words and \
+               saved feeds, from your old PDS. Please check them in the apps \
+               you use." ) ]
+  in
+  render ctx ~state ~old_account_deactivated ?old_account_deactivation_error
+    ~notices "complete"
+
+type refusal =
+  | Already_finished
+  | Repo_changed
+      (** from another browser, after this request made sure that it's the right
+          one *)
+  | Not_published of string
+
+(* the last step. [publish] updates the identity, unless it points here already.
+   where a move that was interrupted after that ends up too *)
+let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
+    (state : State.t) ~on_error =
+  let did = state.did in
+  let is_here = Option.is_none publish in
+  (* nothing else can change the repo while this runs, or before the account is
+     active. after that, nobody replaces it anymore *)
+  let prepare () =
+    let open Lwt_result.Syntax in
+    let* _ =
+      State.check_unfinished state ctx.db
+      |> Lwt_result.map_error (fun _ -> Already_finished)
+    in
+    let%lwt commit = Ops.get_local_commit did in
+    let* () =
+      if Option.map fst commit = state.head then Lwt.return_ok ()
+      else Lwt.return_error Repo_changed
+    in
+    let* () =
+      Option.value publish ~default:Lwt.return_ok ()
+      |> Lwt_result.map_error (fun e -> Not_published e)
+    in
+    let%lwt login =
+      Ops.update_login ~did ~email:state.email
+        ~new_password_hash:state.new_password_hash ctx.db
+    in
+    Lwt.return_ok login
+  in
+  match%lwt Server.ActivateAccount.activate_if ~did ctx.db ~prepare with
+  | Ok login ->
+      complete ctx ~old_client state login
+  | Error Already_finished ->
+      unless_finished ctx state (fun _ -> on_error State.already_active)
+  | Error (Not_published e) ->
+      on_error e
+  | Error Repo_changed when attempts > 1 ->
+      with_latest_changes ctx ~old_client ~is_here state ~next:(fun state ->
+          finish ~attempts:(attempts - 1) ?publish ctx ~old_client state
+            ~on_error )
+  | Error Repo_changed ->
+      on_error
+        "Your account is being moved from another browser too. Please close \
+         all other tabs with this page, and try again."
+  | exception exn ->
+      Log.err (fun log ->
+          log "migration %s: failed to activate account: %s" did
+            (Printexc.to_string exn) ) ;
+      if%lwt is_identity_here state ctx.db then
+        let state = {state with plc_requested= false} in
+        let%lwt () = save ctx ~old_client state in
+        render_error ctx ~state ~step:"error"
+          "Your identity points to this PDS now, but your account couldn't be \
+           activated here."
+      else on_error "Something went wrong, so your account hasn't moved yet."
+
+(* once everything has been copied, what's left is to update the identity *)
+let finish_import (ctx : Xrpc.context) ~old_client (state : State.t) =
+  let%lwt state = copy_preferences ctx ~old_client state in
+  let has_tried = state.plc_requested in
+  let state = {state with blob_failures_blocked= false; plc_requested= true} in
+  unless_finished ctx state
+  @@ fun actor ->
+  let show ?error ?message state =
+    let%lwt () = save ctx ~old_client state in
+    show_step ctx ~actor ?error ?message state
+  in
+  match%lwt State.check_identity ~actor with
+  | Ok Here ->
+      let%lwt handle =
+        match%lwt Id_resolver.Did.resolve state.did with
+        | Ok {also_known_as= Some names; _} -> (
+          match Remote.find_handle names with
+          | Some handle ->
+              Ops.update_handle ~did:state.did ~handle ctx.db
+              |> Lwt.map (Result.value ~default:actor.handle)
+          | None ->
+              Lwt.return actor.handle )
+        | _ ->
+            Lwt.return actor.handle
+      in
+      (* it can have been a while since the repo was copied, and nothing else has
+         made sure yet that it's still the latest *)
+      with_latest_changes ctx ~old_client ~is_here:true {state with handle}
+        ~next:(fun state ->
+          finish ctx ~old_client state ~on_error:(fun error ->
+              show ~error state ) )
+  | identity when is_did_web state.did ->
+      let error =
+        if has_tried then Some (describe_did_web identity) else None
+      in
+      show ?error state
+  | _ -> (
+    match%lwt Remote.request_plc_signature old_client with
+    | Ok () ->
+        show state
+          ~message:
+            "Data import complete! Check your email for a confirmation code."
+    | Error e ->
+        show state
+          ~error:
+            ("We couldn't request the confirmation code automatically. " ^ e) )
+
+let import_data ctx ~old_client (state : State.t) ~on_error =
+  match%lwt Ops.sync_repo state old_client ctx.Xrpc.db with
+  | Ok (Unchanged state | Imported state) ->
+      import_blobs ctx ~old_client state ~next:(finish_import ctx ~old_client)
+  | Ok (Undecided state) ->
+      choose_repo ctx ~old_client state
+  | Error Kept_copy_gone ->
+      kept_copy_gone ctx ~old_client state
+  | Error (Failed e) ->
+      unless_finished ctx state (fun _ -> on_error e)
+
 let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t)
     =
   let did = state.did in
-  let fail e =
+  let on_error e =
+    (* if the form was sent twice, the other request can be about to finish *)
+    let%lwt () = User_store.with_account_lock did Lwt.return in
     unless_finished ctx state
     @@ fun _ ->
     let%lwt () = save ctx ~old_client state in
     render_error ctx ~state ~step:"enter_plc_token" e
   in
-  let%lwt old_credentials, current_keys_result =
+  let%lwt old_credentials, plc_data =
     Lwt.both
       (Remote.get_recommended_credentials old_client)
-      (Remote.get_plc_rotation_keys ~did)
+      (Remote.get_plc_data ~did)
   in
-  match (old_credentials, current_keys_result) with
+  match (old_credentials, plc_data) with
   | Error e, _ | _, Error e ->
-      fail ("Could not safely prepare the identity update: " ^ e)
-  | Ok old_credentials, Ok current_keys -> (
-      let old_pds_keys =
-        Option.value ~default:[] old_credentials.rotation_keys
-      in
-      let keys_to_preserve =
-        List.filter (fun k -> not (List.mem k old_pds_keys)) current_keys
-      in
-      (* accounts that lived here before might not have one yet *)
-      let%lwt () =
-        Data_store.add_kem_key ctx.db ~did
-          ~kem_key:
-            Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-      in
-      unless_finished ctx state
-      @@ fun actor ->
-      let credentials =
-        Plc.get_recommended_credentials ~handle:actor.handle
-          ~signing_key:actor.signing_key ~kem_key:actor.kem_key
-          ~extra_rotation_keys:keys_to_preserve ()
-      in
-      match%lwt
-        Remote.sign_plc_operation old_client ~token:plc_token ~credentials
-      with
-      | Error e ->
-          fail e
-      | Ok signed_operation -> (
+      on_error ("Could not safely prepare the identity update. " ^ e)
+  | Ok old_credentials, Ok {rotation_keys; handle} -> (
+    match%lwt
+      (* it can have changed since the move was started *)
+      Ops.update_handle ~did
+        ~handle:(Option.value handle ~default:state.handle)
+        ctx.db
+    with
+    | Error e ->
+        on_error e
+    | Ok handle -> (
+        let state = {state with handle} in
+        let old_pds_keys =
+          Option.value ~default:[] old_credentials.rotation_keys
+        in
+        let keys_to_preserve =
+          List.filter (fun k -> not (List.mem k old_pds_keys)) rotation_keys
+        in
+        (* accounts that lived here before might not have one yet *)
+        let%lwt () =
+          Data_store.add_kem_key ctx.db ~did
+            ~kem_key:
+              Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+        in
+        unless_finished ctx state
+        @@ fun actor ->
+        let credentials =
+          Plc.get_recommended_credentials ~handle:actor.handle
+            ~signing_key:actor.signing_key ~kem_key:actor.kem_key
+            ~extra_rotation_keys:keys_to_preserve ()
+        in
+        let open Lwt_result.Syntax in
         match%lwt
-          Plc.signed_operation_of_yojson signed_operation
-          |> Lwt_result.lift
-          |> fun r ->
-          Lwt_result.bind r (fun op ->
-              Ops.submit_plc_operation ~did ~handle:state.handle
-                ~kem_key:actor.kem_key ~operation:op ctx.db )
+          let* operation =
+            Remote.sign_plc_operation old_client ~token:plc_token ~credentials
+          in
+          Lwt.return (Plc.signed_operation_of_yojson operation)
         with
-        | Ok () ->
-            finish ctx ~old_client state
         | Error e ->
-            (* it can have been accepted even though the answer was lost *)
-            if%lwt is_identity_here state ctx.db then
-              finish ctx ~old_client state
-            else
-              fail
-                ( "Failed to submit PLC operation: " ^ e
-                ^ ". Codes only work once, so request a new one before you try \
-                   again." ) ) )
+            on_error e
+        | Ok operation ->
+            let publish () =
+              match%lwt
+                Ops.submit_plc_operation ~did ~handle:actor.handle
+                  ~kem_key:actor.kem_key ~operation ctx.db
+              with
+              | Ok () ->
+                  Lwt.return_ok ()
+              | Error e ->
+                  (* it can have been accepted even though the answer was lost *)
+                  if%lwt is_identity_here state ctx.db then Lwt.return_ok ()
+                  else Lwt.return_error e
+              | exception exn ->
+                  Log.warn (fun log ->
+                      log "migration %s: failed to submit PLC operation: %s" did
+                        (Printexc.to_string exn) ) ;
+                  if%lwt is_identity_here state ctx.db then Lwt.return_ok ()
+                  else Lwt.return_error "we couldn't reach the PLC directory"
+            in
+            finish ~publish ctx ~old_client state ~on_error:(fun e ->
+                let e = if String.ends_with ~suffix:"." e then e else e ^ "." in
+                on_error
+                  (Printf.sprintf
+                     "Your identity couldn't be updated: %s Codes only work \
+                      once, so request a new one before you try again."
+                     e ) ) ) )
 
-let start (ctx : Xrpc.context) ~old_client ~password ~invite_code ~did ~handle
-    ~old_pds ~old_signing_key =
+let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
+    ~did ~handle ~old_pds ~old_signing_key =
+  let render_error = render_error ~identifier ?invite_code in
   match Hermes.get_session old_client with
   | None ->
       render_error ctx "Internal error: session not found after login"
@@ -567,12 +742,14 @@ let start (ctx : Xrpc.context) ~old_client ~password ~invite_code ~did ~handle
                   ; blobs_imported= 0
                   ; blobs_failed= 0
                   ; blobs_cursor= ""
+                  ; blobs_wait_until= 0
                   ; plc_requested= false
                   ; blob_failures_blocked= false
                   ; deactivated_at
                   ; old_signing_key
                   ; local_repo= Undecided
                   ; imported_rev= None
+                  ; head= None
                   ; missing_accepted= false
                   ; preferences_copied= false
                   ; new_password_hash }
@@ -612,6 +789,7 @@ let handle_start_migration (ctx : Xrpc.context) fields =
     |> fun c ->
     Option.bind c (fun s -> if String.length s = 0 then None else Some s)
   in
+  let render_error = render_error ~identifier ?invite_code in
   if String.length identifier = 0 then
     render_error ctx "Please enter your handle or DID"
   else if String.length password = 0 then
@@ -632,8 +810,8 @@ let handle_start_migration (ctx : Xrpc.context) fields =
       | Remote.AuthNeeds2FA ->
           render ctx ~identifier ~old_pds ?invite_code "enter_2fa"
       | Remote.AuthSuccess old_client ->
-          start ctx ~old_client ~password ~invite_code ~did ~handle ~old_pds
-            ~old_signing_key )
+          start ctx ~old_client ~identifier ~password ~invite_code ~did ~handle
+            ~old_pds ~old_signing_key )
 
 let handle_submit_2fa (ctx : Xrpc.context) fields =
   let identifier =
@@ -651,9 +829,8 @@ let handle_submit_2fa (ctx : Xrpc.context) fields =
     List.assoc_opt "invite_code" fields |> Option.map String.trim
   in
   let password = List.assoc_opt "password" fields |> Option.value ~default:"" in
-  let ask_again ~old_pds =
-    render_error ctx ~step:"enter_2fa" ~identifier ~old_pds ?invite_code
-  in
+  let render_error = render_error ~identifier ?invite_code in
+  let ask_again ~old_pds = render_error ctx ~step:"enter_2fa" ~old_pds in
   if String.length auth_factor_token = 0 then
     ask_again ~old_pds "Please enter your authentication code"
   else
@@ -674,11 +851,11 @@ let handle_submit_2fa (ctx : Xrpc.context) fields =
       | Remote.AuthNeeds2FA ->
           ask_again ~old_pds "Invalid authentication code. Please try again."
       | Remote.AuthSuccess old_client ->
-          start ctx ~old_client ~password ~invite_code ~did ~handle ~old_pds
-            ~old_signing_key )
+          start ctx ~old_client ~identifier ~password ~invite_code ~did ~handle
+            ~old_pds ~old_signing_key )
 
-let handle_choose_repo (ctx : Xrpc.context) choice =
-  with_state ctx
+let handle_choose_repo (ctx : Xrpc.context) fields choice =
+  with_state ctx fields
   @@ fun ~old_client state ->
   let import local_repo =
     import_data ctx ~old_client {state with local_repo} ~on_error:(fun e ->
@@ -697,8 +874,8 @@ let handle_choose_repo (ctx : Xrpc.context) choice =
   | `Here, (Replace | Undecided) ->
       kept_copy_gone ctx ~old_client state
 
-let handle_continue_blobs (ctx : Xrpc.context) ~without_missing =
-  with_chosen_repo ctx
+let handle_continue_blobs (ctx : Xrpc.context) fields ~without_missing =
+  with_chosen_repo ctx fields
   @@ fun ~old_client state ->
   let state =
     if without_missing then {state with missing_accepted= true} else state
@@ -710,29 +887,31 @@ let handle_continue_blobs (ctx : Xrpc.context) ~without_missing =
   in
   if is_did_web state.did then
     let%lwt is_here = is_identity_here state ctx.db in
-    with_latest_changes ctx ~old_client ~step:"error" ~is_here state ~next
+    with_latest_changes ctx ~old_client ~is_here state ~next
   else next state
 
 let handle_submit_plc_token (ctx : Xrpc.context) fields =
-  with_chosen_repo ctx
+  with_chosen_repo ctx fields
   @@ fun ~old_client state ->
   let plc_token =
     List.assoc_opt "plc_token" fields |> Option.value ~default:"" |> String.trim
   in
   if String.length plc_token = 0 then
     render_error ctx ~step:"enter_plc_token" ~state
-      "Please enter the PLC token from your email"
+      "Please enter the confirmation code from your email"
   else
     (* the identity can have been updated by an earlier attempt already *)
     let%lwt is_here = is_identity_here state ctx.db in
-    with_latest_changes ctx ~old_client ~step:"enter_plc_token" ~is_here state
-      ~next:(fun state ->
+    with_latest_changes ctx ~old_client ~is_here state ~next:(fun state ->
         let%lwt state = copy_preferences ctx ~old_client state in
-        if is_here then finish ctx ~old_client state
+        if is_here then
+          finish ctx ~old_client state ~on_error:(fun e ->
+              let%lwt () = save ctx ~old_client state in
+              render_error ctx ~state ~step:"enter_plc_token" e )
         else update_identity ctx ~old_client ~plc_token state )
 
-let handle_resend_plc_token (ctx : Xrpc.context) =
-  with_chosen_repo ctx
+let handle_resend_plc_token (ctx : Xrpc.context) fields =
+  with_chosen_repo ctx fields
   @@ fun ~old_client state ->
   let%lwt result = Remote.request_plc_signature old_client in
   let%lwt () = save ctx ~old_client state in
@@ -743,69 +922,102 @@ let handle_resend_plc_token (ctx : Xrpc.context) =
       render ctx ~state ~message:"Confirmation code resent! Check your email."
         "enter_plc_token"
 
-let get_handler =
-  Xrpc.handler (fun ctx ->
-      match State.get ctx.req with
-      | None ->
-          render ctx "enter_credentials"
-      | Some state ->
-          unless_finished ctx state
-          @@ fun _ ->
-          render ctx ~state
-            ( match state with
-            | {local_repo= Ask _; _} ->
-                "choose_repo"
-            | {plc_requested= true; _} ->
-                "enter_plc_token"
-            | {blob_failures_blocked= true; _} ->
-                "blob_failures"
-            | _ ->
-                "importing_data" ) )
+(* cancelling only applies to the move that the page was about *)
+let handle_cancel (ctx : Xrpc.context) fields =
+  let%lwt () =
+    match State.get ctx.req with
+    | Some {did; _} when List.assoc_opt "did" fields = Some did ->
+        State.clear ctx.req
+    | _ ->
+        Lwt.return_unit
+  in
+  render ctx "enter_credentials"
 
-let migration_request_pool = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
+(* the same as loading the page again, but says why nothing happened *)
+let show_current (ctx : Xrpc.context) ?status ?identifier ?(wait = Fun.id) error
+    =
+  match State.get ctx.req with
+  | None ->
+      render ctx ?status ?identifier ?error "enter_credentials"
+  | Some state ->
+      unless_finished ctx state
+      @@ fun actor -> show_step ctx ~actor ?status ?error (wait state)
+
+let get_handler = Xrpc.handler (fun ctx -> show_current ctx None)
+
+let rate_limits =
+  [ Xrpc.Route
+      { duration_ms= Util.Time.hour
+      ; points= 120
+      ; calc_key= None
+      ; calc_points= None }
+  ; Route
+      { duration_ms= Util.Time.day
+      ; points= 300
+      ; calc_key= None
+      ; calc_points= None } ]
+
+let show_rate_limit (ctx : Xrpc.context)
+    ({ms_before_next; _} : Rate_limiter.status) =
+  let seconds = (ms_before_next / 1000) + 1 in
+  let error =
+    Printf.sprintf
+      "There were too many requests from your network. Please try again in %s."
+      ( if seconds <= 60 then "a minute"
+        else Printf.sprintf "%d minutes" ((seconds + 59) / 60) )
+  in
+  let wait (state : State.t) =
+    let until = int_of_float (Unix.gettimeofday ()) + seconds in
+    {state with blobs_wait_until= max until state.blobs_wait_until}
+  in
+  show_current ctx ~status:`Too_Many_Requests ~wait (Some error)
 
 let post_handler =
-  Xrpc.handler
-    ~rate_limits:
-      [ Route
-          { duration_ms= Util.Time.hour
-          ; points= 120
-          ; calc_key= None
-          ; calc_points= None }
-      ; Route
-          { duration_ms= Util.Time.day
-          ; points= 300
-          ; calc_key= None
-          ; calc_points= None } ]
-    (fun ctx ->
-      Lwt_pool.use migration_request_pool (fun () ->
-          match%lwt Dream.form ctx.req with
-          | `Ok fields -> (
-              let action =
-                List.assoc_opt "action" fields
-                |> Option.value ~default:"" |> String.trim
-              in
-              match action with
-              | "start_migration" ->
-                  handle_start_migration ctx fields
-              | "continue_blobs" ->
-                  handle_continue_blobs ctx ~without_missing:false
-              | "continue_without_blobs" ->
-                  handle_continue_blobs ctx ~without_missing:true
-              | "use_old_pds_repo" ->
-                  handle_choose_repo ctx `Old_pds
-              | "use_local_repo" ->
-                  handle_choose_repo ctx `Here
-              | "cancel_migration" ->
-                  let%lwt () = State.clear ctx.req in
-                  render ctx "enter_credentials"
-              | "submit_plc_token" ->
-                  handle_submit_plc_token ctx fields
-              | "resend_plc_token" ->
-                  handle_resend_plc_token ctx
-              | "submit_2fa" ->
-                  handle_submit_2fa ctx fields
+  Xrpc.handler (fun ctx ->
+      match Xrpc.apply_rate_limits ~nsid:"migrate" rate_limits ctx with
+      | exception Rate_limiter.Rate_limit_exceeded status ->
+          show_rate_limit ctx status
+      | () -> (
+        match%lwt Dream.form ctx.req with
+        | `Ok fields -> (
+            let action =
+              List.assoc_opt "action" fields
+              |> Option.value ~default:"" |> String.trim
+            in
+            match action with
+            | "start_migration" ->
+                handle_start_migration ctx fields
+            | "continue_blobs" ->
+                handle_continue_blobs ctx fields ~without_missing:false
+            | "continue_without_blobs" ->
+                handle_continue_blobs ctx fields ~without_missing:true
+            | "use_old_pds_repo" ->
+                handle_choose_repo ctx fields `Old_pds
+            | "use_local_repo" ->
+                handle_choose_repo ctx fields `Here
+            | "cancel_migration" ->
+                handle_cancel ctx fields
+            | "submit_plc_token" ->
+                handle_submit_plc_token ctx fields
+            | "resend_plc_token" ->
+                handle_resend_plc_token ctx fields
+            | "submit_2fa" ->
+                handle_submit_2fa ctx fields
+            | _ ->
+                render_error ctx "Invalid action" )
+        | `Wrong_content_type ->
+            render_error ctx "Invalid form submission"
+        | form ->
+            (* pages can only be used for an hour, and not after the session
+                 has changed *)
+            let identifier =
+              match form with
+              | `Expired (fields, _) ->
+                  List.assoc_opt "identifier" fields
               | _ ->
-                  render_error ctx "Invalid action" )
-          | _ ->
-              render_error ctx "Invalid form submission" ) )
+                  None
+            in
+            show_current ctx ~status:`Bad_Request ?identifier
+              (Some
+                 "That page was open for too long, so nothing was changed. \
+                  Please try again." ) ) )

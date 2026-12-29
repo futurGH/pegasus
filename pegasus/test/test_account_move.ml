@@ -117,7 +117,9 @@ type old_pds =
   ; key: Kleidos.key  (** what it signs the repo with *)
   ; head: string
   ; rev: string
-  ; mutable record_count: int
+  ; mutable blobs: (string * string) list
+  ; mutable blobs_left: int  (** before it has had too many requests *)
+  ; mutable blob_delay: float
   ; mutable failing: string list
   ; mutable during_download: unit -> unit Lwt.t
   ; mutable downloads: int }
@@ -138,18 +140,22 @@ let with_old_pds old_pds f =
     | "com.atproto.sync.getLatestCommit" ->
         respond
           (`Assoc [("cid", `String old_pds.head); ("rev", `String old_pds.rev)])
-    | "com.atproto.server.checkAccountStatus" ->
-        respond
-          (`Assoc
-             [ ("activated", `Bool true)
-             ; ("validDid", `Bool true)
-             ; ("repoCommit", `String old_pds.head)
-             ; ("repoRev", `String old_pds.rev)
-             ; ("repoBlocks", `Int 1)
-             ; ("indexedRecords", `Int old_pds.record_count)
-             ; ("privateStateValues", `Int 0)
-             ; ("expectedBlobs", `Int 0)
-             ; ("importedBlobs", `Int 0) ] )
+    | "com.atproto.sync.getBlob" -> (
+        old_pds.downloads <- old_pds.downloads + 1 ;
+        let cid =
+          Uri.get_query_param (Cohttp.Request.uri req) "cid" |> Option.get
+        in
+        match List.assoc_opt cid old_pds.blobs with
+        | None ->
+            Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
+        | Some _ when old_pds.blobs_left = 0 ->
+            Cohttp_lwt_unix.Server.respond_string ~status:`Too_many_requests
+              ~headers:(Cohttp.Header.init_with "retry-after" "200")
+              ~body:"" ()
+        | Some body ->
+            old_pds.blobs_left <- old_pds.blobs_left - 1 ;
+            let%lwt () = Lwt_unix.sleep old_pds.blob_delay in
+            Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body () )
     | "com.atproto.sync.getRepo" ->
         old_pds.downloads <- old_pds.downloads + 1 ;
         let car = Bytes.to_string old_pds.car in
@@ -207,7 +213,6 @@ let with_former_account ?(before = [create "one"; create "two"])
   let%lwt () = use_signing_key db (Kleidos.K256.privkey_to_multikey key) in
   let%lwt () = write since in
   let%lwt car, head, rev = export () in
-  let%lwt rkeys = records () in
   let%lwt {key; _} = Repository.load did in
   let%lwt () = restore_database older in
   let%lwt () = use_signing_key db signing_key in
@@ -217,7 +222,9 @@ let with_former_account ?(before = [create "one"; create "two"])
     ; key= Kleidos.derive_pubkey key
     ; head
     ; rev
-    ; record_count= List.length rkeys
+    ; blobs= []
+    ; blobs_left= 0
+    ; blob_delay= 0.
     ; failing= []
     ; during_download= (fun () -> Lwt.return_unit)
     ; downloads= 0 }
@@ -235,12 +242,14 @@ let new_state db : State.t Lwt.t =
     ; blobs_imported= 0
     ; blobs_failed= 0
     ; blobs_cursor= ""
+    ; blobs_wait_until= 0
     ; plc_requested= false
     ; blob_failures_blocked= false
     ; deactivated_at
     ; old_signing_key= None
     ; local_repo= Undecided
     ; imported_rev= None
+    ; head= None
     ; missing_accepted= false
     ; preferences_copied= false
     ; new_password_hash= None }
@@ -312,14 +321,15 @@ let test_sync db old_pds client =
   let%lwt state = check_sync "newer copy" ~downloads:1 state imported in
   let%lwt () = check_records "newer copy" ["three"; "two"] in
   check (option string) "rev" (Some old_pds.rev) state.imported_rev ;
+  check (option string) "cid" (Some old_pds.head) state.head ;
   let%lwt state = check_sync "same copy" state unchanged in
   old_pds.failing <- ["com.atproto.sync.getLatestCommit"] ;
   let%lwt state = check_sync "can't tell" ~downloads:1 state imported in
   let%lwt _ =
     check_sync "older than before" ~downloads:1
       {state with imported_rev= Some (Mist.Tid.now ())}
-      "Failed to import repository: your old PDS sent an older copy than it \
-       did before. Please try again in a moment."
+      "Failed to import repository: your current PDS sent an older copy than \
+       it did before. Please try again in a moment."
   in
   let%lwt state = new_state db in
   let%lwt _ =
@@ -374,22 +384,18 @@ let test_choose db old_pds client =
   let%lwt state = new_state db in
   let%lwt head, _ = commit () in
   let head = Cid.to_string head in
-  let ask there = "undecided " ^ show_local_repo (Ask {here= 5; there; head}) in
-  let%lwt _ = check_sync "far fewer records" state (ask 1) in
-  old_pds.record_count <- 0 ;
-  let%lwt _ = check_sync "no records" state (ask 0) in
-  (* it counts wrong, or not at all *)
-  old_pds.record_count <- 5 ;
-  let%lwt _ = check_sync "wrong count" ~downloads:1 state (ask 1) in
-  old_pds.failing <- ["com.atproto.server.checkAccountStatus"] ;
-  let%lwt state = check_sync "no count" ~downloads:1 state (ask 1) in
+  let ask = show_local_repo (Ask {here= 5; there= 1; head}) in
+  let%lwt state =
+    check_sync "far fewer records" ~downloads:1 state ("undecided " ^ ask)
+  in
   let all = ["five"; "four"; "one"; "three"; "two"] in
   let%lwt () = check_records "nothing is replaced yet" all in
   let keep = {state with local_repo= Keep {head}} in
-  let%lwt _ =
+  let%lwt kept =
     check_sync "keeps the one here" keep
       ("unchanged " ^ show_local_repo keep.local_repo)
   in
+  check (option string) "that's the one to go on with" (Some head) kept.head ;
   let%lwt () = check_records "still there" all in
   let%lwt state =
     check_sync "takes the other one" ~downloads:1
@@ -403,12 +409,46 @@ let test_choose db old_pds client =
   Lwt.return_unit
 
 let test_half_the_records db old_pds client =
-  old_pds.record_count <- 1 ;
   let%lwt state = new_state db in
   let%lwt _ =
     check_sync "doesn't ask" ~downloads:1 old_pds client db state imported
   in
   Lwt.return_unit
+
+(* the last step of a move waits for another browser's import, or the other way
+   around. it never happens in between *)
+let test_activate_during_import db old_pds client =
+  let activate prepare =
+    Api.Server.ActivateAccount.activate_if ~did db ~prepare
+  in
+  let is_active () =
+    let%lwt {deactivated_at; _} = actor db in
+    Lwt.return (deactivated_at = None)
+  in
+  let%lwt refused = activate (fun () -> Lwt.return_error "refused") in
+  check (result unit string) "refused" (Error "refused") refused ;
+  let%lwt active = is_active () in
+  check bool "still inactive" false active ;
+  let%lwt state = new_state db in
+  let importing, import_started = Lwt.wait () in
+  let import =
+    old_pds.during_download <-
+      (fun () ->
+        Lwt.wakeup_later import_started () ;
+        Lwt.return_unit ) ;
+    check_sync "too late" ~downloads:1 old_pds client db state
+      ("Failed to import repository: " ^ State.already_active)
+  in
+  let%lwt activated =
+    activate (fun () ->
+        let%lwt () = importing in
+        (* enough for the import to get to where it has to wait *)
+        let%lwt () = Lwt_unix.sleep 0.3 in
+        Lwt.return_ok () )
+  in
+  check (result unit string) "activated" (Ok ()) activated ;
+  let%lwt _ = import in
+  check_records "nothing is replaced" ["one"; "two"]
 
 let events_since db seq =
   let%lwt events = Data_store.list_firehose_since db ~since:seq ~limit:100 in
@@ -499,6 +539,9 @@ let test_handle db =
   let%lwt () = check_handle "no handle" did handle in
   let%lwt () = check_handle "an email address" "a@example.invalid" handle in
   let%lwt () = check_handle "not a handle" "not a handle" handle in
+  (* the rules for signing up here *)
+  let%lwt () = check_handle "too short" ("ab." ^ Env.hostname) handle in
+  let%lwt () = check_handle "too many parts" ("a.bcd." ^ Env.hostname) handle in
   let%lwt () =
     check_handle "of someone else" "Taken.invalid"
       "The handle @taken.invalid is already taken on this PDS. You may need to \
@@ -549,8 +592,6 @@ let test_login db =
         check_login unusable ~email ~password:"test-only" )
       [ did ^ "@" ^ Env.hostname
       ; ""
-      ; "taken.invalid"
-      ; other
       ; "Someone <someone@example.invalid>"
       ; "a@example.invalid, b@example.invalid" ]
   in
@@ -662,6 +703,75 @@ let test_missing_blobs db =
   check (list string) "all of them" sorted (List.sort String.compare all) ;
   Lwt.return_unit
 
+let add_blobs old_pds count =
+  old_pds.blobs <-
+    List.init count (fun i ->
+        let blob = Printf.sprintf "blob %d" i in
+        (Cid.create Raw (Bytes.of_string blob) |> Cid.to_string, blob) )
+
+let test_blob_limit _db old_pds client =
+  add_blobs old_pds 10 ;
+  old_pds.blobs_left <- 4 ;
+  let gone = Cid.create Raw (Bytes.of_string "gone") |> Cid.to_string in
+  let%lwt {db= us; _} = Repository.load did in
+  let import () =
+    old_pds.downloads <- 0 ;
+    Ops.import_blobs_batch ~did
+      ~cids:(gone :: List.map fst old_pds.blobs)
+      client
+  in
+  let check_stored name expected =
+    let%lwt stored = User_store.list_blobs us ~limit:100 ~cursor:"" in
+    check int name expected (List.length stored) ;
+    Lwt.return_unit
+  in
+  let%lwt {imported; stopped} = import () in
+  check int "until the limit" 4 imported ;
+  let seconds =
+    match stopped with
+    | Some (Rate_limited {wait_until}) ->
+        wait_until -. Unix.gettimeofday ()
+    | _ ->
+        0.
+  in
+  check bool "waits for as long as it's told" true
+    (seconds > 190. && seconds <= 200.) ;
+  (* the ones that were asked for at the same time, and three times for the one
+     that's gone *)
+  check bool "stops asking" true (old_pds.downloads <= 4 + 6 + 2) ;
+  let%lwt () = check_stored "keeps what it got" 4 in
+  old_pds.blobs_left <- 100 ;
+  let%lwt {imported; stopped} = import () in
+  check int "after the wait" 10 imported ;
+  check bool "one that's gone is no reason to wait" true (stopped = None) ;
+  check_stored "all of them" 10
+
+(* a request ends in time, and the next one goes on where it stopped *)
+let test_slow_blobs _db old_pds client =
+  add_blobs old_pds 20 ;
+  old_pds.blobs_left <- 100 ;
+  old_pds.blob_delay <- 0.2 ;
+  let all = List.map fst old_pds.blobs |> List.sort String.compare in
+  let max_batch_duration = !Ops.max_batch_duration in
+  Ops.max_batch_duration := 0.3 ;
+  Lwt.finalize
+    (fun () ->
+      let%lwt {imported; stopped} =
+        Ops.import_blobs_batch ~did ~cids:all client
+      in
+      check int "the ones it had time for" 12 imported ;
+      let last_tried = List.nth all 11 in
+      check bool "says where to go on" true
+        (stopped = Some (Too_slow {last_tried})) ;
+      let cids = List.filter (fun cid -> cid > last_tried) all in
+      let%lwt {imported; stopped} = Ops.import_blobs_batch ~did ~cids client in
+      check int "the rest" 8 imported ;
+      check bool "all are done" true (stopped = None) ;
+      Lwt.return_unit )
+    (fun () ->
+      Ops.max_batch_duration := max_batch_duration ;
+      Lwt.return_unit )
+
 let test_state () =
   let old =
     `Assoc
@@ -687,6 +797,8 @@ let test_state () =
             { state with
               local_repo
             ; imported_rev= Some "rev"
+            ; head= Some "head"
+            ; blobs_wait_until= 1
             ; new_password_hash= Some "hash" }
           in
           check bool
@@ -711,6 +823,9 @@ let () =
         ; ( "notices what happens during a slow download"
           , `Quick
           , with_db (with_former_account test_slow_download) )
+        ; ( "in two browsers at once"
+          , `Quick
+          , with_db (with_former_account test_activate_during_import) )
         ; ( "asks if most records are gone"
           , `Quick
           , with_db
@@ -730,7 +845,13 @@ let () =
       )
     ; ( "arriving"
       , [ ("without a repo", `Quick, with_db test_activate_empty)
-        ; ("lists missing blobs", `Quick, with_db test_missing_blobs) ] )
+        ; ("lists missing blobs", `Quick, with_db test_missing_blobs)
+        ; ( "waits if the old PDS has a limit"
+          , `Quick
+          , with_db (with_former_account test_blob_limit) )
+        ; ( "copies what a slow PDS sends in time"
+          , `Quick
+          , with_db (with_former_account test_slow_blobs) ) ] )
     ; ( "deleting"
       , [ ("during writes", `Quick, with_db test_deleted_during_writes)
         ; ("during reads", `Quick, with_db test_deleted_during_reads) ] )

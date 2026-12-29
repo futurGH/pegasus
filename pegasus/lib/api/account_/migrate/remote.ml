@@ -7,8 +7,13 @@ type auth_result =
   | AuthError of string
 
 (* the text is shown to the user *)
-let describe_failure what exn =
+let describe_failure ?(pds = "current PDS") what exn =
   match exn with
+  | Hermes.Xrpc_error {status= 429; _} ->
+      Printf.sprintf
+        "%s. Your %s has had too many requests in a short time. Try again in a \
+         few minutes."
+        what pds
   | Hermes.Xrpc_error {status; error; message} when status > 0 -> (
       let reason =
         (* the message is the whole response if that isn't an xrpc error *)
@@ -23,7 +28,7 @@ let describe_failure what exn =
               String.sub reason 0 (String.length reason - 1)
             else reason
           in
-          Printf.sprintf "%s. Your current PDS says: \"%s\"." what reason
+          Printf.sprintf "%s. Your %s says: \"%s\"." what pds reason
       | None -> (
         match Util.Syntax.display_text ~max_length:64 error with
         | Some error ->
@@ -33,7 +38,7 @@ let describe_failure what exn =
   | exn ->
       Log.warn (fun log ->
           log "migration: %s: %s" what (Printexc.to_string exn) ) ;
-      "We couldn't reach your current PDS. Try again in a moment."
+      Printf.sprintf "We couldn't reach your %s. Try again in a moment." pds
 
 let is_private_address address =
   match Ipaddr.of_string address with
@@ -75,6 +80,13 @@ let validate_service_endpoint endpoint =
   | _ ->
       Lwt.return_error "PDS endpoint must be an HTTPS URL with a hostname"
 
+(* the first name of an identity that's a handle *)
+let find_handle =
+  List.find_map (fun name ->
+      if String.starts_with ~prefix:"at://" name then
+        Some (String.sub name 5 (String.length name - 5))
+      else None )
+
 let resolve_identity identifier =
   let%lwt did =
     if String.starts_with ~prefix:"did:" identifier then
@@ -107,17 +119,8 @@ let resolve_identity identifier =
           Lwt.return_error "No PDS service found in DID document"
       | Some pds_endpoint -> (
           let handle =
-            match doc.also_known_as with
-            | Some akas ->
-                List.find_map
-                  (fun aka ->
-                    if String.starts_with ~prefix:"at://" aka then
-                      Some (String.sub aka 5 (String.length aka - 5))
-                    else None )
-                  akas
-                |> Option.value ~default:did
-            | None ->
-                did
+            Option.bind doc.also_known_as find_handle
+            |> Option.value ~default:did
           in
           match%lwt validate_service_endpoint pds_endpoint with
           | Error e ->
@@ -209,12 +212,10 @@ let get_latest_commit ~did client =
   with exn ->
     Lwt.return_error (describe_failure "Failed to get latest commit" exn)
 
-let count_records client =
-  try%lwt
-    let%lwt res = [%xrpc get "com.atproto.server.checkAccountStatus"] client in
-    Lwt.return_ok res.indexed_records
-  with exn ->
-    Lwt.return_error (describe_failure "Failed to count records" exn)
+(* seconds *)
+let max_silence = ref 60.
+
+let max_repo_duration = 1800.
 
 let fetch_repo ~did client =
   try%lwt
@@ -234,10 +235,20 @@ let fetch_repo ~did client =
         ("Failed to fetch repo: unexpected content type " ^ content_type)
     else
       let body_stream = Cohttp_lwt.Body.to_stream body in
+      let started = Unix.gettimeofday () in
       let total = ref 0 in
       let max_repo_bytes = 1024 * 1024 * 1024 in
+      let too_slow () =
+        Lwt.fail_with
+          "your current PDS is sending it too slowly. Please try again later."
+      in
       let rec stream () =
-        match%lwt Lwt_stream.get body_stream with
+        match%lwt
+          Lwt_unix.with_timeout !max_silence (fun () ->
+              Lwt_stream.get body_stream )
+        with
+        | exception Lwt_unix.Timeout ->
+            too_slow ()
         | None ->
             Lwt.return Lwt_seq.Nil
         | Some chunk ->
@@ -245,16 +256,44 @@ let fetch_repo ~did client =
               Lwt.fail_with "repository export exceeds 1 GiB safety limit"
             else (
               total := !total + String.length chunk ;
-              Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, stream)) )
+              let elapsed = Unix.gettimeofday () -. started in
+              (* one that never ends would keep others waiting for their turn *)
+              if
+                elapsed > max_repo_duration
+                || elapsed > !max_silence
+                   && float_of_int !total < 1000. *. elapsed
+              then too_slow ()
+              else
+                Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, stream))
+              )
       in
       Lwt.return_ok stream
   with exn -> Lwt.return_error (describe_failure "Failed to fetch repo" exn)
 
-let fetch_blob ~did ~cid client =
+type blob_error =
+  | Unavailable of string
+  | Wait_until of float
+      (** the old PDS has a limit on requests, and doesn't send more before that *)
+
+(* when to go on after having had too many requests. hosts can be wrong about it, or
+   have a different time than we do *)
+let get_wait_until client =
+  let now = Unix.gettimeofday () in
+  let seconds =
+    match Hermes.get_rate_limited_until client with
+    | Some time when Float.is_finite time ->
+        time -. now
+    | _ ->
+        60.
+  in
+  now +. Float.min 3600. (Float.max 30. seconds)
+
+let fetch_blob ~did ~cid client : (bytes * string, blob_error) Lwt_result.t =
   try%lwt
     let%lwt body, content_type =
-      Hermes.query_stream client "com.atproto.sync.getBlob"
-        (`Assoc [("did", `String did); ("cid", `String cid)])
+      Lwt_unix.with_timeout 30.0 (fun () ->
+          Hermes.query_stream client "com.atproto.sync.getBlob"
+            (`Assoc [("did", `String did); ("cid", `String cid)]) )
     in
     let stream = Cohttp_lwt.Body.to_stream body in
     let max_blob_bytes = 250 * 1024 * 1024 in
@@ -272,8 +311,12 @@ let fetch_blob ~did ~cid client =
     in
     let%lwt () = Lwt_unix.with_timeout 120.0 read in
     Lwt.return_ok (Buffer.to_bytes buffer, content_type)
-  with exn ->
-    Lwt.return_error (describe_failure ("Failed to fetch blob " ^ cid) exn)
+  with
+  | Hermes.Xrpc_error {status= 429; _} ->
+      Lwt.return_error (Wait_until (get_wait_until client))
+  | exn ->
+      Lwt.return_error
+        (Unavailable (describe_failure ("Failed to fetch blob " ^ cid) exn))
 
 let fetch_preferences client =
   try%lwt
@@ -296,10 +339,16 @@ let deactivate_account client =
     let%lwt () = [%xrpc post "com.atproto.server.deactivateAccount"] client in
     Lwt.return_ok ()
   with exn ->
-    Lwt.return_error (describe_failure "Failed to deactivate account" exn)
+    Lwt.return_error
+      (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
 
-let get_plc_rotation_keys ~did =
-  if not (String.starts_with ~prefix:"did:plc:" did) then Lwt.return_ok []
+type plc_data =
+  { rotation_keys: string list
+  ; handle: string option  (** can have changed since the move was started *) }
+
+let get_plc_data ~did =
+  if not (String.starts_with ~prefix:"did:plc:" did) then
+    Lwt.return_ok {rotation_keys= []; handle= None}
   else
     let uri =
       Uri.make ~scheme:"https" ~host:"plc.directory" ~path:(did ^ "/log/last")
@@ -322,7 +371,13 @@ let get_plc_rotation_keys ~did =
             in
             if rotation_keys = [] then
               Lwt.return_error "PLC directory returned no rotation keys"
-            else Lwt.return_ok rotation_keys
+            else
+              let handle =
+                json |> member "alsoKnownAs" |> to_list
+                |> List.filter_map to_string_option
+                |> find_handle
+              in
+              Lwt.return_ok {rotation_keys; handle}
           with exn ->
             Lwt.return_error
               ("Invalid PLC directory response: " ^ Printexc.to_string exn)

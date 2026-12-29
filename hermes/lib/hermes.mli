@@ -55,6 +55,10 @@ val get_session : client -> session option
 
 val get_service : client -> Uri.t
 
+val get_rate_limited_until : client -> float option
+(** when the service accepts requests again, as a unix time. comes from the last
+    response with status 429, and is none if that didn't say or there wasn't one *)
+
 val query :
      client
   -> string
@@ -177,6 +181,8 @@ module Client : sig
     val get_session : t -> session option
 
     val get_service : t -> Uri.t
+
+    val get_rate_limited_until : t -> float option
 
     val query :
          t

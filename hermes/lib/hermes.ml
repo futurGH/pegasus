@@ -41,6 +41,8 @@ let on_session_expired = Credential_manager.on_session_expired
 
 let get_session = Client.get_session
 
+let get_rate_limited_until = Client.get_rate_limited_until
+
 let get_service = Client.get_service
 
 let query = Client.query

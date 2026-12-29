@@ -17,25 +17,50 @@ let renew_repo (repo : Repository.t) db =
           (Printexc.to_string exn) ) ;
     Lwt.return_unit
 
-let activate_account ~did db =
-  let%lwt repo = Repository.load ~ensure_active:false did in
-  let is_moved =
-    match repo.commit with
-    | Some (_, commit) -> (
-      try
-        not
-          (Repository.verify_commit_signature commit
-             ~public_key:(Kleidos.derive_pubkey repo.key) )
-      with _ -> true )
-    | None ->
-        false
+(* [prepare] can refuse. nothing else can change the account's repo between that and
+   the account being active *)
+let activate_if ~did db ~(prepare : unit -> ('a, 'e) Lwt_result.t) :
+    ('a, 'e) Lwt_result.t =
+  let activate () =
+    let%lwt repo = Repository.load ~ensure_active:false did in
+    let is_moved =
+      match repo.commit with
+      | Some (_, commit) -> (
+        try
+          not
+            (Repository.verify_commit_signature commit
+               ~public_key:(Kleidos.derive_pubkey repo.key) )
+        with _ -> true )
+      | None ->
+          false
+    in
+    let is_new = is_moved || repo.actor.deactivated_at <> None in
+    let%lwt () = Data_store.activate_actor did db in
+    let%lwt _ = Sequencer.sequence_account db ~did ~active:true () in
+    let%lwt () =
+      if is_new then Sequencer.sequence_identity db ~did () |> Lwt.map ignore
+      else Lwt.return_unit
+    in
+    Lwt.return (if is_new then Some repo else None)
   in
-  let%lwt () = Data_store.activate_actor did db in
-  let%lwt _ = Sequencer.sequence_account db ~did ~active:true () in
-  if is_moved || repo.actor.deactivated_at <> None then
-    let%lwt _ = Sequencer.sequence_identity db ~did () in
-    renew_repo repo db
-  else Lwt.return_unit
+  let open Lwt_result.Syntax in
+  let* prepared, to_renew =
+    User_store.with_account_lock did (fun () ->
+        let* prepared = prepare () in
+        let%lwt to_renew = activate () in
+        Lwt.return_ok (prepared, to_renew) )
+  in
+  let%lwt () =
+    match to_renew with
+    | Some repo ->
+        renew_repo repo db
+    | None ->
+        Lwt.return_unit
+  in
+  Lwt.return_ok prepared
+
+let activate_account ~did db =
+  activate_if ~did db ~prepare:Lwt.return_ok |> Lwt.map Result.get_ok
 
 let handler =
   Xrpc.handler ~auth:Bearer (fun ctx ->

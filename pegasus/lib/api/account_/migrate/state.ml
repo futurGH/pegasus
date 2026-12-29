@@ -23,7 +23,11 @@ type t =
   ; blobs_failed: int
   ; blobs_cursor: string
         (** where to go on looking for blobs that aren't here yet *)
+  ; blobs_wait_until: int [@default 0]
+        (** the old PDS doesn't send more before that, as a unix time *)
   ; plc_requested: bool
+        (** only the identity is left to update, by the person entering their
+            code or editing their did.json *)
   ; blob_failures_blocked: bool [@default false]
   ; deactivated_at: int option [@default None]
         (** changes if the account is used here after the move was started *)
@@ -33,6 +37,9 @@ type t =
   ; local_repo: local_repo [@default Undecided]
   ; imported_rev: string option [@default None]
         (** of the repo that was copied last *)
+  ; head: string option [@default None]
+        (** the cid of the commit that was copied or kept last. only this one
+            becomes the account's repo *)
   ; missing_accepted: bool [@default false]
         (** the person chose to go on without the blobs that are missing *)
   ; preferences_copied: bool [@default false]

@@ -10,6 +10,7 @@ type migration_step =
   | ImportingData
   | BlobFailures
   | EnterPlcToken
+  | UpdateDid
   | Complete
   | Error
 
@@ -26,6 +27,8 @@ let step_of_string = function
       BlobFailures
   | "enter_plc_token" ->
       EnterPlcToken
+  | "update_did" ->
+      UpdateDid
   | "complete" ->
       Complete
   | "error" ->
@@ -46,6 +49,8 @@ let step_to_label = function
       "media needs attention"
   | EnterPlcToken ->
       "confirm identity"
+  | UpdateDid ->
+      "update identity"
   | Complete ->
       "migration complete"
   | Error ->
@@ -54,7 +59,7 @@ let step_to_label = function
 let step_to_number = function
   | EnterCredentials | Enter2FA | ChooseRepo | ImportingData | BlobFailures ->
       1
-  | EnterPlcToken ->
+  | EnterPlcToken | UpdateDid ->
       2
   | Complete | Error ->
       3
@@ -137,11 +142,25 @@ module LoadingSpinner = struct
     </div>
 end
 
-module CancelMigration = struct
-  let[@react.component] make ~csrf_token ~label () =
-    <form className="mt-4">
+(* every form says which account it's for, because another tab can have started to
+   move another one *)
+module FormFields = struct
+  let[@react.component] make ~csrf_token ~action ?did () =
+    <div className="hidden">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
-      <input type_="hidden" name="action" value="cancel_migration" />
+      <input type_="hidden" name="action" value=action />
+      ( match did with
+      | Some did ->
+          <input type_="hidden" name="did" value=did />
+      | None ->
+          null )
+    </div>
+end
+
+module CancelMigration = struct
+  let[@react.component] make ~csrf_token ?did ~label () =
+    <form className="mt-4">
+      <FormFields csrf_token action="cancel_migration" ?did />
       <button
         type_="submit"
         formMethod="post"
@@ -152,7 +171,8 @@ module CancelMigration = struct
 end
 
 module CredentialsForm = struct
-  let[@react.component] make ~csrf_token ~invite_required () =
+  let[@react.component] make ~csrf_token ~invite_required ~identifier
+      ~invite_code () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -169,8 +189,7 @@ module CredentialsForm = struct
               your account credentials from your current PDS." )
         </p>
         <form className="w-full flex flex-col gap-y-3" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="start_migration" />
+          <FormFields csrf_token action="start_migration" />
           ( if invite_required then
               <div>
                 <Input
@@ -178,6 +197,7 @@ module CredentialsForm = struct
                   type_="text"
                   label="Invite code"
                   placeholder="a1b2c3d4"
+                  ?defaultValue=invite_code
                   showIndicator=false
                 />
                 <p className="text-xs text-mist-80 mt-1">
@@ -191,6 +211,7 @@ module CredentialsForm = struct
             type_="text"
             label="Existing handle or DID"
             placeholder="you.bsky.social or did:plc:..."
+            ?defaultValue=identifier
             required=true
             showIndicator=false
           />
@@ -254,8 +275,7 @@ module TwoFactorForm = struct
               email for a sign-in code." )
         </p>
         <form className="w-full flex flex-col gap-y-3" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="submit_2fa" />
+          <FormFields csrf_token action="submit_2fa" />
           <input type_="hidden" name="identifier" value=identifier />
           <input type_="hidden" name="old_pds" value=old_pds />
           ( match invite_code with
@@ -291,55 +311,91 @@ module TwoFactorForm = struct
 end
 
 module BlobProgress = struct
-  let[@react.component] make ~csrf_token ~did ~blobs_imported ~blobs_failed () =
+  let[@react.component] make ~csrf_token ~did ~blobs_imported ~blobs_failed
+      ~blobs_wait () =
     let form_ref : Dom.htmlFormElement Js.nullable React.ref =
       useRef Js.Nullable.null
     in
-    (* auto-submit the form after a brief delay to continue importing *)
+    let seconds_left, set_seconds_left =
+      React.useState (fun () -> blobs_wait)
+    in
+    (* goes on by itself, after a brief delay or once the wait is over *)
     React.useEffect0 (fun () ->
-        let timer_id =
-          Js.Global.setTimeout
-            ~f:(fun () ->
-              match Js.Nullable.toOption form_ref.current with
-              | Some form ->
-                  Webapi.Dom.HtmlFormElement.setAttribute "method" "post" form ;
-                  Webapi.Dom.HtmlFormElement.submit form
-              | None ->
-                  () )
-            100
+        let submit () =
+          match Js.Nullable.toOption form_ref.current with
+          | Some form ->
+              Webapi.Dom.HtmlFormElement.setAttribute "method" "post" form ;
+              Webapi.Dom.HtmlFormElement.submit form
+          | None ->
+              ()
         in
-        Some (fun () -> Js.Global.clearTimeout timer_id) ) ;
+        if blobs_wait <= 0 then
+          let timer_id = Js.Global.setTimeout ~f:submit 100 in
+          Some (fun () -> Js.Global.clearTimeout timer_id)
+        else
+          (* timers can be late, for example while a laptop sleeps *)
+          let until = Js.Date.now () +. (float_of_int blobs_wait *. 1000.) in
+          let is_submitted = ref false in
+          let tick () =
+            let left =
+              int_of_float (ceil ((until -. Js.Date.now ()) /. 1000.))
+            in
+            if not !is_submitted then (
+              set_seconds_left (fun _ -> max 0 left) ;
+              if left <= 0 then (
+                is_submitted := true ;
+                submit () ) )
+          in
+          let timer_id = Js.Global.setInterval ~f:tick 1000 in
+          Some (fun () -> Js.Global.clearInterval timer_id) ) ;
+    let progress =
+      if blobs_failed > 0 then
+        Printf.sprintf "%d files copied, %d to go" blobs_imported blobs_failed
+      else Printf.sprintf "%d files copied" blobs_imported
+    in
     <div>
-      <div className="flex flex-col items-center py-6">
-        <div
-          className="animate-spin w-8 h-8 border-2 border-mana-100 \
-                     border-t-transparent rounded-full mb-4"
-        />
-        <p className="text-mist-100 text-center mb-1">
-          (string "Importing media...")
-        </p>
-        <p className="text-sm text-mist-80 text-center">
-          (string
-             ( if blobs_failed > 0 then
-                 Printf.sprintf "%d files copied, %d to go" blobs_imported
-                   blobs_failed
-               else Printf.sprintf "%d files copied" blobs_imported ) )
-        </p>
-      </div>
+      ( if seconds_left > 0 then
+          <div role="status" className="py-4">
+            <p className="text-mist-100 mb-2">(string progress)</p>
+            <p className="text-sm text-mist-100">
+              (string
+                 (Printf.sprintf
+                    "Only so many files can be copied at a time. This \
+                     continues by itself in %s, so please keep this page open."
+                    ( if seconds_left <= 60 then "less than a minute"
+                      else Printf.sprintf "%d minutes" ((seconds_left + 59) / 60)
+                    ) ) )
+            </p>
+          </div>
+        else
+          <div role="status" className="flex flex-col items-center py-6">
+            <div
+              className="animate-spin w-8 h-8 border-2 border-mana-100 \
+                         border-t-transparent rounded-full mb-4"
+            />
+            <p className="text-mist-100 text-center mb-1">
+              (string "Importing media...")
+            </p>
+            <p className="text-sm text-mist-80 text-center">
+              (string progress)
+            </p>
+          </div> )
       <form ref=(ReactDOM.Ref.domRef (Obj.magic form_ref))>
-        <input type_="hidden" name="dream.csrf" value=csrf_token />
-        <input type_="hidden" name="action" value="continue_blobs" />
-        ( match did with
-        | Some d ->
-            <input type_="hidden" name="did" value=d />
-        | None ->
-            null )
+        <FormFields csrf_token action="continue_blobs" ?did />
       </form>
+      ( if seconds_left > 0 then
+          <CancelMigration csrf_token ?did label="Cancel migration" />
+        else null )
     </div>
 end
 
+let it_or_them n = if n = 1 then "it" else "them"
+
+let count_files n =
+  if n = 1 then "1 media file is" else Printf.sprintf "%d media files are" n
+
 module BlobFailuresView = struct
-  let[@react.component] make ~csrf_token ~blobs_failed () =
+  let[@react.component] make ~csrf_token ~did ~blobs_failed () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -356,28 +412,27 @@ module BlobFailuresView = struct
           <p className="text-sm text-mist-100">
             (string
                (Printf.sprintf
-                  "%d media file(s) are still missing. Your original account \
-                   is safe. You can retry now, or continue while leaving the \
-                   original account active so you can recover the media later."
-                  blobs_failed ) )
+                  "%s still missing. Your account on your current PDS is safe. \
+                   You can try again, or continue without %s. Your account \
+                   there then stays active, so that you can still get %s."
+                  (count_files blobs_failed) (it_or_them blobs_failed)
+                  (it_or_them blobs_failed) ) )
           </p>
         </div>
         <form className="w-full mb-3" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="continue_blobs" />
+          <FormFields csrf_token action="continue_blobs" ?did />
           <Button type_="submit" formMethod="post" className="w-full">
             (string "retry missing media")
           </Button>
         </form>
         <form className="w-full" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="continue_without_blobs" />
+          <FormFields csrf_token action="continue_without_blobs" ?did />
           <Button
             type_="submit" formMethod="post" kind=`Secondary className="w-full">
-            (string "continue without it")
+            (string ("continue without " ^ it_or_them blobs_failed))
           </Button>
         </form>
-        <CancelMigration csrf_token label="Cancel migration" />
+        <CancelMigration csrf_token ?did label="Cancel migration" />
       </div>
     </div>
 end
@@ -385,7 +440,7 @@ end
 module ChooseRepoForm = struct
   let count n = if n = 1 then "1 record" else Printf.sprintf "%d records" n
 
-  let[@react.component] make ~csrf_token ~records_here ~records_there () =
+  let[@react.component] make ~csrf_token ~did ~records_here ~records_there () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -409,8 +464,7 @@ module ChooseRepoForm = struct
           </p>
         </div>
         <form className="w-full mb-4" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="use_old_pds_repo" />
+          <FormFields csrf_token action="use_old_pds_repo" ?did />
           <Button type_="submit" formMethod="post" className="w-full">
             (string "use the copy on my current PDS")
           </Button>
@@ -421,25 +475,26 @@ module ChooseRepoForm = struct
           </p>
         </form>
         <form className="w-full" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="use_local_repo" />
+          <FormFields csrf_token action="use_local_repo" ?did />
           <Button type_="submit" formMethod="post" className="w-full">
             (string "go back to the copy on this PDS")
           </Button>
           <p className="text-xs text-mist-80 mt-1">
             (string
-               "Choose this if records went missing. Anything you posted since \
-                you left this PDS won't be copied. It stays on your current \
-                one, which is deactivated after the move." )
+               "Choose this if records went missing. Your posts and app \
+                preferences go back to how they were when you left this PDS. \
+                Anything newer stays on your current one, where your account \
+                is deactivated after the move." )
           </p>
         </form>
-        <CancelMigration csrf_token label="Cancel migration" />
+        <CancelMigration csrf_token ?did label="Cancel migration" />
       </div>
     </div>
 end
 
 module PlcTokenForm = struct
-  let[@react.component] make ~csrf_token () =
+  let[@react.component] make ~csrf_token ~did () =
+    let is_resending, set_is_resending = React.useState (fun () -> false) in
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -457,8 +512,7 @@ module PlcTokenForm = struct
               changed in the meantime is copied too." )
         </p>
         <form className="w-full flex flex-col gap-y-3" onSubmit=handle_submit>
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="submit_plc_token" />
+          <FormFields csrf_token action="submit_plc_token" ?did />
           <Input
             name="plc_token"
             type_="text"
@@ -469,27 +523,81 @@ module PlcTokenForm = struct
           />
           <p className="text-xs text-mist-80 -mt-1">
             (string
-               "This code was sent to the email address belonging to your \
-                account on your old PDS." )
+               "This code was sent to the email address of your account on \
+                your current PDS." )
           </p>
           <Button type_="submit" formMethod="post" className="mt-2">
             (string "complete migration")
           </Button>
         </form>
-        <form className="mt-3">
-          <input type_="hidden" name="dream.csrf" value=csrf_token />
-          <input type_="hidden" name="action" value="resend_plc_token" />
+        <form
+          className="mt-3" onSubmit=(fun _ -> set_is_resending (fun _ -> true))>
+          <FormFields csrf_token action="resend_plc_token" ?did />
           <button
             type_="submit"
             formMethod="post"
-            className="text-sm text-mist-100 underline hover:text-mana-100">
-            (string "Resend confirmation code")
+            disabled=is_resending
+            className="text-sm text-mist-100 underline hover:text-mana-100 \
+                       disabled:no-underline disabled:text-mist-80">
+            (string
+               ( if is_resending then "Sending a new code..."
+                 else "Resend confirmation code" ) )
           </button>
         </form>
-        <CancelMigration csrf_token label="Cancel migration" />
+        <CancelMigration csrf_token ?did label="Cancel migration" />
       </div>
     </div>
 end
+
+type did_document = {domain: string; endpoint: string; signing_key: string}
+[@@deriving json]
+
+module UpdateDidView = struct
+  let[@react.component] make ~csrf_token ~did ~document () =
+    let is_submitting, set_is_submitting = React.useState (fun () -> false) in
+    let handle_submit _ = set_is_submitting (fun _ -> true) in
+    let {domain; endpoint; signing_key} = document in
+    let value label text =
+      <div className="mb-3">
+        <p className="text-sm text-mist-100">(string label)</p>
+        <code className="block text-sm text-mana-100 wrap-anywhere select-all">
+          (string text)
+        </code>
+      </div>
+    in
+    <div>
+      ( if is_submitting then
+          <LoadingSpinner
+            messages=[| "Copying your latest changes..."
+                      ; "Checking your did.json..." |]
+          />
+        else null )
+      <div className=(if is_submitting then "hidden" else "")>
+        <p className="text-mist-100 mb-4 wrap-anywhere">
+          (string
+             (Printf.sprintf
+                "Your data is on this PDS now. To complete the migration, \
+                 change these two values in https://%s/.well-known/did.json. \
+                 Anything that changed in the meantime is copied too."
+                domain ) )
+        </p>
+        (value "serviceEndpoint of #atproto_pds" endpoint)
+        (value "publicKeyMultibase of #atproto" signing_key)
+        <form className="mt-4" onSubmit=handle_submit>
+          <FormFields csrf_token action="continue_blobs" ?did />
+          <Button type_="submit" formMethod="post">
+            (string "complete migration")
+          </Button>
+        </form>
+        <CancelMigration csrf_token ?did label="Cancel migration" />
+      </div>
+    </div>
+end
+
+(* accounts without a handle go by their did *)
+let display_name name =
+  if String.length name >= 4 && String.sub name 0 4 = "did:" then name
+  else "@" ^ name
 
 module CompleteView = struct
   let[@react.component] make ~handle ~blobs_failed ~old_account_deactivated
@@ -510,7 +618,7 @@ module CompleteView = struct
             ( match handle with
             | Some h ->
                 <span className="font-medium text-mana-100">
-                  (string (" @" ^ h))
+                  (string (" " ^ display_name h))
                 </span>
             | None ->
                 null )
@@ -552,8 +660,15 @@ module CompleteView = struct
           | None ->
               <p className="mb-4 text-sm text-mist-80">
                 (string
-                   "If your account on your old PDS is still active, sign in \
-                    there to deactivate it." )
+                   ( if blobs_failed > 0 then
+                       Printf.sprintf
+                         "%s still missing here. Your account on your old PDS \
+                          is still active, so that you can get %s from there. \
+                          After that, sign in there to deactivate it."
+                         (count_files blobs_failed) (it_or_them blobs_failed)
+                     else
+                       "If your account on your old PDS is still active, sign \
+                        in there to deactivate it." ) )
               </p> )
       ( match notices with
       | [] ->
@@ -570,19 +685,6 @@ module CompleteView = struct
                 notices
             |> Array.of_list |> array )
           </ul> )
-      ( if blobs_failed > 0 then
-          <div
-            className="flex mb-4 p-3 bg-phoenix-100/10 border \
-                       border-phoenix-100/30 rounded-lg">
-            <p className="text-sm text-phoenix-100">
-              (string
-                 (Printf.sprintf
-                    "%d blob(s) failed to import. This means some of your \
-                     content may appear to have missing media."
-                    blobs_failed ) )
-            </p>
-          </div>
-        else null )
       <div className="flex gap-3">
         <a href="/account"><Button>(string "go to account")</Button></a>
       </div>
@@ -590,7 +692,7 @@ module CompleteView = struct
 end
 
 module ErrorView = struct
-  let[@react.component] make ~csrf_token () =
+  let[@react.component] make ~csrf_token ~did () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     <div>
@@ -599,13 +701,12 @@ module ErrorView = struct
       <div className=(if is_submitting then "hidden" else "")>
         <p className="text-mist-100 mb-4">
           (string
-             "Your data on your original PDS is safe. If this keeps happening, \
-              contact the PDS administrator." )
+             "Your data on the PDS you're moving from is safe. If this keeps \
+              happening, contact the PDS administrator." )
         </p>
         <div className="flex gap-3">
           <form onSubmit=handle_submit>
-            <input type_="hidden" name="dream.csrf" value=csrf_token />
-            <input type_="hidden" name="action" value="continue_blobs" />
+            <FormFields csrf_token action="continue_blobs" ?did />
             <Button type_="submit" formMethod="post">
               (string "try again")
             </Button>
@@ -614,7 +715,7 @@ module ErrorView = struct
             <Button kind=`Secondary>(string "back to login")</Button>
           </a>
         </div>
-        <CancelMigration csrf_token label="Cancel migration" />
+        <CancelMigration csrf_token ?did label="Cancel migration" />
       </div>
     </div>
 end
@@ -631,6 +732,8 @@ type props =
   ; invite_code: string option [@default None]
   ; blobs_imported: int [@default 0]
   ; blobs_failed: int [@default 0]
+  ; blobs_wait: int [@default 0]
+  ; did_document: did_document option [@default None]
   ; old_account_deactivated: bool [@default false]
   ; old_account_deactivation_error: string option [@default None]
   ; notices: string list [@default []]
@@ -653,6 +756,8 @@ let[@react.component] make
        ; invite_code
        ; blobs_imported
        ; blobs_failed
+       ; blobs_wait
+       ; did_document
        ; old_account_deactivated
        ; old_account_deactivation_error
        ; notices
@@ -694,6 +799,16 @@ let[@react.component] make
     <h1 className="text-2xl font-serif text-mana-200 mb-2">
       (string "migrate account")
     </h1>
+    ( match (current_step, handle) with
+    | (EnterCredentials | Enter2FA | Complete), _ | _, None ->
+        null
+    | _, Some handle ->
+        <p className="text-sm text-mist-100 mb-4 wrap-anywhere">
+          (string "Moving ")
+          <span className="font-medium text-mana-100">
+            (string (display_name handle))
+          </span>
+        </p> )
     ( if show_progress then
         <ProgressIndicator step_number label=(step_to_label current_step) />
       else null )
@@ -709,7 +824,7 @@ let[@react.component] make
         null )
     ( match current_step with
     | EnterCredentials ->
-        <CredentialsForm csrf_token invite_required />
+        <CredentialsForm csrf_token invite_required identifier invite_code />
     | Enter2FA ->
         <TwoFactorForm
           csrf_token
@@ -720,15 +835,22 @@ let[@react.component] make
     | ChooseRepo ->
         <ChooseRepoForm
           csrf_token
+          did
           records_here=(Option.value ~default:0 records_here)
           records_there=(Option.value ~default:0 records_there)
         />
     | ImportingData ->
-        <BlobProgress csrf_token did blobs_imported blobs_failed />
+        <BlobProgress csrf_token did blobs_imported blobs_failed blobs_wait />
     | BlobFailures ->
-        <BlobFailuresView csrf_token blobs_failed />
+        <BlobFailuresView csrf_token did blobs_failed />
     | EnterPlcToken ->
-        <PlcTokenForm csrf_token />
+        <PlcTokenForm csrf_token did />
+    | UpdateDid -> (
+      match did_document with
+      | Some document ->
+          <UpdateDidView csrf_token did document />
+      | None ->
+          <ErrorView csrf_token did /> )
     | Complete ->
         <CompleteView
           handle
@@ -738,5 +860,5 @@ let[@react.component] make
           notices
         />
     | Error ->
-        <ErrorView csrf_token /> )
+        <ErrorView csrf_token did /> )
   </main>
