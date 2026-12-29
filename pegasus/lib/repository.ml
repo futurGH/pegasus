@@ -602,6 +602,11 @@ let announce_all_pending ds : unit Lwt.t =
           (Printexc.to_string exn) ) ;
     Lwt.return_unit
 
+(* exports take turns to read the next blocks, but not to send them. queries in
+   several threads at once slow each other down so much that two exports would take
+   longer than one after the other, and that other queries would wait for seconds *)
+let export_turn = Lwt_mutex.create ()
+
 let export_car t : Car.stream Lwt.t =
   let%lwt root, commit =
     match%lwt User_store.get_commit t.db with
@@ -638,14 +643,21 @@ let export_car t : Car.stream Lwt.t =
       match (buffer : Mist.Mst.ordered_item list) with
       | [] -> (
           (* buffer empty, try to read more *)
-          let%lwt items, stream' = read_ahead batch_size stream [] in
+          let%lwt items, stream', records =
+            Lwt_mutex.with_lock export_turn (fun () ->
+                (* or those who are waiting for the connection would never get it *)
+                let%lwt () = Lwt.pause () in
+                let%lwt items, stream' = read_ahead batch_size stream [] in
+                (* batch fetch all leaf records in this chunk *)
+                let%lwt records =
+                  User_store.get_records_by_cids t.db (leaf_cids_of items)
+                in
+                Lwt.return (items, stream', records) )
+          in
           match items with
           | [] ->
               Lwt.return_none
           | _ ->
-              (* batch fetch all leaf records in this chunk *)
-              let leaf_cids = leaf_cids_of items in
-              let%lwt records = User_store.get_records_by_cids t.db leaf_cids in
               let cache' =
                 List.fold_left
                   (fun acc (cid, data) -> Block_map.set cid data acc)

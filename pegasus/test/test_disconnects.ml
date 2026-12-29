@@ -305,20 +305,24 @@ let with_repo f () =
       Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
       let%lwt repo = Repository.load did in
       let%lwt _ = Repository.put_initial_commit repo in
-      let create i : Repository.repo_write =
+      let create text i : Repository.repo_write =
         Create
           { type'= "com.atproto.repo.applyWrites#create"
           ; collection= "app.test.text"
-          ; rkey= Some (string_of_int i)
+          ; rkey= Some (Printf.sprintf "%d-%d" i (String.length text))
           ; value=
               Repository.Lex.repo_record_of_yojson
                 (`Assoc
-                   [("$type", `String "app.test.text"); ("text", `String chunk)]
+                   [("$type", `String "app.test.text"); ("text", `String text)]
                 )
               |> Result.get_ok }
       in
       let%lwt repo = Repository.load did in
-      let%lwt _ = Repository.apply_writes repo (List.init 100 create) None in
+      let%lwt _ =
+        Repository.apply_writes repo
+          (List.init 100 (create chunk) @ List.init 900 (create "short"))
+          None
+      in
       f () )
     (fun () ->
       Data_store.pool := None ;
@@ -326,7 +330,7 @@ let with_repo f () =
       let%lwt () = Caqti_lwt_unix.Pool.drain db in
       remove () ; Lwt.return_unit )
 
-(* every download has its own database connection, which has to be closed too *)
+(* downloads need another database connection, which has to be closed too *)
 let test_repo =
   with_repo (fun () ->
       let download = request ("/repo?did=" ^ did) in
@@ -340,26 +344,84 @@ let test_repo =
         let%lwt () = close socket in
         Lwt.return (body_of_chunks response)
       in
-      (* sqlite keeps a file that it has closed for the next connection while
-         others use the same database. so this opens as many as are needed *)
-      let%lwt () =
-        let%lwt stores =
-          Lwt_list.map_p
-            (fun _ -> User_store.connect_readonly did)
-            (List.init (3 * clients) Fun.id)
-        in
-        let%lwt _ = Lwt_list.map_p User_store.get_commit stores in
-        Lwt_list.iter_p
-          (fun (store : User_store.t) -> Caqti_lwt_unix.Pool.drain store.db)
-          stores
-      in
       let%lwt first = whole () in
       Alcotest.(check bool) "large" true (String.length first > 5_000_000) ;
+      let files = open_files () in
       let%lwt () = leaves ~read:false download () in
       let%lwt () = leaves download () in
-      let%lwt again = whole () in
-      Alcotest.(check bool) "same repo" true (String.equal first again) ;
+      let%lwt again = Lwt_list.map_p whole (List.init clients ignore) in
+      Alcotest.(check bool)
+        "same repo" true
+        (List.for_all (String.equal first) again) ;
+      eventually
+        (fun () ->
+          Printf.sprintf "%d files open instead of %d" (open_files ()) files )
+        (fun () -> open_files () <= files) )
+
+let check_no_readers () =
+  Alcotest.(check int) "readers left" 0 (Hashtbl.length User_store.readers) ;
+  Alcotest.(check int) "locks left" 0 (Hashtbl.length User_store.reader_locks)
+
+(* simultaneous downloads should all get further, not one after the other *)
+let test_turns =
+  with_repo (fun () ->
+      let received = Array.make clients 0 and at_first_end = ref None in
+      let export i =
+        let%lwt user_db, close = User_store.open_reader did in
+        let%lwt repo = Repository.load ~user_db did in
+        let%lwt stream = Repository.export_car repo in
+        let%lwt () =
+          Lwt_seq.iter
+            (fun chunk -> received.(i) <- received.(i) + Bytes.length chunk)
+            stream
+        in
+        if !at_first_end = None then at_first_end := Some (Array.copy received) ;
+        close ()
+      in
+      let%lwt () = Lwt_list.iter_p export (List.init clients Fun.id) in
+      let total = received.(0) in
+      Alcotest.(check (array int))
+        "all are complete" (Array.make clients total) received ;
+      Array.iter
+        (fun bytes ->
+          if bytes < total / 2 then
+            Alcotest.failf "one had %d of %d bytes when another was done" bytes
+              total )
+        (Option.get !at_first_end) ;
+      check_no_readers () ;
       Lwt.return_unit )
+
+(* a download that goes on after the account was deleted shouldn't be shared with
+   one that starts after it came back *)
+let test_deleted_repo =
+  with_repo (fun () ->
+      let commit store =
+        let%lwt commit = User_store.get_commit store in
+        Lwt.return (Cid.to_string (fst (Option.get commit)))
+      in
+      let%lwt earlier, close_earlier = User_store.open_reader did in
+      let%lwt earlier_commit = commit earlier in
+      let%lwt current = User_store.connect did in
+      Hashtbl.remove User_store.pool_cache did ;
+      let%lwt () = Caqti_lwt_unix.Pool.drain current.db in
+      let file = Util.Constants.user_db_filepath did in
+      List.iter
+        (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
+        [""; "-wal"; "-shm"] ;
+      Util.mkfile_p file ~perm:0o644 ;
+      let%lwt repo = Repository.load ~create:true did in
+      let%lwt _ = Repository.put_initial_commit repo in
+      let%lwt store, close = User_store.open_reader did in
+      let%lwt shared, close_shared = User_store.open_reader did in
+      let%lwt new_commit = commit store in
+      Alcotest.(check bool) "other repo" true (new_commit <> earlier_commit) ;
+      Alcotest.(check bool) "shared" true (store == shared) ;
+      let%lwt () = close () in
+      let%lwt () = close_earlier () in
+      let%lwt commit = commit shared in
+      Alcotest.(check string) "still open" new_commit commit ;
+      let%lwt () = close_shared () in
+      check_no_readers () ; Lwt.return_unit )
 
 let test_other_errors () =
   let hook = !Lwt.async_exception_hook and errors = ref [] in
@@ -415,4 +477,6 @@ let () =
         ; test "whole stream" (test_whole "/stream" 6_000_000)
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
+    ; ( "simultaneous downloads"
+      , [test "take turns" test_turns; test "deleted repo" test_deleted_repo] )
     ; ("handlers", [test "other errors" test_other_errors]) ]
