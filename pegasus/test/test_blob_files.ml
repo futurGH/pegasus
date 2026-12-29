@@ -18,6 +18,7 @@ let objects : (string, string) Hashtbl.t = Hashtbl.create 16
 
 (* what goes wrong with a request, if anything *)
 type problem =
+  | Is_not_allowed
   | Is_refused of moment  (** After: it was done anyway *)
   | Fails of moment
   | Never_returns of moment
@@ -57,6 +58,8 @@ let request name key f =
   | Some (Never_returns _), _ ->
       let%lwt () = fst !hung in
       Lwt.return_error (Blob_store.No_answer "server is gone")
+  | Some Is_not_allowed, _ ->
+      Lwt.return_error (Blob_store.Not_allowed "forbidden")
   | Some (Is_refused _), _ ->
       Lwt.return_error (Blob_store.Refused "s3 is busy")
   | Some (Fails _ | Is_late), _ | None, None ->
@@ -127,10 +130,11 @@ let start_using store =
   Hashtbl.reset User_store.tidying ;
   Hashtbl.reset User_store.blob_locks ;
   Hashtbl.reset User_store.write_locks ;
+  Hashtbl.reset User_store.places ;
   Hashtbl.replace User_store.pool_cache did store
 
-(* copies a store's database, like backups do *)
-let copy_db (store : User_store.t) =
+(* copies a store's database, like backups do, or without knowing what's in it *)
+let copy_db ?(is_ours = true) (store : User_store.t) =
   let%lwt path =
     query store.db "SELECT file FROM pragma_database_list WHERE name = 'main'"
   in
@@ -139,6 +143,10 @@ let copy_db (store : User_store.t) =
     Util.Sqlite.copy (Uri.of_string ("sqlite3://" ^ List.hd path)) ~file:copy
   in
   check (option string) "copied" None damage ;
+  let%lwt () =
+    if is_ours then User_store.prepare_backup copy else Lwt.return_unit
+  in
+  check bool "in one file" false (Sys.file_exists (copy ^ "-wal")) ;
   Lwt.return copy
 
 (* [f] gets the main database, the store, and a function that restarts the server,
@@ -281,9 +289,10 @@ let get_blob db cid =
 let pass_time (store : User_store.t) =
   let%lwt () =
     execute store.db
-      "UPDATE unused_file SET delete_after = 0, claimed_until = \
-       min(claimed_until, 1)"
+      "UPDATE unused_file SET delete_after = min(delete_after, 0), \
+       claimed_until = min(claimed_until, 1)"
   in
+  Hashtbl.reset User_store.places ;
   User_store.tidy_blobs store ;
   User_store.wait_for_tidying store
 
@@ -1123,7 +1132,7 @@ let test_deleted_account =
           delete_during "put" db (fun () ->
               User_store.move_blob_to_s3 store cid )
         in
-        check bool "wasn't moved" true (result = Ok `Not_moved) ;
+        check bool "wasn't moved" true (result = Ok `Not_needed) ;
         check int "nothing is left in s3" 0 (Hashtbl.length objects) ;
         check bool "or here" false (Sys.file_exists blobs_dir) ;
         Lwt.return_unit )
@@ -1195,10 +1204,23 @@ let test_random =
       in
       Lwt.return_unit )
 
+(* a minute after the last time *)
 let read store cid =
+  Hashtbl.reset User_store.places ;
   User_store.get_blob store cid
   >|= Option.map (fun (blob : User_store.Types.blob_with_contents) ->
       Bytes.to_string blob.data )
+
+let migration =
+  testable
+    (Fmt.of_to_string S3.Blob_migration.to_string)
+    (( = ) : S3.Blob_migration.result -> _)
+
+let migrate store =
+  Hashtbl.reset User_store.places ;
+  let%lwt result = S3.Blob_migration.migrate_user ~did in
+  let%lwt () = User_store.wait_for_tidying store in
+  Lwt.return result
 
 let key_of = function
   | Some (Blob_store.S3_private key) ->
@@ -1236,22 +1258,30 @@ let test_restored_before_public =
             Option.bind (List.assoc_opt name names) (fun (problem, only) ->
                 if only = "" || only = key then Some problem else None )
       in
-      fails [("list", (Is_refused Before, ""))] ;
-      let%lwt () = check_readable "without being allowed to list files" in
-      fails
-        [ ("list", (Is_refused Before, ""))
-        ; ("get", (Is_refused Before, private_key)) ] ;
-      let%lwt () = check_readable "if s3 doesn't say that it's missing" in
-      fails [("get", (Fails Before, private_key))] ;
       requests := [] ;
-      let%lwt contents = read store cid in
-      check (option string) "doesn't look for it if s3 is down" None contents ;
-      check int "or ask more than once" 1 (List.length !requests) ;
+      let%lwt () = check_readable "again" in
+      check bool "without listing files" false
+        (List.exists (fun (name, _) -> name = "list") !requests) ;
+      fails [("get", (Is_not_allowed, private_key))] ;
+      let%lwt () = check_readable "if s3 doesn't say that it's missing" in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun failure ->
+            fails [("get", (failure, private_key))] ;
+            requests := [] ;
+            let%lwt contents = read store cid in
+            check (option string) "doesn't look for it if s3 is down" None
+              contents ;
+            check int "or ask more than once" 1 (List.length !requests) ;
+            Lwt.return_unit )
+          [Fails Before; Is_refused Before]
+      in
       (problem := fun _ _ -> None) ;
       Hashtbl.replace objects (public_key cid) "something else" ;
       let%lwt contents = read store cid in
       check (option string) "it has to be the same file" None contents ;
       Hashtbl.replace objects (public_key cid) "hello" ;
+      Hashtbl.reset User_store.places ;
       let%lwt () = public_create "b" [cid] in
       let%lwt () = settle store in
       let%lwt current = storage_of store cid in
@@ -1260,7 +1290,7 @@ let test_restored_before_public =
 
 (* the backup was made while the blob was public *)
 let test_restored_before_private =
-  with_store (fun _ store restart ->
+  with_store (fun db store restart ->
       use_s3 () ;
       let%lwt cid = upload store "hello" in
       let%lwt () = public_create "a" [cid] in
@@ -1278,6 +1308,26 @@ let test_restored_before_private =
       let%lwt contents = read store cid in
       check (option string) "found at its private key" (Some "hello") contents ;
       Hashtbl.remove objects (private_key ^ "0") ;
+      let%lwt status, _, _ = get_blob db cid in
+      check int "but the cdn doesn't look for it" 302 status ;
+      (problem :=
+         fun name _ -> if name = "list" then Some Is_not_allowed else None ) ;
+      let%lwt contents = read store cid in
+      check (option string) "without being allowed to list files" None contents ;
+      let%lwt result = migrate store in
+      check migration "an error"
+        {S3.Blob_migration.nothing with errors= 1}
+        result ;
+      (problem := fun _ _ -> None) ;
+      let%lwt result = migrate store in
+      check migration "restored"
+        {S3.Blob_migration.nothing with restored= 1}
+        result ;
+      check (option string) "it's on the cdn" (Some "hello")
+        (Hashtbl.find_opt objects (public_key cid)) ;
+      let%lwt result = migrate store in
+      check migration "nothing left to do" S3.Blob_migration.nothing result ;
+      Hashtbl.remove objects (public_key cid) ;
       let%lwt () = public_delete "a" in
       let%lwt () = settle store in
       let%lwt current = storage_of store cid in
@@ -1350,7 +1400,7 @@ let test_restored_unused_files =
         in
         requests := [] ;
         let%lwt () = wait_for_put () in
-        let%lwt backup = copy_db store in
+        let%lwt backup = copy_db ~is_ours:false store in
         Lwt.wakeup_later start () ;
         let%lwt () = User_store.wait_for_tidying store in
         let%lwt after = storage_of store cid in
@@ -1391,6 +1441,16 @@ let test_restored_unused_files =
              | _ ->
                  None ) ;
         let%lwt () = check_kept "or that's not known" in
+        (problem :=
+           fun name _ ->
+             match name with
+             | "put" ->
+                 Some (Fails Before)
+             | "exists" ->
+                 Some Is_not_allowed
+             | _ ->
+                 None ) ;
+        let%lwt () = check_kept "or s3 doesn't say" in
         (problem := fun _ _ -> None) ;
         (* now its row has the right place, but there's still no file there *)
         let%lwt () =
@@ -1403,6 +1463,305 @@ let test_restored_unused_files =
         check_files "at the end" store )
   in
   fun () -> test ~is_public:true () ; test ~is_public:false ()
+
+(* someone starts a backup next to the server, with the same bucket *)
+let test_backup_next_to_server =
+  with_store (fun _ store restart ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      (problem :=
+         fun name _ ->
+           if name = "delete" then Some (Is_refused Before) else None ) ;
+      let%lwt () = public_delete "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let go, start = Lwt.wait () in
+      (delay := fun name -> if name = "put" then go else Lwt.return_unit) ;
+      let uploaded = upload store "new" in
+      let%lwt () =
+        let rec wait () =
+          let%lwt files = query store.db "SELECT cid FROM unused_file" in
+          if List.length files < 2 then Lwt.pause () >>= wait
+          else Lwt.return_unit
+        in
+        wait ()
+      in
+      let local = cid_of "local" in
+      let%lwt () =
+        execute store.db
+          (Printf.sprintf
+             "INSERT INTO unused_file (cid, storage, s3_key, delete_after) \
+              VALUES ('%s', 'local', '', 5)"
+             (Cid.to_string local) )
+      in
+      let%lwt backup = copy_db store in
+      (* now the server uses both files *)
+      (problem := fun _ _ -> None) ;
+      Lwt.wakeup_later start () ;
+      let%lwt new_cid = uploaded in
+      let%lwt _ = upload store "hello" in
+      let%lwt () = public_create "b" [cid] in
+      let%lwt () = space_create store "b" [new_cid] in
+      let%lwt () = settle store in
+      let%lwt () = check_files "before" store in
+      check int "two files" 2 (Hashtbl.length objects) ;
+      let%lwt copy = restart ~backup () in
+      Blob_store.put_local ~did ~cid:local (Bytes.of_string "local") ;
+      let%lwt unused =
+        query copy.db "SELECT cid FROM unused_file WHERE storage = 's3'"
+      in
+      check int "it has both as unused" 2 (List.length unused) ;
+      let%lwt () =
+        Lwt_list.iter_s (fun () -> settle copy) (List.init 5 ignore)
+      in
+      check int "but doesn't delete them" 2 (Hashtbl.length objects) ;
+      check (list string) "only local files" [] (local_files ()) ;
+      start_using store ;
+      let%lwt () = settle store in
+      let%lwt () = check_files "after" store in
+      (* it can start to use one of them again *)
+      start_using copy ;
+      let%lwt _ = upload copy "hello" in
+      let%lwt () = public_create "c" [cid] in
+      let%lwt () = settle copy in
+      let%lwt () = public_delete "c" in
+      let%lwt () = settle copy in
+      check bool "then it deletes it" false
+        (Hashtbl.mem objects (public_key cid)) ;
+      (* this one has to wait longer, for a reason that's still true *)
+      let%lwt () =
+        execute copy.db
+          (Printf.sprintf
+             "INSERT INTO unused_file (cid, storage, s3_key, delete_after) \
+              VALUES ('%s', 'local', '', %d)"
+             (Cid.to_string local)
+             (Util.Time.now_ms () + Util.Time.hour) )
+      in
+      Blob_store.put_local ~did ~cid:local (Bytes.of_string "local") ;
+      let%lwt result = migrate copy in
+      check migration "no blobs" S3.Blob_migration.nothing result ;
+      check (list string) "not deleted yet"
+        [Cid.to_string local]
+        (local_files ()) ;
+      let%lwt () = settle copy in
+      check_files "once it's the only server" copy )
+
+(* the blob was made public after the backup, so the cdn still has it *)
+let test_restored_with_public_file =
+  with_store (fun _ store restart ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt private_key = storage_of store cid >|= key_of in
+      let%lwt backup = copy_db store in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt store = restart ~backup () in
+      let%lwt () = settle store in
+      let public = Hashtbl.mem objects in
+      check bool "it's still public" true (public (public_key cid)) ;
+      let%lwt result = migrate store in
+      check migration "found"
+        {S3.Blob_migration.nothing with restored= 1}
+        result ;
+      let%lwt () = settle store in
+      check bool "not public anymore" false (public (public_key cid)) ;
+      let%lwt () = check_files "restored" store in
+      (* this time, it's also where the row says *)
+      let%lwt key = storage_of store cid >|= key_of in
+      check bool "somewhere else" true (key <> private_key) ;
+      Hashtbl.replace objects (public_key cid) "hello" ;
+      (problem :=
+         fun name file ->
+           if name = "exists" && file = public_key cid then Some (Fails Before)
+           else None ) ;
+      let%lwt result = migrate store in
+      check migration "an error"
+        {S3.Blob_migration.nothing with errors= 1}
+        result ;
+      (problem := fun _ _ -> None) ;
+      let%lwt result = migrate store in
+      check migration "nothing to restore" S3.Blob_migration.nothing result ;
+      let%lwt () = settle store in
+      check bool "only private" false (public (public_key cid)) ;
+      check_files "at the end" store )
+
+let test_checking_files =
+  with_store (fun _ store _ ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      Hashtbl.reset objects ;
+      Hashtbl.replace objects (public_key cid) "hello" ;
+      (problem :=
+         fun name file ->
+           if name = "get" && file = public_key cid then Some (Is_refused Before)
+           else None ) ;
+      let%lwt result = migrate store in
+      check migration "not missing, it's just not known"
+        {S3.Blob_migration.nothing with errors= 1}
+        result ;
+      (* how s3 says that they're missing if listing files isn't allowed *)
+      (problem :=
+         fun name file ->
+           match name with
+           | "list" ->
+               Some Is_not_allowed
+           | ("get" | "exists") when not (Hashtbl.mem objects file) ->
+               Some Is_not_allowed
+           | _ ->
+               None ) ;
+      Hashtbl.reset User_store.places ;
+      let%lwt result = migrate store in
+      check migration "found"
+        {S3.Blob_migration.nothing with restored= 1}
+        result ;
+      (problem := fun _ _ -> None) ;
+      let%lwt () = settle store in
+      let%lwt () = check_files "restored" store in
+      (* the server moves it right before it's checked *)
+      let checked = ref 0 in
+      (delay :=
+         fun name ->
+           if name = "exists" then incr checked ;
+           if name = "exists" && !checked = 1 then
+             let%lwt () = public_create "a" [cid] in
+             User_store.wait_for_tidying store
+           else Lwt.return_unit ) ;
+      let%lwt result = migrate store in
+      (delay := fun _ -> Lwt.return_unit) ;
+      check bool "checked again" true (!checked > 1) ;
+      check migration "it was fine" S3.Blob_migration.nothing result ;
+      let%lwt current = storage_of store cid in
+      check storage "it's public now" (Some S3) current ;
+      let%lwt result = User_store.discard_public_file store cid in
+      check bool "that's known" true (Result.is_ok result) ;
+      let%lwt unused = query store.db "SELECT s3_key FROM unused_file" in
+      check (list string) "so it's not discarded" [] unused ;
+      let%lwt () = settle store in
+      check_files "at the end" store )
+
+(* anyone can ask for a public blob, however often they like *)
+let test_missing_file =
+  with_store (fun db store _ ->
+      use_s3 ~cdn:false () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt key = storage_of store cid >|= key_of in
+      Hashtbl.reset objects ;
+      Hashtbl.reset User_store.places ;
+      let count f =
+        requests := [] ;
+        let%lwt () = f () in
+        let count name =
+          List.length (List.filter (fun (n, _) -> n = name) !requests)
+        in
+        Lwt.return (count "get", count "list")
+      in
+      let ask ?(expected = 500) () =
+        let%lwt status, _, _ = get_blob db cid in
+        check int "status" expected status ;
+        Lwt.return_unit
+      in
+      let requests = pair int int in
+      let%lwt first =
+        count (fun () -> Lwt_list.iter_p ask (List.init 50 ignore))
+      in
+      check requests "looks for it once" (51, 1) first ;
+      let%lwt later =
+        count (fun () -> Lwt_list.iter_s ask (List.init 50 ignore))
+      in
+      check requests "and not again" (50, 0) later ;
+      Hashtbl.replace objects key "hello" ;
+      let%lwt () = ask ~expected:200 () in
+      Hashtbl.reset objects ;
+      (* uploading it again always works *)
+      let%lwt _ = upload store "hello" in
+      let%lwt () = ask ~expected:200 () in
+      let other_key = key ^ "0" in
+      Hashtbl.reset objects ;
+      Hashtbl.replace objects other_key "hello" ;
+      Hashtbl.reset User_store.places ;
+      let ask = ask ~expected:200 in
+      let%lwt found =
+        count (fun () -> Lwt_list.iter_p ask (List.init 50 ignore))
+      in
+      check requests "found once" (101, 1) found ;
+      (* what it remembers is only about this account's file, and the place where it
+         should have been *)
+      let find ?(did = did) storage =
+        let blob : User_store.Types.blob = {cid; mimetype= "a/b"; storage} in
+        match%lwt User_store.find_file {store with did} blob (Ok None) with
+        | Ok data ->
+            Lwt.return (Option.map Bytes.to_string data)
+        | Error e ->
+            Lwt.fail_with (Blob_store.error_to_string e)
+      in
+      let%lwt here = find (S3_private key) in
+      check (option string) "this account has it" (Some "hello") here ;
+      let%lwt other = find ~did:"did:plc:other" (S3_private key) in
+      check (option string) "another one doesn't" None other ;
+      Hashtbl.reset objects ;
+      Hashtbl.replace objects key "hello" ;
+      let%lwt moved = find (S3_private other_key) in
+      check (option string) "found where it was before" (Some "hello") moved ;
+      Hashtbl.reset User_store.places ;
+      User_store.place_lifetime := 0.01 ;
+      let%lwt () = ask () in
+      let%lwt () = Lwt_unix.sleep 0.05 in
+      User_store.place_lifetime := 60. ;
+      check int "looks again after a minute" 0
+        (Hashtbl.length User_store.places) ;
+      Lwt.return_unit )
+
+(* a version from before s3_key was used for a while, without s3. it leaves the s3_key
+   of blobs that are uploaded again *)
+let test_older_version =
+  with_store (fun db store _ ->
+      use_s3 () ;
+      let%lwt cid = upload store "hello" in
+      let%lwt () = execute store.db "UPDATE blobs SET storage = 'local'" in
+      Blob_store.put_local ~did ~cid (Bytes.of_string "hello") ;
+      let%lwt () = public_create "a" [cid] in
+      let%lwt status, _, body = get_blob db cid in
+      check (pair int string) "can be fetched" (200, "hello") (status, body) ;
+      (* an upload that was stopped *)
+      let%lwt () =
+        execute store.db
+          (Printf.sprintf
+             "INSERT INTO unused_file (cid, storage, s3_key, delete_after) \
+              VALUES ('%s', 'local', '', 5)"
+             (Cid.to_string cid) )
+      in
+      User_store.tidy_blobs ~all:true store ;
+      let%lwt () = User_store.wait_for_tidying store in
+      check (list string) "isn't deleted" [Cid.to_string cid] (local_files ()) ;
+      let%lwt unused = query store.db "SELECT cid FROM unused_file" in
+      check (list string) "it's used" [] unused ;
+      let%lwt result = migrate store in
+      check migration "migrated"
+        {S3.Blob_migration.nothing with migrated= 1}
+        result ;
+      let%lwt status, _, _ = get_blob db cid in
+      check int "it's on the cdn" 302 status ;
+      let%lwt () =
+        execute store.db "UPDATE blobs SET storage = 'local', s3_key = 'a'"
+      in
+      Blob_store.put_local ~did ~cid (Bytes.of_string "hello") ;
+      let%lwt _ = upload store "hello" in
+      let%lwt () =
+        execute store.db "UPDATE blobs SET storage = 'local', s3_key = 'a'"
+      in
+      let%lwt () = public_delete "a" in
+      let%lwt () = User_store.wait_for_tidying store in
+      let%lwt current = storage_of store cid in
+      check storage "deleted" None current ;
+      check (list string) "with its file" [] (local_files ()) ;
+      Lwt.return_unit )
 
 let test_random_restores =
   with_store (fun _ store restart ->
@@ -1449,7 +1808,8 @@ let test_random_restores =
           let name = Printf.sprintf "round %d" round in
           set_problems () ;
           let%lwt () = steps 15 in
-          let%lwt backup, () = Lwt.both (copy_db !store) (steps 5) in
+          let is_ours = int 2 = 0 in
+          let%lwt backup, () = Lwt.both (copy_db ~is_ours !store) (steps 5) in
           let%lwt () = steps 10 in
           (problem := fun _ _ -> None) ;
           let%lwt () = settle !store in
@@ -1491,6 +1851,30 @@ let test_random_restores =
           (problem := fun _ _ -> None) ;
           let%lwt () = settle new_store in
           let%lwt () = check_all (name ^ ", settled") in
+          let%lwt {migrated; errors; _} = migrate new_store in
+          check bool (name ^ ", migrated") true (migrated = 0 && errors = 0) ;
+          let%lwt () = settle new_store in
+          let%lwt () = check_all (name ^ ", migrated") in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun cid ->
+                let%lwt usage = User_store.get_blob_usage new_store cid in
+                let blob = Option.get usage.blob in
+                let%lwt file = User_store.fetch_file new_store blob in
+                let is_expected =
+                  List.exists (fun text -> Cid.equal (cid_of text) cid) expected
+                in
+                check bool (name ^ ", in its place") is_expected
+                  (Result.get_ok file <> None) ;
+                if is_expected && usage.is_public then
+                  check storage (name ^ ", public") (Some S3) (Some blob.storage) ;
+                if not usage.is_public then
+                  check bool (name ^ ", not public")
+                    (blob.storage = S3 && is_expected)
+                    (Hashtbl.mem objects (public_key cid)) ;
+                Lwt.return_unit )
+              cids
+          in
           (* blobs that were deleted since are really gone *)
           Lwt_list.iter_s
             (fun cid ->
@@ -1524,36 +1908,14 @@ let test_move_to_s3 =
          fun name _ ->
            if name = "put" && List.length !requests = 10 then Some (Fails Before)
            else None ) ;
-      let migrate () =
-        let migrated = ref 0 and failed = ref 0 in
-        let rec go cursor =
-          match%lwt User_store.list_local_blobs store ~limit:50 ~cursor with
-          | [] ->
-              Lwt.return_unit
-          | cids ->
-              let%lwt () =
-                Lwt_list.iter_s
-                  (fun cid ->
-                    match%lwt User_store.move_blob_to_s3 store cid with
-                    | `Moved ->
-                        incr migrated ; Lwt.return_unit
-                    | `Try_again ->
-                        incr failed ; Lwt.return_unit
-                    | `Not_moved ->
-                        Lwt.return_unit )
-                  cids
-              in
-              go (Cid.to_string (List.nth cids (List.length cids - 1)))
-        in
-        let%lwt () = go "" in
-        User_store.tidy_blobs store ;
-        let%lwt () = User_store.wait_for_tidying store in
-        Lwt.return (!migrated, !failed)
-      in
-      let%lwt result = migrate () in
-      check (pair int int) "one failed and one is missing" (118, 1) result ;
-      let%lwt result = migrate () in
-      check (pair int int) "tried again" (1, 0) result ;
+      let%lwt result = migrate store in
+      check migration "one failed and one is missing"
+        {S3.Blob_migration.nothing with migrated= 118; missing= 1; errors= 1}
+        result ;
+      let%lwt result = migrate store in
+      check migration "tried again"
+        {S3.Blob_migration.nothing with migrated= 1; missing= 1}
+        result ;
       let%lwt storages = Lwt_list.map_s (storage_of store) cids in
       List.iteri
         (fun i current ->
@@ -1593,5 +1955,10 @@ let () =
           ; ( "restored from before other settings"
             , test_restored_from_other_storage )
           ; ("restored with unfinished uploads", test_restored_unused_files)
+          ; ("restored with a public file", test_restored_with_public_file)
+          ; ("backup next to the server", test_backup_next_to_server)
+          ; ("checking files", test_checking_files)
+          ; ("missing file", test_missing_file)
+          ; ("after an older version", test_older_version)
           ; ("random, with restores", test_random_restores)
           ; ("move to s3", test_move_to_s3) ] ) ]

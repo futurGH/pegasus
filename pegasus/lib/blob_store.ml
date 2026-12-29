@@ -16,7 +16,8 @@ let storage_to_row = function
       ("s3", Some key)
 
 let storage_of_row = function
-  | "local", None ->
+  (* versions from before s3_key don't clear it when they write a row *)
+  | "local", _ ->
       Local
   | "s3", None ->
       S3
@@ -35,11 +36,14 @@ let s3_public_key ~did ~cid =
   Printf.sprintf "blobs/%s/%s" did (Cid.to_string cid)
 
 type error =
+  | Not_allowed of string
+      (** s3 also says this for files that don't exist, if the credentials can't list
+          files *)
   | Refused of string  (** nothing will happen to the file anymore *)
   | No_answer of string
       (** it could have happened already, or still happen a while from now *)
 
-let error_to_string = function Refused e | No_answer e -> e
+let error_to_string = function Not_allowed e | Refused e | No_answer e -> e
 
 (* what we need from s3 *)
 type s3 =
@@ -70,6 +74,8 @@ let connect_s3
       match (e, missing) with
       | Not_found, Some result ->
           Lwt.return_ok result
+      | Forbidden, _ ->
+          Lwt.return_error (Not_allowed (S3.error_to_string e))
       | _ when S3.is_refusal e ->
           Lwt.return_error (Refused (S3.error_to_string e))
       | _ ->
@@ -104,10 +110,10 @@ let connect_s3
       (fun ~prefix ->
         (* the other requests don't encode keys, so s3 decodes the %3A in did:webs
            with a port *)
+        let prefix = Uri.pct_decode prefix in
         request s3_request_timeout
-          (S3.ls ~credentials ~endpoint ~prefix:(Uri.pct_decode prefix) ~bucket)
-        |> Lwt_result.map (fun (files, _) ->
-            List.map (fun (file : S3.content) -> file.key) files ) ) }
+          (S3.list_keys ~credentials ~endpoint ~bucket ~prefix)
+        |> Lwt_result.map (List.filter (String.starts_with ~prefix)) ) }
 
 type config =
   { s3: s3 option
@@ -137,7 +143,7 @@ let cdn_redirect_url ~did ~cid : string option =
   Option.map (fun url -> url ^ "/" ^ s3_public_key ~did ~cid) !config.cdn_url
 
 (* private files are also in blobs/, so that credentials which only allow that are
-   still enough. the cid is there for other_places *)
+   still enough. the cid is there for list_private *)
 let s3_private_prefix ~did ~cid =
   Printf.sprintf "blobs/private/%s/%s/" did (Cid.to_string cid)
 
@@ -153,7 +159,7 @@ let with_s3 f =
   | Some s3 ->
       f s3
   | None ->
-      Lwt.return_error (Refused "S3 isn't configured")
+      Lwt.return_error (Not_allowed "S3 isn't configured")
 
 let local_path ~did ~cid =
   Filename.concat (Util.Constants.user_blobs_location did) cid
@@ -263,18 +269,18 @@ let exists ~did ~cid ~storage : (bool, error) Lwt_result.t =
   | S3_private key ->
       exists_in_s3 key
 
-(* where a file could be if it's not in [storage], which can be wrong if the database
-   was restored from a backup: the file could have been moved since *)
-let other_places ~did ~cid ~storage : storage list Lwt.t =
-  let%lwt private_keys =
-    with_s3 (fun s3 -> s3.list ~prefix:(s3_private_prefix ~did ~cid))
-  in
-  (* listing files may not be allowed *)
-  Result.value private_keys ~default:[]
-  |> List.map (fun key -> S3_private key)
-  |> List.append [Local; S3]
-  |> List.filter (( <> ) storage)
-  |> Lwt.return
+(* all private files of a blob, including ones that nothing knows about *)
+let list_private ~did ~cid : (storage list, error) Lwt_result.t =
+  let explain e = "couldn't list its files: " ^ e in
+  with_s3 (fun s3 -> s3.list ~prefix:(s3_private_prefix ~did ~cid))
+  |> Lwt_result.map (List.map (fun key -> S3_private key))
+  |> Lwt_result.map_error (function
+    | Not_allowed e ->
+        Not_allowed (explain e)
+    | Refused e ->
+        Refused (explain e)
+    | No_answer e ->
+        No_answer (explain e) )
 
 (* also none if it can't be read *)
 let get ~did ~cid ~storage : bytes option Lwt.t =

@@ -208,6 +208,40 @@ let test_recent_changes =
       check (list string) "no copies left" [] (copies_left ()) ;
       Lwt.return_unit )
 
+(* a restored server could delete a file in s3 that has been used again since *)
+let test_unused_files =
+  with_data_store (fun ds ->
+      let did = test_did "unused" in
+      let%lwt () = create_actor ds did in
+      let%lwt store = User_store.connect ~create:true did in
+      let%lwt () =
+        execute store.db
+          "INSERT INTO unused_file (cid, storage, s3_key, delete_after) VALUES \
+           ('a', 's3', '', 1), ('a', 's3', 'b', 2), ('a', 'local', '', 3)"
+      in
+      let bucket = Hashtbl.create 8 in
+      let%lwt {failed; _} = Backup.backup_all ~upload:(upload_to bucket) ds in
+      check int "failed" 0 failed ;
+      let times file =
+        sqlite file (fun db ->
+            get db
+              "SELECT storage, coalesce(delete_after, 'never') FROM \
+               unused_file ORDER BY storage, s3_key" )
+      in
+      let rows = list (list string) in
+      let%lwt () =
+        with_restored (find_account_backup bucket did) (fun restored ->
+            check rows "in the backup"
+              [["local"; "3"]; ["s3"; "never"]; ["s3"; "never"]]
+              (times restored) ;
+            check bool "wal mode" true (is_wal restored) ;
+            Lwt.return_unit )
+      in
+      check rows "the server still deletes them"
+        [["local"; "3"]; ["s3"; "1"]; ["s3"; "2"]]
+        (times (user_db_file did)) ;
+      Lwt.return_unit )
+
 (* listed by when they were created, all but the first hundred would be missing *)
 let test_every_account =
   with_data_store (fun ds ->
@@ -1036,6 +1070,7 @@ let () =
         [ ("names", [test_case "unique" `Quick test_names])
         ; ( "databases"
           , [ test_case "recent changes" `Quick test_recent_changes
+            ; test_case "unused files" `Quick test_unused_files
             ; test_case "every account" `Quick test_every_account
             ; test_case "a did with a port" `Quick test_did_with_port
             ; test_case "broken accounts" `Quick test_broken_accounts

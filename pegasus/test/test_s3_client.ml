@@ -215,7 +215,9 @@ let test_blob_store () =
   let show f = function
     | Ok result ->
         f result
-    | Error (Blob_store.Refused _) ->
+    | Error (Blob_store.Not_allowed _) ->
+        "not allowed"
+    | Error (Refused _) ->
         "refused"
     | Error (No_answer _) ->
         "no answer"
@@ -247,11 +249,11 @@ let test_blob_store () =
   let no_answer =
     ("no answer", "no answer", "no answer", "no answer", "no answer")
   in
-  let files keys =
+  let files ?(storage_class = "STANDARD") keys =
     let file key =
       Printf.sprintf
-        "<Contents><Key>%s</Key><Size>1</Size><ETag>\"a\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified><StorageClass>STANDARD</StorageClass></Contents>"
-        key
+        "<Contents><Key>%s</Key><Size>1</Size><ETag>\"a\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified><StorageClass>%s</StorageClass></Contents>"
+        key storage_class
     in
     Printf.sprintf
       "<ListBucketResult><Name>test</Name><Prefix>a</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>%s</ListBucketResult>"
@@ -259,17 +261,35 @@ let test_blob_store () =
       (String.concat "" (List.map file keys))
   in
   List.iter
-    (fun keys ->
-      let body = files keys in
+    (fun (storage_class, keys) ->
+      let body = files ~storage_class keys in
       check_all
         (Printf.sprintf
            "HTTP/1.1 200 OK\r\nETag: a\r\nContent-Length: %d\r\n\r\n%s"
            (String.length body) body )
-        ("done", body, "done", "true", String.concat "," keys) )
-    [[]; ["a/b"]; ["a/b"; "a/c"]] ;
+        ( "done"
+        , body
+        , "done"
+        , "true"
+        , String.concat "," (List.filter (String.starts_with ~prefix:"a") keys)
+        ) )
+    [ ("STANDARD", [])
+    ; ("STANDARD", ["a/b"])
+    ; ("STANDARD", ["a/b"; "a/c"])
+    ; ("STANDARD", ["a/b"; "b/a"])
+    ; (* one that aws-s3 doesn't know *)
+      ("INTELLIGENT_TIERING", ["a/b"]) ] ;
+  let list = files ["a/b"; "a/c"] in
+  let cut_off = String.sub list 0 (String.length list - 30) in
+  List.iter
+    (fun body ->
+      check_all (answer ~body "200 OK")
+        ("no answer", body, "done", "true", "no answer") )
+    ["<html>"; cut_off] ;
   check_all (answer "404 Not Found")
     ("refused", "missing", "done", "false", "refused") ;
-  check_all (answer "403 Forbidden") refused ;
+  check_all (answer "403 Forbidden")
+    ("not allowed", "not allowed", "not allowed", "not allowed", "not allowed") ;
   check_all (answer "500 Internal Server Error") refused ;
   (* there's no first byte in an empty file *)
   check_all
@@ -295,6 +315,7 @@ let test_blob_store () =
       s3.list ~prefix:"blobs/did:web:localhost%3A80/" )
 
 let () =
+  Sys.(set_signal sigpipe Signal_ignore) ;
   run "s3 client"
     [ ( "timeouts"
       , [ test_case "answer" `Quick test_answer

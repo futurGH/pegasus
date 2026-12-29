@@ -214,7 +214,14 @@ let backup_db ~(upload : upload) ~name db_uri : (backup, failure) Lwt_result.t =
       Lwt.finalize
         (fun () ->
           let file = Filename.concat dir "copy.db" in
-          match%lwt Util.Sqlite.copy db_uri ~file with
+          match%lwt
+            match%lwt Util.Sqlite.copy db_uri ~file with
+            | None ->
+                let%lwt () = User_store.prepare_backup file in
+                Lwt.return_none
+            | damage ->
+                Lwt.return damage
+          with
           | exception exn ->
               copying_failed exn
           | damage -> (

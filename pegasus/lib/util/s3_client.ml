@@ -103,6 +103,9 @@ end
 
 include Aws_s3.S3.Make (Io)
 
+(* aws-s3 only uses this itself, so it has no better name *)
+module Aws = Aws_s3__Aws.Make (Io)
+
 let with_timeout seconds (f : unit -> ('a, error) Lwt_result.t) :
     ('a, error) Lwt_result.t =
   let request = {is_abandoned= false; abort= ignore} in
@@ -139,3 +142,44 @@ let error_to_string : error -> string = function
       "forbidden"
   | Not_found ->
       "not found"
+
+let key_element =
+  Re.(compile (seq [str "<Key>"; group (rep1 (compl [char '<'])); str "</Key>"]))
+
+(* the names of at most 1000 files. [ls] can't read any of them if one has a storage
+   class that it doesn't know, like INTELLIGENT_TIERING *)
+let list_keys ~credentials ~endpoint ~bucket ~prefix () :
+    (string list, error) Lwt_result.t =
+  let received, sink = Io.Pipe.create () in
+  let rec read buffer =
+    match%lwt Io.Pipe.read received with
+    | Some data ->
+        Buffer.add_string buffer data ;
+        read buffer
+    | None ->
+        Lwt.return (Buffer.contents buffer)
+  in
+  let body = read (Buffer.create 4096) in
+  match%lwt
+    Aws.make_request ~credentials ~endpoint ~sink ~headers:[] ~meth:`GET
+      ~path:("/" ^ bucket)
+      ~query:[("list-type", "2"); ("prefix", prefix)]
+      ()
+  with
+  | Error exn ->
+      Lwt.return_error (Failed exn)
+  | Ok (200, _, _, _) ->
+      let%lwt body = body in
+      if Re.execp (Re.compile (Re.str "</ListBucketResult>")) body then
+        Re.all key_element body
+        |> List.map (fun found -> Re.Group.get found 1)
+        |> Lwt.return_ok
+      else Lwt.return_error (Failed (Failure "not a complete list of files"))
+  | Ok (403, _, _, _) ->
+      Lwt.return_error Forbidden
+  | Ok (404, _, _, _) ->
+      Lwt.return_error Not_found
+  | Ok ((500 | 503), _, _, _) ->
+      Lwt.return_error Throttled
+  | Ok (status, message, _, _) ->
+      Lwt.return_error (Unknown (status, message))

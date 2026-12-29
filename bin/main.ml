@@ -355,7 +355,8 @@ usage: pegasus [command]
 commands:
   serve                    start the PDS
   create-invite [uses]     create an invite code with an optional number of uses (default: 1)
-  migrate-blobs            migrate all local blobs to S3
+  migrate-blobs            migrate all local blobs to S3, and find the ones in S3 that have
+                           moved since the restored backup was made
   migrate-blobs <did>      migrate blobs for a specific user to S3
   rebuild-mst <did>        rebuild MST from records table (recovery tool)
 
