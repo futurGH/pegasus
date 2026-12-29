@@ -22,7 +22,12 @@ let handler =
          before the transaction, so it starts over if there's another one by then *)
       let rec clear () =
         let%lwt expected = Space.Store.read store list_deletes in
-        let%lwt () = Common.assert_writes ctx space expected in
+        let%lwt declared = Common.get_declared ctx space expected in
+        (* doesn't say which one, since not every app can see what's in the repo *)
+        if not (List.for_all (Common.allows_write ctx space ~declared) expected)
+        then
+          Errors.auth_required ~name:"InsufficientScope"
+            "scope doesn't allow delete on all collections in this repo" ;
         let%lwt is_done =
           Common.transact ctx ~did (fun tx ->
               let%lwt deletes = list_deletes tx.conn in

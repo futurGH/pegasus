@@ -1237,27 +1237,44 @@ let test_own_records () =
      let%lwt () = Data_store.deactivate_actor own_did db in
      fails "deactivated account" (fun () -> fetch "self") )
 
-(* spaces are off here. clients can tell, whoever they are and whatever they send *)
+(* spaces are off here. clients can tell, whoever they are and whatever they send,
+   but can still use another service's *)
 let test_spaces_off db =
+  let answer headers handle method_ =
+    let%lwt response =
+      Dream.request ~method_ ~target:"/xrpc/com.atproto.space.test" ~headers
+        "not json"
+      |> handle
+    in
+    let%lwt body = Dream.body response in
+    let body = if body = "" then `Null else Yojson.Safe.from_string body in
+    Lwt.return
+      ( Dream.status_to_int (Dream.status response)
+      , Yojson.Safe.Util.(
+          body |> member "error" |> to_string_option |> Option.value ~default:"" )
+      )
+  in
   let jwt = fst (Jwt.generate_jwt did) in
+  let signed_in = [("Authorization", "Bearer " ^ jwt)] in
+  let proxied = ("atproto-proxy", "did:web:proxy.invalid#test_service") in
+  cache_did "did:web:proxy.invalid" ~service_endpoint:"http://127.0.0.1:1" ;
   Lwt_list.iter_s
     (fun (method_, (handler : Xrpc.init -> Dream.response Lwt.t)) ->
-      Lwt_list.iter_s
-        (fun headers ->
-          let req =
-            Dream.request ~method_ ~target:"/xrpc/test" ~headers "not json"
-          in
-          let%lwt response = handler {req; db} in
-          let%lwt body = Dream.body response in
-          check int "status" 501 (Dream.status_to_int (Dream.status response)) ;
-          check string "error" "MethodNotImplemented"
-            Yojson.Safe.(
-              from_string body |> Util.member "error" |> Util.to_string ) ;
-          Lwt.return_unit )
-        [ []
-        ; [("Authorization", "Bearer " ^ jwt)]
-        ; [ ("Authorization", "Bearer " ^ jwt)
-          ; ("atproto-proxy", "did:web:proxy.invalid#test_service") ] ] )
+      let answer headers handle = answer headers handle method_ in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun headers ->
+            let%lwt found = answer headers (fun req -> handler {req; db}) in
+            check (pair int string) "off" (501, "MethodNotImplemented") found ;
+            Lwt.return_unit )
+          [[]; signed_in]
+      in
+      let headers = proxied :: signed_in in
+      let%lwt unknown = answer headers (Xrpc.service_proxy_handler db) in
+      let%lwt found = answer headers (fun req -> handler {req; db}) in
+      check (pair int string) "like a method that isn't here" unknown found ;
+      check bool "passed on" true (fst found <> 501) ;
+      Lwt.return_unit )
     Api.Space_.
       [ (`POST, CreateSpace.handler)
       ; (`POST, UpdateSpace.handler)

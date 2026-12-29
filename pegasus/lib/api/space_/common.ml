@@ -20,14 +20,20 @@ let consume_rate_limits ~did ~points =
 
 let handler ?(rate_limits = []) hdlr : Xrpc.init -> Dream.response Lwt.t =
   if Env.spaces_enabled then
-    Xrpc.handler ~auth:Authorization ~rate_limits (fun ctx ->
+    Xrpc.handler ~auth:AccessToken ~rate_limits (fun ctx ->
         let%lwt res = hdlr ctx in
         (* a cache in between must never give one account's answer to another *)
         Dream.set_header res "Cache-Control" "private" ;
         Lwt.return res )
-  else fun _ ->
-    Errors.exn_to_response
-      (Errors.NotImplementedError "this server doesn't have spaces turned on")
+  else fun {req; db} ->
+    match Dream.header req "atproto-proxy" with
+    | Some _ ->
+        (* another service can have them, like any method that isn't here *)
+        Xrpc.service_proxy_handler db req
+    | None ->
+        Errors.exn_to_response
+          (Errors.NotImplementedError
+             "this server doesn't have spaces turned on" )
 
 let respond json = Dream.json (Yojson.Safe.to_string json)
 

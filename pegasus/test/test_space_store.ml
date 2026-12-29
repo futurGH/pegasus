@@ -235,6 +235,26 @@ let check_model name store space model =
         true
         (Lthash.equal hash (hash_of_records expected)) )
     repo ;
+  let%lwt writers =
+    query store.db
+      (Printf.sprintf
+         "SELECT did || ' ' || repo_rev || ' ' || hex(data) FROM space_writer \
+          WHERE space = '%s'"
+         (Space_uri.space_to_string space) )
+  in
+  check (list string)
+    (name ^ ": known to the space")
+    ( match repo with
+    | Some {rev; hash} when space.authority = store.did ->
+        let data =
+          Bytes.to_seq (Lthash.digest hash)
+          |> Seq.map (fun c -> Printf.sprintf "%02X" (Char.code c))
+          |> List.of_seq |> String.concat ""
+        in
+        [String.concat " " [store.did; rev; data]]
+    | _ ->
+        [] )
+    writers ;
   check int (name ^ ": log length") model.ops (List.length ops) ;
   let replayed =
     List.fold_left
@@ -910,7 +930,7 @@ let test_list_spaces =
         execute store.db
           (Printf.sprintf
              "INSERT INTO space_writer VALUES ('%s', 'did:plc:x', 'aa', 'zz', \
-              x'00', NULL), ('%s', 'did:plc:y', 'bb', 'a', x'00', 5)"
+              x'00', NULL), ('%s', 'did:plc:y', 'zz', 'a', x'00', 5)"
              (Space_uri.space_to_string a)
              (Space_uri.space_to_string a) )
       in
@@ -932,9 +952,11 @@ let test_list_spaces =
             let%lwt actual = get_repo ~space store in
             check bool "its repo" true (repo = actual) ;
             check bool "exists" (space <> a_empty) (repo <> None) ;
-            check (option string) "space rev"
-              (if space = a then Some "bb" else None)
-              space_rev ;
+            check bool "space rev" true
+              ( if space = a then space_rev = Some "zz"
+                else if space = b then
+                  Option.fold space_rev ~none:false ~some:Mist.Tid.is_valid
+                else space_rev = None ) ;
             Lwt.return_unit )
           (List.combine all spaces)
       in

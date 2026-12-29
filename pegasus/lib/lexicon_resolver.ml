@@ -194,8 +194,8 @@ let clear_schema_cache nsid = Ttl_cache.String_cache.remove schema_cache nsid
 
 (* the collections that a space type declares are part of what some apps may do, so
    this can't be as easily upset as other lookups. a declaration that worked before
-   is used while there's no answer, everyone who's waiting shares one lookup, and
-   one that failed isn't tried again right away *)
+   is used until there's a new one, everyone who's waiting shares one lookup, and one
+   that failed isn't tried again right away *)
 
 let last_declarations : string list Ttl_cache.String_cache.t =
   Ttl_cache.String_cache.create ~capacity:1000 (7 * Util.Time.day) ()
@@ -210,50 +210,67 @@ let declaration_lookups : (string, (string list, string) result Lwt.t) Hashtbl.t
 (* in seconds *)
 let declaration_timeout = ref 10.
 
-let declared_collections ?(resolve = resolve_space) nsid :
-    (string list, string) Lwt_result.t =
-  let look_up () =
-    let%lwt result =
-      try%lwt
-        Lwt_unix.with_timeout !declaration_timeout (fun () ->
-            resolve nsid
-            |> Lwt_result.map
-                 (fun
-                   ({collections; _} : Hermes_cli.Lexicon_types.space_spec) ->
-                   collections ) )
-      with
-      | Lwt_unix.Timeout ->
-          Lwt.return_error "timed out"
-      | exn ->
-          Lwt.return_error (Printexc.to_string exn)
-    in
-    ( match result with
-    | Ok collections ->
-        Ttl_cache.String_cache.set last_declarations nsid collections
-    | Error e ->
-        Log.warn (fun log ->
-            log "couldn't look up the space type %s: %s" nsid e ) ;
-        Ttl_cache.String_cache.set failed_declarations nsid e ) ;
-    Hashtbl.remove declaration_lookups nsid ;
-    Lwt.return result
+(* in bytes, for all of the names together. many times what a space type needs *)
+let max_declaration_size = 65536
+
+let check_declaration collections : (string list, string) result =
+  let size =
+    List.fold_left (fun size name -> size + String.length name) 0 collections
   in
+  if size > max_declaration_size then Error "it declares too many collections"
+  else Ok collections
+
+let look_up_declaration ~resolve nsid : (string list, string) Lwt_result.t =
   let%lwt result =
+    try%lwt
+      Lwt_unix.with_timeout !declaration_timeout (fun () ->
+          let%lwt spec = resolve nsid in
+          Lwt.return
+            (Result.bind spec
+               (fun ({collections; _} : Hermes_cli.Lexicon_types.space_spec) ->
+                 check_declaration collections ) ) )
+    with
+    | Lwt_unix.Timeout ->
+        Lwt.return_error "timed out"
+    | exn ->
+        Lwt.return_error (Printexc.to_string exn)
+  in
+  ( match result with
+  | Ok collections ->
+      Ttl_cache.String_cache.set last_declarations nsid collections
+  | Error e ->
+      Log.warn (fun log -> log "couldn't look up the space type %s: %s" nsid e) ;
+      Ttl_cache.String_cache.set failed_declarations nsid e ) ;
+  Hashtbl.remove declaration_lookups nsid ;
+  Lwt.return result
+
+(* returns the declaration that's known right away if it has all of [wanted], and gets
+   the current one for the next time *)
+let declared_collections ?(resolve = resolve_space) ~wanted nsid :
+    (string list, string) Lwt_result.t =
+  let lookup =
     match
       ( Hashtbl.find_opt declaration_lookups nsid
       , Ttl_cache.String_cache.get failed_declarations nsid )
     with
     | Some lookup, _ ->
-        Lwt.no_cancel lookup
+        lookup
     | None, Some e ->
         Lwt.return_error e
     | None, None ->
-        let lookup = look_up () in
+        let lookup = look_up_declaration ~resolve nsid in
         if Lwt.is_sleeping lookup then
           Hashtbl.replace declaration_lookups nsid lookup ;
-        Lwt.no_cancel lookup
+        lookup
   in
-  match (result, Ttl_cache.String_cache.get last_declarations nsid) with
-  | Error _, Some collections ->
-      Lwt.return_ok collections
-  | _ ->
-      Lwt.return result
+  let last () = Ttl_cache.String_cache.get last_declarations nsid in
+  match last () with
+  | Some known when List.for_all (fun name -> List.mem name known) wanted ->
+      Lwt.return_ok known
+  | _ -> (
+      let%lwt result = Lwt.no_cancel lookup in
+      match (result, last ()) with
+      | Error _, Some known ->
+          Lwt.return_ok known
+      | _ ->
+          Lwt.return result )

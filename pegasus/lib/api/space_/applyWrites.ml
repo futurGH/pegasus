@@ -56,6 +56,7 @@ let prepare ~did ~space ~validate ~next_rkey write :
 
 let handler =
   Common.handler (fun ctx ->
+      Xrpc.allow_large_json ctx.req ;
       let%lwt {space; repo; validate; writes} =
         Xrpc.parse_body ctx.req input_of_yojson
       in

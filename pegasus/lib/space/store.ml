@@ -91,6 +91,25 @@ module Queries = struct
       execute {sql| DELETE FROM space_writer WHERE space = %string{space} |sql}]
       ~space
 
+  let get_space_rev space =
+    [%rapper
+      get_one
+        {sql| SELECT max(space_rev) AS @string?{space_rev} FROM space_writer
+              WHERE space = %string{space}
+        |sql}]
+      ~space
+
+  let put_writer =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_writer (space, did, space_rev, repo_rev, data)
+              VALUES (%string{space}, %string{did}, %string{space_rev},
+                %string{repo_rev}, %Octets{data})
+              ON CONFLICT (space, did) DO UPDATE SET
+                space_rev = excluded.space_rev, repo_rev = excluded.repo_rev,
+                data = excluded.data, removed_at = NULL
+        |sql}]
+
   let delete_registrations space =
     [%rapper
       execute
@@ -640,6 +659,21 @@ let check_write write =
   if not (Util.Syntax.is_record_key rkey) then
     Errors.invalid_request "invalid rkey"
 
+(* notes the new state of the account's own repo in a space that it's the authority
+   for. the space gets a new rev with it. for other spaces, their authority does this *)
+let record_own_write tx (space : Space_uri.space) ({rev; hash} : repo) :
+    unit Lwt.t =
+  if space.authority <> tx.store.did then Lwt.return_unit
+  else
+    let uri = Space_uri.space_to_string space in
+    let$! latest = Queries.get_space_rev uri tx.conn in
+    let$! () =
+      Queries.put_writer ~space:uri ~did:tx.store.did
+        ~space_rev:(Tid.next latest) ~repo_rev:rev ~data:(Lthash.digest hash)
+        tx.conn
+    in
+    Lwt.return_unit
+
 (* does all of [writes] with a single new rev. the repo is created if it doesn't
    exist yet, but the space has to if it's one of the account's own. returns none if
    there's nothing to do *)
@@ -739,7 +773,9 @@ let apply_writes tx (space : Space_uri.space) (writes : write list) :
     in
     let%lwt cids = Lwt_list.mapi_s save writes in
     let$! () = put_repo () in
-    Lwt.return_some {repo= {rev; hash}; cids}
+    let repo = {rev; hash} in
+    let%lwt () = record_own_write tx space repo in
+    Lwt.return_some {repo; cids}
 
 (* deletes every record that's not in one of the collections [keep], and the log with
    them. anyone who's reading the repo has to start over. returns none if there was
@@ -785,4 +821,6 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
       let$! () =
         Queries.put_repo ~space:uri ~rev ~hash:(Lthash.to_state hash) conn
       in
-      Lwt.return_some {rev; hash}
+      let repo = {rev; hash} in
+      let%lwt () = record_own_write tx space repo in
+      Lwt.return_some repo

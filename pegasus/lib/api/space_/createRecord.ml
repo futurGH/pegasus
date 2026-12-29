@@ -2,6 +2,7 @@ open Lexicons.Com.Atproto.Space.CreateRecord.Main
 
 let handler =
   Common.handler ~rate_limits:(Common.rate_limits 3) (fun ctx ->
+      Xrpc.allow_large_json ctx.req ;
       let%lwt {space; repo; collection; rkey; validate; record} =
         Xrpc.parse_body ctx.req input_of_yojson
       in

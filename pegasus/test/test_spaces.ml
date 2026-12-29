@@ -35,12 +35,13 @@ type auth =
   | Session of string
   | App of string  (** its scopes, besides atproto *)
   | Headers of (string * string) list
+  | Website of string  (** signed in there, without an authorization header *)
 
 let me = Session did
 
 let auth_headers auth ~method_ ~target =
   match auth with
-  | Anonymous ->
+  | Anonymous | Website _ ->
       []
   | Headers headers ->
       headers
@@ -123,7 +124,16 @@ let request ?body ?(query = []) ~auth db name =
   Dream.request ~method_ ~target ~headers (Option.value body ~default:"")
   |> Dream.set_secret "test-only"
      @@ Dream.cookie_sessions
-     @@ fun req -> handler ({req; db} : Xrpc.init)
+     @@ fun req ->
+     let%lwt () =
+       match auth with
+       | Website did ->
+           Pegasus.Session.log_in_did req did
+       | _ ->
+           Lwt.return_unit
+     in
+     (* like the server does *)
+     Util.Http.limit_body (fun req -> handler ({req; db} : Xrpc.init)) req
 
 let parse body = if body = "" then `Null else Json.from_string body
 
@@ -413,6 +423,85 @@ let test_policies db =
     (Json.to_string (member "policy" found)) ;
   Lwt.return_unit
 
+let write kind path fields =
+  match String.split_on_char '/' path with
+  | [collection; rkey] ->
+      `Assoc
+        ( ("$type", `String ("com.atproto.space.applyWrites#" ^ kind))
+        :: ("collection", `String collection)
+        :: ((if rkey = "" then [] else [("rkey", `String rkey)]) @ fields) )
+  | _ ->
+      invalid_arg path
+
+let create_ ?(text = "hi") path = write "create" path [("value", record text)]
+
+let update_ ?(text = "hi") path = write "update" path [("value", record text)]
+
+let delete_ path = write "delete" path []
+
+(* apps find out from a space's rev that something in it has changed *)
+let test_space_rev db =
+  let%lwt own = create_space db "own" in
+  let path = "com.example.post/a" in
+  let rev space =
+    let%lwt body = succeed db "listSpaces" [] in
+    let view =
+      List.find
+        (fun view -> text "space" view = space)
+        Json.Util.(to_list (member "spaces" body))
+    in
+    Lwt.return
+      ( match member "spaceRev" view with
+      | `String rev ->
+          check bool "a tid" true (Mist.Tid.is_valid rev) ;
+          Some rev
+      | _ ->
+          None )
+  in
+  let%lwt () = rev own >|= check (option string) "nothing yet" None in
+  let%lwt _ =
+    Lwt_list.fold_left_s
+      (fun last (name, fields, is_change) ->
+        let%lwt () = succeed db name fields >|= ignore in
+        let%lwt next = rev own in
+        check bool (name ^ " is a change") is_change (next > last) ;
+        check bool "never goes back" true (next >= last) ;
+        Lwt.return next )
+      None
+      [ ("putRecord", at own path [("record", record "a")], true)
+      ; ("putRecord", at own path [("record", record "b")], true)
+      ; ("applyWrites", in_repo own (apply []), false)
+      ; ("applyWrites", in_repo own (apply [write "delete" path []]), true)
+      ; ("deleteRecord", at own path [], false)
+      ; ("clearRecords", in_repo own [], false)
+      ; ("putRecord", at own path [("record", record "a")], true)
+      ; ("clearRecords", in_repo own [], true) ]
+  in
+  (* the clock can be wrong for a while *)
+  let future =
+    Mist.Tid.of_timestamp_ms
+      (Int64.of_int (Util.Time.now_ms () + Util.Time.day))
+  in
+  let%lwt {db= user_db; _} = User_store.connect did in
+  let%lwt () =
+    Util.Sqlite.use_pool user_db (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        C.exec
+          Caqti_request.Infix.(
+            Caqti_type.(string ->. unit) "UPDATE space_writer SET space_rev = ?" )
+          future )
+  in
+  let%lwt () = put db own path >|= ignore in
+  let%lwt next = rev own in
+  check bool "still a later one" true (next > Some future) ;
+  let%lwt () = put db foreign path >|= ignore in
+  let%lwt () =
+    rev foreign >|= check (option string) "only its authority knows" None
+  in
+  let%lwt () = succeed db "deleteSpace" [("space", `String own)] >|= ignore in
+  let%lwt own = create_space db "own" in
+  rev own >|= check (option string) "starts again" None
+
 let bad_spaces =
   [ ""
   ; "at:space/"
@@ -660,22 +749,6 @@ let test_records db =
       check_paths db space [post ^ "/new"; post ^ "/" ^ rkey] )
     [own; foreign]
 
-let write kind path fields =
-  match String.split_on_char '/' path with
-  | [collection; rkey] ->
-      `Assoc
-        ( ("$type", `String ("com.atproto.space.applyWrites#" ^ kind))
-        :: ("collection", `String collection)
-        :: ((if rkey = "" then [] else [("rkey", `String rkey)]) @ fields) )
-  | _ ->
-      invalid_arg path
-
-let create_ ?(text = "hi") path = write "create" path [("value", record text)]
-
-let update_ ?(text = "hi") path = write "update" path [("value", record text)]
-
-let delete_ path = write "delete" path []
-
 let test_apply_writes db =
   let space = foreign in
   let%lwt body = succeed db "applyWrites" (in_repo space (apply [])) in
@@ -801,10 +874,10 @@ let test_clear db =
     App
       "space:com.example.forum?authority=*&action=delete&collection=com.example.post"
   in
-  let%lwt () =
-    refuse db "clearRecords" (in_repo own []) insufficient_scope ~auth:app
-      ~why:"there are likes"
-  in
+  let%lwt _, body = call db "clearRecords" (in_repo own []) ~auth:app in
+  check string "why it's refused"
+    {|{"error":"InsufficientScope","message":"scope doesn't allow delete on all collections in this repo"}|}
+    (Json.to_string body) ;
   let%lwt () =
     succeed db "deleteRecord" (at own "com.example.like/a" []) >|= ignore
   in
@@ -964,6 +1037,7 @@ let test_authentication db =
       requests
   in
   let%lwt () = refuse_all "nothing" Anonymous 401 in
+  let%lwt () = refuse_all "the website" (Website did) 401 in
   let%lwt () = refuse_all "the admin password" basic 401 in
   let%lwt () = refuse_all "a refresh token" (bearer refresh) 400 in
   let%lwt () = refuse_all "a service token" (bearer service) 400 in
@@ -1203,6 +1277,20 @@ let test_declared_collections db =
          (apply [create_ "com.example.post/a"; create_ "com.example.like/a"]) )
       unavailable
   in
+  (* only for what the write turns out to be *)
+  let may_update =
+    App
+      (Printf.sprintf
+         "space:%s?authority=%s&action=create \
+          space:%s?authority=%s&action=update&collection=com.example.post"
+         space_type did space_type did )
+  in
+  let%lwt () = refuse_ "com.example.post" unavailable ~auth:may_update in
+  let%lwt () = put db space "com.example.post/a" >|= ignore in
+  let%lwt () = put db space "com.example.post/a" ~auth:may_update >|= ignore in
+  let%lwt () =
+    succeed db "deleteRecord" (at space "com.example.post/a" []) >|= ignore
+  in
   (* it doesn't matter for anything else *)
   let%lwt () = check_paths ~auth db space [] in
   let%lwt () = succeed ~auth db "clearRecords" (in_repo space []) >|= ignore in
@@ -1261,8 +1349,8 @@ let test_declaration_lookups () =
   in
   let calls = ref 0 in
   let answer = ref (Lwt.return_error "not set") in
-  let look_up () =
-    Lexicon_resolver.declared_collections nsid ~resolve:(fun _ ->
+  let look_up ?(wanted = ["com.example.a"]) () =
+    Lexicon_resolver.declared_collections nsid ~wanted ~resolve:(fun _ ->
         incr calls ; !answer )
   in
   let result = Alcotest.(result (list string) string) in
@@ -1292,15 +1380,38 @@ let test_declaration_lookups () =
       in
       Ttl_cache.String_cache.remove Lexicon_resolver.failed_declarations nsid ;
       Lexicon_resolver.declaration_timeout := 0.05 ;
+      let waiting, waker = Lwt.wait () in
+      answer := waiting ;
+      let known = look_up () in
+      check bool "doesn't wait for a new one" false (Lwt.is_sleeping known) ;
+      let%lwt () =
+        known >|= check result "the last one" (Ok ["com.example.a"])
+      in
+      let other = look_up () ~wanted:["com.example.a"; "com.example.b"] in
+      check bool "unless it needs more" true (Lwt.is_sleeping other) ;
+      let changed = ["com.example.b"; "com.example.a"] in
+      Lwt.wakeup waker (Ok (spec changed)) ;
+      let%lwt () = other >|= check result "the new one" (Ok changed) in
+      answer := Lwt.return_ok (spec ["com.example.b"]) ;
+      let%lwt () =
+        look_up () >|= check result "at once" (Ok ["com.example.b"])
+      in
       answer := fst (Lwt.wait ()) ;
       let%lwt () =
         Lwt_unix.with_timeout 5. look_up
-        >|= check result "the last one" (Ok ["com.example.a"])
+        >|= check result "the last one, after a while" (Ok ["com.example.b"])
       in
       forget nsid ;
       let%lwt () =
         Lwt_unix.with_timeout 5. look_up
         >|= check result "gives up" (Error "timed out")
+      in
+      forget nsid ;
+      let name i = Printf.sprintf "com.example.%026d" i in
+      answer := Lwt.return_ok (spec (List.init 2000 name)) ;
+      let%lwt () =
+        look_up ()
+        >|= check result "too many" (Error "it declares too many collections")
       in
       Lexicon_resolver.declaration_timeout := 10. ;
       check int "nothing is left" 0
@@ -1768,6 +1879,73 @@ let test_account_changes db =
   let%lwt () = succeed db "getSpace" [("space", `String space)] >|= ignore in
   during (fun () -> Data_store.delete_actor did db) "RepoNotFound"
 
+(* what putRecord does isn't decided by what it finds first *)
+let test_put_race db =
+  let%lwt space = create_space db "own" in
+  let path = "com.example.post/a" in
+  let app action =
+    App
+      (Printf.sprintf "space:%s?authority=%s&collection=*&action=%s" space_type
+         did action )
+  in
+  let%lwt store = User_store.connect did in
+  let parsed = Option.get (Util.Space_uri.parse_space space) in
+  let during ~auth (write : Store.write) =
+    let%lwt result =
+      User_store.with_write_lock store (fun () ->
+          let result =
+            call db "putRecord" (at space path [("record", record "new")]) ~auth
+          in
+          (* long enough for it to look and wait for the lock *)
+          let%lwt () = Lwt_unix.sleep 0.2 in
+          let%lwt _ =
+            Store.read store (fun conn ->
+                Store.apply_writes
+                  {store; conn; changed_blobs= []; released_blobs= []}
+                  parsed [write] )
+          in
+          Lwt.return result )
+    in
+    result
+  in
+  let collection = "com.example.post" and rkey = "a" in
+  let create : Store.write =
+    Create {collection; rkey; value= Mist.Lex.String_map.empty}
+  in
+  let delete : Store.write = Delete {collection; rkey} in
+  let check_result what expected (status, body) =
+    check (pair int string) what expected
+      (status, if status = 200 then "" else text "error" body)
+  in
+  let%lwt () =
+    during create ~auth:me >|= check_result "created meanwhile" (200, "")
+  in
+  let%lwt () = get_text db space path >|= check string "text" "new" in
+  let%lwt () =
+    during delete ~auth:me >|= check_result "deleted meanwhile" (200, "")
+  in
+  let%lwt () = get_text db space path >|= check string "text" "new" in
+  let%lwt () =
+    during delete ~auth:(app "update")
+    >|= check_result "would create" insufficient_scope
+  in
+  let%lwt () = check_paths db space [] in
+  let%lwt () =
+    during create ~auth:(app "create")
+    >|= check_result "would update" insufficient_scope
+  in
+  let%lwt found = succeed db "getRecord" (at space path []) in
+  check bool "not changed" true (member "text" (member "value" found) = `Null) ;
+  (* an app that can do neither doesn't find out if there's a record *)
+  let fields path = at space path [("record", record "new")] in
+  let%lwt existing = call db "putRecord" (fields path) ~auth:(app "delete") in
+  let%lwt missing =
+    call db "putRecord" (fields "com.example.post/b") ~auth:(app "delete")
+  in
+  check_result "neither" insufficient_scope missing ;
+  check bool "the same answer" true (existing = missing) ;
+  Lwt.return_unit
+
 let get_kem_request db =
   Kem_backfill.get ~did db
   >|= Option.map (fun ({state; _} : Kem_backfill.Types.publication) -> state)
@@ -1894,6 +2072,85 @@ let test_rate_limits db =
   >|= ignore
 
 (* until an update of the account's data has finished, its files would be public *)
+let test_large_requests db =
+  let space = foreign in
+  let path = "com.example.post/a" in
+  let large = record (String.make 500_000 'a') in
+  let%lwt () = put db space path ~value:large >|= ignore in
+  let%lwt () = put db space path ~value:large >|= ignore in
+  let%lwt () =
+    succeed db "createRecord"
+      (at space "com.example.post/b" [("record", large)])
+    >|= ignore
+  in
+  let%lwt () =
+    succeed db "applyWrites"
+      (in_repo space
+         (apply
+            (List.init 5 (fun i ->
+                 write "create"
+                   (Printf.sprintf "com.example.many/%d" i)
+                   [("value", large)] ) ) ) )
+    >|= ignore
+  in
+  let%lwt () =
+    check_paths db space
+      ["com.example.post/b"; path]
+      ~fields:[("collection", `String "com.example.post")]
+  in
+  Lwt_list.iter_s
+    (fun (name, fields) ->
+      refuse db name
+        (("more", `String (String.make 200_000 'a')) :: fields)
+        (413, "PayloadTooLarge") )
+    [ ("createSpace", [("spaceType", `String space_type); ("policy", personal)])
+    ; ("updateSpace", [("space", `String space); ("policy", personal)])
+    ; ("deleteSpace", [("space", `String space)])
+    ; ("deleteRecord", at space path [])
+    ; ("clearRecords", in_repo space []) ]
+
+(* only those who can read a space should see what's in it *)
+let test_logs db =
+  let logged = Buffer.create 1000 in
+  let report _src _level ~over k msgf =
+    msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.kasprintf
+          (fun message ->
+            Buffer.add_string logged (message ^ "\n") ;
+            over () ;
+            k () )
+          fmt )
+  in
+  let reporter = Logs.reporter () and level = Logs.level () in
+  let count text =
+    List.length (Re.all (Re.compile (Re.str text)) (Buffer.contents logged))
+  in
+  Lwt.finalize
+    (fun () ->
+      Logs.set_reporter {report} ;
+      Logs.set_level ~all:true (Some Debug) ;
+      let secret = record "only for members" in
+      let path = "com.example.post/a" in
+      let%lwt space = create_space db "own" in
+      let%lwt () = put db space path ~value:secret >|= ignore in
+      let%lwt () =
+        succeed db "applyWrites"
+          (in_repo space (apply [write "update" path [("value", secret)]]))
+        >|= ignore
+      in
+      let%lwt () =
+        refuse db "createRecord"
+          (at space path [("record", secret)])
+          (400, "RecordAlreadyExists")
+      in
+      check bool "something is logged" true (count "already exists" > 0) ;
+      check int "but not what's in records" 0 (count "only for members") ;
+      Lwt.return_unit )
+    (fun () ->
+      Logs.set_reporter reporter ;
+      Logs.set_level ~all:true level ;
+      Lwt.return_unit )
+
 let test_not_ready db =
   let%lwt space = create_space db "own" in
   let%lwt () = put db space "com.example.post/a" >|= ignore in
@@ -1984,7 +2241,8 @@ let () =
     [ ( "spaces"
       , [ test "create, update and delete" test_manage
         ; test "policies" test_policies
-        ; test "listing" test_list_spaces ] )
+        ; test "listing" test_list_spaces
+        ; test "revs" test_space_rev ] )
     ; ( "records"
       , [ test "one at a time" test_records
         ; test "batches" test_apply_writes
@@ -2005,6 +2263,9 @@ let () =
     ; ( "requests"
       , [ test "invalid input" test_invalid_input
         ; test "account changes meanwhile" test_account_changes
+        ; test "record changes meanwhile" test_put_race
         ; test "key publication" test_key_publication
         ; test "rate limits" test_rate_limits
+        ; test "large requests" test_large_requests
+        ; test "logs" test_logs
         ; test "account that isn't ready" test_not_ready ] ) ]
