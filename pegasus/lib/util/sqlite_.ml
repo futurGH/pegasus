@@ -135,7 +135,8 @@ let copy db_uri ~file : string option Lwt.t =
           Lwt_preemptive.detach
             (fun () ->
               Sqlite3.busy_timeout source 5000 ;
-              (* or it doesn't read files that are shorter than they should be *)
+              (* or it doesn't read files that are shorter than they should be. this
+                 has no effect if sqlite is in defensive mode, like the one in macos *)
               ( match Sqlite3.exec source "PRAGMA writable_schema=ON" with
               | OK ->
                   ()

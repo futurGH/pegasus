@@ -175,8 +175,12 @@ module Queries = struct
         |sql}
         record_out]
 
+  (* reads the table itself, because a damaged index can be missing some of them *)
   let list_dids =
-    [%rapper get_many {sql| SELECT @string{did} FROM actors ORDER BY did |sql}]
+    [%rapper
+      get_many
+        {sql| SELECT @string{did} FROM actors NOT INDEXED ORDER BY did |sql}
+        syntax_off]
       ()
 
   let list_all_actors =

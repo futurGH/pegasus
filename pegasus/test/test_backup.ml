@@ -262,13 +262,18 @@ let create_db_with_index did =
 
 let page_size = 4096
 
-let change_page did ~page f =
-  let file = user_db_file did in
+let change_page file ~page f =
   let data = Bytes.of_string (read_file file) in
   let offset = (page - 1) * page_size in
   let new_page = f (Bytes.sub_string data offset page_size) in
   Bytes.blit_string new_page 0 data offset page_size ;
   write_file file (Bytes.to_string data)
+
+(* sqlite can't read files that were cut off then. the one in macos is *)
+let is_defensive file =
+  sqlite file (fun db ->
+      exec db "PRAGMA writable_schema=ON" ;
+      Sqlite3.exec db "UPDATE sqlite_schema SET sql = sql WHERE false" <> OK )
 
 (* one account's problem isn't the others' *)
 let test_broken_accounts =
@@ -282,13 +287,20 @@ let test_broken_accounts =
       let table = test_did "table" in
       let index = test_did "index" in
       let rows = test_did "rows" in
+      let loop = test_did "loop" in
       let invalid = "did:plc:../" ^ run_id in
       let damaged = [truncated; schema; table; index; rows] in
       let%lwt () =
         Lwt_list.iter_s (create_actor ds)
-          ([good; missing; empty; not_a_db; invalid] @ damaged)
+          ([good; missing; empty; not_a_db; loop; invalid] @ damaged)
       in
       List.iter create_db_with_index (good :: damaged) ;
+      let not_copied, damaged =
+        List.partition
+          (fun did -> did = truncated && is_defensive (user_db_file good))
+          damaged
+      in
+      Unix.symlink (Filename.basename (user_db_file loop)) (user_db_file loop) ;
       write_file (user_db_file empty) "" ;
       write_file (user_db_file missing ^ "-wal") "from before" ;
       write_file (user_db_file not_a_db) (String.make 10_000 'x') ;
@@ -296,24 +308,24 @@ let test_broken_accounts =
       write_file file (String.sub (read_file file) 0 (3 * page_size)) ;
       let garbage _ = String.make page_size '\xff' in
       (* the first 100 bytes are the header *)
-      change_page schema ~page:1 (fun page ->
+      change_page (user_db_file schema) ~page:1 (fun page ->
           String.sub page 0 100 ^ String.make (page_size - 100) '\xff' ) ;
-      change_page table ~page:3 garbage ;
-      change_page index ~page:4 garbage ;
+      change_page (user_db_file table) ~page:3 garbage ;
+      change_page (user_db_file index) ~page:4 garbage ;
       (* an index that doesn't have the last row *)
       let old_index = ref "" in
-      change_page rows ~page:4 (fun page ->
+      change_page (user_db_file rows) ~page:4 (fun page ->
           old_index := page ;
           page ) ;
       sqlite (user_db_file rows) (fun db ->
           exec db "INSERT INTO other VALUES (2)" ) ;
-      change_page rows ~page:4 (fun _ -> !old_index) ;
+      change_page (user_db_file rows) ~page:4 (fun _ -> !old_index) ;
       let bucket = Hashtbl.create 8 in
       let%lwt {damaged= marked; failed; skipped; missing= without_db; _} =
         Backup.backup_all ~upload:(upload_to bucket) ds
       in
       check int "damaged" (List.length damaged) marked ;
-      check int "failed" 2 failed ;
+      check int "failed" (3 + List.length not_copied) failed ;
       check int "missing" 2 without_db ;
       check int "skipped" 0 skipped ;
       let backups did =
@@ -324,8 +336,11 @@ let test_broken_accounts =
       List.iter
         (fun (did, marks) ->
           check (list bool) did marks (List.map is_marked (backups did)) )
-        ( [(good, [false]); (empty, []); (not_a_db, []); (missing, [])]
-        @ List.map (fun did -> (did, [true])) damaged ) ;
+        ( [(good, [false])]
+        @ List.map (fun did -> (did, [true])) damaged
+        @ List.map
+            (fun did -> (did, []))
+            ([empty; not_a_db; missing; loop] @ not_copied) ) ;
       let%lwt () =
         Lwt_list.iter_s
           (fun did ->
@@ -340,7 +355,7 @@ let test_broken_accounts =
                        exec db "PRAGMA writable_schema=ON" ;
                        get db "SELECT did FROM owner" ) ) ;
                 Lwt.return_unit ) )
-          [truncated; table; index; rows]
+          (List.filter (( <> ) schema) damaged)
       in
       check bool "wasn't created" false (Sys.file_exists (user_db_file missing)) ;
       check (list string) "no copies left" [] (copies_left ()) ;
@@ -364,6 +379,66 @@ let test_damaged_main_database =
           let%lwt _ = Backup.backup_all ~upload:(upload_to bucket) broken in
           List.iter (fun did -> ignore (find_account_backup bucket did)) dids ;
           Caqti_lwt_unix.Pool.drain broken ) )
+
+(* a database that the main one doesn't list is only backed up if the main one is
+   damaged. it could be what's left of a deleted account otherwise *)
+let test_unlisted_accounts =
+  with_data_store (fun ds ->
+      let listed = test_did "listed" in
+      let unlisted = test_did "unlisted" in
+      List.iter create_user_db [listed; unlisted] ;
+      let%lwt () = create_actor ds listed in
+      let accounts ~is_damaged =
+        Backup.list_accounts ~is_damaged ds
+        |> Lwt.map
+             (List.filter_map (function
+               | Backup.Did did when did = listed ->
+                   Some "listed"
+               | File file
+                 when Filename.basename file = Backup.account_file listed ->
+                   Some "listed again"
+               | File file
+                 when Filename.basename file = Backup.account_file unlisted ->
+                   Some "unlisted"
+               | _ ->
+                   None ))
+      in
+      let%lwt healthy = accounts ~is_damaged:false in
+      let%lwt damaged = accounts ~is_damaged:true in
+      remove_db (user_db_file unlisted) ;
+      check (list string) "healthy" ["listed"] healthy ;
+      check (list string) "damaged" ["listed"; "unlisted"] damaged ;
+      Lwt.return_unit )
+
+(* accounts are found even if an index has lost them *)
+let test_damaged_index =
+  with_data_store (fun ds ->
+      let%lwt () = create_actor ds (test_did "a") in
+      let%lwt () = create_actor ds (test_did "b") in
+      let%lwt dids = Data_store.list_dids ds in
+      with_temp_file (fun file ->
+          Sys.remove file ;
+          let%lwt _ =
+            Util.Sqlite.copy Util.Constants.pegasus_db_location ~file
+          in
+          let indexes =
+            sqlite file (fun db ->
+                get db
+                  "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND \
+                   tbl_name = 'actors'" )
+            |> List.concat |> List.map int_of_string
+          in
+          check bool "has indexes" true (indexes <> []) ;
+          List.iter
+            (fun page ->
+              change_page file ~page (fun page ->
+                  let without_rows = "\x0a\x00\x00\x00\x00\x10\x00\x00" in
+                  without_rows ^ String.sub page 8 (page_size - 8) ) )
+            indexes ;
+          let%lwt pool = Util.Sqlite.connect (Util.Sqlite.uri_of_file file) in
+          let%lwt found = Data_store.list_dids pool in
+          check (list string) "every account" dids found ;
+          Caqti_lwt_unix.Pool.drain pool ) )
 
 let test_failed_uploads =
   with_data_store (fun ds ->
@@ -966,6 +1041,8 @@ let () =
             ; test_case "broken accounts" `Quick test_broken_accounts
             ; test_case "a damaged main database" `Quick
                 test_damaged_main_database
+            ; test_case "unlisted accounts" `Quick test_unlisted_accounts
+            ; test_case "a damaged index" `Quick test_damaged_index
             ; test_case "failed uploads" `Quick test_failed_uploads
             ; test_case "deleted accounts" `Quick test_deleted_accounts
             ; test_case "a new account" `Quick test_new_account
