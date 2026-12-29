@@ -37,6 +37,9 @@ let handler ?(auth : Auth.Verifiers.t = Authorization) ?(rate_limits = [])
           (Errors.NotImplementedError
              "this server doesn't have spaces turned on" )
 
+(* for methods that take space credentials *)
+let read_handler hdlr = handler ~auth:SpaceRead hdlr
+
 let respond ?headers json = Dream.json ?headers (Yojson.Safe.to_string json)
 
 (* for pages with records, in bytes as they're stored. a page has fewer than it was
@@ -167,13 +170,23 @@ let repo_not_found repo =
   Errors.invalid_request ~name:"RepoNotFound"
     ("could not find a repo for " ^ repo)
 
-(* the store that has [repo], to read from it. that's for the account itself, and for
-   those who the space's authority gave a credential. to anyone else, it's as if the
-   account had no repo in the space *)
-let open_repo (ctx : Xrpc.context) space ~repo : User_store.t Lwt.t =
+(* the address of someone who reads with a space credential, which is all that's known
+   about them. none is the account itself *)
+let reader_address (ctx : Xrpc.context) =
+  match ctx.auth with
+  | SpaceCredential _ ->
+      Some (Util.request_ip ctx.req)
+  | _ ->
+      None
+
+(* calls [f] with the store that has [repo], to read from it. that's for the account
+   itself, and for those who the space's authority gave a credential. to anyone else,
+   it's as if the account had no repo in the space *)
+let with_repo (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) :
+    'a Lwt.t =
   check_did repo ;
   match ctx.auth with
-  | SpaceCredential credential -> (
+  | SpaceCredential credential ->
       (* the verifier has already checked this, but with its own look at the query *)
       if
         credential.space <> Space_uri.space_to_string space
@@ -181,19 +194,21 @@ let open_repo (ctx : Xrpc.context) space ~repo : User_store.t Lwt.t =
       then
         Errors.invalid_request ~name:"InvalidCredential"
           "the space credential is for something else" ;
-      match%lwt Data_store.get_actor_by_identifier repo ctx.db with
-      | Some {deactivated_at= None; _} ->
-          User_store.connect repo
-      | Some _ ->
-          Errors.invalid_request ~name:"RepoDeactivated"
-            ("repository " ^ repo ^ " is deactivated")
-      | None ->
-          repo_not_found repo )
+      let address = Util.request_ip ctx.req in
+      Space.Turns.with_turn ~did:repo ~address (fun () ->
+          match%lwt Data_store.get_actor_by_identifier repo ctx.db with
+          | Some {deactivated_at= None; _} ->
+              Lwt.bind (User_store.connect repo) f
+          | Some _ ->
+              Errors.invalid_request ~name:"RepoDeactivated"
+                ("repository " ^ repo ^ " is deactivated")
+          | None ->
+              repo_not_found repo )
   | _ ->
       let did = Auth.get_authed_did_exn ctx.auth in
       if repo <> did then repo_not_found repo ;
       assert_scope ctx space ReadOwnRepo ;
-      User_store.connect did
+      Lwt.bind (User_store.connect did) f
 
 (* writing *)
 

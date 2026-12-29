@@ -3,40 +3,43 @@
 
 module Mac = Space.Mac
 
+(* everyone but the account itself has to ask for one *)
+let parse_request (ctx : Xrpc.context) profile : Mac.request option =
+  let headers = Dream.headers ctx.req in
+  let request =
+    match ctx.auth with
+    | SpaceCredential _ ->
+        Mac.require_request profile ~headers |> Result.map Option.some
+    | _ ->
+        Mac.parse_request profile ~headers
+  in
+  match request with
+  | Ok request ->
+      request
+  | Error reason ->
+      Errors.invalid_request ~name:"InvalidSpaceMac" reason
+
 (* what the reader asked for, and the secret that it shares with the account *)
 type mac = {request: Mac.request; secret: bytes}
 
 (* none if it didn't ask for any *)
 type t = mac option
 
-(* everyone but the account itself has to ask for one. this has to come after the
-   check that they can read the repo *)
-let prepare (ctx : Xrpc.context) profile ~repo : t Lwt.t =
-  let headers = Dream.headers ctx.req in
-  let valid = function
-    | Ok value ->
-        value
-    | Error reason ->
-        Errors.invalid_request ~name:"InvalidSpaceMac" reason
-  in
-  let request =
-    match ctx.auth with
-    | SpaceCredential _ ->
-        Some (valid (Mac.require_request profile ~headers))
-    | _ ->
-        valid (Mac.parse_request profile ~headers)
-  in
-  match request with
+(* only call this for something that the account has in the space. if it has no key yet,
+   this has one published for it *)
+let prepare (ctx : Xrpc.context) request ~repo : t Lwt.t =
+  match (request : Mac.request option) with
   | None ->
       Lwt.return_none
   | Some request -> (
     match%lwt Data_store.get_actor_by_identifier repo ctx.db with
-    | Some {kem_key= Some key; _} ->
+    | Some {kem_key= Some key; _} -> (
         let privkey, _ = Kleidos.parse_multikey_str key in
-        let secret =
-          valid (Kleidos.Kem.decapsulate ~privkey ~key_share:request.key_share)
-        in
-        Lwt.return_some {request; secret}
+        match Kleidos.Kem.decapsulate ~privkey ~key_share:request.key_share with
+        | Ok secret ->
+            Lwt.return_some {request; secret}
+        | Error reason ->
+            Errors.invalid_request ~name:"InvalidSpaceMac" reason )
     | _ ->
         Common.request_kem_key ctx ~did:repo ;
         Errors.internal_error ~name:"NotReady"

@@ -637,6 +637,11 @@ module Verifiers = struct
         (* only for the other kinds of tokens *)
         refuse "BadJwt"
 
+  (* for each address, also if the credential turns out to be wrong. checking one can
+     take a lookup of the space's authority *)
+  let space_credentials =
+    Rate_limiter.create ~duration_ms:(5 * Util.Time.minute) ~points:3000
+
   (* has to be for the space in the query, and signed for the repo in it, or for the
      space's authority if there's none. the methods that take these all have a query *)
   let space_credential : verifier =
@@ -650,6 +655,14 @@ module Verifiers = struct
       | _ ->
           Errors.invalid_request ("more than one " ^ name)
     in
+    ( match
+        Rate_limiter.consume space_credentials ~key:(Util.request_ip req)
+          ~points:1
+      with
+    | Exceeded status ->
+        raise (Rate_limiter.Rate_limit_exceeded status)
+    | _ ->
+        () ) ;
     match Option.bind (parameter "space") Util.Space_uri.parse_space with
     | None ->
         Lwt.return_error @@ Errors.invalid_request "invalid space"

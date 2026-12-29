@@ -208,26 +208,51 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
-  let list_record_sizes =
+  (* how many of the values that a page could have there are, up to one more than
+     [limit], and how many of those can be on it: [limit] of them and [max_size] bytes
+     together, though always one if there are any *)
+  let count_records_that_fit =
     [%rapper
-      get_many
-        {sql| SELECT length(data) AS @int{size} FROM space_record
-              WHERE space = %string{space}
-              AND path > %string{after}
-              AND path < %string{before}
-              ORDER BY path
-              LIMIT %int{limit}
+      get_one
+        {sql| SELECT count(*) AS @int{found},
+                count(*) FILTER (WHERE place = 1 OR
+                  (place <= %int{limit} AND total <= %int{max_size}))
+                AS @int{fitting}
+              FROM (
+                SELECT row_number() OVER page AS place,
+                  sum(size) OVER page AS total
+                FROM (
+                  SELECT path, length(data) AS size FROM space_record
+                  WHERE space = %string{space}
+                  AND path > %string{after}
+                  AND path < %string{before}
+                  ORDER BY path
+                  LIMIT %int{limit} + 1
+                ) AS sizes
+                WINDOW page AS (ORDER BY path ROWS UNBOUNDED PRECEDING)
+              ) AS totals
         |sql}]
 
-  let list_record_sizes_reverse =
+  let count_records_that_fit_reverse =
     [%rapper
-      get_many
-        {sql| SELECT length(data) AS @int{size} FROM space_record
-              WHERE space = %string{space}
-              AND path > %string{after}
-              AND path < %string{before}
-              ORDER BY path DESC
-              LIMIT %int{limit}
+      get_one
+        {sql| SELECT count(*) AS @int{found},
+                count(*) FILTER (WHERE place = 1 OR
+                  (place <= %int{limit} AND total <= %int{max_size}))
+                AS @int{fitting}
+              FROM (
+                SELECT row_number() OVER page AS place,
+                  sum(size) OVER page AS total
+                FROM (
+                  SELECT path, length(data) AS size FROM space_record
+                  WHERE space = %string{space}
+                  AND path > %string{after}
+                  AND path < %string{before}
+                  ORDER BY path DESC
+                  LIMIT %int{limit} + 1
+                ) AS sizes
+                WINDOW page AS (ORDER BY path DESC ROWS UNBOUNDED PRECEDING)
+              ) AS totals
         |sql}]
 
   let next_path =
@@ -362,19 +387,31 @@ module Queries = struct
               LIMIT %int{limit}
         |sql}]
 
-  let list_op_sizes =
+  let count_ops_that_fit =
     [%rapper
-      get_many
-        {sql| SELECT coalesce(length(record.data), 0) AS @int{size}
-              FROM space_op AS op
-              LEFT JOIN space_record AS record
-                ON record.space = op.space
-                AND record.path = op.path
-                AND record.cid = op.cid
-              WHERE op.space = %string{space}
-              AND (op.rev, op.idx) > (%string{rev}, %int{idx})
-              ORDER BY op.rev, op.idx
-              LIMIT %int{limit}
+      get_one
+        {sql| SELECT count(*) AS @int{found},
+                count(*) FILTER (WHERE place = 1 OR
+                  (place <= %int{limit} AND total <= %int{max_size}))
+                AS @int{fitting}
+              FROM (
+                SELECT row_number() OVER page AS place,
+                  sum(size) OVER page AS total
+                FROM (
+                  SELECT op.rev, op.idx,
+                    coalesce(length(record.data), 0) AS size
+                  FROM space_op AS op
+                  LEFT JOIN space_record AS record
+                    ON record.space = op.space
+                    AND record.path = op.path
+                    AND record.cid = op.cid
+                  WHERE op.space = %string{space}
+                  AND (op.rev, op.idx) > (%string{rev}, %int{idx})
+                  ORDER BY op.rev, op.idx
+                  LIMIT %int{limit} + 1
+                ) AS sizes
+                WINDOW page AS (ORDER BY rev, idx ROWS UNBOUNDED PRECEDING)
+              ) AS totals
         |sql}]
 end
 
@@ -483,33 +520,22 @@ let list_records ?collection ?cursor ?(reverse = false) ?(with_data = true) conn
   in
   Lwt.return (List.map record_of_row rows)
 
-(* how many of the values with these sizes a page has if it can have [limit] of them and
-   [max_size] bytes together, though always one if there are any. also returns whether
-   those are the last ones, for which [sizes] needs one more than [limit] *)
-let count_that_fit ~limit ~max_size sizes : int * bool =
-  let rec go count total = function
-    | [] ->
-        (count, true)
-    | size :: rest ->
-        if count = limit || (count > 0 && total + size > max_size) then
-          (count, false)
-        else go (count + 1) (total + size) rest
-  in
-  go 0 0 sizes
-
+(* how many records a page that [list_records] returns can have, which is at most
+   [limit], and [max_size] bytes together, though always one if there are any. also
+   returns whether those are the last ones *)
 let count_records_that_fit ?collection ?cursor ?(reverse = false) conn space
     ~limit ~max_size : (int * bool) Lwt.t =
   let after, before = page_range ?collection ?cursor ~reverse () in
-  let list =
-    if reverse then Queries.list_record_sizes_reverse
-    else Queries.list_record_sizes
+  let count =
+    if reverse then Queries.count_records_that_fit_reverse
+    else Queries.count_records_that_fit
   in
-  let$! sizes =
-    list
+  let$! found, fitting =
+    count
       ~space:(Space_uri.space_to_string space)
-      ~after ~before ~limit:(limit + 1) conn
+      ~after ~before ~limit ~max_size conn
   in
-  Lwt.return (count_that_fit ~limit ~max_size sizes)
+  Lwt.return (fitting, fitting = found)
 
 (* the same records as [list_records], but only as many as fit on a page, and whether
    those are the last ones *)
@@ -576,14 +602,13 @@ let list_ops_that_fit ?since ?after ?(with_data = true) conn space ~limit
     ~max_size : (op list * bool) Lwt.t =
   if with_data then
     let rev, idx = ops_start ?since ?after () in
-    let$! sizes =
-      Queries.list_op_sizes
+    let$! found, fitting =
+      Queries.count_ops_that_fit
         ~space:(Space_uri.space_to_string space)
-        ~rev ~idx ~limit:(limit + 1) conn
+        ~rev ~idx ~limit ~max_size conn
     in
-    let count, is_last = count_that_fit ~limit ~max_size sizes in
-    let%lwt ops = list_ops ?since ?after conn space ~limit:count in
-    Lwt.return (ops, is_last)
+    let%lwt ops = list_ops ?since ?after conn space ~limit:fitting in
+    Lwt.return (ops, fitting = found)
   else
     let%lwt ops =
       list_ops ?since ?after ~with_data conn space ~limit:(limit + 1)

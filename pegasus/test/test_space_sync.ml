@@ -49,6 +49,7 @@ let with_db f =
       publish_key did Env.jwt_key ;
       publish_key other_did Env.jwt_key ;
       Hashtbl.reset Rate_limiter.Route.limiters ;
+      Hashtbl.reset Auth.Verifiers.space_credentials.buckets ;
       f db )
 
 (* a space that belongs to someone on another server *)
@@ -157,6 +158,8 @@ let read ?(repo = did) ?(headers = []) ?reader db name fields =
     | Some profile when repo = did || repo = other_did ->
         let%lwt header, _ = ask_for_mac db profile ~repo () in
         Lwt.return [header]
+    | Some profile ->
+        Lwt.return [accept_signature profile (did_key (new_key ()))]
     | _ ->
         Lwt.return []
   in
@@ -188,6 +191,8 @@ let error_of response =
   Lwt.return (Dream.status_to_int (Dream.status response), error)
 
 let result = pair int string
+
+let my_headers () = auth_headers me ~method_:`GET ~target:""
 
 let ok = (200, "")
 
@@ -571,6 +576,133 @@ let test_authorize_limit db =
   in
   check int "enough" 429 status ;
   Lwt.return_unit
+
+(* anyone can send tokens that look as if they're from any did *)
+let test_lookups _ =
+  let module Did = Id_resolver.Did in
+  let issuer = "did:web:issuer.invalid" in
+  publish_key issuer Env.jwt_key ;
+  let first = Option.get (Ttl_cache.String_cache.get Did.cache issuer) in
+  let second = {first with also_known_as= Some ["at://b.invalid"]} in
+  let third = {first with also_known_as= Some ["at://c.invalid"]} in
+  let start_over () =
+    Did.forget issuer ;
+    check bool "forgotten" true
+      ( Ttl_cache.String_cache.get Did.cache issuer = None
+      && Ttl_cache.String_cache.get Did.settled issuer = None )
+  in
+  start_over () ;
+  let lookups = ref 0 in
+  let result = ref (Ok first) in
+  let resolve did =
+    check string "did" issuer did ;
+    incr lookups ;
+    let result = !result in
+    let%lwt () = Lwt_unix.sleep 0.05 in
+    Result.iter (Ttl_cache.String_cache.set Did.cache did) result ;
+    Lwt.return result
+  in
+  let resolve ?skip_cache () = Did.resolve_issuer ?skip_cache ~resolve issuer in
+  let expect what ?skip_cache count expected =
+    let%lwt found = resolve ?skip_cache () in
+    check bool what true (found = expected) ;
+    check int (what ^ ": lookups") count !lookups ;
+    Lwt.return_unit
+  in
+  (* one is enough for all of them, and it goes on without those who gave up *)
+  let impatient = resolve () in
+  let all = List.init 50 (fun i -> resolve ~skip_cache:(i mod 2 = 0) ()) in
+  Lwt.cancel impatient ;
+  let%lwt found = Lwt.all all in
+  check bool "the same" true (List.for_all (( = ) (Ok first)) found) ;
+  check int "one lookup" 1 !lookups ;
+  check int "nothing is left" 0 (Hashtbl.length Did.lookups) ;
+  (* a new key counts at once, but it's not looked up again right away *)
+  result := Ok second ;
+  let%lwt () = expect "cached" 1 (Ok first) in
+  let%lwt () = expect "changed" ~skip_cache:true 2 (Ok second) in
+  result := Ok third ;
+  let%lwt () = expect "too early" ~skip_cache:true 2 (Ok second) in
+  (* what was found meanwhile in some other way is never older *)
+  Ttl_cache.String_cache.set Did.cache issuer third ;
+  let%lwt () = expect "found elsewhere" ~skip_cache:true 2 (Ok third) in
+  let lifetime did =
+    Option.get (Ttl_cache.String_cache.ttl_remaining_ms Did.settled did)
+  in
+  check bool "for a while" true (lifetime issuer > 25_000) ;
+  Ttl_cache.String_cache.remove Did.settled issuer ;
+  result := Ok first ;
+  let%lwt () = expect "later" ~skip_cache:true 3 (Ok first) in
+  (* failures *)
+  start_over () ;
+  result := Error "down" ;
+  let%lwt () = expect "failed" 4 (Error "down") in
+  let%lwt () = expect "not again" 4 (Error "down") in
+  let%lwt () = expect "nor when asked to" ~skip_cache:true 4 (Error "down") in
+  check bool "for a few seconds" true (lifetime issuer <= 5000) ;
+  Ttl_cache.String_cache.set Did.cache issuer first ;
+  let%lwt () = expect "what's known still counts" 4 (Ok first) in
+  let%lwt () = expect "unless it's skipped" ~skip_cache:true 4 (Error "down") in
+  Ttl_cache.String_cache.remove Did.settled issuer ;
+  result := Ok second ;
+  let%lwt () = expect "works again" ~skip_cache:true 5 (Ok second) in
+  start_over () ; Lwt.return_unit
+
+(* also for credentials that are wrong *)
+let test_credential_limit db =
+  let%lwt () = put db lobby "com.example.post/a" >|= ignore in
+  let reader = get_credential lobby in
+  let get ?(auth = sign reader) address =
+    request db "listBlobs"
+      ~auth:(Headers (("X-Forwarded-For", address) :: auth))
+      ~query:(query_of (in_repo lobby []))
+  in
+  let status response = Dream.status_to_int (Dream.status response) in
+  let address = "192.0.2.1" in
+  let%lwt first = get address in
+  check int "the first" 200 (status first) ;
+  let%lwt garbage =
+    get address ~auth:[("Authorization", Token.scheme ^ " a")]
+  in
+  check int "garbage" 401 (status garbage) ;
+  let limiter = Auth.Verifiers.space_credentials in
+  check int "how many" 3000 limiter.max_points ;
+  ( match Rate_limiter.consume limiter ~key:address ~points:2998 with
+  | Ok {remaining_points= 0; _} ->
+      ()
+  | _ ->
+      fail "both have to count" ) ;
+  let%lwt refused = get address in
+  check int "enough" 429 (status refused) ;
+  let wait = Dream.header refused "Retry-After" |> Option.map int_of_string in
+  check bool "when to come back" true
+    (match wait with Some s -> s > 290 && s <= 300 | None -> false) ;
+  let%lwt other = get "192.0.2.2" in
+  check int "from elsewhere" 200 (status other) ;
+  let%lwt own = get address ~auth:(my_headers ()) in
+  check int "the account itself" 200 (status own) ;
+  Lwt.return_unit
+
+let test_retry_after () =
+  List.iter
+    (fun (ms, expected) ->
+      let response =
+        Lwt_main.run
+          (Xrpc.rate_limit_response
+             { limit= 1
+             ; duration_ms= 1000
+             ; remaining_points= 0
+             ; ms_before_next= ms
+             ; consumed_points= 1 } )
+      in
+      check (option string) (string_of_int ms) (Some expected)
+        (Dream.header response "Retry-After") )
+    [ (0, "1")
+    ; (1, "1")
+    ; (1000, "1")
+    ; (1001, "2")
+    ; (59_999, "60")
+    ; (60_000, "60") ]
 
 (* access *)
 
@@ -1050,6 +1182,52 @@ let test_macs db =
         Kem_backfill.withdraw ~did db >|= ignore )
       methods
   in
+  (* but not for something that isn't there *)
+  let own = auth_headers me ~method_:`GET ~target:"" in
+  let empty = uri ~authority:forum "empty" in
+  let not_asked what ~auth ~headers name fields expected =
+    let%lwt found = get ~auth name fields headers >>= error_of in
+    check result (name ^ " " ^ what) expected found ;
+    Lwt.return_unit
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, fields, profile) ->
+        let in_empty = List.assoc name (reads empty) in
+        let missing =
+          if name = "getRecord" then (400, "RecordNotFound")
+          else (400, "RepoNotFound")
+        in
+        let headers = [accept_signature profile share] in
+        let%lwt () =
+          not_asked "in an empty space" name in_empty missing ~headers
+            ~auth:(sign (get_credential empty))
+        in
+        let%lwt () =
+          not_asked "in their empty space" name in_empty missing ~headers
+            ~auth:own
+        in
+        let%lwt () =
+          not_asked "of someone else" name
+            (List.assoc name (reads ~repo:other_did lobby))
+            (400, "RepoNotFound") ~headers ~auth:own
+        in
+        Lwt_list.iter_s
+          (fun headers ->
+            not_asked "with a bad request" name fields (400, "InvalidSpaceMac")
+              ~headers ~auth:(sign reader) )
+          [[]; [accept_signature profile "garbage"]] )
+      methods
+  in
+  let%lwt () =
+    not_asked "without the record" "getRecord"
+      (at lobby "com.example.post/b" [])
+      (400, "RecordNotFound") ~auth:(sign reader)
+      ~headers:[accept_signature Record share]
+  in
+  let%lwt () = Lwt_unix.sleep 0.1 in
+  let%lwt state = get_kem_request db in
+  check bool "nobody asked for a key" true (state = None) ;
   let%lwt () =
     Lwt_list.iter_s
       (fun (name, fields) ->
@@ -1273,6 +1451,98 @@ let test_ops db =
     ; ("limit", `String "a")
     ; ("excludeValues", `String "x") ]
 
+let writes ?(collection = "com.example.post") ?(from = 0) count ~size =
+  List.init count (fun i : Store.write ->
+      let text = Printf.sprintf "%06d%s" i (String.make size 'x') in
+      Create
+        { collection
+        ; rkey= Printf.sprintf "%06d" (from + i)
+        ; value= Mist.Lex.String_map.singleton "text" (`String text) } )
+
+let fill ?(space = lobby) writes =
+  let%lwt store = User_store.connect did in
+  Store.transact store (fun tx -> Store.apply_writes tx (parsed space) writes)
+  >|= ignore
+
+(* what's counted for a page is what fits on it *)
+let test_random_pages _ =
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun batch ->
+        List.init 4 (fun i ->
+            writes 1 ~from:((batch * 4) + i) ~size:(Random.int 60) )
+        |> List.concat |> fill )
+      (List.init 10 Fun.id)
+  in
+  let%lwt store = User_store.connect did in
+  let space = parsed lobby in
+  let size data = Option.fold data ~none:0 ~some:Bytes.length in
+  let expected ~limit ~max_size sizes =
+    let rec go count total = function
+      | size :: rest
+        when count < limit && (count = 0 || total + size <= max_size) ->
+          go (count + 1) (total + size) rest
+      | rest ->
+          (count, rest = [])
+    in
+    go 0 0 sizes
+  in
+  Store.read store (fun conn ->
+      Lwt_list.iter_s
+        (fun _ ->
+          let limit = 1 + Random.int 45 in
+          let max_size = Random.int 4000 in
+          let reverse = Random.bool () in
+          let i = Random.int 42 - 1 in
+          let cursor =
+            if i < 0 then None
+            else Some (Printf.sprintf "com.example.post/%06d" i)
+          in
+          let%lwt all =
+            Store.list_records ?cursor ~reverse conn space ~limit:1000
+          in
+          let%lwt page, is_last =
+            Store.list_records_that_fit ?cursor ~reverse conn space ~limit
+              ~max_size
+          in
+          let paths = List.map (fun (r : Store.record) -> r.path) in
+          let count, was_last =
+            expected ~limit ~max_size
+              (List.map (fun (r : Store.record) -> size r.data) all)
+          in
+          let what =
+            Printf.sprintf "limit %d, %d bytes, %s%s" limit max_size
+              (Option.value cursor ~default:"start")
+              (if reverse then ", reverse" else "")
+          in
+          check (list string) what
+            (paths (List.filteri (fun i _ -> i < count) all))
+            (paths page) ;
+          check bool (what ^ ": is last") was_last is_last ;
+          (* the log has them in the same order *)
+          let%lwt all_ops = Store.list_ops conn space ~limit:1000 in
+          let after =
+            if i < 0 || i >= List.length all_ops then None
+            else
+              let op : Store.op = List.nth all_ops i in
+              Some (op.rev, op.idx)
+          in
+          let%lwt all = Store.list_ops ?after conn space ~limit:1000 in
+          let%lwt page, is_last =
+            Store.list_ops_that_fit ?after conn space ~limit ~max_size
+          in
+          let paths = List.map (fun (op : Store.op) -> op.path) in
+          let count, was_last =
+            expected ~limit ~max_size
+              (List.map (fun (op : Store.op) -> size op.data) all)
+          in
+          check (list string) ("ops: " ^ what)
+            (paths (List.filteri (fun i _ -> i < count) all))
+            (paths page) ;
+          check bool ("ops: " ^ what ^ ": is last") was_last is_last ;
+          Lwt.return_unit )
+        (List.init 300 Fun.id) )
+
 let test_large_ops db =
   let large n = String.make (n * 1024) 'x' in
   let path i = Printf.sprintf "com.example.post/%d" i in
@@ -1357,8 +1627,9 @@ let read_head {input; _} =
   Lwt.return
     (int_of_string (List.nth (String.split_on_char ' ' status) 1), headers)
 
-(* whatever comes until the end of the response, or the connection *)
-let read_body {input; _} headers =
+(* whatever comes until the end of the response, or the connection. with [pause], it
+   waits once it has that much *)
+let read_body ?pause {input; _} headers =
   match List.assoc_opt "content-length" headers with
   | Some length ->
       let body = Bytes.create (int_of_string length) in
@@ -1373,6 +1644,13 @@ let read_body {input; _} headers =
         let%lwt () = Lwt_io.read_into_exactly input chunk 0 size in
         let%lwt _ = Lwt_io.read_line input in
         Buffer.add_bytes body chunk ;
+        let%lwt () =
+          match pause with
+          | Some (size, resumed) when Buffer.length body > size ->
+              resumed
+          | _ ->
+              Lwt.return_unit
+        in
         if size > 0 then go () else Lwt.return_unit
       in
       let%lwt () = go () in
@@ -1392,8 +1670,6 @@ let start_server () =
          wait ()
      in
      wait () )
-
-let my_headers () = auth_headers me ~method_:`GET ~target:""
 
 let download ?(headers = []) ?repo space =
   let%lwt connection = connect_to_server () in
@@ -1487,19 +1763,6 @@ let test_small_archives db =
   check int "without a mac" 400 status ;
   Lwt.return_unit
 
-let writes ?(collection = "com.example.post") ?(from = 0) count ~size =
-  List.init count (fun i : Store.write ->
-      let text = Printf.sprintf "%06d%s" i (String.make size 'x') in
-      Create
-        { collection
-        ; rkey= Printf.sprintf "%06d" (from + i)
-        ; value= Mist.Lex.String_map.singleton "text" (`String text) } )
-
-let fill ?(space = lobby) writes =
-  let%lwt store = User_store.connect did in
-  Store.transact store (fun tx -> Store.apply_writes tx (parsed space) writes)
-  >|= ignore
-
 let open_files () = Array.length (Sys.readdir "/dev/fd")
 
 let rec eventually ?(tries = 200) what f =
@@ -1511,7 +1774,7 @@ let rec eventually ?(tries = 200) what f =
   else Lwt.return_unit
 
 let being_read () =
-  Hashtbl.fold (fun _ l n -> List.length l + n) Archive.being_read 0
+  Hashtbl.fold (fun _ l n -> List.length l + n) Archive.readers 0
 
 (* sqlite keeps a file open for each reader, [readers] of them at most, until the
    account has other ones. it can also keep one for each of the two other connections,
@@ -1560,27 +1823,71 @@ let test_page_limits db =
   check int "large ones" 3 (List.length pairs) ;
   Lwt.return_unit
 
-(* starts a download but only reads the beginning *)
-let start_download ?(space = lobby) () =
+(* starts a download but only reads the beginning. that's the account's own, or that of
+   someone at [address] *)
+let start_download ?address ?(space = lobby) () =
+  let%lwt headers =
+    match address with
+    | None ->
+        Lwt.return (my_headers ())
+    | Some address ->
+        let%lwt mac, _ = ask_for_mac (Option.get !Data_store.pool) Commit () in
+        Lwt.return
+          (("X-Forwarded-For", address) :: mac :: sign (get_credential space))
+  in
   let%lwt connection = connect_to_server ~small:true () in
-  let%lwt () = send_request connection (my_headers ()) (in_repo space []) in
+  let%lwt () = send_request connection headers (in_repo space []) in
   let%lwt status, headers = read_head connection in
   Lwt.return (connection, status, headers)
 
+(* what the reader got is recognizably not all of it *)
+let check_cut_off ?(space = lobby) what (connection, status, headers) =
+  check int what 200 status ;
+  let%lwt body =
+    try%lwt read_body connection headers with End_of_file -> Lwt.return ""
+  in
+  let%lwt () =
+    match%lwt check_archive space body with
+    | _ ->
+        fail (what ^ ": looks complete")
+    | exception Star.Parse_error _ ->
+        Lwt.return_unit
+  in
+  close connection
+
+let check_complete ?(space = lobby) what count (connection, status, headers) =
+  check int what 200 status ;
+  let%lwt body = read_body connection headers in
+  let%lwt _, pairs = check_archive space body in
+  check int what count (List.length pairs) ;
+  close connection
+
+let with_ref ref value f =
+  let before = !ref in
+  ref := value ;
+  Lwt.finalize f (fun () ->
+      ref := before ;
+      Lwt.return_unit )
+
+(* larger than what's on its way to a reader that doesn't read *)
 let large = 24
 
-let test_snapshots db =
+let test_snapshots _ =
   let files = open_files () in
   let%lwt () = fill (writes large ~size:900_000) in
   let%lwt before = get_state lobby in
   let%lwt connection, status, headers = start_download () in
   check int "status" 200 status ;
   (* the repo changes completely *)
-  let%lwt () = put db lobby "com.example.post/z" >|= ignore in
-  let%lwt () =
-    batch db
-      (List.init large (fun i ->
-           delete_ (Printf.sprintf "com.example.post/%06d" i) ) )
+  let%lwt () = fill (writes 1 ~from:1000 ~size:10) in
+  let%lwt store = User_store.connect did in
+  let%lwt _ =
+    Store.transact store (fun tx ->
+        Store.apply_writes tx (parsed lobby)
+          (List.init large (fun i : Store.write ->
+               Delete
+                 {collection= "com.example.post"; rkey= Printf.sprintf "%06d" i} )
+          ) )
   in
   let%lwt after = get_state lobby in
   check bool "has changed" true (before.rev <> after.rev) ;
@@ -1591,74 +1898,205 @@ let test_snapshots db =
   let%lwt _, _, body = download lobby in
   let%lwt _, pairs = check_archive lobby ~expected:after body in
   check int "as it is" 1 (List.length pairs) ;
-  let%lwt () = nothing_left ~files () in
-  (* the account is deleted meanwhile *)
-  let%lwt () = fill (writes large ~from:100 ~size:900_000) in
-  let%lwt expected = get_state lobby in
-  let%lwt connection, status, headers = start_download () in
-  check int "status" 200 status ;
-  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
-  let%lwt body = read_body connection headers in
-  let%lwt _ = check_archive lobby ~expected body in
-  let%lwt () = close connection in
-  let%lwt () = nothing_left ~files () in
-  let%lwt status, _, _ = download lobby in
-  check bool "is gone" true (status >= 400) ;
-  check bool "stays gone" false
-    (Sys.file_exists (Util.Constants.user_db_filepath did)) ;
-  Lwt.return_unit
+  nothing_left ~files ()
+
+(* nobody gets the rest after that *)
+let test_inactive_accounts db =
+  let files = open_files () in
+  let%lwt () = fill (writes large ~size:900_000) in
+  let start () =
+    let%lwt own = start_download () in
+    let%lwt other = start_download ~address:"192.0.2.1" () in
+    Lwt.return [("their own", own); ("someone else's", other)]
+  in
+  let check_cut_off = List.map (fun (what, d) -> check_cut_off what d) in
+  with_ref Archive.check_interval 0. (fun () ->
+      let%lwt downloads = start () in
+      let%lwt () = Data_store.deactivate_actor did db in
+      let%lwt () = Lwt.join (check_cut_off downloads) in
+      let%lwt () = nothing_left ~readers:2 ~files () in
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt downloads = start () in
+      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+      let%lwt () = Lwt.join (check_cut_off downloads) in
+      let%lwt () = nothing_left ~readers:2 ~files () in
+      let%lwt status, _, _ = download lobby in
+      check bool "is gone" true (status >= 400) ;
+      check bool "stays gone" false
+        (Sys.file_exists (Util.Constants.user_db_filepath did)) ;
+      Lwt.return_unit )
 
 let test_reader_limits db =
   let space i = uri ~authority:forum (Printf.sprintf "large-%d" i) in
-  let spaces = List.init 4 space in
   let%lwt () =
-    Lwt_list.iter_s (fun space -> fill ~space (writes 12 ~size:900_000)) spaces
+    Lwt_list.iter_s
+      (fun i -> fill ~space:(space i) (writes 12 ~size:900_000))
+      [0; 1; 2; 3]
   in
   let files = open_files () in
-  let start n space =
-    Lwt_list.map_s (fun _ -> start_download ~space ()) (List.init n Fun.id)
+  let address n = Printf.sprintf "192.0.2.%d" n in
+  let start what ?from ?(count = 1) i expected =
+    let%lwt downloads =
+      Lwt_list.map_s
+        (fun n ->
+          let address = Option.map (fun from -> address (from + n)) from in
+          start_download ?address ~space:(space i) () )
+        (List.init count Fun.id)
+    in
+    List.iter
+      (fun (_, status, headers) ->
+        check int what expected status ;
+        if status = 429 then (
+          let time name = int_of_string (List.assoc name headers) in
+          let wait = time "retry-after" in
+          check bool "when to come back" true (wait >= 1 && wait <= 60) ;
+          check bool "is the same" true
+            ( abs
+                ( time "ratelimit-reset" - wait
+                - Float.to_int (Unix.gettimeofday ()) )
+            <= 2 ) ) )
+      downloads ;
+    Lwt.return downloads
   in
-  let check_statuses what expected =
-    List.iter2
-      (fun expected (_, status, _) -> check int what expected status)
-      expected
-  in
-  let allowed = Fun.const 200 and refused = Fun.const 429 in
   let round () =
-    let%lwt first = start 12 (space 0) in
-    check_statuses "of one space"
-      (List.init 10 allowed @ List.init 2 refused)
-      first ;
-    let _, _, headers = List.nth first 10 in
-    check bool "when to come back" true
-      (List.mem_assoc "ratelimit-reset" headers) ;
+    let%lwt three =
+      Lwt_list.map_s
+        (fun i -> start "from the same address" ~from:1 i 200)
+        [0; 0; 1]
+    in
+    let%lwt refused =
+      Lwt_list.map_s
+        (fun i -> start "one more from there" ~from:1 i 429)
+        [0; 1; 2]
+    in
+    let%lwt eight = start "from elsewhere" ~from:2 ~count:8 0 200 in
+    let%lwt more = start "too many for the space" ~from:10 ~count:2 0 429 in
+    let%lwt nine = start "of another" ~from:10 ~count:9 1 200 in
+    let%lwt ten = start "of a third" ~from:20 ~count:10 2 200 in
+    let%lwt last = start "of any other" ~from:30 3 429 in
+    (* the account itself has its own *)
+    let%lwt own = start "their own" ~count:10 0 200 in
+    let%lwt own_more = start "too many of their own" 3 429 in
     (* everything else goes on *)
     let%lwt _ = put db (space 0) "com.example.post/z" in
     let%lwt _ = succeed db "getLatestCommit" (in_repo (space 0) []) in
-    let%lwt second = start 11 (space 1) in
-    check_statuses "of another" (List.init 10 allowed @ [429]) second ;
-    let%lwt third = start 10 (space 2) in
-    check_statuses "of a third" (List.init 10 allowed) third ;
-    let%lwt fourth = start 1 (space 3) in
-    check_statuses "of any other" [429] fourth ;
     (* once one leaves, there's room *)
-    let connection, _, _ = List.hd first in
-    let%lwt () = close connection in
+    let first, _, _ = List.hd eight in
+    let%lwt () = close first in
     let%lwt () =
       eventually
         (fun () -> Printf.sprintf "%d are being read" (being_read ()))
-        (fun () -> being_read () = 29)
+        (fun () -> being_read () = 39)
     in
-    let%lwt fifth = start 2 (space 3) in
-    check_statuses "one more" [200; 429] fifth ;
+    let%lwt again = start "one more" ~from:30 3 200 in
+    let%lwt last_again = start "but not two" ~from:31 3 429 in
     Lwt_list.iter_s
       (fun (connection, _, _) -> close connection)
-      (List.tl first @ List.concat [second; third; fourth; fifth])
+      (List.concat
+         ( three @ refused
+         @ [ List.tl eight
+           ; more
+           ; nine
+           ; ten
+           ; last
+           ; own
+           ; own_more
+           ; again
+           ; last_again ] ) )
   in
   let%lwt () = round () in
-  let%lwt () = nothing_left ~readers:30 ~files () in
+  let%lwt () = nothing_left ~readers:40 ~files () in
   let%lwt () = round () in
-  nothing_left ~readers:30 ~files ()
+  nothing_left ~readers:40 ~files ()
+
+let sent did =
+  List.map (fun (r : Archive.reader) -> r.sent) (Archive.readers_of did)
+
+(* until nobody gets more, because they aren't reading *)
+let rec wait_until_stalled () =
+  let before = sent did in
+  let%lwt () = Lwt_unix.sleep 0.2 in
+  if sent did = before then Lwt.return_unit else wait_until_stalled ()
+
+(* as if everyone had been slow for a while *)
+let with_slow_readers f =
+  with_ref Archive.min_time 0. (fun () ->
+      with_ref Archive.min_speed Float.infinity f )
+
+let test_making_room _ =
+  let%lwt () = fill (writes large ~size:900_000) in
+  let files = open_files () in
+  let start address = start_download ~address () in
+  let%lwt first = start "192.0.2.1" in
+  let%lwt second = start "192.0.2.1" in
+  let%lwt third = start "192.0.2.1" in
+  (* one that isn't slow is never ended *)
+  let refused what =
+    let%lwt connection, status, _ = start "192.0.2.1" in
+    check int what 429 status ; close connection
+  in
+  let%lwt () = refused "they're all new" in
+  let%lwt () =
+    with_ref Archive.min_time 0. (fun () ->
+        with_ref Archive.min_speed 0. (fun () -> refused "they're all fast") )
+  in
+  let%lwt () =
+    with_ref Archive.min_speed Float.infinity (fun () ->
+        refused "they haven't had enough time" )
+  in
+  (* these two read more than the other one, and then wait *)
+  let resumed, resume = Lwt.wait () in
+  let read what (connection, status, headers) =
+    let%lwt body = read_body ~pause:(8_000_000, resumed) connection headers in
+    let%lwt _, pairs = check_archive lobby body in
+    check (pair int int) what (200, large) (status, List.length pairs) ;
+    close connection
+  in
+  let faster = Lwt.join [read "the first" first; read "the third" third] in
+  let%lwt () =
+    eventually
+      (fun () -> "they aren't reading")
+      (fun () ->
+        List.length (List.filter (fun n -> n > 8_000_000) (sent did)) = 2 )
+  in
+  let%lwt fourth = with_slow_readers (fun () -> start "192.0.2.1") in
+  let%lwt () = check_cut_off "the slowest one" second in
+  Lwt.wakeup_later resume () ;
+  let%lwt () = faster in
+  let%lwt () = check_complete "the new one" large fourth in
+  let%lwt () = nothing_left ~readers:4 ~files () in
+  (* the account can only take the place of its own *)
+  let%lwt other = start "192.0.2.1" in
+  let%lwt own =
+    Lwt_list.map_s (fun _ -> start_download ()) (List.init 10 Fun.id)
+  in
+  let%lwt eleventh = with_slow_readers (fun () -> start_download ()) in
+  let left () =
+    List.filter
+      (fun (r : Archive.reader) -> r.address = None)
+      (Archive.readers_of did)
+    |> List.length
+  in
+  let%lwt () =
+    eventually (fun () -> "still too many") (fun () -> left () = 10)
+  in
+  (* nor can others take the account's *)
+  let%lwt others =
+    with_slow_readers (fun () ->
+        Lwt_list.map_s
+          (fun n -> start (Printf.sprintf "192.0.2.%d" n))
+          (List.init 10 (( + ) 2)) )
+  in
+  check int "all of its own are left" 10 (left ()) ;
+  let%lwt () = check_cut_off "someone else's" other in
+  let%lwt () = check_complete "another one's" large (List.hd others) in
+  let%lwt () = check_complete "the newest one of its own" large eleventh in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (connection, _, _) -> close connection)
+      (own @ List.tl others)
+  in
+  nothing_left ~readers:21 ~files ()
 
 let wal_size () =
   match Unix.stat (Util.Constants.user_db_filepath did ^ "-wal") with
@@ -1667,73 +2105,219 @@ let wal_size () =
   | exception Unix.Unix_error _ ->
       0
 
-let with_ref ref value f =
-  let before = !ref in
-  ref := value ;
-  Lwt.finalize f (fun () ->
-      ref := before ;
-      Lwt.return_unit )
-
 let test_wal_limit _ =
   let files = open_files () in
+  let more =
+    let n = ref 0 in
+    fun () ->
+      incr n ;
+      fill (writes 24 ~from:(1000 * !n) ~size:900_000)
+  in
+  let status (_, status, _) = status in
+  let close (connection, _, _) = close connection in
+  let emptied () =
+    eventually
+      (fun () -> Printf.sprintf "the wal still has %d bytes" (wal_size ()))
+      (fun () -> wal_size () < 1_000_000)
+  in
+  let start n = start_download ~address:(Printf.sprintf "192.0.2.%d" n) () in
+  let grow () =
+    let%lwt () = Lwt_list.iter_s more [(); ()] in
+    check bool "has grown" true (wal_size () > 40_000_000) ;
+    Lwt.return_unit
+  in
   with_ref Archive.max_wal_size 40_000_000 (fun () ->
-      let%lwt () = fill (writes large ~size:900_000) in
-      let%lwt connection, status, _ = start_download () in
-      check int "the first" 200 status ;
-      let more i = fill (writes 24 ~from:(1000 * i) ~size:900_000) in
-      let%lwt () = more 1 in
-      let%lwt second, status, _ = start_download () in
-      check int "before it's too large" 200 status ;
-      let%lwt () = more 2 in
-      let%lwt () = more 3 in
-      check bool "has grown" true (wal_size () > 40_000_000) ;
-      let%lwt third, status, _ = start_download () in
-      check int "too large" 429 status ;
-      let%lwt () = Lwt_list.iter_s close [connection; second; third] in
-      let%lwt () =
-        eventually
-          (fun () -> Printf.sprintf "the wal still has %d bytes" (wal_size ()))
-          (fun () -> wal_size () < 1_000_000)
+      let%lwt () = more () in
+      let%lwt first = start 1 in
+      let%lwt () = more () in
+      let%lwt second = start 2 in
+      check int "before it's too large" 200 (status second) ;
+      let%lwt () = grow () in
+      let%lwt third = start 3 in
+      check int "too large" 429 (status third) ;
+      let%lwt own = start_download () in
+      check int "not for the account itself" 200 (status own) ;
+      let%lwt () = wait_until_stalled () in
+      (* also if the others are slow, since the account's own can't be ended *)
+      let%lwt fourth = with_slow_readers (fun () -> start 4) in
+      check int "still too large" 429 (status fourth) ;
+      (* it's emptied when the last one leaves *)
+      let%lwt () = Lwt_list.iter_s close [first; second; third; fourth; own] in
+      let%lwt () = emptied () in
+      let%lwt () = nothing_left ~readers:3 ~files () in
+      (* or if all of them were slow *)
+      let%lwt first = start 1 in
+      let%lwt second = start 2 in
+      let%lwt () = grow () in
+      let%lwt next =
+        with_slow_readers (fun () -> Lwt_list.map_p start [3; 4; 5])
       in
-      let%lwt () = nothing_left ~readers:2 ~files () in
-      let%lwt expected = get_state lobby in
-      let%lwt status, _, body = download lobby in
-      check int "again" 200 status ;
-      let%lwt _, pairs = check_archive lobby ~expected body in
-      check int "all of it" 96 (List.length pairs) ;
-      Lwt.return_unit )
+      check bool "has been emptied" true (wal_size () < 1_000_000) ;
+      let%lwt () = check_cut_off "the first" first in
+      let%lwt () = check_cut_off "the second" second in
+      List.iter (fun d -> check int "all of them" 200 (status d)) next ;
+      let%lwt () = check_complete "the next one" 144 (List.hd next) in
+      let%lwt () = Lwt_list.iter_s close (List.tl next) in
+      (* the account ends its own ones too *)
+      let%lwt first = start 1 in
+      let%lwt own = start_download () in
+      let%lwt () = grow () in
+      let%lwt next = with_slow_readers (fun () -> start_download ()) in
+      check bool "has been emptied" true (wal_size () < 1_000_000) ;
+      let%lwt () = check_cut_off "someone else's" first in
+      let%lwt () = check_cut_off "their own" own in
+      let%lwt () = check_complete "the new one" 192 next in
+      (* slow ones don't go on, even if nobody else wants to read *)
+      let%lwt own = start_download () in
+      let%lwt () = grow () in
+      let%lwt () =
+        with_slow_readers (fun () -> check_cut_off "a slow one" own)
+      in
+      let%lwt () = emptied () in
+      nothing_left ~readers:5 ~files () )
 
-(* it stops sending, and what the reader got is recognizably not all of it *)
+(* it stops sending *)
 let test_slow_readers _ =
   let%lwt () = fill (writes large ~size:900_000) in
   let files = open_files () in
-  let check_cut_off what =
-    let%lwt connection, status, headers = start_download () in
-    check int "status" 200 status ;
+  let check what =
+    let%lwt download = start_download () in
     let%lwt () =
       eventually
         (fun () -> "it's still being sent")
         (fun () -> being_read () = 0)
     in
-    let%lwt body =
-      try%lwt read_body connection headers with End_of_file -> Lwt.return ""
-    in
-    let%lwt () =
-      match%lwt check_archive lobby body with
-      | _ ->
-          fail (what ^ ": looks complete")
-      | exception Star.Parse_error _ ->
-          Lwt.return_unit
-    in
-    let%lwt () = close connection in
+    let%lwt () = check_cut_off what download in
     nothing_left ~files ()
   in
   let%lwt () =
-    with_ref Api.Space_.GetRepo.max_stall 0.3 (fun () ->
-        check_cut_off "one that doesn't read" )
+    with_ref Archive.max_stall 0.3 (fun () -> check "one that doesn't read")
   in
-  with_ref Api.Space_.GetRepo.max_duration 0. (fun () ->
-      check_cut_off "one that takes too long" )
+  with_ref Archive.max_duration 0. (fun () -> check "one that takes too long")
+
+(* a few at a time, in the order in which they came *)
+let test_turns _ =
+  let turns = Hashtbl.create 16 in
+  let started = ref [] in
+  let start address name =
+    let finished, finish = Lwt.wait () in
+    Hashtbl.replace turns name finish ;
+    Space.Turns.with_turn ~did ~address (fun () ->
+        started := name :: !started ;
+        finished )
+  in
+  let finish name =
+    Lwt.wakeup_later (Hashtbl.find turns name) () ;
+    Lwt.pause ()
+  in
+  let check_started what expected =
+    check (list string) what expected (List.rev !started) ;
+    started := []
+  in
+  let all =
+    List.map
+      (fun (address, name) -> start address name)
+      [ ("a", "a1")
+      ; ("a", "a2")
+      ; ("a", "a3")
+      ; ("a", "a4")
+      ; ("b", "b1")
+      ; ("c", "c1")
+      ; ("c", "c2")
+      ; ("d", "d1") ]
+  in
+  let other =
+    Space.Turns.with_turn ~did:other_did ~address:"a" (fun () ->
+        Lwt.return_unit )
+  in
+  let%lwt () = Lwt.pause () in
+  check_started "four, and two from each address" ["a1"; "a2"; "b1"; "c1"] ;
+  let%lwt () = other in
+  let%lwt () = finish "b1" in
+  check_started "the first one that may" ["c2"] ;
+  let%lwt () = finish "a2" in
+  check_started "the next one from there" ["a3"] ;
+  (* also if one fails *)
+  Lwt.wakeup_later_exn (Hashtbl.find turns "c1") Exit ;
+  let%lwt () = Lwt.pause () in
+  check_started "after a failure" ["d1"] ;
+  let%lwt () = Lwt_list.iter_s finish ["a1"; "a3"; "a4"; "c2"; "d1"] in
+  check_started "the last one" ["a4"] ;
+  let%lwt results =
+    Lwt_list.map_s
+      (fun p -> Lwt.map Result.is_ok (Lwt_result.catch (fun () -> p)))
+      all
+  in
+  check (list bool) "results"
+    [true; true; true; true; true; false; true; true]
+    results ;
+  (* only so many can wait *)
+  let many = List.init 102 (fun i -> start "a" ("a" ^ string_of_int i)) in
+  let refused () =
+    match start "a" "too many" with
+    | _ ->
+        false
+    | exception Rate_limiter.Rate_limit_exceeded {ms_before_next; _} ->
+        ms_before_next > 0
+  in
+  check bool "too many" true (refused ()) ;
+  let elsewhere = start "b" "b1" in
+  check bool "not from there" true (List.mem "b1" !started) ;
+  let%lwt () = finish "a0" in
+  let last = start "a" "a102" in
+  check bool "too many again" true (refused ()) ;
+  Hashtbl.iter
+    (fun _ finish ->
+      try Lwt.wakeup_later finish () with Invalid_argument _ -> () )
+    turns ;
+  let%lwt () = Lwt.join (last :: elsewhere :: many) in
+  check int "nothing is left" 0 (Hashtbl.length Space.Turns.accounts) ;
+  Lwt.return_unit
+
+(* the account doesn't have to wait for everyone else's *)
+let test_bursts db =
+  let%lwt () = fill (writes 40 ~size:20_000) in
+  let reader = get_credential lobby in
+  let finished = ref 0 in
+  let statuses = Hashtbl.create 2 in
+  let burst name =
+    List.concat_map
+      (fun address ->
+        List.init 60 (fun _ ->
+            let%lwt response =
+              read ~reader db name (in_repo lobby [])
+                ~headers:
+                  [("X-Forwarded-For", Printf.sprintf "192.0.2.%d" address)]
+            in
+            let status = Dream.status_to_int (Dream.status response) in
+            let count = Hashtbl.find_opt statuses status in
+            Hashtbl.replace statuses status (1 + Option.value count ~default:0) ;
+            incr finished ;
+            Lwt.return_unit ) )
+      [1; 2; 3]
+    |> Lwt.join
+  in
+  Lwt_list.iter_s
+    (fun name ->
+      finished := 0 ;
+      let reads = burst name in
+      let%lwt () =
+        eventually (fun () -> "nobody's reading") (fun () -> !finished > 0)
+      in
+      let before = !finished in
+      let%lwt _ = put db lobby "com.example.post/z" in
+      check bool
+        (Printf.sprintf "%s: %d reads before a write" name (!finished - before))
+        true
+        (!finished - before < 40) ;
+      reads )
+    ["listRecords"; "listRepoOps"; "getRepo"]
+  >|= fun () ->
+  check
+    (list (pair int int))
+    "all of them get it"
+    [(200, 540)]
+    (List.of_seq (Hashtbl.to_seq statuses))
 
 (* writes between everything that's read, by many readers *)
 let test_busy db =
@@ -1787,19 +2371,28 @@ let () =
         ; test "refusals" test_authorize_refusals
         ; test "changes meanwhile" test_authorize_races
         ; test "rate limit" test_authorize_limit
+        ; test "looking up issuers" test_lookups
         ; test "forgetting old ones" test_forgetting ] )
     ; ( "reading"
       , [ test "access" test_access
         ; test "blobs" test_blobs
         ; test "revoked credentials" test_revocation
+        ; test "rate limit" test_credential_limit
+        ; test_case "when to try again" `Quick test_retry_after
         ; test "macs" test_macs
         ; test_case "exposed headers" `Quick test_exposed_headers ] )
-    ; ("log", [test "operations" test_ops; test "large values" test_large_ops])
+    ; ( "log"
+      , [ test "operations" test_ops
+        ; test "large values" test_large_ops
+        ; test "random pages" test_random_pages ] )
     ; ( "archives"
       , [ test "small" test_small_archives
         ; test "pages" test_page_limits
         ; test "changes meanwhile" test_snapshots
+        ; test "inactive accounts" test_inactive_accounts
         ; test "readers at once" test_reader_limits
+        ; test "making room" test_making_room
         ; test "wal size" test_wal_limit
         ; test "slow readers" test_slow_readers
-        ; test "many at once" test_busy ] ) ]
+        ; test "many at once" test_busy ] )
+    ; ("turns", [test "at once" test_turns; test "many readers" test_bursts]) ]

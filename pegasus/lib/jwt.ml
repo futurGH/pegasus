@@ -210,7 +210,7 @@ let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
               @@ InvalidToken ("jwt lxm " ^ l ^ " does not match " ^ nsid)
           | Some _ -> (
               let did = Option.value did ~default:iss_did in
-              match%lwt Id_resolver.Did.resolve did with
+              match%lwt Id_resolver.Did.resolve_issuer did with
               | Error e ->
                   Log.debug (fun log ->
                       log "failed to resolve did %s: %s" did e ) ;
@@ -231,7 +231,7 @@ let verify_service_jwt ~nsid ?did ~(verify_sig : string -> string -> 'a) token =
                   | Error _ -> (
                     (* try again, skipping cache in case of key rotation *)
                     match%lwt
-                      Id_resolver.Did.resolve ~skip_cache:true did
+                      Id_resolver.Did.resolve_issuer ~skip_cache:true did
                     with
                     | Error _ ->
                         Lwt.return_error

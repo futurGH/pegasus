@@ -85,12 +85,14 @@ let rate_limit_response (status : Rate_limiter.status) =
     ((Unix.gettimeofday () *. 1000.0) +. Float.of_int status.ms_before_next)
     /. 1000.0
   in
+  let retry_after = Int.max 1 ((status.ms_before_next + 999) / 1000) in
   let headers =
     [ ("RateLimit-Limit", Int.to_string status.limit)
     ; ("RateLimit-Reset", Int.to_string (Float.to_int reset_at))
     ; ("RateLimit-Remaining", Int.to_string status.remaining_points)
     ; ( "RateLimit-Policy"
-      , Printf.sprintf "%d;w=%d" status.limit (status.duration_ms / 1000) ) ]
+      , Printf.sprintf "%d;w=%d" status.limit (status.duration_ms / 1000) )
+    ; ("Retry-After", Int.to_string retry_after) ]
   in
   Dream.json ~status:`Too_Many_Requests ~headers
     {|{"error":"RateLimitExceeded","message":"Rate limit exceeded"}|}
