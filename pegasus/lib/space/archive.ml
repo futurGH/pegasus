@@ -184,14 +184,20 @@ let refuse ~limit readers =
        ; ms_before_next= Float.to_int (wait *. 1000.)
        ; consumed_points= limit } )
 
-(* [readers] without the slowest one in a group that has no room for another one *)
+(* [readers] without the slowest one in a group that has no room for another one. if
+   several are equally slow, that's the oldest *)
 let make_room ~limit is_in_group readers =
   let group = List.filter is_in_group readers in
   if List.compare_length_with group limit < 0 then readers
   else
     match
       List.filter is_slow group
-      |> List.sort (fun a b -> Float.compare (speed a) (speed b))
+      |> List.sort (fun a b ->
+          match Float.compare (speed a) (speed b) with
+          | 0 ->
+              Float.compare a.started_at b.started_at
+          | order ->
+              order )
     with
     | slowest :: _ ->
         List.filter (( != ) slowest) readers

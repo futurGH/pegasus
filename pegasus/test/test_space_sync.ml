@@ -2098,6 +2098,28 @@ let test_making_room _ =
   in
   nothing_left ~readers:21 ~files ()
 
+(* like when all of them are stuck right at the beginning *)
+let test_equally_slow _ =
+  let add address =
+    let%lwt () = Lwt_unix.sleep 0.01 in
+    Lwt.return
+      (Archive.add_reader ~did ~address:(Some address)
+         ~check_account:(fun () -> Lwt.return_unit)
+         (parsed lobby) )
+  in
+  let addresses = ["192.0.2.1"; "192.0.2.1"; "192.0.2.1"] in
+  let%lwt first = Lwt_list.map_s add addresses in
+  let%lwt more = with_slow_readers (fun () -> Lwt_list.map_s add addresses) in
+  check (list bool) "the oldest ones make room"
+    [false; false; false; true; true; true]
+    (List.map Archive.is_reading (first @ more)) ;
+  let%lwt last = with_slow_readers (fun () -> add "192.0.2.1") in
+  check (list bool) "one at a time" [false; true; true; true]
+    (List.map Archive.is_reading (more @ [last])) ;
+  List.iter Archive.remove_reader (last :: (first @ more)) ;
+  check int "nothing is left" 0 (being_read ()) ;
+  Lwt.return_unit
+
 let wal_size () =
   match Unix.stat (Util.Constants.user_db_filepath did ^ "-wal") with
   | {st_size; _} ->
@@ -2392,6 +2414,7 @@ let () =
         ; test "inactive accounts" test_inactive_accounts
         ; test "readers at once" test_reader_limits
         ; test "making room" test_making_room
+        ; test "equally slow readers" test_equally_slow
         ; test "wal size" test_wal_limit
         ; test "slow readers" test_slow_readers
         ; test "many at once" test_busy ] )
