@@ -24,7 +24,17 @@
   test_access_control)
  (modules :standard \ test_proxy)
  (package pegasus)
- (libraries aws-s3 ipld pegasus lwt lwt.unix lwt_ppx alcotest sqlite3 str)
+ (libraries
+  aws-s3
+  core_unix
+  ipld
+  pegasus
+  lwt
+  lwt.unix
+  lwt_ppx
+  alcotest
+  sqlite3
+  str)
  (preprocess
   (pps lwt_ppx))
  (action

@@ -40,7 +40,7 @@ let connect port =
 
 let serve routes =
   let port = free_port () in
-  Lwt.async (fun () -> Dream.serve ~interface:"127.0.0.1" ~port routes) ;
+  Lwt.async (fun () -> Util.Http.serve ~interface:"127.0.0.1" ~port routes) ;
   let rec wait () =
     try%lwt Lwt.bind (connect port) Lwt_unix.close
     with Unix.Unix_error (ECONNREFUSED, _, _) ->

@@ -226,6 +226,54 @@ let test_close_frame () =
   Alcotest.(check int) "handler told" 1 !told ;
   close socket
 
+(* connections that arrive while no more files can be opened have to wait, but
+   still get a response afterwards. only macos closes them instead *)
+let test_out_of_files () =
+  let if_open closed f =
+    try%lwt f ()
+    with Unix.Unix_error ((ECONNRESET | EPIPE), _, _) -> Lwt.return closed
+  in
+  let limits = Core_unix.RLimit.(get num_file_descriptors) in
+  Core_unix.RLimit.(
+    set num_file_descriptors
+      {limits with cur= Limit (Int64.of_int (open_files () + 50))} ) ;
+  let rec use_up files =
+    match Unix.openfile "/dev/null" [O_RDONLY] 0 with
+    | file ->
+        use_up (file :: files)
+    | exception Unix.Unix_error (EMFILE, _, _) ->
+        files
+  in
+  let files = use_up [] in
+  let restore () =
+    List.iter Unix.close (List.tl files) ;
+    Core_unix.RLimit.(set num_file_descriptors limits)
+  in
+  let%lwt socket =
+    Lwt.finalize
+      (fun () ->
+        (* leaves room for this end of the connection only *)
+        Unix.close (List.hd files) ;
+        let%lwt socket = connect () in
+        let%lwt () =
+          if_open () (fun () ->
+              write socket (request "/small" ~headers:["Connection: close"]) )
+        in
+        let%lwt () = Lwt_unix.sleep 0.2 in
+        Lwt.return socket )
+      (fun () -> restore () ; Lwt.return_unit)
+  in
+  let%lwt response =
+    if_open "" (fun () ->
+        Lwt_unix.with_timeout 5. (fun () -> read_until_closed socket) )
+  in
+  if response <> "" || Sys.file_exists "/proc/self" then
+    Alcotest.(check bool)
+      response true
+      (String.starts_with response ~prefix:"HTTP/1.1 200") ;
+  let%lwt () = close socket in
+  test_whole "/big" 5_000_000 ()
+
 let did = "did:plc:disconnectstest"
 
 (* a repo of about 6 MB, where handlers look for it *)
@@ -329,7 +377,7 @@ let () =
     Alcotest.test_case name `Quick (fun () ->
         Lwt_main.run (Lwt_unix.with_timeout 30. f) )
   in
-  Lwt.async (fun () -> Dream.serve ~interface:"127.0.0.1" ~port routes) ;
+  Lwt.async (fun () -> Util.Http.serve ~interface:"127.0.0.1" ~port routes) ;
   Lwt_main.run
     (let rec wait () =
        try%lwt Lwt.bind (connect ()) close
@@ -365,5 +413,6 @@ let () =
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
-        ; test "close frame" test_close_frame ] )
+        ; test "close frame" test_close_frame
+        ; test "out of files" test_out_of_files ] )
     ; ("handlers", [test "other errors" test_other_errors]) ]
