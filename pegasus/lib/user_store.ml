@@ -1124,8 +1124,7 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
             then Lwt.return_ok ()
             else
               let$! () =
-                if replace_mst then Queries.clear_mst conn
-                else Lwt.return_ok ()
+                if replace_mst then Queries.clear_mst conn else Lwt.return_ok ()
               in
               let$! () = Bulk.put_blocks blocks conn in
               let%lwt unused =

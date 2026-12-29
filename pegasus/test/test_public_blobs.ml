@@ -633,7 +633,8 @@ let test_editing_linked_blobs =
              { type'= "com.atproto.repo.applyWrites#update"
              ; collection
              ; rkey= "old"
-             ; value= Repository.Lex.repo_record_of_yojson value |> Result.get_ok
+             ; value=
+                 Repository.Lex.repo_record_of_yojson value |> Result.get_ok
              ; swap_record= None } )
       in
       let%lwt () =

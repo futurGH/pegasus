@@ -55,7 +55,9 @@ let test_bus_publish_order () =
           ; cid= Some (mk_cid ())
           ; prev= None } ]
       in
-      let data = Sequencer.encode_commit ~did ~commit:cid ~rev ~blocks ~ops () in
+      let data =
+        Sequencer.encode_commit ~did ~commit:cid ~rev ~blocks ~ops ()
+      in
       let evt = Sequencer.Parse.parse_commit data |> Result.get_ok in
       let%lwt _seq = Sequencer.sequence_commit conn evt ~data in
       (* drain two events from bus *)
@@ -219,7 +221,8 @@ let test_late_event () =
           (fun () -> Lwt.return_unit )
       in
       let%lwt () =
-        receive "published late" ~cursor:last ~expected:[late; next; next + 1]
+        receive "published late" ~cursor:last
+          ~expected:[late; next; next + 1]
           (fun () ->
             let%lwt () = Lwt_unix.sleep 0.05 in
             let time = Util.Time.ms_to_iso8601 (Util.Time.now_ms ()) in

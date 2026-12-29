@@ -771,7 +771,8 @@ let rebuild_mst t : (Cid.t * signed_commit, exn) Lwt_result.t =
           if%lwt
             User_store.commit_changes t.db ~replace_mst:true
               ~expected:(Option.map fst previous) ~commit:(cid, block)
-              ~blocks:(Block_map.entries (Cached_store.get_pending_writes store))
+              ~blocks:
+                (Block_map.entries (Cached_store.get_pending_writes store))
               ~records:[]
           then (
             t.commit <- Some (cid, commit) ;

@@ -59,7 +59,8 @@ let with_repo f () =
          let%lwt cids = User_store.list_blobs store ~limit:1000 ~cursor:"" in
          List.iter
            (fun cid ->
-             try Sys.remove (Blob_store.local_path ~did ~cid:(Cid.to_string cid))
+             try
+               Sys.remove (Blob_store.local_path ~did ~cid:(Cid.to_string cid))
              with Sys_error _ -> () )
            cids ;
          Data_store.pool := None ;
@@ -134,7 +135,8 @@ let refuses name ?(error = "InvalidSwap") f =
   | _ ->
       failf "%s: should have been refused" name
   | exception Errors.InvalidRequestError (actual, _) ->
-      check string name error actual ; Lwt.return_unit
+      check string name error actual ;
+      Lwt.return_unit
 
 (* everything a write can change *)
 let snapshot db (store : User_store.t) =
@@ -205,9 +207,7 @@ let check_events name db store =
   let%lwt last =
     Lwt_list.fold_left_s
       (fun previous (event : Sequencer.Types.commit_evt) ->
-        let%lwt _, blocks =
-          Car.read_car_stream (Lwt_seq.return event.blocks)
-        in
+        let%lwt _, blocks = Car.read_car_stream (Lwt_seq.return event.blocks) in
         let%lwt blocks = Lwt_seq.to_list blocks in
         let blocks = Mist.Storage.Block_map.of_seq (List.to_seq blocks) in
         let commit =
@@ -363,7 +363,9 @@ let test_simultaneous_swaps =
       let%lwt swap_record =
         User_store.get_record_cid store (collection ^ "/same")
       in
-      let%lwt () = race (fun i -> write [update "same" ?swap_record ~n:(100 + i)]) in
+      let%lwt () =
+        race (fun i -> write [update "same" ?swap_record ~n:(100 + i)])
+      in
       let%lwt () = race (fun _ -> write [delete "same"]) in
       let%lwt count = User_store.count_records store in
       check int "records" 1 count ;
@@ -492,8 +494,8 @@ let test_unknown_refs =
       let%lwt () = execute store.db ("DELETE FROM " ^ marker) in
       let%lwt () =
         execute store.db
-          (Printf.sprintf
-             "DELETE FROM blobs_records WHERE record_path = '%s/b'" collection )
+          (Printf.sprintf "DELETE FROM blobs_records WHERE record_path = '%s/b'"
+             collection )
       in
       let%lwt () = write_ [delete "a"] in
       let%lwt () = Lwt_unix.sleep 0.02 in
@@ -518,8 +520,9 @@ let test_turns =
         ; ("put_blobs", User_store.put_blobs store [(a, "text/html", "local")])
         ; ("delete_blob", User_store.delete_blob store b)
         ; ("update_blob_storage", User_store.update_blob_storage store a Local)
-        ; ("rebuild_mst", Repository.rebuild_mst repo |> Lwt.map Result.get_ok
-            |> Lwt.map ignore ) ]
+        ; ( "rebuild_mst"
+          , Repository.rebuild_mst repo
+            |> Lwt.map Result.get_ok |> Lwt.map ignore ) ]
       in
       let%lwt () = Lwt_unix.sleep 0.1 in
       List.iter
@@ -549,9 +552,8 @@ let test_blob_uploaded_again =
           let%lwt () = Lwt_unix.sleep 0.005 in
           let%lwt stored = User_store.get_blob_metadata store blob in
           let exists = stored <> None in
-          wait_until
-            (Printf.sprintf "file exists: %b" exists)
-            (fun () -> has_file blob = exists) )
+          wait_until (Printf.sprintf "file exists: %b" exists) (fun () ->
+              has_file blob = exists ) )
         (List.init 60 Fun.id) )
 
 let fails name f =
@@ -579,9 +581,10 @@ let test_failure_while_saving =
         let%lwt () = fails name (fun () -> write writes) in
         let%lwt after = snapshot db store in
         check (list (list string)) (name ^ ": nothing changes") before after ;
-        check bool (name ^ ": nothing is published") true
-          (Queue.is_empty sub.q) ;
-        check bool (name ^ ": blobs are still there") true
+        check bool (name ^ ": nothing is published") true (Queue.is_empty sub.q) ;
+        check bool
+          (name ^ ": blobs are still there")
+          true
           (has_file a && has_file b) ;
         check_in_step name store
       in
@@ -717,7 +720,8 @@ let test_other_process =
       check int "started over" 3 !attempts ;
       let%lwt records = User_store.get_all_record_cids store in
       check (list string) "nothing is lost"
-        (List.map (( ^ ) (collection ^ "/"))
+        (List.map
+           (( ^ ) (collection ^ "/"))
            ["elsewhere-1"; "elsewhere-2"; "two"] )
         (List.map fst records |> List.sort compare) ;
       let%lwt () = check_in_step "elsewhere" store in
@@ -776,8 +780,8 @@ let test_whole_repo =
               (fun i -> write_ [create (Printf.sprintf "new-%d" i)])
               (List.init 20 Fun.id)
           :: List.init 5 (fun _ ->
-              Repository.rebuild_mst repo |> Lwt_result.get_exn
-              |> Lwt.map ignore ) )
+              Repository.rebuild_mst repo
+              |> Lwt_result.get_exn |> Lwt.map ignore ) )
       in
       let%lwt count = User_store.count_records store in
       check int "records" 70 count ;

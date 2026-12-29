@@ -124,7 +124,6 @@ let handler =
       | Ok {commit= commit_cid, {rev; _}; results} -> (
         match List.hd results with
         | Create {uri; cid; _} | Update {uri; cid; _} ->
-            respond ~uri ~cid
-              ~commit:(Some {cid= Cid.to_string commit_cid; rev})
+            respond ~uri ~cid ~commit:(Some {cid= Cid.to_string commit_cid; rev})
         | _ ->
             Errors.invalid_request "unexpected delete result" ) )
