@@ -3,7 +3,9 @@ open Lexicons.Com.Atproto.Identity.ResolveHandle.Main
 let handler =
   Xrpc.handler (fun ctx ->
       let {handle} = Xrpc.parse_query ctx.req params_of_yojson in
-      match%lwt Data_store.get_actor_by_identifier handle ctx.db with
+      if not (Record_validator.is_handle handle) then
+        Errors.invalid_request "invalid handle" ;
+      match%lwt Data_store.get_actor_by_handle handle ctx.db with
       | Some actor ->
           Dream.json @@ Yojson.Safe.to_string
           @@ output_to_yojson {did= actor.did}

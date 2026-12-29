@@ -69,10 +69,9 @@ let post_handler =
                                new one." } )
           | _ ->
               let email =
-                List.assoc_opt "email" fields
-                |> Option.value ~default:"" |> String.lowercase_ascii
+                List.assoc_opt "email" fields |> Option.value ~default:""
               in
-              if String.length email = 0 then
+              if Util.trim email = "" then
                 Util.Html.render_page ~status:`Bad_Request
                   ~title:"Reset Password"
                   (module Frontend.PasswordResetPage)
@@ -83,7 +82,7 @@ let post_handler =
                     ; error= Some "Please enter your email address." }
               else
                 let%lwt () =
-                  match%lwt Data_store.get_actor_by_identifier email ctx.db with
+                  match%lwt Data_store.get_actor_by_login email ctx.db with
                   | Some actor ->
                       Server.RequestPasswordReset.request_password_reset actor
                         ctx.db

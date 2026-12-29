@@ -6,7 +6,10 @@ let handler =
       match%lwt Data_store.get_actor_by_identifier account db with
       | None ->
           Errors.invalid_request "account not found"
-      | Some actor ->
-          let email = String.lowercase_ascii email in
-          let%lwt () = Data_store.update_email ~did:actor.did ~email db in
-          Dream.empty `OK )
+      | Some actor -> (
+        match Identity_util.validate_email email with
+        | None ->
+            Errors.invalid_request "invalid email address"
+        | Some email ->
+            let%lwt () = Data_store.update_email ~did:actor.did ~email db in
+            Dream.empty `OK ) )

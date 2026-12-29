@@ -491,11 +491,15 @@ let test_handles =
       let%lwt result = update ~did:other "first" in
       check string "someone else's" "handle already taken" result ;
       let before = operations did in
+      let not_a_handle =
+        "handle can only contain letters, numbers and hyphens, and can't start \
+         or end with a hyphen"
+      in
       let%lwt results = Lwt.both (update "mail0@test") (update "mail1@test") in
       check (pair string string) "email addresses"
-        ("handle already taken", "handle already taken")
+        (not_a_handle, not_a_handle)
         results ;
-      let%lwt result = update "first" in
+      let%lwt result = update "First" in
       check string "their own handle" "ok" result ;
       check int "nothing is sent" before (operations did) ;
       let%lwt () = check_names "still the same" "first" in

@@ -33,6 +33,8 @@ let create_account db =
 
 let actor db = Data_store.get_actor_by_identifier did db |> Lwt.map Option.get
 
+let activate_account db = Api.Server.ActivateAccount.activate_account ~did db
+
 (* repositories always use the main database, so these tests do too *)
 let with_db f () =
   Lwt_main.run
@@ -479,7 +481,8 @@ let latest_seq = Sequencer.DB.latest_seq
 let test_activate db old_pds client =
   let activate () =
     let%lwt seq = latest_seq db in
-    let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+    let%lwt result = activate_account db in
+    check bool "activated" true (Result.is_ok result) ;
     events_since db seq
   in
   let types = List.map (fun ({t; _} : Data_store.Types.firehose_event) -> t) in
@@ -551,7 +554,7 @@ let test_interrupted_activation db old_pds client =
   in
   let%lwt failed =
     try%lwt
-      let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+      let%lwt _ = activate_account db in
       Lwt.return_false
     with _ -> Lwt.return_true
   in
@@ -572,13 +575,14 @@ let test_interrupted_activation db old_pds client =
   check (list string) "only once" [] told ;
   Lwt.return_unit
 
-(* nothing has been copied yet, so there's no commit to sign *)
+(* nothing has been copied yet *)
 let test_activate_empty db =
   let%lwt () = create_actor db in
   let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result = activate_account db in
+  check bool "refused" true (Result.is_error result) ;
   let%lwt {deactivated_at; _} = actor db in
-  check bool "active" true (deactivated_at = None) ;
+  check bool "active" false (deactivated_at = None) ;
   Lwt.return_unit
 
 let update_handle db handle =
@@ -1032,12 +1036,18 @@ let test_has_lived_here db =
   in
   let%lwt found = ask () in
   check_answer "on its way" (Ok false) found ;
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let activate ?is_confirmed () =
+    let%lwt _ = Api.Server.CreateAccount.create_repo did in
+    let%lwt result =
+      Api.Server.ActivateAccount.activate_account ?is_confirmed ~did db
+    in
+    check bool "activated" true (result = Ok ()) ;
+    Lwt.return_unit
+  in
+  let%lwt () = activate () in
   let%lwt found = ask () in
   check_answer "active without having looked" (Ok false) found ;
-  let%lwt () =
-    Api.Server.ActivateAccount.activate_account ~is_confirmed:true ~did db
-  in
+  let%lwt () = activate ~is_confirmed:true () in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt found = ask () in
   check_answer "was here" (Ok true) found ;
@@ -1469,7 +1479,8 @@ let test_deleted_media db old_pds client =
   (* e is linked to too. only f was never used by a record *)
   let served = ["b"; "c"; "d"; "e"] in
   let%lwt () = check_blobs "copied" us ~kept:texts ~served in
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result = activate_account db in
+  check bool "activated" true (result = Ok ()) ;
   let%lwt () = User_store.wait_for_tidying us in
   check_blobs "active" us ~kept:["b"; "c"; "d"; "e"; "f"] ~served
 
@@ -1558,7 +1569,8 @@ let test_media_of_other_copies db =
   let%lwt () = import newer in
   let%lwt () = check_blobs "not active, undone" us ~kept:both ~served:both in
   let%lwt () = import_from_other_host () in
-  let%lwt () = Api.Server.ActivateAccount.activate_account ~did db in
+  let%lwt result = activate_account db in
+  check bool "activated" true (result = Ok ()) ;
   let%lwt () = User_store.wait_for_tidying us in
   check_blobs "active again" us ~kept:["a"] ~served:["a"]
 

@@ -85,12 +85,16 @@ let validate_service_endpoint endpoint =
   | _ ->
       Lwt.return_error "PDS endpoint must be an HTTPS URL with a hostname"
 
-(* the first name of an identity that's a handle *)
+(* the first name of an identity that's a handle, the way handles are saved *)
 let find_handle =
   List.find_map (fun name ->
-      if String.starts_with ~prefix:"at://" name then
-        Some (String.sub name 5 (String.length name - 5))
-      else None )
+      match String.sub name 5 (String.length name - 5) with
+      | handle
+        when String.starts_with ~prefix:"at://" name
+             && Record_validator.is_handle handle ->
+          Some (String.lowercase_ascii handle)
+      | _ | (exception Invalid_argument _) ->
+          None )
 
 let resolve_identity identifier =
   let%lwt did =
