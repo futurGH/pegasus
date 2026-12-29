@@ -2262,7 +2262,7 @@ let test_registration_limits db origin =
   let%lwt () = refuse_token "4" not_confirmed in
   let%lwt _ = register db space origin ~token:"3" in
   (* other spaces have their own *)
-  let%lwt other = create_public db ~skey:"other" in
+  let%lwt other = create_public db ~skey:"two" in
   let%lwt _ = register db other origin ~token:"4" in
   (* expired ones make room *)
   let%lwt store = User_store.connect did in
