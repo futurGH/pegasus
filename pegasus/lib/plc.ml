@@ -439,13 +439,30 @@ let directory_error_of_exn exn =
     | exn ->
         Printexc.to_string exn )
 
-type latest_operation = {cid: string; operation: signed_operation}
+type latest_operation =
+  { cid: string
+  ; operation: signed_operation
+  ; past_kem_keys: string list
+        (** the KEM keys in the operations before it, or ones that were undone *)
+  }
+
+let cid_of_operation json =
+  Cid.(create Dcbor (Dag_cbor.encode_yojson json) |> to_string)
 
 let latest_of_audit_log json =
   let open Yojson.Safe.Util in
+  let kem_key_of entry =
+    let operation = normalize_legacy_operation (member "operation" entry) in
+    match member "verificationMethods" operation with
+    | `Assoc methods ->
+        Option.bind (List.assoc_opt kem_method methods) to_string_option
+    | _ ->
+        (* a tombstone *)
+        None
+  in
+  let entries = to_list json in
   let current =
-    to_list json
-    |> List.filter (fun op -> not (op |> member "nullified" |> to_bool))
+    List.filter (fun op -> not (op |> member "nullified" |> to_bool)) entries
   in
   match List.rev current with
   | [] ->
@@ -457,18 +474,21 @@ let latest_of_audit_log json =
       match signed_operation_of_yojson normalized with
       | Ok parsed
       (* an operation that's made from this one has to keep all of it *)
-        when Cid.(create Dcbor (Dag_cbor.encode_yojson operation) |> to_string)
-             = cid
+        when cid_of_operation operation = cid
              && Yojson.Safe.equal normalized (signed_operation_to_yojson parsed)
         ->
-          Ok {cid; operation= parsed}
+          let past_kem_keys =
+            List.filter (( <> ) latest) entries |> List.filter_map kem_key_of
+          in
+          Ok {cid; operation= parsed; past_kem_keys}
       | Ok _ ->
           Error "the latest operation has something unknown in it"
       | Error e ->
           Error e )
 
-(* none if the directory doesn't know the did *)
-let get_latest_operation ?(endpoint = default_endpoint) did :
+(* none if the directory doesn't know the did. fails if anything in the latest
+   operation would be lost in one that's made from it *)
+let fetch_latest_operation ?(endpoint = default_endpoint) did :
     (latest_operation option, directory_error) Lwt_result.t =
   let uri = Uri.of_string (Printf.sprintf "%s/%s/log/audit" endpoint did) in
   let headers = Http.Header.init_with "Accept" "application/json" in
@@ -494,8 +514,45 @@ let get_latest_operation ?(endpoint = default_endpoint) did :
   | exception exn ->
       Lwt.return_error (directory_error_of_exn exn)
 
-(* does nothing if there's an operation after [latest], unless the directory is too
-   old to know how to check that *)
+(* whether [submit_after] can rely on the directory. ones that don't know if-match
+   ignore it, but they also don't send the cid of the latest operation as its etag.
+   it's outdated if there's another operation after [latest] already *)
+let honours_if_match ?(endpoint = default_endpoint) ~(latest : latest_operation)
+    did : (bool, directory_error) Lwt_result.t =
+  let uri = Uri.of_string (Printf.sprintf "%s/%s/log/last" endpoint did) in
+  let headers = Http.Header.init_with "Accept" "application/json" in
+  match%lwt Util.Http.fetch_response ~timeout:30. ~headers uri with
+  | exception exn ->
+      Lwt.return_error (directory_error_of_exn exn)
+  | response, body -> (
+      let etag =
+        Http.Header.get (Http.Response.headers response) "etag"
+        |> Option.map (fun etag ->
+            (* it's marked as weak if it was compressed on the way *)
+            let etag =
+              if String.starts_with ~prefix:"W/" etag then
+                String.sub etag 2 (String.length etag - 2)
+              else etag
+            in
+            Str.global_replace (Str.regexp_string "\"") "" etag )
+      in
+      match Http.Response.status response with
+      | `OK when etag = Some latest.cid ->
+          Lwt.return_ok true
+      | `OK -> (
+        match cid_of_operation (Yojson.Safe.from_string body) with
+        | cid when cid <> latest.cid ->
+            Lwt.return_error (Outdated "there's another operation already")
+        | _ ->
+            Lwt.return_ok false
+        | exception _ ->
+            Lwt.return_error (Unavailable "its answer isn't an operation") )
+      | status ->
+          Lwt.return_error
+            (directory_error_of_response (Http.Status.to_int status) body) )
+
+(* does nothing if there's an operation after [latest], as long as the directory
+   [honours_if_match] *)
 let submit_after ?endpoint ~latest did operation :
     (unit, directory_error) Lwt_result.t =
   match%lwt submit_operation ?endpoint ~if_latest:latest.cid did operation with

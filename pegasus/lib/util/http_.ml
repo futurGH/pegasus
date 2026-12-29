@@ -166,17 +166,23 @@ let request_whole ~public_only ~max_size ?body ~headers meth uri =
 (* for small documents from hosts we don't control; [timeout] covers everything
    from connecting to reading the end of the response, including redirects.
    posts [body] if there is one, which isn't redirected *)
-let fetch ?(timeout = 10.0) ?(max_size = 512 * 1024) ?(public_only = false)
-    ?(headers = Http.Header.init ()) ?body uri =
+let fetch_response ?(timeout = 10.0) ?(max_size = 512 * 1024)
+    ?(public_only = false) ?(headers = Http.Header.init ()) ?body uri =
   let send uri =
     let meth = if body = None then `GET else `POST in
     let%lwt response, body =
       request_whole ~public_only ~max_size ?body ~headers meth uri
     in
-    Lwt.return (response, (Http.Response.status response, body))
+    Lwt.return (response, (response, body))
   in
   Lwt_unix.with_timeout timeout (fun () ->
       if body = None then follow_redirects send uri else Lwt.map snd (send uri) )
+
+let fetch ?timeout ?max_size ?public_only ?headers ?body uri =
+  let%lwt response, body =
+    fetch_response ?timeout ?max_size ?public_only ?headers ?body uri
+  in
+  Lwt.return (Http.Response.status response, body)
 
 (* xrpc client for services chosen by users; records can be up to 1 MB, and take
    up more space as json *)

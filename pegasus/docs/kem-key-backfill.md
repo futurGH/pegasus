@@ -10,14 +10,16 @@ Publishing a key never starts because of an upgrade. It happens for accounts tha
 
 Use these in order. With Docker, put `docker compose exec pds` in front of them. The server has to be up to date and running, since it's what publishes the keys.
 
-1. `pegasus kem-keys check` is a dry run. It looks up every account in the PLC directory and shows which ones need a key, which ones can't get one, and why. It changes nothing. Add `--operations` to see exactly what would be submitted.
+1. `pegasus kem-keys check` is a dry run. It looks up every account in the PLC directory and shows which ones need a key, which ones can't get one, and why. It also shows whether the directory can be used safely (see [below](#the-directory-has-to-support-if-match)). It changes nothing. Add `--operations` to see exactly what would be submitted.
 2. `pegasus kem-keys generate` makes the missing keys and saves them. Nothing is published.
 3. Stop the server and copy `pegasus.db`, along with `pegasus.db-wal` if there is one. Start the server again, then run `pegasus kem-keys check-backup <file>` on the copy to see that every key is in it. If `pegasus.db-wal` was copied too, it has to be next to the copy, with the same name and `-wal` at the end.
 4. `pegasus kem-keys publish <account>` publishes the key of one account. Start with a throwaway account, then your own. After each of these steps, check that the accounts still resolve, can post, and appear on the firehose.
 5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
 6. `pegasus kem-keys publish --all` does the rest.
 
-Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others. Later runs leave that account out, until it's published by itself.
+Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with.
+
+`--limit` and `--all` leave out accounts that the directory refused before, and accounts whose key was in their document once and has been removed since. Their owners may have done that on purpose. Publishing such an account by itself tries it again or puts the key back.
 
 The owners of `did:web` accounts have to add the key to their document themselves. `/account/identity` shows them what to add, and `pegasus kem-keys check` shows the key too.
 
@@ -28,7 +30,8 @@ Each update is a signed operation in a public, append-only log, against the iden
 | Failure | Consequence | Prevention |
 | --- | --- | --- |
 | A key is published, then its private half is lost | Syncers can't verify the account's space data until the key is replaced | The key is on disk before it's published, and can be backed up before that |
-| A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | The operation is made from the latest one, names it as `prev`, and is submitted with `If-Match` |
+| A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | The operation is made from the latest one, names it as `prev`, and is submitted with `If-Match`. Nothing is submitted to a directory that doesn't support that |
+| A key comes back after its owner removed it | We overrule an account's owner | The directory's log shows that the document had the key before. Only an admin can put it back, for one account at a time |
 | Another field changes by accident | The account could lose its handle, repo or recovery key | Every field is copied, and the result is compared with the original before it's submitted |
 | We update an account that has moved away | We interfere with another host's account | The document has to name our signing key, rotation key and address |
 | An account's owner is changing or moving their identity | The operation they were given is refused | The account is left alone while they have a code for an operation, and for an hour after they got one |
@@ -54,8 +57,8 @@ For each account, the server:
 1. Reads the latest operation that wasn't nullified, and its CID, from the PLC directory, never from the DID document cache. The operation is refused if its CID doesn't match its contents, or if it has anything in it that we don't know, since that would be lost.
 2. Stops unless the key can be added, going by the table below.
 3. Copies the operation, adds our key to `verificationMethods`, sets `prev`, and signs it with the PDS rotation key. Nothing else may differ.
-4. Records on disk that it's about to submit something, and reads the directory again. If the latest operation has changed, it starts over.
-5. Submits the operation, with the CID of the latest one in `If-Match`. Without that, the directory would accept an operation made from an older one if it's signed by a rotation key with higher priority than the newer one's, and *nullify* the newer one.
+4. Asks the directory for the latest operation again. If that has changed, it starts over. If the directory doesn't show that it supports `If-Match`, it stops.
+5. Records on disk that it's about to submit something, and submits the operation with the CID of the latest one in `If-Match`.
 6. Reads the directory again to confirm that it lists our key.
 7. Evicts the DID from the document cache, and sequences an `#identity` event so that relays and apps refresh the document.
 8. Records the account as published.
@@ -67,6 +70,7 @@ For each account, the server:
 | Foreign key | The document lists a KEM key that isn't ours | Skip. It's never replaced |
 | Moved | The document names another signing key or server | Skip |
 | No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key |
+| Removed | An earlier operation has our key, but the latest one doesn't | Skip, unless an admin publishes this account by itself |
 | Tombstoned | The latest operation is a tombstone | Skip |
 | Unregistered | The directory doesn't know the DID | Skip |
 | `did:web` | Not in the PLC directory | Skip, unless its document lists our key |
@@ -75,9 +79,15 @@ For each account, the server:
 
 An account that was skipped is looked at again when its key is next asked for. For the use of a space, that's at most once an hour.
 
-Whatever interrupts this, starting over is safe, because every step can be repeated. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, all accounts wait for a minute, then for two, and so on up to an hour. An operation that the directory refuses isn't tried again by itself.
+Whatever interrupts this, starting over is safe, because every step can be repeated. The result is one key and one operation. The `#identity` event can be sent twice if the server stops right after the first one, which is harmless. If it isn't clear whether an operation was accepted, for example after a timeout, the answer is in the directory: the next attempt reads it before doing anything else. If the directory doesn't answer, answers with a 429 or has an error of its own, all accounts wait for a minute, then for two, and so on up to an hour. After that, the accounts with the fewest attempts go first, so one that keeps failing doesn't hold up the others. An operation that the directory refuses isn't tried again by itself.
 
 Handle changes and operations that owners submit take the same lock on the account, so the server never makes two operations from the same one.
+
+### The directory has to support `If-Match`
+
+If an operation follows an older one than the latest, and is signed by a rotation key with higher priority than the newer one's, the directory accepts it and *nullifies* the newer one. That's meant for recovering an account, but it could also undo a change that an account's owner makes while we add the key. With `If-Match`, the directory refuses the operation instead.
+
+It has only supported that since November 2026, and older versions ignore the header without saying so. The same version started to send the latest operation's CID as the `ETag` of `/log/last`, so step 4 relies on that. If it's missing or something else, nothing is submitted, and the server looks again later.
 
 ## Undoing it
 

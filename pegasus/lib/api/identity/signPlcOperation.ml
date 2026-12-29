@@ -21,7 +21,8 @@ let handler =
           match%lwt
             Plc.with_update_lock did (fun () ->
                 (* it can only be submitted if nothing else is before that *)
-                Kem_backfill.hold_off ~did ; Plc.get_audit_log did )
+                let%lwt () = Kem_backfill.hold_off ~did db in
+                Plc.get_audit_log did )
           with
           | Ok log ->
               let latest = Mist.Util.last log |> Option.get in

@@ -86,41 +86,79 @@ let in_a_while ms =
   | s ->
       Printf.sprintf "%d minutes" ((s + 59) / 60)
 
-(* the directory can have trouble for a moment. gives up after half a minute *)
-let rec inspect ?(delay = 2) actor db =
-  match%lwt Kem_backfill.inspect actor db with
+(* how many accounts in a row the directory didn't answer for *)
+let unanswered = ref 0
+
+(* the directory can have trouble for a moment, or with only one account. gives up
+   once it has it with several *)
+let rec inspect ?(delay = 2) ?restore actor db =
+  match%lwt Kem_backfill.inspect ?restore actor db with
+  | Error (Unavailable reason | Outdated reason) when delay <= 8 ->
+      say "The PLC directory isn't answering for %s: %s. Trying again in %s."
+        (name actor) reason
+        (in_a_while (delay * 1000)) ;
+      let%lwt () = Lwt_unix.sleep (float_of_int delay) in
+      inspect ~delay:(delay * 2) ?restore actor db
   | Error (Unavailable reason | Outdated reason) ->
-      if delay > 16 then
+      incr unanswered ;
+      if !unanswered >= 3 then
         stop
           "The PLC directory isn't answering: %s. Nothing was changed; try \
            again later."
           reason ;
-      say "The PLC directory isn't answering: %s. Trying again in %s." reason
-        (in_a_while (delay * 1000)) ;
-      let%lwt () = Lwt_unix.sleep (float_of_int delay) in
-      inspect ~delay:(delay * 2) actor db
+      Lwt.return_error ("the PLC directory isn't answering: " ^ reason)
   | Error (Refused reason) ->
+      unanswered := 0 ;
       Lwt.return_error reason
   | Ok finding ->
+      unanswered := 0 ;
       Lwt.return_ok finding
 
-(* goes through every account, not too fast for the directory *)
+(* whether the server would use the directory at all. none until there was an
+   account to find out with *)
+let is_safe = ref None
+
+let check_safety latest (actor : actor) =
+  if !is_safe <> None then Lwt.return_unit
+  else
+    match%lwt Plc.honours_if_match ~latest actor.did with
+    | Ok safe ->
+        is_safe := Some safe ;
+        Lwt.return_unit
+    | Error _ ->
+        Lwt.return_unit
+
+let unsafe =
+  "The PLC directory can't be used safely: " ^ Kem_backfill.no_if_match
+  ^ ". No keys are published until it does."
+
+(* goes through the accounts, not too fast for the directory *)
 let fold_accounts f acc db =
   let looked_up = ref 0 in
   Kem_backfill.fold_accounts
     (fun acc actor ->
-      let%lwt acc = f acc actor in
+      let%lwt next = f acc actor in
       incr looked_up ;
       if !looked_up mod 100 = 0 then
         say "Looked up %s so far." (accounts !looked_up) ;
       let%lwt () = Lwt_unix.sleep 0.2 in
-      Lwt.return acc )
+      Lwt.return next )
     acc db
 
 type counts =
-  {published: int; ready: int; without_key: int; blocked: int; errors: int}
+  { published: int
+  ; ready: int
+  ; without_key: int
+  ; blocked: int
+  ; failed: int
+  ; errors: int }
 
-let no_accounts = {published= 0; ready= 0; without_key= 0; blocked= 0; errors= 0}
+let no_accounts =
+  {published= 0; ready= 0; without_key= 0; blocked= 0; failed= 0; errors= 0}
+
+let to_put_back = ". To put it back, publish it by itself"
+
+let to_try_again = ". To try it again, publish it by itself"
 
 let show_operation operation =
   match Plc.signed_operation_to_yojson operation with
@@ -133,6 +171,13 @@ let show_operation operation =
 let check_account ~operations counts (actor : actor) db =
   let show label detail = say "%-12s%s%s" label (name actor) detail in
   let%lwt finding = inspect actor db in
+  let%lwt () =
+    match finding with
+    | Ok (Addable {latest; _}) ->
+        check_safety latest actor
+    | _ ->
+        Lwt.return_unit
+  in
   let%lwt earlier = Kem_backfill.get ~did:actor.did db in
   match finding with
   | Error reason ->
@@ -143,27 +188,32 @@ let check_account ~operations counts (actor : actor) db =
   | Ok (Addable {operation= None; _}) ->
       show "needs key" "" ;
       Lwt.return {counts with without_key= counts.without_key + 1}
-  | Ok (Addable {operation= Some operation; _}) ->
-      show "ready"
-        ( match earlier with
-        | Some {state= Failed; detail= Some reason; _} ->
-            ": didn't work last time: " ^ reason
-        | _ ->
-            "" ) ;
-      if operations then show_operation operation ;
-      Lwt.return {counts with ready= counts.ready + 1}
+  | Ok (Addable {operation= Some operation; _}) -> (
+      let show_operation () = if operations then show_operation operation in
+      match earlier with
+      | Some {state= Failed; detail; _} ->
+          show "failed"
+            (": " ^ Option.value detail ~default:"unknown error" ^ to_try_again) ;
+          show_operation () ;
+          Lwt.return {counts with failed= counts.failed + 1}
+      | _ ->
+          show "ready" "" ;
+          show_operation () ;
+          Lwt.return {counts with ready= counts.ready + 1} )
   | Ok (Blocked obstacle) ->
-      let key =
+      let hint =
         match (obstacle, actor.kem_key) with
         | (Did_web | No_rotation_key), Some key ->
-            ". the key is " ^ Plc.did_key_of_multikey key
+            ". The key is " ^ Plc.did_key_of_multikey key
+        | Removed, _ ->
+            to_put_back
         | _ ->
             ""
       in
-      show "skipped" (": " ^ Kem_backfill.obstacle_to_string obstacle ^ key) ;
+      show "skipped" (": " ^ Kem_backfill.obstacle_to_string obstacle ^ hint) ;
       Lwt.return {counts with blocked= counts.blocked + 1}
 
-let show_counts {published; ready; without_key; blocked; errors} =
+let show_counts {published; ready; without_key; blocked; failed; errors} =
   let show count description =
     if count > 0 then say "%s %s" (accounts count) description
   in
@@ -171,6 +221,7 @@ let show_counts {published; ready; without_key; blocked; errors} =
   show ready "with a key that's ready to be published" ;
   show without_key "without a key" ;
   show blocked "skipped" ;
+  show failed "that didn't work last time" ;
   show errors "that couldn't be checked"
 
 let check ?account ~operations () =
@@ -183,15 +234,18 @@ let check ?account ~operations () =
         check_account ~operations no_accounts actor db
     | None ->
         fold_accounts
-          (fun counts actor -> check_account ~operations counts actor db)
+          (fun counts actor ->
+            let%lwt counts = check_account ~operations counts actor db in
+            Lwt.return (`Continue counts) )
           no_accounts db
   in
   print_newline () ;
   if counts = no_accounts then say "There are no accounts yet."
   else show_counts counts ;
+  if !is_safe = Some false then say "\n%s" unsafe ;
   if counts.without_key > 0 then
     say "\nNext, make the missing keys: pegasus kem-keys generate"
-  else if counts.ready > 0 then
+  else if counts.ready > 0 && !is_safe <> Some false then
     say
       "\n\
        Next, back up %s if you haven't since the keys were made, then publish \
@@ -243,64 +297,90 @@ let check_backup path =
 
 type target = Account of string | Limit of int | All
 
-(* the accounts to publish keys for *)
-let find_ready target db =
-  match target with
-  | Account id -> (
-      let%lwt actor = find_account id db in
-      match%lwt inspect actor db with
-      | Error reason ->
-          stop "%s can't get a key: %s." (name actor) reason
-      | Ok Listed ->
-          say "%s has a published key already." (name actor) ;
-          Lwt.return []
-      | Ok (Blocked obstacle) ->
-          stop "%s can't get a key right now: %s." (name actor)
-            (Kem_backfill.obstacle_to_string obstacle)
-      | Ok (Addable {operation= None; _}) ->
-          stop
-            "%s doesn't have a key yet. Run pegasus kem-keys generate, and \
-             back up the database."
-            (name actor)
-      | Ok (Addable _) ->
-          Lwt.return [actor] )
-  | Limit _ | All ->
-      let limit = match target with Limit n -> n | _ -> max_int in
-      say "Looking for accounts to publish keys for." ;
-      let%lwt ready, _ =
-        fold_accounts
-          (fun (ready, count) (actor : actor) ->
-            if count >= limit then Lwt.return (ready, count)
-            else
-              let%lwt finding = inspect actor db in
-              let%lwt earlier = Kem_backfill.get ~did:actor.did db in
-              match (finding, earlier) with
-              | Ok (Addable {operation= None; _}), _ ->
-                  stop
-                    "%s doesn't have a key yet. Run pegasus kem-keys generate, \
-                     and back up the database."
-                    (name actor)
-              | Ok (Addable _), Some {state= Failed; detail; _} ->
-                  say
-                    "Leaving out %s, which didn't work last time: %s. To try \
-                     it again, publish it by itself."
-                    (name actor)
-                    (Option.value detail ~default:"unknown error") ;
-                  Lwt.return (ready, count)
-              | Ok (Addable _), _ ->
-                  Lwt.return (actor :: ready, count + 1)
-              | Error reason, _ ->
-                  say "Leaving out %s: %s." (name actor) reason ;
-                  Lwt.return (ready, count)
-              | Ok (Listed | Blocked _), _ ->
-                  Lwt.return (ready, count) )
-          ([], 0) db
-      in
-      if ready = [] then
-        say
-          "There are no keys to publish. To see why an account was left out: \
-           pegasus kem-keys check" ;
-      Lwt.return (List.rev ready)
+let refuse_if_unsafe latest actor =
+  let%lwt () = check_safety latest actor in
+  if !is_safe = Some false then stop "%s" unsafe ;
+  Lwt.return_unit
+
+let without_key actor =
+  stop
+    "%s doesn't have a key yet. Run pegasus kem-keys generate, and back up the \
+     database."
+    (name actor)
+
+let blocked actor reason =
+  stop "%s can't get a key right now: %s." (name actor) reason
+
+(* none if it has a published key already. the other half is whether that puts back
+   one that was removed *)
+let find_account_to_publish id db =
+  let%lwt actor = find_account id db in
+  let rec find ~restore =
+    match%lwt inspect ~restore actor db with
+    | Error reason ->
+        blocked actor reason
+    | Ok Listed ->
+        say "%s has a published key already." (name actor) ;
+        Lwt.return ([], false)
+    | Ok (Blocked Removed) when not restore ->
+        find ~restore:true
+    | Ok (Blocked obstacle) ->
+        blocked actor (Kem_backfill.obstacle_to_string obstacle)
+    | Ok (Addable {operation= None; _}) ->
+        without_key actor
+    | Ok (Addable {latest; operation= Some _}) ->
+        let%lwt () = refuse_if_unsafe latest actor in
+        if restore then
+          say
+            "\n\
+             This key was in the DID document of %s before, and has been \
+             removed since. The account's owner may have done that on purpose, \
+             so ask them before you put it back."
+            (name actor) ;
+        Lwt.return ([actor], restore)
+  in
+  find ~restore:false
+
+let find_accounts_to_publish ~limit db =
+  say "Looking for accounts to publish keys for." ;
+  let leave_out actor reason hint =
+    say "Leaving out %s: %s%s." (name actor) reason hint
+  in
+  let%lwt ready, _ =
+    fold_accounts
+      (fun (ready, count) (actor : actor) ->
+        let%lwt finding = inspect actor db in
+        let%lwt earlier = Kem_backfill.get ~did:actor.did db in
+        let unchanged = Lwt.return (`Continue (ready, count)) in
+        match (finding, earlier) with
+        | Ok (Addable {operation= None; _}), _ ->
+            without_key actor
+        | Ok (Addable _), Some {state= Failed; detail; _} ->
+            leave_out actor
+              (Option.value detail ~default:"unknown error")
+              to_try_again ;
+            unchanged
+        | Ok (Addable {latest; operation= Some _}), _ ->
+            let%lwt () = refuse_if_unsafe latest actor in
+            let found = (actor :: ready, count + 1) in
+            Lwt.return
+              (if count + 1 >= limit then `Stop found else `Continue found)
+        | Ok (Blocked Removed), _ ->
+            leave_out actor
+              (Kem_backfill.obstacle_to_string Removed)
+              to_put_back ;
+            unchanged
+        | Error reason, _ ->
+            leave_out actor reason "" ; unchanged
+        | Ok (Listed | Blocked _), _ ->
+            unchanged )
+      ([], 0) db
+  in
+  if ready = [] then
+    say
+      "There are no keys to publish. To see why an account was left out: \
+       pegasus kem-keys check" ;
+  Lwt.return (List.rev ready, false)
 
 let confirm ~yes count =
   say
@@ -322,70 +402,126 @@ let confirm ~yes count =
     | _ | (exception End_of_file) ->
         stop "Nothing was published." )
 
-type result = Published | Skipped of string | Failed of string | Gone
+type result =
+  | Published
+  | Skipped of string
+  | Failed of string
+  | Stuck of string  (** the directory keeps having trouble with it *)
 
-(* until the server is done with an account *)
-let rec wait ?(waited = 0.) ?told ~did db =
-  let interval = 0.25 in
-  let again ?(told = told) () =
-    let%lwt () = Lwt_unix.sleep interval in
-    wait ~waited:(waited +. interval) ?told ~did db
-  in
+(* until the server is done with an account. none if the server doesn't seem to be
+   running. [impatient] is for when there are others that can be done in the
+   meantime *)
+let wait ~impatient ~did db =
   let detail_of (publication : publication) =
     Option.value publication.detail ~default:"unknown error"
   in
-  match%lwt Kem_backfill.get ~did db with
-  | None ->
-      Lwt.return Gone
-  | Some {state= Published; _} ->
-      Lwt.return Published
-  | Some ({state= Skipped; _} as p) ->
-      Lwt.return (Skipped (detail_of p))
-  | Some ({state= Failed; _} as p) ->
-      Lwt.return (Failed (detail_of p))
-  | Some {detail= Some reason; next_attempt_at= Some at; _} when told <> Some at
-    ->
-      say "  Not yet: %s. The server will try again in %s." reason
-        (in_a_while (at - Util.Time.now_ms ())) ;
-      again ~told:(Some at) ()
-  | Some {attempts= 0; detail= None; _} when told = None && waited > 15. ->
-      say
-        "  The server hasn't started on this. Is it running, and up to date? \
-         Waiting for another 3 minutes." ;
-      again ~told:(Some 0) ()
-  | Some {attempts= 0; detail= None; state; _} when waited > 195. ->
-      let%lwt withdrawn = Kem_backfill.withdraw ~did db in
-      if withdrawn || state = Submitting then
-        stop "The server didn't answer, so it doesn't seem to be running."
-      else again ()
-  | Some _ ->
-      again ()
+  let last = ref None in
+  let changed_at = ref 0 in
+  let told = ref None in
+  let warned = ref false in
+  let rec poll () =
+    match%lwt Kem_backfill.get ~did db with
+    | None -> (
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | None ->
+          Lwt.return_some (Skipped "the account was deleted")
+      | Some _ ->
+          Lwt.return_some (Skipped "someone else stopped it") )
+    | Some {state= Published; _} ->
+        Lwt.return_some Published
+    | Some ({state= Skipped; _} as p) ->
+        Lwt.return_some (Skipped (detail_of p))
+    | Some ({state= Failed; _} as p) ->
+        Lwt.return_some (Failed (detail_of p))
+    | Some ({state= Queued | Submitting; _} as p) -> (
+        let now = Util.Time.now_ms () in
+        if !last <> Some p then (
+          last := Some p ;
+          changed_at := now ;
+          warned := false ) ;
+        let due = Option.value p.next_attempt_at ~default:0 in
+        let idle = now - max !changed_at due in
+        match p.detail with
+        | Some reason when impatient && p.attempts >= 2 && due > now ->
+            Lwt.return_some (Stuck reason)
+        | _ when idle > 195_000 ->
+            Lwt.return_none
+        | detail ->
+            if due > now && !told <> Some due then (
+              told := Some due ;
+              Option.iter
+                (fun reason ->
+                  say "  Not yet: %s. The server will try again in %s." reason
+                    (in_a_while (due - now)) )
+                detail ) ;
+            if idle > 15_000 && not !warned then (
+              warned := true ;
+              say
+                "  The server hasn't %s. Is it running, and up to date? \
+                 Waiting for another 3 minutes."
+                (if p.attempts = 0 then "started on this" else "finished this")
+              ) ;
+            let%lwt () = Lwt_unix.sleep 0.25 in
+            poll () )
+  in
+  poll ()
 
 let interrupted, interrupt = Lwt.wait ()
 
-let publish_one (actor : actor) db =
+(* none if we were told to stop *)
+let publish_one ~impatient ~restore (actor : actor) db =
   let did = actor.did in
   let%lwt earlier = Kem_backfill.get ~did db in
-  let%lwt () = Kem_backfill.request_now ~did db in
-  let result = wait ~did db in
-  match%lwt Lwt.choose [Lwt.map Option.some result; interrupted] with
-  | Some result ->
-      Lwt.return_some result
-  | None -> (
+  let%lwt () = Kem_backfill.request_now ~restore ~did db in
+  (* true if the server isn't going to do it by itself later *)
+  let give_up () =
     match earlier with
     | Some {state= Queued | Submitting; _} ->
         (* an app asked for this one, not us *)
-        Lwt.return_none
+        Lwt.return_false
     | _ ->
-        let%lwt withdrawn = Kem_backfill.withdraw ~did db in
-        if not withdrawn then
-          say "\nThe server had already started on %s, and will finish it."
-            (name actor) ;
-        Lwt.return_none )
+        Kem_backfill.withdraw ~did db
+  in
+  let result = wait ~impatient ~did db in
+  match%lwt
+    Lwt.choose [Lwt.map (fun result -> `Result result) result; interrupted]
+  with
+  | `Result (Some (Stuck reason)) ->
+      let%lwt gave_up = give_up () in
+      Lwt.return_some
+        (Stuck
+           ( if gave_up then reason
+             else reason ^ ". The server will keep trying it" ) )
+  | `Result None ->
+      let%lwt gave_up = give_up () in
+      if gave_up then
+        stop "The server didn't answer, so it doesn't seem to be running."
+      else
+        stop
+          "The server stopped answering, so it may not be running anymore. It \
+           finishes %s when it's started again."
+          (name actor)
+  | `Result (Some result) ->
+      Lwt.return_some result
+  | `Interrupted ->
+      let%lwt gave_up = give_up () in
+      if not gave_up then
+        say "\nThe server had already started on %s, and will finish it."
+          (name actor) ;
+      Lwt.return_none
 
 let publish ~yes target =
   let%lwt db = connect () in
-  let%lwt ready = find_ready target db in
+  let impatient = match target with Account _ -> false | _ -> true in
+  let%lwt ready, restore =
+    match target with
+    | Account id ->
+        find_account_to_publish id db
+    | Limit limit ->
+        find_accounts_to_publish ~limit db
+    | All ->
+        find_accounts_to_publish ~limit:max_int db
+  in
   let total = List.length ready in
   if total = 0 then Lwt.return_unit
   else (
@@ -396,42 +532,54 @@ let publish ~yes target =
     print_newline () ;
     let stop_for signal =
       Lwt_unix.on_signal signal (fun _ ->
-          if Lwt.is_sleeping interrupted then Lwt.wakeup_later interrupt None )
+          if Lwt.is_sleeping interrupted then
+            Lwt.wakeup_later interrupt `Interrupted )
       |> ignore
     in
     List.iter stop_for Sys.[sigint; sigterm; sighup] ;
-    let rec go index published = function
+    let published = ref 0 in
+    let stuck = ref 0 in
+    let finish_early reason =
+      stop "%s\nPublished %d of %d. To carry on with the rest, run this again."
+        reason !published total
+    in
+    (* [stuck_in_a_row] is about the directory, [stuck] about what's left *)
+    let rec go index stuck_in_a_row = function
+      | [] when !stuck > 0 ->
+          finish_early "\nThere was trouble with some of the accounts."
       | [] ->
-          say "\nPublished %d of %d." published total ;
+          say "\nPublished %d of %d." !published total ;
           Lwt.return_unit
       | actor :: rest -> (
           let show result =
             say "[%d/%d] %s: %s" index total (name actor) result
           in
-          let finish_early reason =
-            stop
-              "%s\n\
-               Published %d of %d. To carry on with the rest, run this again."
-              reason published total
-          in
-          match%lwt publish_one actor db with
+          match%lwt publish_one ~impatient ~restore actor db with
           | exception Stop reason ->
               finish_early reason
           | None ->
               finish_early "\nStopped."
           | Some Published ->
+              incr published ;
               show "published" ;
-              go (index + 1) (published + 1) rest
+              go (index + 1) 0 rest
+          | Some (Skipped reason) when not impatient ->
+              blocked actor reason
           | Some (Skipped reason) ->
               show ("skipped, since " ^ reason) ;
-              go (index + 1) published rest
-          | Some Gone ->
-              show "skipped, since the account was deleted" ;
-              go (index + 1) published rest
+              go (index + 1) 0 rest
           | Some (Failed reason) ->
               show ("failed: " ^ reason) ;
               finish_early
-                "Stopped, in case the same would happen to other accounts." )
+                "Stopped, in case the same would happen to other accounts."
+          | Some (Stuck reason) ->
+              incr stuck ;
+              show ("skipped for now: " ^ reason) ;
+              if stuck_in_a_row >= 2 then
+                finish_early
+                  "Stopped, since that was the third account in a row with \
+                   trouble."
+              else go (index + 1) (stuck_in_a_row + 1) rest )
     in
     go 1 0 ready )
 
