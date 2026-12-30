@@ -82,7 +82,15 @@ let run_once db ~id ~name f =
                 ~applied_at:(Util.Time.now_ms ()) conn ) )
 
 let run_migration db (id, name, sql) =
-  run_once db ~id ~name (fun conn -> execute_raw conn sql)
+  let failed reason =
+    failwith (Printf.sprintf "failed to run migration %s: %s" name reason)
+  in
+  try%lwt run_once db ~id ~name (fun conn -> execute_raw conn sql) with
+  (* without the query, which is the whole migration *)
+  | Caqti_error.Exn (`Request_failed {msg; _} | `Response_failed {msg; _}) ->
+      failed (Format.asprintf "%a" Caqti_error.pp_msg msg)
+  | exn ->
+      failed (Printexc.to_string exn)
 
 type migration_type = Data_store | User_store
 
@@ -120,15 +128,7 @@ let run_migrations typ conn =
             None )
       file_list
   in
-  match pending with
-  | [] ->
-      Lwt.return_unit
-  | _ -> (
-    try%lwt Lwt_list.iter_s (run_migration conn) pending with
-    | Caqti_error.Exn e ->
-        failwith ("failed to run migrations: " ^ Caqti_error.show e)
-    | exn ->
-        failwith ("failed to run migrations: " ^ Printexc.to_string exn) )
+  Lwt_list.iter_s (run_migration conn) pending
 
 (* runs after the sql migrations. [f] runs in the same transaction that marks the
    migration as applied *)

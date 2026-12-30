@@ -2,6 +2,8 @@ exception Forbidden_destination of string
 
 exception Response_too_large = Hermes.Http_backend.Response_too_large
 
+exception Response_cut_off = Hermes.Http_backend.Response_cut_off
+
 let () =
   Printexc.register_printer (function
     | Forbidden_destination reason ->
@@ -264,15 +266,36 @@ let make_headers headers =
 
 exception Client_gone
 
+(* for handlers that can't finish their response, and have already logged why *)
+exception Incomplete_response
+
+(* when a response can't be finished *)
+let response_failed : unit Lwt.t Dream.field = Dream.new_field ()
+
 (* like [Dream.stream], for responses that can take a while to send. dream
    doesn't tell the handler when the client disconnects, it would wait for its
-   next write forever and never clean up. here that write fails instead *)
+   next write forever and never clean up. here that write fails instead.
+
+   if the handler fails, the connection is closed in the middle of the response, so
+   that the client can tell. dream would end the response as if it were complete *)
 let stream ?status ?headers handler =
   let open Dream_pure in
+  let failed, fail = Lwt.wait () in
   let%lwt res =
     Dream.stream ?status ?headers (fun stream ->
-        try%lwt handler stream with Client_gone -> Lwt.return_unit )
+        try%lwt handler stream with
+        | Client_gone ->
+            Lwt.return_unit
+        | exn -> (
+            (* closes the connection before dream can do anything else *)
+            Lwt.wakeup fail () ;
+            match exn with
+            | Incomplete_response ->
+                Lwt.return_unit
+            | _ ->
+                Lwt.reraise exn ) )
   in
+  Dream.set_field res response_failed failed ;
   let body = Message.client_stream res in
   let read ~data ~flush ~ping ~pong ~close ~exn =
     Stream.read body ~flush ~ping ~pong ~close ~exn
@@ -473,7 +496,12 @@ let handle_connection handler =
     let closed, close = Lwt.wait () in
     let handler req =
       Dream.set_field req connection_closed closed ;
-      handler req
+      let%lwt res = handler req in
+      Option.iter
+        (fun failed ->
+          Lwt.on_success failed (fun () -> Connection.shut_down socket) )
+        (Dream.field res response_failed) ;
+      Lwt.return res
     in
     let%lwt () =
       try%lwt

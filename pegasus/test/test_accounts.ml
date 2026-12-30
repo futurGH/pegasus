@@ -22,7 +22,7 @@ let with_db f () =
          f db )
        (fun () ->
          Data_store.pool := None ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         let%lwt () = Util.Sqlite.close db in
          remove_db_files path ; Lwt.return_unit ) )
 
 (* user databases outlive a test, so each account has its own did *)

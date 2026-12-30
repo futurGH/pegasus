@@ -11,6 +11,9 @@ module Types = struct
     ; signing_key: string
     ; preferences: Yojson.Safe.t
     ; created_at: int
+    ; sessions_since: int
+          (** whoever signed in before this isn't signed in anymore. the same as
+              [created_at], unless everyone was signed out since then *)
     ; deactivated_at: int option
     ; pending_email: string option
     ; email_2fa_enabled: int
@@ -66,7 +69,7 @@ module Queries = struct
   let get_actor =
     [%rapper
       get_opt
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, COALESCE(signed_out_at, created_at) AS @int{sessions_since}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors WHERE did = %string?{did} OR handle = %string?{handle} OR email = %string?{email}
               LIMIT 1
         |sql}
@@ -79,10 +82,10 @@ module Queries = struct
               FROM actors WHERE did = %string{did}
         |sql}]
 
-  let get_creations =
+  let get_session_starts =
     [%rapper
       get_many
-        {sql| SELECT @string{did}, @int{created_at}, @bool{has_older_cookies}
+        {sql| SELECT @string{did}, COALESCE(signed_out_at, created_at) AS @int{sessions_since}, @bool{has_older_cookies}
               FROM actors WHERE did IN (%list{%string{dids}})
         |sql}]
 
@@ -125,7 +128,7 @@ module Queries = struct
   let list_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, COALESCE(signed_out_at, created_at) AS @int{sessions_since}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE did > %string{cursor}
               AND deactivated_at IS NULL
@@ -196,7 +199,7 @@ module Queries = struct
   let list_actors_filtered =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, COALESCE(signed_out_at, created_at) AS @int{sessions_since}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE (did LIKE '%' || %string{filter} || '%'
                   OR handle LIKE '%' || %string{filter} || '%'
@@ -217,7 +220,7 @@ module Queries = struct
   let list_all_actors =
     [%rapper
       get_many
-        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
+        {sql| SELECT @int{id}, @string{did}, @string{handle}, @string{email}, @int?{email_confirmed_at}, @string{password_hash}, @string{signing_key}, @Json{preferences}, @int{created_at}, COALESCE(signed_out_at, created_at) AS @int{sessions_since}, @int?{deactivated_at}, @string?{pending_email}, COALESCE(@int{email_2fa_enabled}, 0), @Blob?{totp_secret}, @int?{totp_verified_at}, @string?{kem_key}
               FROM actors
               WHERE did > %string{cursor}
               ORDER BY did ASC LIMIT %int{limit}
@@ -335,10 +338,10 @@ module Queries = struct
         |sql}]
 
   (* a trigger deletes the account's sessions and codes *)
-  let set_created_at =
+  let set_signed_out_at =
     [%rapper
       execute
-        {sql| UPDATE actors SET created_at = %int{created_at}, has_older_cookies = 0
+        {sql| UPDATE actors SET signed_out_at = %int{signed_out_at}, has_older_cookies = 0
               WHERE did = %string{did}
         |sql}]
 
@@ -456,7 +459,7 @@ module Queries = struct
         |sql}]
 end
 
-type t = Util.Sqlite.caqti_pool
+type t = Util.Sqlite.pool
 
 let pool : t option ref = ref None
 
@@ -648,15 +651,19 @@ let mark_as_active ~did db =
   let* () = Queries.activate_actor ~did db in
   Queries.delete_reserved_keys_by_did ~did db
 
-(* when accounts were created, and whether they can have cookies from before those
-   said that *)
-let get_creations dids conn : (string * (int * bool)) list Lwt.t =
+(* since when people can be signed in to each account, and whether they can have cookies
+   from before those said that *)
+let get_session_starts dids conn : (string * (int * bool)) list Lwt.t =
   if dids = [] then Lwt.return []
   else
-    Util.Sqlite.use_pool conn @@ Queries.get_creations ~dids
+    Util.Sqlite.use_pool conn @@ Queries.get_session_starts ~dids
     |> Lwt.map
-         (List.map (fun (did, created_at, has_older_cookies) ->
-              (did, (created_at, has_older_cookies)) ) )
+         (List.map (fun (did, sessions_since, has_older_cookies) ->
+              (did, (sessions_since, has_older_cookies)) ) )
+
+let get_sessions_since ~did conn : int option Lwt.t =
+  get_session_starts [did] conn
+  |> Lwt.map (fun starts -> List.assoc_opt did starts |> Option.map fst)
 
 (* saves [events] for the firehose in the same step, and returns their numbers. [also] is
    done in that step too *)
@@ -816,43 +823,83 @@ let add_kem_key ~did ~kem_key conn =
   Util.Sqlite.use_pool conn
   @@ fun db -> Util.Sqlite.commit_to_disk db (Queries.add_kem_key ~did ~kem_key)
 
-let update_password_hash ~did ~password_hash conn =
-  updating_credentials ~did conn (Queries.update_password ~did ~password_hash)
-
-let update_password ~did ~password conn =
-  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
-  update_password_hash ~did ~password_hash conn
-
 let update_email ~did ~email conn =
   updating_credentials ~did conn (Queries.update_email ~did ~email)
 
-(* nobody is signed in to the account anymore after this. tokens and cookies have to be
-   newer than the account, and tokens only know the second they were made in. so this
-   returns in the next one. [also] is done in the same step, and has to work twice *)
-let end_sessions ?(also = fun _ -> Lwt.return_ok ()) ~did conn : unit Lwt.t =
-  let update ~created_at =
+(* one at a time for each account. if two ended in the same moment, the second one
+   wouldn't sign out who signed in after the first *)
+let ending_sessions = Util.Keyed_lock.create ()
+
+(* how far a [sessions_since] can be ahead of the clock. it's further if the clock was set
+   back since *)
+let max_seconds_ahead = 3
+
+(* there's enough time for requests that are being answered. it's always another one than
+   [previous], which can be ahead: cookies from then would work again otherwise *)
+let find_next_sessions_since ~previous =
+  let now = Util.Time.now_ms () in
+  let next = ((now + 500) / 1000) + 1 in
+  let after_previous = (previous / 1000) + 1 in
+  if after_previous <= (now / 1000) + max_seconds_ahead then
+    max next after_previous * 1000
+  else next * 1000
+
+(* for when [ending_sessions] is locked. returns the account's new [sessions_since] *)
+let end_sessions_now ?(also = fun _ -> Lwt.return_ok ()) ~did conn : int Lwt.t =
+  let update find_time =
     Util.Sqlite.use_pool conn
     @@ fun db ->
     Util.Sqlite.transact ~immediate:true db (fun () ->
         let open Util.Syntax in
         let$! () = also db in
-        Queries.set_created_at ~did ~created_at db )
+        let$! starts = Queries.get_session_starts ~dids:[did] db in
+        let previous = match starts with [(_, since, _)] -> since | _ -> 0 in
+        let signed_out_at = find_time ~previous in
+        let$! () = Queries.set_signed_out_at ~did ~signed_out_at db in
+        Lwt.return_ok signed_out_at )
   in
-  (* there's enough time for requests that are being answered. see also
-     Auth.find_account *)
-  let next = (((Util.Time.now_ms () + 500) / 1000) + 1) * 1000 in
-  let rec wait () =
-    match next - Util.Time.now_ms () with
-    | left when left > 0 ->
-        let%lwt () = Lwt_unix.sleep (float_of_int left /. 1000.) in
-        wait ()
-    | _ ->
-        Lwt.return_unit
+  (* all tokens that were made until now are older than that, unless it took too long
+     to save it. the ones from later would work then, and could be used to get new
+     ones *)
+  let rec start () =
+    let%lwt since = update find_next_sessions_since in
+    if since > Util.Time.now_ms () then Lwt.return since else start ()
   in
-  let%lwt () = update ~created_at:next in
-  let%lwt () = wait () in
+  let%lwt since = start () in
+  let left = since - Util.Time.now_ms () in
+  let%lwt () =
+    Lwt_unix.sleep
+      (float_of_int (max 0 (min left (max_seconds_ahead * 1000)) + 5) /. 1000.)
+  in
   (* they can have saved something after the first time *)
-  update ~created_at:(next + 1)
+  update (fun ~previous:_ -> since + 1)
+
+(* nobody is signed in to the account anymore after this. tokens and cookies have to be
+   from after it, and tokens only know the second they were made in. so this returns in
+   the next one. [also] is done in the same step, and has to work twice *)
+let end_sessions ?also ~did conn =
+  Util.Keyed_lock.with_lock ending_sessions did (fun () ->
+      end_sessions_now ?also ~did conn |> Lwt.map ignore )
+
+(* signs everyone out too, because the old password can be known to someone else. returns
+   the account's new [sessions_since], or none if [current_hash] isn't its password
+   anymore *)
+let change_password ~did ~current_hash ~password conn : int option Lwt.t =
+  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
+  Util.Keyed_lock.with_lock ending_sessions did
+  @@ fun () ->
+  match%lwt get_actor_by_identifier did conn with
+  | Some actor when actor.password_hash = current_hash ->
+      end_sessions_now ~did conn
+        ~also:(Queries.update_password ~did ~password_hash)
+      |> Lwt.map Option.some
+  | _ ->
+      Lwt.return_none
+
+(* the same for someone who doesn't need the current one *)
+let update_password ~did ~password conn =
+  let password_hash = Bcrypt.hash password |> Bcrypt.string_of_hash in
+  end_sessions ~did conn ~also:(Queries.update_password ~did ~password_hash)
 
 (* the only way to sign in from now on is with this password. [also] is done in the
    same step *)

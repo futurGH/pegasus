@@ -365,7 +365,8 @@ let test_client_keys db origin =
     ; ("created", respond keys ~status:`Created, bad_attestation)
     ; ("redirect", redirect_to (origin ^ "/good.json"), bad_attestation)
     ; ("text", respond keys ~content_type:"text/plain", bad_attestation)
-    ; ("no type", respond keys ~content_type:"", bad_attestation)
+    ; ("empty type", respond keys ~content_type:"", bad_attestation)
+    ; ("no type", (fun _ -> Dream.respond keys), ok)
     ; ("empty", respond "", bad_attestation)
     ; ("not json", respond "<html>", bad_attestation)
     ; ("not an object", respond "[]", bad_attestation)
@@ -412,8 +413,17 @@ let test_client_keys db origin =
         , respond (of_app ()) ~status:`Internal_Server_Error
         , bad_attestation )
       ; ("not an object", respond "1", bad_attestation)
-      ; ( "too large"
+      ; ( "large, with few keys"
         , respond (of_app () ^ String.make (64 * 1024) ' ')
+        , ok )
+      ; ( "too large"
+        , respond (of_app () ^ String.make (512 * 1024) ' ')
+        , bad_attestation )
+      ; ( "too many keys"
+        , respond
+            (Json.to_string
+               (metadata app
+                  [("jwks", jwks [good; `String (String.make (64 * 1024) 'a')])] ) )
         , bad_attestation )
       ; ( "without keys"
         , respond (Json.to_string (metadata app []))
