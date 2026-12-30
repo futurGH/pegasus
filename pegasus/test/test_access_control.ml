@@ -957,8 +957,9 @@ let test_service_proxy_uri () =
 
 (* hosts that misbehave *)
 
-(* answers every connection with [respond], and resolves [closed] once the client hangs up *)
-let with_raw_server ?(reads = true) respond f =
+(* answers every connection with [respond], and resolves [closed] once the client hangs
+   up. if [hangs_up] is set, the server doesn't wait for that *)
+let with_raw_server ?(reads = true) ?(hangs_up = false) respond f =
   let socket = Lwt_unix.(socket PF_INET SOCK_STREAM 0) in
   let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
   Lwt_unix.listen socket 5 ;
@@ -985,13 +986,16 @@ let with_raw_server ?(reads = true) respond f =
       (fun () ->
         let oc = Lwt_io.of_fd ~close:Lwt.return ~mode:Output fd in
         let%lwt () =
-          if reads then
+          if reads then (
             let%lwt () =
               Lwt.pick
                 [ (try%lwt respond oc with _ -> Lwt.return_unit)
                 ; wait_for_close fd (Bytes.create 4096) ]
             in
-            wait_for_close fd (Bytes.create 4096)
+            ( if hangs_up then
+                try Lwt_unix.shutdown fd SHUTDOWN_SEND
+                with Unix.Unix_error _ -> () ) ;
+            wait_for_close fd (Bytes.create 4096) )
           else
             let%lwt () = respond oc in
             Lwt_io.flush oc
@@ -1088,6 +1092,103 @@ let test_fetch () =
             Lwt.return
               (Http.Response.make ~status ~headers (), Uri.to_string uri) )
           (Uri.of_string "https://service.invalid/a") ) )
+
+(* whether all of a body has arrived. its parts are sent one after the other *)
+let test_cut_off_response () =
+  let length n =
+    Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" n
+  in
+  let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" in
+  let large = String.make 100_000 'a' in
+  let request ~headers uri =
+    let%lwt {body; _} = Util.Http.get ~headers uri in
+    Cohttp_lwt.Body.to_string body
+  in
+  let check_response ~hangs_up (parts, expected) =
+    with_raw_server ~hangs_up
+      (fun oc ->
+        Lwt_list.iter_s
+          (fun part ->
+            let%lwt () = Lwt_io.write oc part in
+            let%lwt () = Lwt_io.flush oc in
+            Lwt_unix.sleep 0.02 )
+          parts )
+      (fun ~closed uri ->
+        let name =
+          String.concat "|" (List.map String.escaped parts)
+          |> fun name -> String.sub name 0 (min 200 (String.length name))
+        in
+        let%lwt result =
+          Lwt_result.catch (fun () ->
+              Lwt_unix.with_timeout 2.0 (fun () ->
+                  request ~headers:(Http.Header.init ()) uri ) )
+        in
+        ( match (result, expected) with
+        | Error (Util.Http.Response_cut_off url), None ->
+            check string "which one" (Uri.to_string uri) url
+        | Error exn, _ ->
+            failf "%s: %s" name (Printexc.to_string exn)
+        | Ok body, None ->
+            failf "%s: read %d bytes" name (String.length body)
+        | Ok body, Some expected ->
+            check string name expected body ) ;
+        check_hangs_up closed )
+  in
+  (* the client has to hang up itself at the end of those that say where it is *)
+  let says_length (parts, _) =
+    List.exists
+      (fun affix -> Util.str_contains (List.hd parts) ~affix)
+      ["Content-Length"; "chunked"]
+  in
+  let check_responses responses =
+    let whole = List.filter (fun (_, body) -> body <> None) responses in
+    Lwt_main.run
+      (Lwt.join
+         ( List.map (check_response ~hangs_up:true) responses
+         @ List.map
+             (check_response ~hangs_up:false)
+             (List.filter says_length whole) ) )
+  in
+  let every_byte text =
+    List.map (String.make 1) (List.of_seq (String.to_seq text))
+  in
+  check_responses
+    [ ([length 2; "hi"], Some "hi")
+    ; ([length 0], Some "")
+    ; ([length 2; "hi, and more"], Some "hi")
+    ; ([length 100_000; large], Some large)
+    ; ([length 3; "h"; "i"], None)
+    ; ([length 100_001; large], None)
+    ; ([length 3], None)
+    ; (["HTTP/1.1 200 OK\r\n\r\n"; "hi"; large], Some ("hi" ^ large))
+    ; (["HTTP/1.1 200 OK\r\n\r\n"], Some "")
+    ; (["HTTP/1.0 200 OK\r\n\r\nhi"], Some "hi")
+    ; ([chunked ^ "2\r\nhi\r\n0\r\n\r\n"], Some "hi")
+    ; ([chunked ^ "0\r\n\r\n"], Some "")
+    ; ([chunked; "186a0\r\n"; large; "\r\n0\r\n\r\n"], Some large)
+    ; ( [chunked; "2\r\nhi\r\n"; "02 ;a=b\r\nho\r\n0;c\r\nX-A: b\r\n\r\n"]
+      , Some "hiho" )
+    ; ( chunked :: every_byte "2\r\nhi\r\nA\r\n0\r\n\r\n12345\r\n0\r\n\r\n"
+      , Some "hi0\r\n\r\n12345" )
+    ; (chunked :: every_byte "1\r\na\r\n0\r\nX: y\r\n\r\n", Some "a")
+    ; ([chunked], None)
+    ; ([chunked ^ "2"], None)
+    ; ([chunked ^ "2\r\n"], None)
+    ; ([chunked ^ "3\r\nhi"], None)
+    ; ([chunked ^ "2\r\nhi"], None)
+    ; ([chunked ^ "2\r\nhi\r"], None)
+    ; ([chunked ^ "2\r\nhi\r\n"], None)
+    ; ([chunked ^ "186a1\r\n"; large], None)
+    ; ([chunked ^ "2\r\nhi\r\n0"], None)
+    ; ([chunked ^ "2\r\nhi\r\n0\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\n0\r\nX-A: b\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\nerror\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\nHTTP/1.1 500 Error\r\n\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\n\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\n;a\r\n\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\n-2\r\nho\r\n0\r\n\r\n"], None)
+    ; ([chunked ^ "2\r\nhi\r\nffffffffffffffff\r\nho"], None)
+    ; ([chunked ^ "2\r\nhi, and more\r\n0\r\n\r\n"], None) ]
 
 let test_malformed_response () =
   Lwt_main.run
@@ -1388,6 +1489,7 @@ let () =
         ; ("give up on stalled responses", `Quick, test_stalled_response)
         ; ("give up on idle responses", `Quick, test_idle_response)
         ; ("report malformed responses", `Quick, test_malformed_response)
+        ; ("report responses that are cut off", `Quick, test_cut_off_response)
         ; ("get an early answer", `Quick, test_early_answer)
         ; ("aren't made after a slow lookup", `Quick, test_slow_lookup)
         ; ("aren't made for our own records", `Quick, test_own_records) ] ) ]

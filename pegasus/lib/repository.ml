@@ -149,6 +149,9 @@ type t =
   ; did: string
   ; actor: Data_store.Types.actor
   ; db: User_store.t
+  ; reader: Replaced_records.reader option
+        (** if set, [commit] and everything that belongs to it can still be read
+            after later writes *)
   ; mutable commit: (Cid.t * signed_commit) option }
 
 let get_record_cid t path : Cid.t option Lwt.t =
@@ -565,7 +568,7 @@ let apply_writes (t : t) (writes : repo_write list) (swap_commit : Cid.t option)
   | Error (_ : nothing) ->
       .
 
-let load ?create ?(ensure_active = false) ?user_db did : t Lwt.t =
+let load ?create ?(ensure_active = false) ?user_db ?reader did : t Lwt.t =
   let%lwt ds_conn = Data_store.connect () in
   let%lwt user_db =
     match user_db with
@@ -588,8 +591,15 @@ let load ?create ?(ensure_active = false) ?user_db did : t Lwt.t =
         failwith ("failed to retrieve actor for " ^ did)
   in
   let key = Kleidos.parse_multikey_str actor.signing_key in
+  let%lwt () =
+    match reader with
+    | Some reader ->
+        Replaced_records.wait_for_writes reader
+    | None ->
+        Lwt.return_unit
+  in
   let%lwt commit = User_store.get_commit user_db in
-  Lwt.return {key; did; actor; db= user_db; commit}
+  Lwt.return {key; did; actor; db= user_db; reader; commit}
 
 (* if the process stops right after a commit was saved, the firehose doesn't know
    of it yet, and it could be a long time until the account's next write *)
@@ -628,6 +638,132 @@ let announce_all_pending ds : unit Lwt.t =
           (Printexc.to_string exn) ) ;
     Lwt.return_unit
 
+(* something that was part of the repo at an earlier commit isn't there anymore, which
+   can happen while it's being imported *)
+exception Commit_replaced
+
+let () =
+  Printexc.register_printer (function
+    | Commit_replaced ->
+        Some
+          "something in the repo was replaced while it was read. if this keeps \
+           happening, the repo can be damaged, and rebuild-mst can repair it"
+    | _ ->
+        None )
+
+(* the block of a commit, from which the rest of the repo can be read *)
+let get_commit_block ((cid, commit) : Cid.t * signed_commit) : bytes =
+  let block = commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson in
+  if Cid.create Dcbor block <> cid then
+    failwith "commit does not match stored cid" ;
+  block
+
+(* for a block that belongs to the repo at [commit], but isn't in the database. if
+   that's still the current commit, the repo is damaged. [log] is false if that's known
+   already *)
+let check_missing ?(log = true) t ~commit cid : unit Lwt.t =
+  let%lwt current = User_store.get_commit t.db in
+  let is_outdated =
+    Option.fold t.reader ~none:false
+      ~some:(fun (reader : Replaced_records.reader) -> reader.is_outdated )
+  in
+  match current with
+  | Some (current, _) when Cid.equal current commit && not is_outdated ->
+      if log then
+        Log.err (fun log ->
+            log "%s is missing from the repo of %s. rebuild-mst can repair it"
+              (Cid.to_string cid) t.did ) ;
+      Lwt.return_unit
+  | _ ->
+      Lwt.fail Commit_replaced
+
+(* also finds the ones that were replaced since the repo was loaded, if it's loaded for
+   a reader *)
+let get_records_by_cids t cids : Block_map.t Lwt.t =
+  let%lwt records = User_store.get_records_by_cids t.db cids in
+  let records =
+    List.fold_left
+      (fun records (cid, data) -> Block_map.set cid data records)
+      Block_map.empty records
+  in
+  let find_replaced records cid =
+    if Block_map.has cid records then records
+    else
+      match Option.bind t.reader (fun r -> Replaced_records.find r cid) with
+      | Some data ->
+          Block_map.set cid data records
+      | None ->
+          records
+  in
+  Lwt.return (List.fold_left find_replaced records cids)
+
+(* the repo of an active account as it is now, for reading all of it, however long that
+   takes and whatever is written to it meanwhile. it's read with a connection of its
+   own. the function that's returned as well has to be called at the end *)
+let open_for_export did : (t * (unit -> unit Lwt.t)) Lwt.t =
+  let reader = Replaced_records.start_reading did in
+  let stop () = Replaced_records.stop_reading reader in
+  match%lwt User_store.open_reader did with
+  | user_db, close_db -> (
+      let close () = stop () ; close_db () in
+      match%lwt load did ~ensure_active:true ~user_db ~reader with
+      | t ->
+          Lwt.return (t, close)
+      | exception exn ->
+          let%lwt () = close () in
+          Lwt.reraise exn )
+  | exception exn ->
+      stop () ; Lwt.reraise exn
+
+(* the current commit of an active account's repo, and what proves that it has this
+   record at [path], or nothing at all: the commit, the nodes of the tree from the root
+   down, and the record *)
+let prove_record did path : (Cid.t * (Cid.t * bytes) list) Lwt.t =
+  let prove t =
+    let commit_cid, commit =
+      match t.commit with
+      | Some commit ->
+          commit
+      | None ->
+          failwith ("failed to retrieve commit for " ^ t.did)
+    in
+    let commit_block = get_commit_block (commit_cid, commit) in
+    let is_missing cid =
+      let%lwt () = check_missing t ~commit:commit_cid cid in
+      failwith (Cid.to_string cid ^ " is missing from the repo of " ^ t.did)
+    in
+    match%lwt Mst.find_with_path {blockstore= t.db; root= commit.data} path with
+    | None, nodes ->
+        Lwt.return (commit_cid, (commit_cid, commit_block) :: nodes)
+    | Some cid, nodes -> (
+        let%lwt records = get_records_by_cids t [cid] in
+        match Block_map.get cid records with
+        | Some data ->
+            Lwt.return
+              (commit_cid, ((commit_cid, commit_block) :: nodes) @ [(cid, data)])
+        | None ->
+            is_missing cid )
+    | exception Mist.Mst.Missing_node cid ->
+        is_missing cid
+  in
+  let rec go attempts =
+    let reader = Replaced_records.start_reading did in
+    match%lwt
+      Lwt.finalize
+        (fun () ->
+          let%lwt t = load did ~ensure_active:true ~reader in
+          prove t )
+        (fun () ->
+          Replaced_records.stop_reading reader ;
+          Lwt.return_unit )
+    with
+    | proof ->
+        Lwt.return proof
+    | exception Commit_replaced when attempts > 1 ->
+        go (attempts - 1)
+  in
+  go 3
+
 (* exports take turns to read the next blocks, but not to send them. queries in
    several threads at once slow each other down, and everything else that needs the
    database. two at once hardly do, and keep a slow disk busy enough *)
@@ -650,6 +786,9 @@ let with_export_turn f =
   in
   result ()
 
+(* the stream fails with [Commit_replaced] if it can't go on. that isn't possible for a
+   repo from [open_for_export], unless the account imports another one, or replaces so
+   much of it that not all of that can be kept *)
 let export_car t : Car.stream Lwt.t =
   let%lwt root, commit =
     match%lwt User_store.get_commit t.db with
@@ -659,14 +798,18 @@ let export_car t : Car.stream Lwt.t =
         failwith ("failed to retrieve commit for " ^ t.did)
   in
   let mst : Mst.t = {blockstore= t.db; root= commit.data} in
-  let commit_block =
-    commit |> signed_commit_to_yojson |> Dag_cbor.encode_yojson
+  let commit_block = get_commit_block (root, commit) in
+  (* what's missing from a damaged repo is left out *)
+  let on_missing =
+    let is_first = ref true in
+    fun cid ->
+      let log = !is_first in
+      is_first := false ;
+      check_missing t ~log ~commit:root cid
   in
-  if Cid.create Dcbor commit_block <> root then
-    failwith "commit does not match stored cid" ;
   (* the idea is to read ahead to collect record cids to reduce db calls to fetch records *)
   let batch_size = ref 25 in
-  let ordered_stream = Mst.to_ordered_stream mst in
+  let ordered_stream = Mst.to_ordered_stream ~on_missing mst in
   (* read up to n items from stream, returning (items, remaining_stream) *)
   let rec read_ahead n stream acc =
     if n = 0 then Lwt.return (List.rev acc, stream)
@@ -682,9 +825,7 @@ let export_car t : Car.stream Lwt.t =
   in
   (* up to 100, unless the records are large *)
   let adjust_batch_size records =
-    let bytes =
-      List.fold_left (fun n (_, data) -> n + Bytes.length data) 0 records
-    in
+    let bytes = Block_map.byte_size records in
     if bytes > 4_000_000 then batch_size := max 1 (!batch_size / 2)
     else if bytes < 1_000_000 then batch_size := min 100 (!batch_size * 2)
   in
@@ -700,9 +841,7 @@ let export_car t : Car.stream Lwt.t =
                 let%lwt () = Lwt.pause () in
                 let%lwt items, stream' = read_ahead !batch_size stream [] in
                 (* batch fetch all leaf records in this chunk *)
-                let%lwt records =
-                  User_store.get_records_by_cids t.db (leaf_cids_of items)
-                in
+                let%lwt records = get_records_by_cids t (leaf_cids_of items) in
                 Lwt.return (items, stream', records) )
           in
           match items with
@@ -710,28 +849,16 @@ let export_car t : Car.stream Lwt.t =
               Lwt.return_none
           | _ ->
               adjust_batch_size records ;
-              let cache' =
-                List.fold_left
-                  (fun acc (cid, data) -> Block_map.set cid data acc)
-                  Block_map.empty records
-              in
-              step (items, cache', stream') )
+              step (items, records, stream') )
       | Node (cid, data) :: rest ->
           Lwt.return_some ((cid, data), (rest, cache, stream))
       | Leaf cid :: rest -> (
         match Block_map.get cid cache with
         | Some data ->
             Lwt.return_some ((cid, data), (rest, cache, stream))
-        | None -> (
-          (* not in cache -> fetch individually *)
-          match%lwt
-            User_store.get_records_by_cids t.db [cid]
-          with
-          | (cid, data) :: _ ->
-              Lwt.return_some ((cid, data), (rest, cache, stream))
-          | [] ->
-              (* record not found, skip *)
-              step (rest, cache, stream) ) )
+        | None ->
+            let%lwt () = on_missing cid in
+            step (rest, cache, stream) )
     in
     Lwt_seq.unfold_lwt step ([], Block_map.empty, ordered_stream)
   in
@@ -929,6 +1056,8 @@ let import_car ?(signing_keys = published_signing_keys)
             before_replacing ~record_count:(List.length record_data) commit
           in
           let%lwt () =
+            Replaced_records.while_writing t.did
+            @@ fun ~keep:_ ->
             Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
                 Util.Sqlite.transact ~immediate:true conn (fun () ->
                     (* reading the stream can take minutes, so what's here is
@@ -951,6 +1080,7 @@ let import_car ?(signing_keys = published_signing_keys)
                         let$! _ =
                           User_store.Queries.put_commit root commit_bytes conn
                         in
+                        Replaced_records.replace_all t.did ;
                         let$! () = User_store.Queries.clear_mst conn in
                         let$! () = User_store.Bulk.put_blocks mst_blocks conn in
                         let$! () =
