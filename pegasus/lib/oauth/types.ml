@@ -60,6 +60,7 @@ type oauth_request =
   ; client_id: string
   ; request_data: string
   ; dpop_jkt: string option [@default None]
+  ; client_auth: string option [@default None]  (** see Client_auth *)
   ; expires_at: int
   ; created_at: int }
 [@@deriving yojson {strict= false}]
@@ -85,6 +86,7 @@ type oauth_token =
   ; client_id: string
   ; did: string
   ; dpop_jkt: string
+  ; client_auth: string option [@default None]
   ; scope: string
   ; created_at: int
   ; last_refreshed_at: int

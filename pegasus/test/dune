@@ -46,6 +46,7 @@
   test_space_policies
   test_space_apps
   test_space_notices
+  test_client_auth
   test_space_moves
   space_requests)
  (package pegasus)
@@ -147,10 +148,20 @@
 ; the same, with other services on this machine
 
 (tests
- (names test_space_apps test_space_notices)
- (modules test_space_apps test_space_notices)
+ (names test_space_apps test_space_notices test_client_auth)
+ (modules test_space_apps test_space_notices test_client_auth)
  (package pegasus)
- (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
+ (libraries
+  digestif
+  ipld
+  logs
+  pegasus
+  space_requests
+  zarith
+  lwt
+  lwt.unix
+  lwt_ppx
+  alcotest)
  (preprocess
   (pps lwt_ppx))
  (action
