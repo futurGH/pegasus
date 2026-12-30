@@ -293,7 +293,8 @@ let size_per_point = 1024 * 1024
 let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
   let size = ref 0 in
   Util.Http.body_chunks ctx.req ~what:"archive"
-    ~max_stall:!Space.Archive.max_stall ~max_duration:!Space.Archive.max_duration
+    ~max_stall:!Space.Archive.max_stall
+    ~max_duration:!Space.Archive.max_duration
   |> Lwt_seq.map (fun chunk ->
       let previous = !size in
       size := previous + Bytes.length chunk ;

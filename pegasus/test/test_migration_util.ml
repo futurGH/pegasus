@@ -112,7 +112,9 @@ let test_private_source_addresses () =
 (* imports find them without decoding the records *)
 let test_blobs_without_decoding () =
   let random = Random.State.make [|20261229|] in
-  let one_of values = List.nth values (Random.State.int random (List.length values)) in
+  let one_of values =
+    List.nth values (Random.State.int random (List.length values))
+  in
   let cid codec = Cid.create codec (Bytes.of_string (one_of ["1"; "2"; "3"])) in
   let text = Cid.to_string (cid Raw) in
   let rec value depth : Dag_cbor.value =
@@ -133,7 +135,8 @@ let test_blobs_without_decoding () =
             ; ("ref", `Link (cid Raw))
             ; ("mimeType", `String "image/png")
             ; ("size", `Integer 5L) ]
-        ; map depth [("cid", `String text); ("mimeType", `String "image/png")] ]
+        ; map depth [("cid", `String text); ("mimeType", `String "image/png")]
+        ]
   and map depth properties : Dag_cbor.value =
     let set map _ =
       let name =

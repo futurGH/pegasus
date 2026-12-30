@@ -491,8 +491,8 @@ module Decoder = struct
      a name is there more than once, the first one counts, like in [decode] *)
   let skim ~names
       ~(on_map :
-         depth:int -> properties:(string * skimmed) list -> others:int -> unit )
-      buf : skimmed =
+         depth:int -> properties:(string * skimmed) list -> others:int -> unit
+         ) buf : skimmed =
     let t = {buf; pos= 0} in
     let rec skim_value depth =
       if depth > Json_input.max_existing_depth then

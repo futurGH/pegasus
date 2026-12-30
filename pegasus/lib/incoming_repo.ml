@@ -15,7 +15,8 @@ type t =
   ; mutable has_blob_refs: bool
   ; mutable records_size: int  (** with their paths *)
   ; mutable refs_size: int  (** the paths and cids of the records' blobs *)
-  ; mutable saved_size: int  (** about what all of it takes up once it's saved *) }
+  ; mutable saved_size: int
+        (** about what all of it takes up once it's saved *) }
 
 type record = {path: string; cid: Cid.t; data: bytes; blobs: Cid.t list}
 
@@ -89,7 +90,8 @@ let tables =
          path TEXT NOT NULL PRIMARY KEY,
          block INTEGER NOT NULL,
          size INTEGER NOT NULL
-       ) WITHOUT ROWID |} ]
+       ) WITHOUT ROWID |}
+  ]
 
 (* only once all blocks are there, since that's a lot faster *)
 let index = "CREATE INDEX block_cid_idx ON block (cid)"
@@ -278,15 +280,15 @@ let put_blocks t (blocks : (Cid.t * bytes * (Cid.t list, string) result) list) =
           | Error reason ->
               (0, `String reason)
         in
-        ( start + length
-        , `List
-            [`Int start; `Int length; `Int blob_count; error] ) )
+        (start + length, `List [`Int start; `Int length; `Int blob_count; error]) )
       0 blocks
   in
   let$! () =
     Queries.put_blocks ~first ~blocks:(to_json rows)
       ~data:
-        ( List.concat_map (fun ((cid : Cid.t), data, _) -> [cid.bytes; data]) blocks
+        ( List.concat_map
+            (fun ((cid : Cid.t), data, _) -> [cid.bytes; data])
+            blocks
         |> Bytes.concat Bytes.empty )
       t.conn
   in
@@ -327,7 +329,7 @@ let receive t (blocks : (Cid.t * bytes) Lwt_seq.t) : unit Lwt.t =
   let%lwt () =
     Lwt_seq.map_s check blocks
     |> Util.in_batches ~max_length:batch_length ~max_size:batch_size
-         ~size:(fun (_, data, _) -> Bytes.length data)
+         ~size:(fun (_, data, _) -> Bytes.length data )
     |> Lwt_seq.iter_s (fun blocks -> check_space 0 ; put_blocks t blocks)
   in
   check_space (t.blocks * index_space) ;
@@ -518,7 +520,7 @@ let read_tree t root : unit Lwt.t =
           let%lwt () = t.pause () in
           Lwt.return link )
       |> Util.in_batches ~max_length:batch_length ~max_size:batch_length
-           ~size:(fun _ -> 1)
+           ~size:(fun _ -> 1 )
       |> Lwt_seq.iter_s put_links )
 
 let count_records t : int Lwt.t =
