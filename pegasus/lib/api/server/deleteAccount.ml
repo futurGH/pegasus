@@ -10,6 +10,7 @@ let rec rm_rf path =
 (* everything that's here of an account, inside of its lock. [also] is done in the same
    step, and can add it again *)
 let delete_data ?(also = fun _ -> Lwt.return_ok ()) ~did db =
+  Moved_accounts.forget did ;
   User_store.with_closed did
   @@ fun () ->
   Util.Sqlite.use_pool db

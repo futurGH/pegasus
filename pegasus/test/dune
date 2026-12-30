@@ -54,6 +54,7 @@
   test_space_notices
   test_client_auth
   test_space_moves
+  test_moving_spaces
   space_requests)
  (package pegasus)
  (libraries
@@ -154,8 +155,16 @@
 ; the same, with other services on this machine
 
 (tests
- (names test_space_apps test_space_notices test_client_auth)
- (modules test_space_apps test_space_notices test_client_auth)
+ (names
+  test_space_apps
+  test_space_notices
+  test_client_auth
+  test_moving_spaces)
+ (modules
+  test_space_apps
+  test_space_notices
+  test_client_auth
+  test_moving_spaces)
  (package pegasus)
  (libraries
   digestif
@@ -163,6 +172,7 @@
   logs
   pegasus
   space_requests
+  str
   zarith
   lwt
   lwt.unix

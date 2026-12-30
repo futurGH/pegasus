@@ -4,95 +4,13 @@ open Alcotest
 open Pegasus
 open Lwt.Infix
 open Space_requests
+open Archives
 module Json = Yojson.Safe
 module Store = Space.Store
 module Archive = Space.Archive
 module Meta_archive = Space.Meta_archive
 module Spool = Space.Spool
 module Common = Api.Space_.Common
-module String_map = Dag_cbor.String_map
-
-let lobby = uri ~authority:forum "lobby"
-
-(* archives, with whatever there is to get wrong *)
-
-let to_string (archive : Star.stream) =
-  Lwt_seq.to_list archive
-  >|= fun chunks -> Bytes.to_string (Bytes.concat Bytes.empty chunks)
-
-let of_string ?(chunk_size = max_int) archive : Star.stream =
-  let length = String.length archive in
-  Lwt_seq.unfold
-    (fun start ->
-      if start >= length then None
-      else
-        let size = Int.min chunk_size (length - start) in
-        Some (Bytes.of_string (String.sub archive start size), start + size) )
-    0
-
-let star meta pairs =
-  Star.write (String_map.of_list meta)
-    (Lwt_seq.of_list
-       (List.map (fun (key, value) : Star.pair -> {key; value}) pairs) )
-  |> to_string
-
-let encode fields = Dag_cbor.encode (`Map (String_map.of_list fields))
-
-let note text = encode [("text", `String text)]
-
-let replace name value fields =
-  List.map (fun (key, old) -> (key, if key = name then value else old)) fields
-
-(* what a repo with [records] is like, whether or not they can be in one *)
-let digest records =
-  let hash = Lthash.create () in
-  List.iter
-    (fun (path, value) ->
-      Lthash.add hash (path ^ "/" ^ Cid.to_string (Cid.create Dcbor value)) )
-    records ;
-  Lthash.digest hash
-
-let some_rev = "3kabcdefgh222"
-
-let repo_meta ?(repo = did) ?(space = lobby) ?(rev = some_rev) records =
-  [ ("$type", `String "atproto-space-repo")
-  ; ("ver", `Integer 1L)
-  ; ("repo", `String repo)
-  ; ("space", `String space)
-  ; ("rev", `String rev)
-  ; ("data", `Bytes (digest records)) ]
-
-let repo_archive ?repo ?space ?rev records =
-  star (repo_meta ?repo ?space ?rev records) records
-
-let space_meta space =
-  [ ("$type", `String "atproto-space-meta")
-  ; ("ver", `Integer 1L)
-  ; ("space", `String space) ]
-
-let policy_pair policy = ("policy", Dag_cbor.encode_yojson policy)
-
-let member_pair ?rkey (did, read, write) =
-  ( "com.atproto.memberspace.member/" ^ Option.value rkey ~default:did
-  , encode
-      [ ("$type", `String "com.atproto.memberspace.member")
-      ; ("read", `Boolean read)
-      ; ("write", `Boolean write) ] )
-
-let some_data = Bytes.make 32 'a'
-
-let writer_pair ?(data = some_data) (did, repo_rev, space_rev) =
-  ( "writer/" ^ did
-  , encode
-      [ ("repoRev", `String repo_rev)
-      ; ("data", `Bytes data)
-      ; ("spaceRev", `String space_rev) ] )
-
-let list_policy = full_policy ()
-
-let public_policy = full_policy ~public_read:true ~public_write:true ()
-
-let meta_archive space pairs = star (space_meta space) pairs
 
 (* requests *)
 
@@ -143,34 +61,6 @@ let export_repo ?auth db space = export ?auth db (in_repo space [])
 
 let export_meta ?auth db space =
   export ?auth ~name:"exportSpaceMeta" db [("space", `String space)]
-
-let read_store ?(did = did) f =
-  Lwt.bind (User_store.connect did) (fun store -> Store.read store f)
-
-let get_state ?did space =
-  read_store ?did (fun conn -> Store.get_repo conn (parsed space))
-
-let rev_of_state = Option.map (fun ({rev; _} : Store.repo) -> rev)
-
-(* what's stored has to be what the archive says *)
-let check_repo ?(records = []) space =
-  let%lwt state = get_state space in
-  let%lwt stored =
-    read_store (fun conn ->
-        Store.list_records conn (parsed space) ~with_data:true ~limit:100_000 )
-  in
-  check
-    (list (pair string string))
-    "records"
-    (List.map (fun (path, data) -> (path, Bytes.to_string data)) records)
-    (List.map
-       (fun ({path; data; _} : Store.record) ->
-         (path, Bytes.to_string (Option.get data)) )
-       stored ) ;
-  check bool "hash" true
-    ( Option.map (fun ({hash; _} : Store.repo) -> Lthash.digest hash) state
-    = Some (digest records) ) ;
-  Lwt.return (Option.get (rev_of_state state))
 
 (* reading archives of repos *)
 

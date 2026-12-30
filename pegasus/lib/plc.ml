@@ -429,8 +429,8 @@ let directory_error_of_exn exn =
     | exn ->
         Printexc.to_string exn )
 
-(* leaves out the entries that were undone by a later one *)
-let get_audit_log ?(endpoint = default_endpoint) did :
+(* leaves out the entries that were undone by a later one, unless [with_undone] *)
+let get_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
     (Yojson.Safe.t list, string) Lwt_result.t =
   let uri = Uri.of_string @@ Format.sprintf "%s/%s/log/audit" endpoint did in
   let headers = Http.Header.init_with "Accept" "application/json" in
@@ -441,7 +441,7 @@ let get_audit_log ?(endpoint = default_endpoint) did :
     match
       Yojson.Safe.(from_string body |> Util.to_list)
       |> List.filter (fun entry ->
-          Yojson.Safe.Util.member "nullified" entry <> `Bool true )
+          Yojson.Safe.Util.member "nullified" entry <> `Bool true || with_undone )
     with
     | log ->
         Lwt.return_ok log
@@ -482,7 +482,8 @@ let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
             Error "the latest operation isn't in a format this PDS knows" ) )
 
 (* all the atproto keys this DID has had, as multikeys *)
-let get_signing_keys ?endpoint did : (string list, string) Lwt_result.t =
+let get_signing_keys ?endpoint ?with_undone did :
+    (string list, string) Lwt_result.t =
   let signing_key entry =
     let open Yojson.Safe.Util in
     match
@@ -500,7 +501,7 @@ let get_signing_keys ?endpoint did : (string list, string) Lwt_result.t =
     | _ | (exception Type_error _) ->
         None
   in
-  get_audit_log ?endpoint did
+  get_audit_log ?endpoint ?with_undone did
   |> Lwt_result.map (fun log ->
       List.filter_map signing_key log |> List.sort_uniq String.compare )
 

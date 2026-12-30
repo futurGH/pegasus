@@ -478,6 +478,55 @@ module Queries = struct
           LIMIT %int{limit}
         |sql}]
 
+  (* also the ones that the account's repos in spaces use *)
+  let list_all_missing_blobs =
+    [%rapper
+      get_many
+        {sql|
+          SELECT @CID{blob_cid} FROM blobs_records
+          WHERE blob_cid > %string{cursor}
+          AND NOT EXISTS (
+            SELECT 1 FROM blobs WHERE cid = blobs_records.blob_cid
+          )
+          UNION
+          SELECT blob_cid FROM space_record_blob
+          WHERE blob_cid > %string{cursor}
+          AND NOT EXISTS (
+            SELECT 1 FROM blobs WHERE cid = space_record_blob.blob_cid
+          )
+          ORDER BY blob_cid
+          LIMIT %int{limit}
+        |sql}]
+
+  let count_all_missing_blobs =
+    [%rapper
+      get_one
+        {sql|
+          SELECT count(*) AS @int{count} FROM (
+            SELECT blob_cid FROM blobs_records
+            WHERE blob_cid > %string{cursor}
+            AND NOT EXISTS (
+              SELECT 1 FROM blobs WHERE cid = blobs_records.blob_cid
+            )
+            UNION
+            SELECT blob_cid FROM space_record_blob
+            WHERE blob_cid > %string{cursor}
+            AND NOT EXISTS (
+              SELECT 1 FROM blobs WHERE cid = space_record_blob.blob_cid
+            )
+          ) AS missing
+        |sql}]
+
+  let list_spaces_with_blob cid =
+    [%rapper
+      get_many
+        {sql| SELECT DISTINCT @string{space} FROM space_record_blob
+              WHERE blob_cid = %CID{cid}
+              ORDER BY space
+              LIMIT %int{limit}
+        |sql}]
+      ~cid
+
   let count_blobs =
     [%rapper get_one {sql| SELECT @int{COUNT(*)} FROM blobs |sql}]
 
@@ -2561,6 +2610,21 @@ let count_imported_blobs t : int Lwt.t =
 
 let count_missing_blobs ?(cursor = "") t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_missing_blobs ~cursor
+
+(* like the two above, but with what the account's repos in spaces use, for moving it *)
+
+let list_all_missing_blobs ?(cursor = "") t ~limit : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_all_missing_blobs ~limit ~cursor
+
+let count_all_missing_blobs ?(cursor = "") t : int Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.count_all_missing_blobs ~cursor
+
+(* where another server has a blob. none if a record in the public repo uses it, since
+   that's where everyone can get it *)
+let list_spaces_with_blob t cid ~limit : string list Lwt.t =
+  let%lwt {is_public; _} = get_blob_usage t cid in
+  if is_public then Lwt.return_nil
+  else Util.Sqlite.use_pool t.db @@ Queries.list_spaces_with_blob cid ~limit
 
 (* the write lock is only held while the row is saved, so that a slow upload doesn't
    hold up other writes *)

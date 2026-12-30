@@ -5,8 +5,41 @@ let get_account_status = Server.CheckAccountStatus.get_account_status
 (* what's used if there's no other address *)
 let no_email ~did = String.lowercase_ascii (did ^ "@" ^ Env.hostname)
 
-let create_account ~email ~handle ~password ~did ~service_auth_token
-    ?invite_code db =
+(* whether the identity of an account that's here has pointed here before. a tool doesn't
+   always say when it has moved one, so the directory is asked too, which also knows the
+   operations that were undone later *)
+let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
+    (bool, string) Lwt_result.t =
+  let did = actor.did in
+  match%lwt Data_store.is_identity_confirmed ~did db with
+  | true ->
+      Lwt.return_ok true
+  | false when not (String.starts_with ~prefix:"did:plc:" did) ->
+      Lwt.return_ok false
+  | false -> (
+    match%lwt Plc.get_signing_keys ?endpoint ~with_undone:true did with
+    | Ok keys ->
+        let key = Plc.did_key_of_multikey actor.signing_key in
+        Lwt.return_ok (List.exists (fun k -> "did:key:" ^ k = key) keys)
+    | Error e ->
+        Log.warn (fun log ->
+            log "migration %s: failed to look up its keys: %s" did e ) ;
+        Lwt.return_error
+          "We couldn't look up the history of your account's identity. Please \
+           try again in a moment." )
+
+(* whether an active account is only waiting for its move. tools can activate one before its
+   identity points here, and the owner might not have a way to sign in to it. a did:web can
+   have pointed here in the meantime without anyone telling this server, so that's never
+   known of one *)
+let was_activated_early ~has_lived_here (actor : Data_store.Types.actor) db :
+    (bool, string) Lwt_result.t =
+  if String.starts_with ~prefix:"did:plc:" actor.did then
+    has_lived_here actor db |> Lwt_result.map not
+  else Lwt.return_ok false
+
+let create_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
+    ~email ~handle ~password ~did ~service_auth_token ?invite_code db =
   let open Lwt.Infix in
   (* takes the place of an address the old PDS doesn't have *)
   let email =
@@ -35,65 +68,77 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
   | Ok () when not (User_store.is_supported_did did) ->
       Lwt.return_error "This PDS can't host an account with this DID."
   | Ok () -> (
-    match%lwt Data_store.get_actor_by_identifier did db with
-    | Some existing when existing.deactivated_at <> None ->
-        Lwt.return_error
-          "RESUMABLE: An incomplete migration exists for this account."
-    | Some _ ->
-        Lwt.return_error
-          "This account is still active on this PDS from before. Sign in here, \
-           deactivate it on your account page, and then start again."
-    | None -> (
-      match%lwt Data_store.get_actor_by_handle handle db with
-      | Some _ ->
-          Lwt.return_error
-            ( "The handle @" ^ handle
-            ^ " is already taken on this PDS. You may need to use a different \
-               handle." )
+      let resumable =
+        "RESUMABLE: An incomplete migration exists for this account."
+      in
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | Some existing when existing.deactivated_at <> None ->
+          Lwt.return_error resumable
+      | Some existing -> (
+        match%lwt was_activated_early ~has_lived_here existing db with
+        | Ok true ->
+            let%lwt _ = Server.DeactivateAccount.deactivate_account ~did db in
+            Lwt.return_error resumable
+        | Ok false ->
+            Lwt.return_error
+              "This account is still active on this PDS from before. Sign in \
+               here, deactivate it on your account page, and then start again."
+        | Error e ->
+            Lwt.return_error e )
       | None -> (
-        match%lwt Data_store.get_actor_by_email email db with
+        match%lwt Data_store.get_actor_by_handle handle db with
         | Some _ ->
-            Lwt.return_error "An account with this email already exists"
+            Lwt.return_error
+              ( "The handle @" ^ handle
+              ^ " is already taken on this PDS. You may need to use a \
+                 different handle." )
         | None -> (
-            ( match
-                ( Env.invite_required
-                , invite_code
-                , Option.bind invite_code (fun c ->
-                      if String.length c = 0 then None else Some c ) )
-              with
-              | true, None, _ | true, _, None ->
-                  Lwt.return_error "An invite code is required"
-              | true, Some code, _ -> (
-                match%lwt Data_store.find_invite ~code db with
-                | Some i when i.remaining > 0 ->
-                    Lwt.return_ok (Some i.code)
-                | _ ->
-                    Lwt.return_error "Invalid invite code" )
-              | false, _, _ ->
-                  Lwt.return_ok None )
-            >>= function
-            | Error e ->
-                Lwt.return_error e
-            | Ok invite_code -> (
-              match%lwt
-                Server.CreateAccount.adding_actor ~did ~handle ~email db
-                  (fun () ->
-                    Data_store.create_migrating_actor ?invite_code ~did ~handle
-                      ~email ~password db )
-              with
-              | Error InviteUseFailure ->
-                  Lwt.return_error "Failed to use invite code"
-              | Error _ ->
-                  Lwt.return_error
-                    "Another account with this handle or email address was \
-                     just created. Please try again."
-              | Ok signing_key ->
-                  let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
-                  let%lwt _ =
-                    Sequencer.sequence_account db ~did ~active:false
-                      ~status:`Deactivated ()
-                  in
-                  Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) ) )
+          match%lwt Data_store.get_actor_by_email email db with
+          | Some _ ->
+              Lwt.return_error "An account with this email already exists"
+          | None -> (
+              ( match
+                  ( Env.invite_required
+                  , invite_code
+                  , Option.bind invite_code (fun c ->
+                        if String.length c = 0 then None else Some c ) )
+                with
+                | true, None, _ | true, _, None ->
+                    Lwt.return_error "An invite code is required"
+                | true, Some code, _ -> (
+                  match%lwt Data_store.find_invite ~code db with
+                  | Some i when i.remaining > 0 ->
+                      Lwt.return_ok (Some i.code)
+                  | _ ->
+                      Lwt.return_error "Invalid invite code" )
+                | false, _, _ ->
+                    Lwt.return_ok None )
+              >>= function
+              | Error e ->
+                  Lwt.return_error e
+              | Ok invite_code -> (
+                match%lwt
+                  Server.CreateAccount.adding_actor ~did ~handle ~email db
+                    (fun () ->
+                      Data_store.create_migrating_actor ?invite_code ~did
+                        ~handle ~email ~password db )
+                with
+                | Error InviteUseFailure ->
+                    Lwt.return_error "Failed to use invite code"
+                | Error _ ->
+                    Lwt.return_error
+                      "Another account with this handle or email address was \
+                       just created. Please try again."
+                | Ok signing_key ->
+                    let%lwt _ =
+                      Sequencer.sequence_identity db ~did ~handle ()
+                    in
+                    let%lwt _ =
+                      Sequencer.sequence_account db ~did ~active:false
+                        ~status:`Deactivated ()
+                    in
+                    Lwt.return_ok (Plc.did_key_of_multikey signing_key) ) ) ) )
+      )
 
 let friendly_exception = function
   | Failure message
@@ -181,8 +226,8 @@ module Turns = struct
 
   type t = {all: unit Lwt_pool.t; addresses: (string, for_address) Hashtbl.t}
 
-  let create () =
-    {all= Lwt_pool.create 4 Lwt.return; addresses= Hashtbl.create 16}
+  let create ?(max = 4) () =
+    {all= Lwt_pool.create max Lwt.return; addresses= Hashtbl.create 16}
 
   (* [address] is where the person is *)
   let take {all; addresses} ~address f =
@@ -354,18 +399,31 @@ let import_blobs_batch ~address ~did ~cids client =
   let last_tried = ref "" in
   let too_large = ref 0 in
   let bytes = ref 0 in
-  (* another request can have copied it while this one waited for its turn *)
-  let is_here cid_str =
+  (* where to get a blob: from the public repo, which is none, or from a space. any will
+     do that has it, but the old PDS might not have every one of them. there's nowhere if
+     another request has copied it while this one waited for its turn *)
+  let list_places cid_str =
     match Cid.of_string cid_str with
-    | Ok cid ->
+    | Ok cid -> (
         let%lwt user_db = User_store.connect did in
-        User_store.get_blob_metadata user_db cid |> Lwt.map Option.is_some
+        match%lwt User_store.get_blob_metadata user_db cid with
+        | Some _ ->
+            Lwt.return_nil
+        | None when Env.spaces_enabled -> (
+          match%lwt User_store.list_spaces_with_blob user_db cid ~limit:3 with
+          | [] ->
+              Lwt.return [None]
+          | spaces ->
+              Lwt.return (List.map Option.some spaces) )
+        | None ->
+            Lwt.return [None] )
     | Error _ ->
-        Lwt.return_false
+        Lwt.return [None]
   in
   let fetch_one cid_str =
-    let rec attempt remaining =
-      match%lwt Remote.fetch_blob ~did ~cid:cid_str client with
+    let rec attempt ~places remaining =
+      let space = List.nth places (remaining mod List.length places) in
+      match%lwt Remote.fetch_blob ?space ~did ~cid:cid_str client with
       | Error (Wait_until time) ->
           wait_until := Some time ;
           Lwt.return_false
@@ -377,7 +435,7 @@ let import_blobs_batch ~address ~did ~cids client =
           Lwt.return_false
       | Error (Unavailable _) when remaining > 1 && not (is_late ()) ->
           let%lwt () = Lwt_unix.sleep (0.15 *. float_of_int (4 - remaining)) in
-          attempt (remaining - 1)
+          attempt ~places (remaining - 1)
       | Error (Unavailable e) ->
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
@@ -424,11 +482,11 @@ let import_blobs_batch ~address ~did ~cids client =
         if !wait_until <> None || is_late () then Lwt.return_false
         else (
           last_tried := cid_str ;
-          match%lwt is_here cid_str with
-          | true ->
+          match%lwt list_places cid_str with
+          | [] ->
               Lwt.return_false
-          | false ->
-              attempt 3
+          | places ->
+              attempt ~places 3
           | exception exn ->
               (* the account can have been deleted *)
               Log.warn (fun log ->
@@ -455,11 +513,18 @@ let import_blobs_batch ~address ~did ~cids client =
     ; problem
     ; wait_until= !wait_until }
 
+(* the ones that are used in spaces don't matter if nobody can use spaces *)
 let list_missing_blobs ~did ~limit ~cursor =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
-    let%lwt blobs = User_store.list_missing_blobs ~limit ~cursor us in
-    Lwt.return_ok (List.map (fun (_, cid) -> Cid.to_string cid) blobs)
+    let%lwt cids =
+      if Env.spaces_enabled then
+        User_store.list_all_missing_blobs ~limit ~cursor us
+      else
+        User_store.list_missing_blobs ~limit ~cursor us
+        |> Lwt.map (List.map snd)
+    in
+    Lwt.return_ok (List.map Cid.to_string cids)
   with exn ->
     Lwt.return_error ("Failed to list missing blobs: " ^ friendly_exception exn)
 
@@ -487,7 +552,10 @@ let check_account_status ~did =
 let count_missing_blobs ?cursor ~did () =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
-    let%lwt count = User_store.count_missing_blobs ?cursor us in
+    let%lwt count =
+      if Env.spaces_enabled then User_store.count_all_missing_blobs ?cursor us
+      else User_store.count_missing_blobs ?cursor us
+    in
     Lwt.return_ok count
   with exn ->
     Lwt.return_error ("Failed to count missing blobs: " ^ friendly_exception exn)
@@ -531,30 +599,20 @@ let find_email ~did ~email db =
     | _ ->
         Lwt.return (email, None) )
 
-(* whether an account that's here was used here before, and is back now *)
-let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
-    (bool, string) Lwt_result.t =
-  let did = actor.did in
-  if String.starts_with ~prefix:"did:plc:" did then (
-    match%lwt Plc.get_signing_keys ?endpoint did with
-    | Ok keys ->
-        let key = Plc.did_key_of_multikey actor.signing_key in
-        Lwt.return_ok (List.exists (fun k -> "did:key:" ^ k = key) keys)
-    | Error e ->
-        Log.warn (fun log ->
-            log "migration %s: failed to look up its keys: %s" did e ) ;
-        Lwt.return_error
-          "We couldn't look up the history of your account's identity. Please \
-           try again in a moment." )
-  else Data_store.is_identity_confirmed ~did db |> Lwt.map Result.ok
+(** an account that isn't active still, but since another time than before *)
+type renewed = {before: int; now: int}
+
+type continued =
+  { handle: string  (** the one to use *)
+  ; new_password_hash: string option
+        (** if the password isn't the one that the account had here *)
+  ; renewed: renewed option }
 
 (* for an account that's here already, but isn't active: from before it moved away, or
    from a move that wasn't finished. its owner has just signed in to the old PDS, so
-   whatever was signed in here before isn't anymore. returns the handle to use, and the
-   hash of the password if it's not the one that the account had here *)
+   whatever was signed in here before isn't anymore *)
 let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
-    ~did ~handle ~email ~password db :
-    (string * string option, string) Lwt_result.t =
+    ~did ~handle ~email ~password db : (continued, string) Lwt_result.t =
   let open Lwt_result.Syntax in
   let* handle = update_handle ~did ~handle db in
   let find_actor () =
@@ -569,7 +627,7 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
   match%lwt Data_store.try_login ~id:did ~password db with
   | Some _ ->
       let%lwt () = Data_store.end_sessions ~did db in
-      Lwt.return_ok (handle, None)
+      Lwt.return_ok {handle; new_password_hash= None; renewed= None}
   | None ->
       let* actor = find_actor () in
       let* has_lived_here = has_lived_here actor db in
@@ -589,17 +647,21 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
             "This account is being moved from another browser too. Please \
              close all other tabs with this page, and try again."
       in
-      let%lwt () =
+      let%lwt renewed =
         if has_lived_here then
           (* it has things that are only here, and its identity isn't yet. so the new
              password has to wait for that. if the move isn't finished, the owner can
              still get a code by email. pages that were left open have to start over *)
-          Data_store.replace_login ~did ~email db
-            ~password_hash:
-              (Bcrypt.hash (Util.random_token ()) |> Bcrypt.string_of_hash)
-            ~also:
-              (Data_store.Queries.deactivate_actor ~did
-                 ~deactivated_at:(Util.Time.now_ms ()) )
+          let now = Util.Time.now_ms () in
+          let%lwt () =
+            Data_store.replace_login ~did ~email db
+              ~password_hash:
+                (Bcrypt.hash (Util.random_token ()) |> Bcrypt.string_of_hash)
+              ~also:
+                (Data_store.Queries.deactivate_actor ~did ~deactivated_at:now)
+          in
+          Lwt.return
+            (Option.map (fun before -> {before; now}) actor.deactivated_at)
         else
           let%lwt () =
             Server.DeleteAccount.delete_data ~did db ~also:(fun db ->
@@ -607,9 +669,10 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
                   ~password_hash db
                 |> Lwt_result.map ignore )
           in
-          Data_store.replace_login ~did ~email ~password_hash db
+          let%lwt () = Data_store.replace_login ~did ~email ~password_hash db in
+          Lwt.return_none
       in
-      Lwt.return_ok (handle, Some password_hash)
+      Lwt.return_ok {handle; new_password_hash= Some password_hash; renewed}
 
 type login_update =
   { password_updated: bool

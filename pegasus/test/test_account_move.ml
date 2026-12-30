@@ -127,6 +127,31 @@ type old_pds =
   ; mutable during_download: unit -> unit Lwt.t
   ; mutable downloads: int }
 
+let with_server callback f =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen socket 5 ;
+  let port =
+    match Lwt_unix.getsockname socket with
+    | ADDR_INET (_, port) ->
+        port
+    | ADDR_UNIX _ ->
+        fail "expected an inet socket"
+  in
+  let stop, stopper = Lwt.wait () in
+  let server =
+    Cohttp_lwt_unix.Server.create ~stop
+      ~mode:(`TCP (`Socket socket))
+      (Cohttp_lwt_unix.Server.make ~callback ())
+  in
+  Lwt.finalize
+    (fun () ->
+      f
+        (Hermes.make_client
+           ~service:(Printf.sprintf "http://127.0.0.1:%d" port)
+           () ) )
+    (fun () -> Lwt.wakeup stopper () ; server)
+
 (* stands in for the PDS that an account is moving from *)
 let with_old_pds old_pds f =
   let respond json =
@@ -190,29 +215,7 @@ let with_old_pds old_pds f =
     | _ ->
         Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
   in
-  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
-  let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
-  Lwt_unix.listen socket 5 ;
-  let port =
-    match Lwt_unix.getsockname socket with
-    | ADDR_INET (_, port) ->
-        port
-    | ADDR_UNIX _ ->
-        fail "expected an inet socket"
-  in
-  let stop, stopper = Lwt.wait () in
-  let server =
-    Cohttp_lwt_unix.Server.create ~stop
-      ~mode:(`TCP (`Socket socket))
-      (Cohttp_lwt_unix.Server.make ~callback ())
-  in
-  Lwt.finalize
-    (fun () ->
-      f
-        (Hermes.make_client
-           ~service:(Printf.sprintf "http://127.0.0.1:%d" port)
-           () ) )
-    (fun () -> Lwt.wakeup stopper () ; server)
+  with_server callback f
 
 (* the account left after [before], and [since] is what was written at its other
    PDS, which has its own signing key *)
@@ -272,6 +275,7 @@ let new_state db : State.t Lwt.t =
     ; head= None
     ; missing_accepted= false
     ; preferences_copied= false
+    ; spaces= State.no_spaces
     ; new_password_hash= None }
 
 let show_local_repo local_repo =
@@ -786,6 +790,9 @@ let continue_account ?(password = "from the old PDS") ?(handle = handle)
     Option.map (fun answer _ _ -> answer ()) has_lived_here
   in
   Ops.continue_account ?has_lived_here ~did ~handle ~email ~password db
+  |> Lwt_result.map
+       (fun ({handle; new_password_hash; renewed} : Ops.continued) ->
+         (handle, new_password_hash, renewed) )
 
 let continued = function Ok result -> result | Error e -> fail e
 
@@ -831,9 +838,8 @@ let test_same_password db =
     continue_account db ~password:"test-only" ~handle:"New.invalid"
       ~has_lived_here:unneeded
   in
-  check
-    (pair string (option string))
-    "keeps its password" ("new.invalid", None) (continued result) ;
+  check bool "keeps its password" true
+    (continued result = ("new.invalid", None, None)) ;
   let%lwt after = actor db in
   check bool "is the same" true
     ( after
@@ -847,7 +853,7 @@ let test_lived_here db =
   let%lwt before = actor db in
   let%lwt state = new_state db in
   let%lwt result = continue_account db ~has_lived_here:yes in
-  let _, new_password_hash = continued result in
+  let _, new_password_hash, renewed = continued result in
   let password_hash = Option.get new_password_hash in
   check bool "remembers the new password" true
     (Bcrypt.hash_of_string password_hash |> Bcrypt.verify "from the old PDS") ;
@@ -864,6 +870,11 @@ let test_lived_here db =
       ; email_2fa_enabled= 0
       ; totp_secret= None
       ; totp_verified_at= None } ) ;
+  check bool "says since when it isn't active" true
+    ( renewed
+    = Some
+        { before= Option.get before.deactivated_at
+        ; now= Option.get after.deactivated_at } ) ;
   let%lwt () = check_password "from before" db "test-only" false in
   (* the account's identity isn't here yet *)
   let%lwt () = check_password "too early" db "from the old PDS" false in
@@ -891,7 +902,8 @@ let test_never_lived_here db =
   let%lwt result =
     continue_account db ~handle:"New.invalid" ~has_lived_here:no
   in
-  let new_handle, new_password_hash = continued result in
+  let new_handle, new_password_hash, renewed = continued result in
+  check bool "nothing is left of what was copied" true (renewed = None) ;
   check string "handle" "new.invalid" new_handle ;
   check bool "the new password is saved at the end too" true
     (Option.is_some new_password_hash) ;
@@ -1057,6 +1069,260 @@ let test_has_lived_here db =
   let%lwt found = ask ~did:"did:web:nobody.invalid" () in
   check_answer "isn't here" (Ok false) found ;
   Lwt.return_unit
+
+(* an account that another tool made and activated here, before its identity points here *)
+let test_activated_early db =
+  let did = "did:plc:activatedearlytest" in
+  let handle = "early.invalid" and email = "early@example.invalid" in
+  let key, public_key = Kleidos.K256.generate_keypair () in
+  let old_key : Kleidos.key = (key, (module Kleidos.K256)) in
+  let multikey =
+    let did_key = Kleidos.K256.pubkey_to_did_key public_key in
+    String.sub did_key 8 (String.length did_key - 8)
+  in
+  `Assoc
+    [ ("id", `String did)
+    ; ( "verificationMethod"
+      , `List
+          [ `Assoc
+              [ ("id", `String (did ^ "#atproto"))
+              ; ("type", `String "Multikey")
+              ; ("controller", `String did)
+              ; ("publicKeyMultibase", `String multikey) ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache did ;
+  let ask_directory = Ops.has_lived_here ~endpoint:"http://127.0.0.1:1" in
+  let start ?(signing_key = old_key) ?(has_lived_here = unneeded)
+      ?(ask = fun _ _ -> has_lived_here ()) () =
+    let service_auth_token =
+      Jwt.generate_service_jwt ~did ~aud:Env.did
+        ~lxm:"com.atproto.server.createAccount" ~signing_key
+    in
+    let%lwt result =
+      Ops.create_account ~has_lived_here:ask ~email ~handle
+        ~password:"from the old PDS" ~did ~service_auth_token db
+    in
+    let%lwt actor = Data_store.get_actor_by_identifier did db in
+    let is_active =
+      Option.map
+        (fun (actor : Data_store.Types.actor) -> actor.deactivated_at = None)
+        actor
+    in
+    let result =
+      match result with
+      | Ok _ ->
+          "created"
+      | Error e when String.starts_with ~prefix:"RESUMABLE" e ->
+          "goes on"
+      | Error e ->
+          e
+    in
+    Lwt.return (result, is_active)
+  in
+  let check name expected found =
+    check (pair string (option bool)) name expected found
+  in
+  Lwt.finalize
+    (fun () ->
+      let%lwt _ =
+        Data_store.create_migrating_actor ~did ~handle ~email
+          ~password:"somebody's" db
+      in
+      let%lwt found = start () in
+      check "isn't active yet" ("goes on", Some false) found ;
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt found =
+        start ~has_lived_here:(fun () -> Lwt.return_error "no answer") ()
+      in
+      check "nobody knows" ("no answer", Some true) found ;
+      let in_use =
+        ( "This account is still active on this PDS from before. Sign in here, \
+           deactivate it on your account page, and then start again."
+        , Some true )
+      in
+      let%lwt found = start ~has_lived_here:yes () in
+      check "is in use" in_use found ;
+      let%lwt found = start ~ask:ask_directory () in
+      check "the directory doesn't answer"
+        ( "We couldn't look up the history of your account's identity. Please \
+           try again in a moment."
+        , Some true )
+        found ;
+      (* the operation that moved it here can have been undone, or not everyone knows
+         it yet *)
+      let confirm identity_confirmed =
+        Data_store.Queries.set_identity_confirmed ~did ~identity_confirmed
+        |> Util.Sqlite.use_pool db
+      in
+      let%lwt () = confirm true in
+      let%lwt found = start ~ask:ask_directory () in
+      check "its identity was here" in_use found ;
+      let%lwt () = Data_store.deactivate_actor did db in
+      let%lwt actor = Data_store.get_actor_by_identifier did db in
+      let%lwt found = ask_directory (Option.get actor) db in
+      Alcotest.(check (result bool string))
+        "also if it isn't active" (Ok true) found ;
+      let%lwt () = Data_store.activate_actor did db in
+      let%lwt () = confirm false in
+      let other, _ = Kleidos.K256.generate_keypair () in
+      let%lwt found =
+        start ~signing_key:(other, (module Kleidos.K256)) ~has_lived_here:no ()
+      in
+      check "somebody else"
+        ( "We couldn't confirm with your current PDS that this account is \
+           yours. Please try again in a moment."
+        , Some true )
+        found ;
+      let%lwt found = start ~has_lived_here:no () in
+      check "never was here" ("goes on", Some false) found ;
+      Lwt.return_unit )
+    (fun () ->
+      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+      Lwt.return_unit )
+
+(* the directory only has something about a did:plc. others can have pointed here since *)
+let test_activated_early_web db =
+  let%lwt () = create_account db in
+  let%lwt actor = actor db in
+  let ask ?(did = did) has_lived_here =
+    Ops.was_activated_early
+      ~has_lived_here:(fun _ _ -> has_lived_here ())
+      {actor with did} db
+  in
+  let%lwt found = ask unneeded in
+  check (result bool string) "isn't looked up" (Ok false) found ;
+  let%lwt found = ask ~did:"did:plc:someone" no in
+  check (result bool string) "is looked up" (Ok true) found ;
+  Lwt.return_unit
+
+(* nobody has to know which spaces there are if this server doesn't have any. the old PDS isn't
+   there in this test *)
+let test_unknown_spaces db =
+  let module Spaces = Api.Account_.Migrate.Spaces in
+  let%lwt () = create_account db in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt state = new_state db in
+  let client = Hermes.make_client ~service:"http://127.0.0.1:1" () in
+  let copy ?(is_last = false) (state : State.t) =
+    let%lwt {outcome; spaces; _} =
+      Spaces.copy ~address:"" ~is_last state client db
+    in
+    Lwt.return (outcome, {state with spaces})
+  in
+  let%lwt outcome, state = copy state in
+  check bool "has a reason" true (state.spaces.unlisted <> None) ;
+  if Env.spaces_enabled then (
+    check bool "stops" true (outcome = Not_listed && state.spaces.step = Blocked) ;
+    Lwt.return_unit )
+  else (
+    check bool "goes on" true
+      (outcome = All_copied && state.spaces.step = Copied) ;
+    let%lwt outcome, state = copy state ~is_last:true in
+    check bool "in the end too" true (outcome = All_copied) ;
+    let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+    check
+      (pair bool (list string))
+      "only says so"
+      ( true
+      , [ "We couldn't find out if your account has spaces on your old PDS. If \
+           it does, they aren't here, because this PDS doesn't have them \
+           turned on." ] )
+      (is_complete, notices) ;
+    (* some of them are known from when this server had spaces *)
+    let uri = "at:space/" ^ did ^ "/com.example.forum/one" in
+    let%lwt store = User_store.connect did in
+    let%lwt () =
+      Space.Store.transact store (fun {conn; _} ->
+          Space.Moving.put_listed conn
+            ~move:(Spaces.current_move state)
+            ~now:1
+            [{uri; repo= No_repo; space_rev= None}] )
+    in
+    let state =
+      {state with spaces= {state.spaces with step= To_list; unlisted= None}}
+    in
+    let%lwt outcome, state = copy state in
+    check bool "has to be asked" true
+      ( outcome = Some_failed
+      && state.spaces.step = Blocked
+      && state.spaces.unlisted = None ) ;
+    let%lwt {groups; _} = Spaces.describe_problems state db in
+    check (list string) "says why" [Spaces.spaces_off]
+      (List.map
+         (fun ({reason; _} : Frontend.MigratePage.space_group) -> reason)
+         groups ) ;
+    let%lwt spaces = Spaces.accept_problems state db |> Lwt.map Result.get_ok in
+    let%lwt outcome, state = copy {state with spaces} ~is_last:true in
+    check bool "went on" true (outcome = All_copied) ;
+    let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+    check
+      (pair bool (list string))
+      "names it"
+      ( false
+      , [ "1 space couldn't be copied completely from your old PDS: \
+           com.example.forum/one." ] )
+      (is_complete, notices) ;
+    Lwt.return_unit )
+
+(* so nobody waits for them either *)
+let test_no_wait_for_spaces db =
+  let module Spaces = Api.Account_.Migrate.Spaces in
+  if Env.spaces_enabled then Lwt.return_unit
+  else
+    let%lwt () = create_account db in
+    let%lwt () = Data_store.deactivate_actor did db in
+    let%lwt state = new_state db in
+    let limit = !Spaces.max_listing_duration_if_off in
+    Spaces.max_listing_duration_if_off := 0.3 ;
+    Lwt.finalize
+      (fun () ->
+        Lwt_list.iter_s
+          (fun (why, answer) ->
+            let asked = ref 0 in
+            with_server
+              (fun _conn _req _body -> incr asked ; answer ())
+              (fun client ->
+                let started = Unix.gettimeofday () in
+                let copy ?(is_last = false) why (state : State.t) =
+                  let%lwt {outcome; spaces; _} =
+                    Spaces.copy ~address:"" ~is_last state client db
+                  in
+                  check bool why true
+                    ( outcome = All_copied && spaces.step = Copied
+                    && spaces.wait_until = 0 ) ;
+                  Lwt.return {state with spaces}
+                in
+                let%lwt state = copy why state in
+                let%lwt state =
+                  copy (why ^ ", in the end") state ~is_last:true
+                in
+                let%lwt {is_complete; notices; _} =
+                  Spaces.summarize state client db
+                in
+                check bool "complete" true is_complete ;
+                check int "says so" 1 (List.length notices) ;
+                (* the last one can still be on its way *)
+                check bool (why ^ ": only asked twice") true (!asked <= 2) ;
+                check bool "takes no time" true
+                  (Unix.gettimeofday () -. started < 10.) ;
+                Lwt.return_unit ) )
+          [ ( "too many requests"
+            , fun () ->
+                Cohttp_lwt_unix.Server.respond_string ~status:`Too_many_requests
+                  ~headers:(Cohttp.Header.init_with "retry-after" "3000")
+                  ~body:"" () )
+          ; ( "an error"
+            , fun () ->
+                Cohttp_lwt_unix.Server.respond_string ~status:`Bad_gateway
+                  ~body:"" () )
+          ; ( "no answer"
+            , fun () ->
+                let%lwt () = Lwt_unix.sleep 20. in
+                Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body:"" () )
+          ] )
+      (fun () ->
+        Spaces.max_listing_duration_if_off := limit ;
+        Lwt.return_unit )
 
 (* tokens only know the second that they're from *)
 let test_end_sessions db =
@@ -1756,6 +2022,14 @@ let () =
         ; ("several times at once", `Quick, with_db test_continue_at_once)
         ; ("with other addresses", `Quick, with_db test_continue_email)
         ; ("knows who was here", `Quick, with_db test_has_lived_here)
+        ; ("activated too early", `Quick, with_db test_activated_early)
+        ; ( "activated too early, on the web"
+          , `Quick
+          , with_db test_activated_early_web )
+        ; ("unknown spaces", `Quick, with_db test_unknown_spaces)
+        ; ( "doesn't wait for spaces that can't be here"
+          , `Quick
+          , with_db test_no_wait_for_spaces )
         ; ("signs everyone out", `Quick, with_db test_end_sessions) ] )
     ; ( "arriving"
       , [ ("without a repo", `Quick, with_db test_activate_empty)

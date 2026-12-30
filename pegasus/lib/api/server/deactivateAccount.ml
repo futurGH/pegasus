@@ -6,6 +6,7 @@ let deactivate_account ~did db =
     User_store.with_account_lock did (fun () ->
         Data_store.deactivate_actor did db )
   in
+  Moved_accounts.forget did ;
   Sequencer.sequence_account db ~did ~active:false ~status:`Deactivated ()
 
 let handler =

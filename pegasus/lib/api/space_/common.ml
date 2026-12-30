@@ -382,12 +382,3 @@ let import_archive (ctx : Xrpc.context) ?authority ~ops ~error
       (* it can't be published before the account has moved *)
       if actor.deactivated_at = None then request_kem_key ctx ~did ;
       Dream.empty `OK
-
-(* reads all of a part of an archive, to see if there's something wrong with it *)
-let read_all part : unit Lwt.t =
-  let unpaused = ref 0 in
-  Lwt_seq.iter_s
-    (fun _ ->
-      incr unpaused ;
-      if !unpaused mod 64 = 0 then Lwt.pause () else Lwt.return_unit )
-    part

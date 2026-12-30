@@ -246,6 +246,7 @@ module Queries = struct
               AND removed_at IS NULL
         |sql}]
 
+  (* [keep_after] is empty if none of them are kept *)
   let list_other_writers =
     [%rapper
       get_many
@@ -253,6 +254,7 @@ module Queries = struct
               WHERE space = %string{space}
               AND did > %string{after} AND did <= %string{upto}
               AND removed_at IS NULL
+              AND (%string{keep_after} = '' OR space_rev <= %string{keep_after})
               AND did NOT IN (SELECT value FROM json_each(%string{dids}))
               ORDER BY did
               LIMIT %int{limit}
@@ -309,6 +311,21 @@ module Queries = struct
               AND space_writer.did = json_extract(listed.value, '$[0]')
               ON CONFLICT (space, did) DO UPDATE SET
                 space_rev = excluded.space_rev, removed_at = excluded.removed_at
+        |sql}]
+
+  let put_space_revs =
+    [%rapper
+      execute
+        {sql| INSERT INTO space_writer (space, did, space_rev, repo_rev, data,
+                removed_at)
+              SELECT space, did, json_extract(listed.value, '$[1]'), repo_rev,
+                data, removed_at
+              FROM json_each(%string{writers}) AS listed
+              CROSS JOIN space_writer
+              WHERE space_writer.space = %string{space}
+              AND space_writer.did = json_extract(listed.value, '$[0]')
+              ON CONFLICT (space, did) DO UPDATE SET
+                space_rev = excluded.space_rev
         |sql}]
 
   let remove_writer =
@@ -517,6 +534,15 @@ module Queries = struct
               AND path < %string{before}
               ORDER BY path DESC
               LIMIT %int{limit}
+        |sql}]
+
+  let count_records =
+    [%rapper
+      get_one
+        {sql| SELECT count(*) AS @int{count} FROM space_record
+              WHERE space = %string{space}
+              AND path > %string{after}
+              AND path < %string{before}
         |sql}]
 
   (* how many of the values that a page could have there are, up to one more than
@@ -951,6 +977,22 @@ let count_records_that_fit ?collection ?cursor ?(reverse = false) conn space
   in
   Lwt.return (fitting, fitting = found)
 
+(* how many records there are that aren't in one of the collections [except] *)
+let count_records conn space ~except : int Lwt.t =
+  let count (after, before) =
+    let$! count =
+      Queries.count_records
+        ~space:(Space_uri.space_to_string space)
+        ~after ~before conn
+    in
+    Lwt.return count
+  in
+  let%lwt all = count all_paths in
+  let%lwt others =
+    Lwt_list.map_s (fun name -> count (collection_range name)) except
+  in
+  Lwt.return (List.fold_left ( - ) all others)
+
 (* the same records as [list_records], but only as many as fit on a page, and whether
    those are the last ones. they can have [max_size] bytes together, if there is one,
    also if it's without their data *)
@@ -1200,6 +1242,17 @@ let delete_space tx space : bool Lwt.t =
           tx.conn
       in
       Lwt.return_true
+
+(* deletes everything about the account's own repo in someone else's space, for when it's
+   gone on the server that it's moving from *)
+let forget_repo tx (space : Space_uri.space) : unit Lwt.t =
+  if space.authority = tx.store.did then invalid_arg "not someone else's space" ;
+  let uri = Space_uri.space_to_string space in
+  let after, before = all_paths in
+  let$! blobs = Queries.delete_blob_refs ~space:uri ~after ~before tx.conn in
+  release_blobs tx blobs ;
+  let$! () = Queries.delete_repo uri tx.conn in
+  Lwt.return_unit
 
 (* members, for the policy that has a list of them *)
 
@@ -1926,13 +1979,69 @@ let import_records tx (space : Space_uri.space) ~keep ~previous
   let%lwt () = note_change tx space repo in
   Lwt.return repo
 
+(* the account goes on with the repo that it has here, instead of the one that it had on
+   another server, where [previous] was its last rev. that one could've had anything in it,
+   so anyone who's reading the repo has to start over *)
+let renew_repo tx space ~previous : unit Lwt.t =
+  match%lwt get_repo tx.conn space with
+  | None ->
+      Lwt.return_unit
+  | Some {rev; hash} ->
+      let uri = Space_uri.space_to_string space in
+      let rev = Tid.next (max previous (Some rev)) in
+      let$! () = Queries.clear_ops uri tx.conn in
+      let$! () =
+        Queries.put_repo ~space:uri ~rev ~hash:(Lthash.to_state hash) tx.conn
+      in
+      note_change tx space {rev; hash}
+
+(* the same for who has written to one of the account's own spaces. [latest] is the last
+   rev that the space had on the other server. apps that know it from there ask for what's
+   newer than that, and get all of them. nobody is told about it *)
+let renew_writers tx space ~latest : unit Lwt.t =
+  assert_authority tx space ;
+  let uri = Space_uri.space_to_string space in
+  let limit = 500 in
+  let rec renew ~cursor ~upto previous =
+    let%lwt writers = list_writers tx.conn space ~cursor ~limit in
+    let writers =
+      List.filter (fun ({space_rev; _} : writer) -> space_rev <= upto) writers
+    in
+    let previous, renewed =
+      List.fold_left_map
+        (fun previous ({did; _} : writer) ->
+          let rev = Tid.next previous in
+          (Some rev, `List [`String did; `String rev]) )
+        previous writers
+    in
+    let$! () =
+      Queries.put_space_revs ~space:uri
+        ~writers:(Yojson.Safe.to_string (`List renewed))
+        tx.conn
+    in
+    match Mist.Util.last writers with
+    | Some {space_rev; _} when List.compare_length_with writers limit >= 0 ->
+        renew ~cursor:space_rev ~upto previous
+    | _ ->
+        Lwt.return_unit
+  in
+  match%lwt get_space_rev tx.conn space with
+  | None ->
+      Lwt.return_unit
+  | Some rev ->
+      renew ~cursor:"" ~upto:rev (max latest (Some rev))
+
 (* makes [writers], which are sorted by their dids, the only ones of a space. [latest] is
    the last rev that the space had on the other server.
 
    apps ask for what's newer than the last rev that they know, which can be from there or
    from here. so whatever can be new to some of them gets a new rev, and everything else
-   keeps the one that it has *)
-let import_writers tx (space : Space_uri.space) ~latest
+   keeps the one that it has.
+
+   this server can already have been told about a writer that the other one doesn't know,
+   if the account's identity points here. so whoever wrote after the rev [keep_after] that
+   the space had here stays *)
+let import_writers ?(keep_after = "") tx (space : Space_uri.space) ~latest
     (writers : imported_writer Lwt_seq.t) : unit Lwt.t =
   assert_authority tx space ;
   let conn = tx.conn in
@@ -1951,7 +2060,7 @@ let import_writers tx (space : Space_uri.space) ~latest
   let rec remove_others ~after ~upto dids =
     let limit = 250 in
     let$! others =
-      Queries.list_other_writers ~space:uri ~after ~upto
+      Queries.list_other_writers ~space:uri ~after ~upto ~keep_after
         ~dids:(json_strings dids) ~limit conn
     in
     let removed =

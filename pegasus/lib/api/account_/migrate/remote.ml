@@ -238,6 +238,31 @@ let get_latest_commit ~did client =
   with exn ->
     Lwt.return_error (describe_failure "Failed to get latest commit" exn)
 
+(* whether the public repo has something new since [head]. asks again if that fails, but
+   not for long, because whoever has just moved is waiting *)
+let look_for_changes ?(max_duration = 15.) ~did ~head client :
+    [`Up_to_date | `Behind | `Unknown] Lwt.t =
+  let rec ask attempts =
+    match%lwt [%xrpc get "com.atproto.sync.getLatestCommit"] ~did client with
+    | {cid; _} ->
+        Lwt.return (if Some cid = head then `Up_to_date else `Behind)
+    (* nothing can be written there *)
+    | exception
+        Hermes.Xrpc_error
+          {error= "RepoDeactivated" | "RepoTakendown" | "RepoSuspended"; _} ->
+        Lwt.return `Up_to_date
+    | exception _ when attempts > 1 ->
+        let%lwt () = Lwt_unix.sleep 0.5 in
+        ask (attempts - 1)
+    | exception exn ->
+        Log.warn (fun log ->
+            log "migration %s: failed to look for changes in the repo: %s" did
+              (describe_failure "Failed to get latest commit" exn) ) ;
+        Lwt.return `Unknown
+  in
+  try%lwt Lwt_unix.with_timeout max_duration (fun () -> ask 3)
+  with Lwt_unix.Timeout -> Lwt.return `Unknown
+
 (* seconds *)
 let max_silence = ref 60.
 
@@ -245,6 +270,35 @@ let max_repo_duration = 1800.
 
 (* bytes per second *)
 let min_repo_speed = 20_000.
+
+(* what's in the body of a large response. fails with [too_large] or [too_slow], because
+   one that never ends would keep others waiting for their turn. only the time that it
+   takes the old PDS counts *)
+let read_limited ~max_size ~too_large ~too_slow body : bytes Lwt_seq.t =
+  let stream = Cohttp_lwt.Body.to_stream body in
+  let waited = ref 0. and total = ref 0 in
+  let rec read () =
+    let started = Unix.gettimeofday () in
+    match%lwt
+      Lwt_unix.with_timeout !max_silence (fun () -> Lwt_stream.get stream)
+    with
+    | exception Lwt_unix.Timeout ->
+        Lwt.fail too_slow
+    | None ->
+        Lwt.return Lwt_seq.Nil
+    | Some chunk ->
+        waited := !waited +. (Unix.gettimeofday () -. started) ;
+        if String.length chunk > max_size - !total then Lwt.fail too_large
+        else (
+          total := !total + String.length chunk ;
+          if
+            !waited > max_repo_duration
+            || !waited > !max_silence
+               && float_of_int !total < min_repo_speed *. !waited
+          then Lwt.fail too_slow
+          else Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, read)) )
+  in
+  read
 
 (* whether that's clear before any of it has arrived *)
 let is_larger_than max_size response =
@@ -280,37 +334,13 @@ let fetch_repo ~did client =
       let%lwt () = close () in
       Lwt.return_error ("Failed to import repository: " ^ repo_too_large)
     else
-      let body_stream = Cohttp_lwt.Body.to_stream body in
-      let started = Unix.gettimeofday () in
-      let total = ref 0 in
-      let too_slow () =
-        Lwt.fail_with
-          "your current PDS is sending it too slowly. Please try again later."
-      in
-      let rec stream () =
-        match%lwt
-          Lwt_unix.with_timeout !max_silence (fun () ->
-              Lwt_stream.get body_stream )
-        with
-        | exception Lwt_unix.Timeout ->
-            too_slow ()
-        | None ->
-            Lwt.return Lwt_seq.Nil
-        | Some chunk ->
-            if String.length chunk > Env.max_repo_import_size - !total then
-              Lwt.fail_with repo_too_large
-            else (
-              total := !total + String.length chunk ;
-              let elapsed = Unix.gettimeofday () -. started in
-              (* one that never ends would keep others waiting for their turn *)
-              if
-                elapsed > max_repo_duration
-                || elapsed > !max_silence
-                   && float_of_int !total < min_repo_speed *. elapsed
-              then too_slow ()
-              else
-                Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, stream))
-              )
+      let stream =
+        read_limited body ~max_size:Env.max_repo_import_size
+          ~too_large:(Failure repo_too_large)
+          ~too_slow:
+            (Failure
+               "your current PDS is sending it too slowly. Please try again \
+                later." )
       in
       Lwt.return_ok (stream, close)
   with exn ->
@@ -337,20 +367,32 @@ let get_wait_until client =
   in
   now +. Float.min 3600. (Float.max 30. seconds)
 
-(* the mimetype is none if the file came from somewhere other than the old PDS, like
-   its cdn, which might not know what it is *)
-let fetch_blob ~did ~cid client :
+(* [space] is where the account uses the blob, if that isn't in its public repo. the
+   mimetype is none if the file came from somewhere other than the old PDS, like its cdn,
+   which might not know what it is *)
+let fetch_blob ?space ~did ~cid client :
     (bytes * string option, blob_error) Lwt_result.t =
   let is_redirected = ref false in
   let get_redirected ~headers uri =
     is_redirected := true ;
     Util.Http.get ~public_only:true ~headers uri
   in
+  let query () =
+    match space with
+    | None ->
+        Hermes.query_stream ~get_redirected client "com.atproto.sync.getBlob"
+          (`Assoc [("did", `String did); ("cid", `String cid)])
+    | Some space ->
+        (* nobody else should have these, so they don't come from anywhere else *)
+        Hermes.query_stream client "com.atproto.space.getBlob"
+          (`Assoc
+             [ ("space", `String space)
+             ; ("repo", `String did)
+             ; ("cid", `String cid) ] )
+  in
   try%lwt
     let%lwt {response; body; close}, content_type =
-      Lwt_unix.with_timeout 30.0 (fun () ->
-          Hermes.query_stream ~get_redirected client "com.atproto.sync.getBlob"
-            (`Assoc [("did", `String did); ("cid", `String cid)]) )
+      Lwt_unix.with_timeout 30.0 query
     in
     let stream = Cohttp_lwt.Body.to_stream body in
     let buffer = Buffer.create 65_536 in
@@ -400,13 +442,21 @@ let fetch_preferences client =
             (Printexc.to_string exn) ) ;
       Lwt.return_error ("Failed to fetch preferences: " ^ Printexc.to_string exn)
 
-let deactivate_account client =
-  try%lwt
-    let%lwt () = [%xrpc post "com.atproto.server.deactivateAccount"] client in
-    Lwt.return_ok ()
-  with exn ->
-    Lwt.return_error
-      (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
+(* whoever has just moved is waiting for this too *)
+let deactivate_account ?(max_duration = 10.) client =
+  let deactivate () =
+    [%xrpc post "com.atproto.server.deactivateAccount"] client
+  in
+  match%lwt Lwt_unix.with_timeout max_duration deactivate with
+  | () ->
+      Lwt.return_ok ()
+  | exception Lwt_unix.Timeout ->
+      Lwt.return_error
+        "Your old PDS didn't answer in time, so we don't know if your account \
+         is deactivated there."
+  | exception exn ->
+      Lwt.return_error
+        (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
 
 type plc_data =
   { rotation_keys: string list
