@@ -271,7 +271,8 @@ let test_read_links () =
   in
   Alcotest.(check (list string))
     "keys that continue others" ["a/ab"; "a/ac"; "b/c"]
-    (keys ~previous:"a/a" [entry ~shared:3 "b"; entry ~shared:3 "c"; entry "b/c"]) ;
+    (keys ~previous:"a/a"
+       [entry ~shared:3 "b"; entry ~shared:3 "c"; entry "b/c"] ) ;
   let refuses name node =
     match Mst.read_links ~previous:"" node with
     | exception Invalid_argument _ ->

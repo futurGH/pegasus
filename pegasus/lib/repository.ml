@@ -923,8 +923,7 @@ let add_linked_blobs blobs conn : Cid.t list Lwt.t =
             Lwt_list.map_s
               (fun (path, data) ->
                 let%lwt () = pause () in
-                Lwt.return
-                  (List.map (fun cid -> (path, cid)) (find_links data)) )
+                Lwt.return (List.map (fun cid -> (path, cid)) (find_links data)) )
               records
             |> Lwt.map List.concat
           in
@@ -1068,9 +1067,7 @@ let import_car ?(signing_keys = published_signing_keys)
       let$! blobs = User_store.Queries.list_referenced_blobs conn in
       let dropped = List.filter (Fun.negate (is_one_of blobs)) old_blobs in
       let$! unused = User_store.Queries.list_unused_blobs conn in
-      let%lwt unused =
-        add_linked_blobs (List.rev_append dropped unused) conn
-      in
+      let%lwt unused = add_linked_blobs (List.rev_append dropped unused) conn in
       (* an older copy doesn't say that anything was deleted, and a newer one can
          still replace it. neither does one from a host that the account has left,
          unless it isn't active here yet *)

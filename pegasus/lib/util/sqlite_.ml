@@ -157,7 +157,9 @@ let with_temporary (f : Caqti_lwt.connection -> 'a Lwt.t) : 'a Lwt.t =
            next garbage collection *)
         Lwt.map ignore (C.rollback ()) )
   in
-  match%lwt Caqti_lwt_unix.with_connection (Uri.make ~scheme:"sqlite3" ()) run with
+  match%lwt
+    Caqti_lwt_unix.with_connection (Uri.make ~scheme:"sqlite3" ()) run
+  with
   | Ok result ->
       Lwt.return result
   | Error e ->
