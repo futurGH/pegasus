@@ -32,6 +32,7 @@
   test_limits
   test_ttl_cache
   test_closable
+  test_read_ahead
   test_open_databases
   test_turns
   test_page_requests

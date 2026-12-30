@@ -62,16 +62,19 @@ type block_stream = block Lwt_seq.t
 
 type stream = bytes Lwt_seq.t
 
-(* converts a series of blocks into a car stream *)
-let blocks_to_stream (root : Cid.t) (blocks : block_stream) : stream =
+(* what a car file starts with *)
+let header (root : Cid.t) : bytes =
   let header =
     Dag_cbor.encode
       (`Map
          (Dag_cbor.String_map.of_list
             [("version", `Integer 1L); ("roots", `Array [|`Link root|])] ) )
   in
-  let seq = Lwt_seq.of_list [Varint.encode (Bytes.length header); header] in
-  Lwt_seq.append seq
+  Bytes.cat (Varint.encode (Bytes.length header)) header
+
+(* converts a series of blocks into a car stream *)
+let blocks_to_stream (root : Cid.t) (blocks : block_stream) : stream =
+  Lwt_seq.cons (header root)
     (Lwt_seq.flat_map
        (fun ((cid, block) : Cid.t * bytes) ->
          Lwt_seq.of_list

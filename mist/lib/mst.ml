@@ -86,6 +86,17 @@ let decode_block_raw b : node_raw =
 (* items yielded by ordered stream; either an mst node block or a record cid *)
 type ordered_item = Node of Cid.t * bytes | Leaf of Cid.t
 
+(* how far an ordered stream has got: the nodes that it's in, the innermost one first,
+   and how many of the subtrees and records in each one it's done with *)
+type position = (Cid.t * int) list
+
+type stream_item =
+  { item: ordered_item
+  ; after: position
+  ; held: unit -> int
+        (** about how many bytes it takes to keep the rest of the stream in memory *)
+  }
+
 (* a node that's part of the tree isn't in the blockstore *)
 exception Missing_node of Cid.t
 
@@ -203,7 +214,11 @@ module type Intf = sig
   val to_blocks_stream : t -> (Cid.t * bytes) Lwt_seq.t
 
   val to_ordered_stream :
-    ?on_missing:(Cid.t -> unit Lwt.t) -> t -> ordered_item Lwt_seq.t
+       ?on_missing:(Cid.t -> unit Lwt.t)
+    -> ?get_blocks:(Cid.t list -> Block_map.with_missing Lwt.t)
+    -> ?after:position
+    -> t
+    -> stream_item Lwt_seq.t
 
   val serialize : t -> node -> (Cid.t * bytes, exn) Lwt_result.t
 
@@ -489,80 +504,131 @@ struct
     Lwt_seq.unfold_lwt step init_state
 
   (* depth-first pre-order as per sync 1.1, yields cid references in place of leaf nodes
-     for each node: node block, left subtree, then for each entry: record, right subtree *)
-  (* leaves out nodes that aren't in the blockstore, once [on_missing] has returned *)
-  let to_ordered_stream ?(on_missing = fun _ -> Lwt.return_unit) t :
-      ordered_item Lwt_seq.t =
-    (* queue items: `Node cid to visit, `Leaf cid to yield *)
-    let prefetch queue cache missing =
-      let rec collect acc seen remaining = function
-        | [] ->
-            (List.rev acc, seen)
-        | _ when remaining = 0 ->
-            (List.rev acc, seen)
-        | `Node cid :: rest ->
-            if
-              Cid.Set.mem cid missing || Block_map.has cid cache
-              || Cid.Set.mem cid seen
-            then collect acc seen remaining rest
-            else
-              collect (cid :: acc) (Cid.Set.add cid seen) (remaining - 1) rest
-        | _ :: rest ->
-            collect acc seen remaining rest
-      in
-      let cids, _seen = collect [] Cid.Set.empty batch_size queue in
-      if List.is_empty cids then Lwt.return (cache, missing)
-      else
-        let%lwt bm = Store.get_blocks t.blockstore cids in
-        let%lwt () = Lwt_list.iter_s on_missing bm.missing in
-        let cache' =
-          List.fold_left
-            (fun acc (cid, bytes) -> Block_map.set cid bytes acc)
-            cache
-            (Block_map.entries bm.blocks)
-        in
-        let missing' =
-          List.fold_left (fun acc cid -> Cid.Set.add cid acc) missing bm.missing
-        in
-        Lwt.return (cache', missing')
+     for each node: node block, left subtree, then for each entry: record, right subtree.
+     leaves out nodes that aren't in the blockstore, once [on_missing] has returned.
+
+     each item comes with the position after it, and a stream that starts [after] that
+     has the rest. so nothing else has to be kept to go on later, but then the nodes that
+     it's in are read again, and a single one can have all records of a repo.
+
+     [get_blocks] can leave out some of the blocks without saying that they're missing,
+     but not the first one that it finds *)
+  let to_ordered_stream ?(on_missing = fun _ -> Lwt.return_unit) ?get_blocks
+      ?after t : stream_item Lwt_seq.t =
+    let get_blocks =
+      Option.value get_blocks ~default:(Store.get_blocks t.blockstore)
     in
-    let rec step (queue, cache, missing) =
-      match queue with
+    let items_of bytes =
+      let node = decode_block_raw bytes in
+      let subtree cid rest =
+        match cid with Some cid -> `Node cid :: rest | None -> rest
+      in
+      subtree node.l
+        (List.fold_right
+           (fun (e : entry_raw) rest -> `Leaf e.v :: subtree e.t rest)
+           node.e [] )
+    in
+    (* the stack has the nodes that it's in, with their sizes, how many of their items
+       are done, and the rest of them, or none if they have to be read again *)
+    let push (cid, size) ~finished items stack =
+      if List.is_empty items then stack
+      else ((cid, size), finished, Some items) :: stack
+    in
+    let stream_item item stack cache : stream_item =
+      let after =
+        List.map (fun ((cid, _), finished, _) -> (cid, finished)) stack
+      in
+      let held () =
+        (* an entry takes up to 5 times as much as before it was decoded *)
+        List.fold_left
+          (fun sum ((_, size), _, _) -> sum + (5 * size))
+          (Block_map.byte_size cache)
+          stack
+      in
+      {item; after; held}
+    in
+    (* returns none if it's missing. also reads the ones that are needed next, but
+       doesn't look for them past too many records *)
+    let rec read cid stack cache missing =
+      match Block_map.get cid cache with
+      | Some bytes ->
+          Lwt.return (Some bytes, Block_map.remove cid cache, missing)
+      | None when Cid.Set.mem cid missing ->
+          Lwt.return (None, cache, missing)
+      | None ->
+          let next =
+            List.to_seq stack
+            |> Seq.concat_map (fun (_, _, items) ->
+                List.to_seq (Option.value items ~default:[]) )
+            |> Seq.take (10 * batch_size)
+            |> Seq.filter_map (function
+              | `Node next
+                when not
+                       ( Cid.equal next cid || Cid.Set.mem next missing
+                       || Block_map.has next cache ) ->
+                  Some next
+              | _ ->
+                  None )
+            |> Seq.take (batch_size - 1)
+            |> List.of_seq
+          in
+          let%lwt bm = get_blocks (cid :: next) in
+          let%lwt () = Lwt_list.iter_s on_missing bm.missing in
+          let cache =
+            List.fold_left
+              (fun cache (cid, bytes) -> Block_map.set cid bytes cache)
+              cache
+              (Block_map.entries bm.blocks)
+          in
+          let missing =
+            List.fold_left
+              (fun missing cid -> Cid.Set.add cid missing)
+              missing bm.missing
+          in
+          read cid stack cache missing
+    in
+    let rec step (stack, cache, missing) =
+      match stack with
       | [] ->
           Lwt.return_none
-      | `Leaf cid :: rest ->
-          Lwt.return_some ((Leaf cid : ordered_item), (rest, cache, missing))
-      | `Node cid :: rest -> (
-          if Cid.Set.mem cid missing then step (rest, cache, missing)
-          else
-            match Block_map.get cid cache with
-            | None ->
-                let%lwt cache', missing' = prefetch queue cache missing in
-                if cache' == cache && Cid.Set.mem cid missing' then
-                  step (rest, cache', missing')
-                else step (queue, cache', missing')
-            | Some bytes ->
-                let node = decode_block_raw bytes in
-                (* queue items: left subtree, then for each entry: record then right subtree *)
-                let left_queue =
-                  match node.l with Some l -> [`Node l] | None -> []
-                in
-                let entries_queue =
-                  List.concat_map
-                    (fun (e : entry_raw) ->
-                      let right_queue =
-                        match e.t with Some r -> [`Node r] | None -> []
-                      in
-                      `Leaf e.v :: right_queue )
-                    node.e
-                in
-                let new_queue = left_queue @ entries_queue @ rest in
-                let cache' = Block_map.remove cid cache in
-                Lwt.return_some
-                  ( (Node (cid, bytes) : ordered_item)
-                  , (new_queue, cache', missing) ) )
+      | (_, _, Some []) :: rest ->
+          step (rest, cache, missing)
+      | ((cid, _), finished, None) :: rest -> (
+        match%lwt read cid rest cache missing with
+        | None, cache, missing ->
+            step (rest, cache, missing)
+        | Some bytes, cache, missing ->
+            let items = List.drop finished (items_of bytes) in
+            let stack = push (cid, Bytes.length bytes) ~finished items rest in
+            step (stack, cache, missing) )
+      | (parent, finished, Some (`Leaf cid :: items)) :: rest ->
+          let stack = push parent ~finished:(finished + 1) items rest in
+          Lwt.return_some
+            (stream_item (Leaf cid) stack cache, (stack, cache, missing))
+      | (parent, finished, Some (`Node cid :: items)) :: rest -> (
+          let stack = push parent ~finished:(finished + 1) items rest in
+          match%lwt read cid stack cache missing with
+          | None, cache, missing ->
+              step (stack, cache, missing)
+          | Some bytes, cache, missing ->
+              let stack =
+                push
+                  (cid, Bytes.length bytes)
+                  ~finished:0 (items_of bytes) stack
+              in
+              Lwt.return_some
+                ( stream_item (Node (cid, bytes)) stack cache
+                , (stack, cache, missing) ) )
     in
-    Lwt_seq.unfold_lwt step ([`Node t.root], Block_map.empty, Cid.Set.empty)
+    let stack =
+      match after with
+      | Some position ->
+          List.map (fun (cid, finished) -> ((cid, 0), finished, None)) position
+      | None ->
+          (* as if there were a node around the whole tree *)
+          push (t.root, 0) ~finished:0 [`Node t.root] []
+    in
+    Lwt_seq.unfold_lwt step (stack, Block_map.empty, Cid.Set.empty)
 
   (* produces a cid and cbor-encoded bytes for a given tree *)
   let serialize t node : (Cid.t * bytes, exn) Lwt_result.t =

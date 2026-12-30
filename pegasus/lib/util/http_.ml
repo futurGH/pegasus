@@ -297,12 +297,22 @@ let stream ?status ?headers handler =
   in
   Dream.set_field res response_failed failed ;
   let body = Message.client_stream res in
+  let is_open = ref false in
   let read ~data ~flush ~ping ~pong ~close ~exn =
-    Stream.read body ~flush ~ping ~pong ~close ~exn
-      ~data:(fun buffer offset length binary fin ->
-        (* raises if the connection has been closed *)
-        try data buffer offset length binary fin
-        with _ -> Stream.abort body Client_gone )
+    (* raises if the connection has been closed *)
+    let data buffer offset length binary fin =
+      try data buffer offset length binary fin
+      with _ -> Stream.abort body Client_gone
+    in
+    if !is_open then (
+      is_open := false ;
+      Stream.read body ~data ~flush ~ping ~pong ~close ~exn )
+    else (
+      (* it's also asked for more when the connection is closed before everything was
+         sent. sending nothing first keeps the handler from having to get more ready
+         just to find that out. if it's open, this gets called again right away *)
+      is_open := true ;
+      data Bigstringaf.empty 0 0 true true )
   in
   Message.set_client_stream res
     (Stream.stream

@@ -300,7 +300,7 @@ let test_import_without_directory db =
     (fun () ->
       let%lwt repo = Repository.load ~create:true did in
       let%lwt _ = Repository.put_initial_commit repo in
-      let%lwt car = Repository.export_car repo in
+      let car = Repository.export_car repo in
       let%lwt car = Car.collect_stream car in
       let access, _ = Jwt.generate_jwt did in
       let%lwt status, body =
