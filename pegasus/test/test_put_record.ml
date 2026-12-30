@@ -591,7 +591,9 @@ let test_leftover_records =
       succeeds "create" response ;
       let data = Bytes.of_string "blob" in
       let blob = Cid.create Raw data in
-      let%lwt _ = User_store.put_blob store blob "text/plain" data in
+      let%lwt _ =
+        User_store.put_blob ~is_new_upload:false store blob "text/plain" data
+      in
       let%lwt () =
         Lwt_list.iter_s
           (fun path ->

@@ -1250,6 +1250,9 @@ let import_car ?(signing_keys = published_signing_keys)
             failwith "this repository is older than the one that's already here" )
         current ;
       let$! old_blobs = User_store.Queries.list_referenced_blobs conn in
+      (* losing their records here doesn't have to mean that they were deleted, see
+         below *)
+      let$! () = User_store.Queries.keep_used_uploads conn in
       let$! _ = User_store.Queries.put_commit root commit_bytes conn in
       Replaced_records.replace_all t.did ;
       let$! () = User_store.Queries.clear_mst conn in
