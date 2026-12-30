@@ -450,9 +450,9 @@ let[@react.component] make
                                              (Event.Form.target e)##value ) )
                           />
                           <div className="flex gap-3 mt-2">
-                            <Button formMethod="post" type_="submit">
+                            <SubmitButton busy_label="saving...">
                               (string "save")
-                            </Button>
+                            </SubmitButton>
                             <Button
                               kind=`Tertiary
                               onClick=(fun _ -> setEditModal (fun _ -> None))>
@@ -521,10 +521,15 @@ let[@react.component] make
                                          setEditValue (fun _ ->
                                              (Event.Form.target e)##value ) )
                           />
+                          <p className="text-mist-100 text-sm">
+                            (string
+                               "This signs all browsers and apps out of the \
+                                account." )
+                          </p>
                           <div className="flex gap-3 mt-2">
-                            <Button formMethod="post" type_="submit">
+                            <SubmitButton busy_label="saving...">
                               (string "save")
-                            </Button>
+                            </SubmitButton>
                             <Button
                               kind=`Tertiary
                               onClick=(fun _ -> setEditModal (fun _ -> None))>

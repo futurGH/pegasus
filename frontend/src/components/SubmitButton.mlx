@@ -1,0 +1,61 @@
+[@@@ocaml.warning "-26-27"]
+
+open React
+
+(* sends its form once. what the page does can take a few seconds, and the answer to a
+   second click would replace the one to the first *)
+let[@react.component] make ?name ?value ?(kind = `Primary) ?(className = "")
+    ~busy_label ~children () =
+  let busy, setBusy = useState (fun () -> false) in
+  let buttonRef : Dom.element Js.nullable React.ref = useRef Js.Nullable.null in
+  let watch_form : unit -> (unit -> unit) option =
+    [%browser_only
+      fun () ->
+        let watch : Dom.element Js.nullable -> (bool -> unit) -> unit -> unit =
+          [%mel.raw
+            {|
+            function (button, setBusy) {
+              var form = button.form;
+              var timer;
+              var reset = function () {
+                clearTimeout(timer);
+                setBusy(false);
+              };
+              var onSubmit = function (event) {
+                // a disabled button's name and value wouldn't be sent
+                setTimeout(function () {
+                  if (event.defaultPrevented) return;
+                  setBusy(true);
+                  clearTimeout(timer);
+                  // there's no event if they stop the page from loading
+                  timer = setTimeout(reset, 30000);
+                }, 0);
+              };
+              // going back shows the page as it was left
+              var onShow = function (event) {
+                if (event.persisted) reset();
+              };
+              form.addEventListener("submit", onSubmit);
+              window.addEventListener("pageshow", onShow);
+              return function () {
+                clearTimeout(timer);
+                form.removeEventListener("submit", onSubmit);
+                window.removeEventListener("pageshow", onShow);
+              };
+            }
+          |}]
+        in
+        Some (watch buttonRef.current (fun busy -> setBusy (fun _ -> busy)))]
+  in
+  React.useEffect0 (fun () -> watch_form ()) ;
+  <Button
+    ?name
+    ?value
+    kind
+    type_="submit"
+    formMethod="post"
+    disabled=busy
+    className
+    ref=(ReactDOM.Ref.domRef buttonRef)>
+    (if busy then string busy_label else children)
+  </Button>

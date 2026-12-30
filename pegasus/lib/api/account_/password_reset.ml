@@ -47,13 +47,8 @@ let post_handler =
                   Server.ResetPassword.reset_password ~token ~password ctx.db
                 with
                 | Ok _ ->
-                    Util.Html.render_page ~title:"Reset Password"
-                      (module Frontend.PasswordResetPage)
-                      ~props:
-                        { csrf_token
-                        ; step= "success"
-                        ; email_sent_to= None
-                        ; error= None }
+                    (* loading that page again doesn't use the code again *)
+                    Dream.redirect ctx.req "/account/reset?step=success"
                 | Error Server.ResetPassword.InvalidToken
                 | Error Server.ResetPassword.ExpiredToken ->
                     Util.Html.render_page ~status:`Bad_Request

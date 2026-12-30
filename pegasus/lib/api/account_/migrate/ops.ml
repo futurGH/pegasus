@@ -582,7 +582,7 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
       let* latest = find_actor () in
       let* () =
         if
-          latest.created_at = actor.created_at
+          latest.sessions_since = actor.sessions_since
           && latest.deactivated_at = actor.deactivated_at
         then Lwt.return_ok ()
         else
