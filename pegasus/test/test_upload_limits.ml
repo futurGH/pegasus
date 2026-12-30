@@ -635,6 +635,9 @@ let test_missing_files _port =
   (* it's still here if the tests have run before *)
   let%lwt us = User_store.connect moving_did in
   let%lwt () = User_store.delete_blob us file in
+  (* another tool can have activated it already *)
+  let%lwt db = Data_store.connect () in
+  let%lwt () = Data_store.activate_actor moving_did db in
   let import size =
     other.size <- size ;
     other.requests <- 0 ;
