@@ -367,11 +367,11 @@ let get_wait_until client =
   in
   now +. Float.min 3600. (Float.max 30. seconds)
 
-(* [space] is where the account uses the blob, if that isn't in its public repo. the
-   mimetype is none if the file came from somewhere other than the old PDS, like its cdn,
-   which might not know what it is *)
-let fetch_blob ?space ~did ~cid client :
-    (bytes * string option, blob_error) Lwt_result.t =
+(* writes it to [file]. [space] is where the account uses the blob, if that isn't in its
+   public repo. the mimetype is none if it came from somewhere other than the old PDS, like
+   its cdn, which might not know what it is *)
+let fetch_blob ?space ~did ~cid client (file : Util.Temp_file.t) :
+    (string option, blob_error) Lwt_result.t =
   let is_redirected = ref false in
   let get_redirected ~headers uri =
     is_redirected := true ;
@@ -395,17 +395,18 @@ let fetch_blob ?space ~did ~cid client :
       Lwt_unix.with_timeout 30.0 query
     in
     let stream = Cohttp_lwt.Body.to_stream body in
-    let buffer = Buffer.create 65_536 in
-    let rec read () =
+    let size = ref 0 in
+    let rec parts () =
       match%lwt Lwt_stream.get stream with
       | None ->
-          Lwt.return_unit
-      | Some chunk ->
-          if String.length chunk > Env.blob_upload_limit - Buffer.length buffer
-          then Lwt.fail Blob_too_large
-          else (
-            Buffer.add_string buffer chunk ;
-            read () )
+          Lwt.return Lwt_seq.Nil
+      | Some part ->
+          size := !size + String.length part ;
+          if !size > Env.blob_upload_limit then Lwt.fail Blob_too_large
+          else Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string part, parts))
+    in
+    let read () =
+      Lwt_seq.iter_s (Util.Temp_file.write file) (Util.Contents.gather parts)
     in
     let%lwt () =
       Lwt.finalize
@@ -416,7 +417,7 @@ let fetch_blob ?space ~did ~cid client :
         close
     in
     let mimetype = if !is_redirected then None else Some content_type in
-    Lwt.return_ok (Buffer.to_bytes buffer, mimetype)
+    Lwt.return_ok mimetype
   with
   | Hermes.Xrpc_error {status= 429; _} ->
       Lwt.return_error (Wait_until (get_wait_until client))

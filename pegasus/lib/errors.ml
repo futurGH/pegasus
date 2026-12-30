@@ -10,6 +10,10 @@ exception NotFoundError of (string * string)
 
 exception PayloadTooLargeError
 
+(* for limits that aren't about how much is sent in a period of time. the client can try
+   again after some seconds *)
+exception TooManyRequestsError of {message: string; retry_after: int}
+
 exception NotImplementedError of string
 
 (* another server that a request depends on didn't do its part *)
@@ -33,6 +37,7 @@ let is_xrpc_error = function
   | ForbiddenError _
   | NotFoundError _
   | PayloadTooLargeError
+  | TooManyRequestsError _
   | NotImplementedError _
   | UpstreamFailureError _
   | OauthError _ ->
@@ -52,6 +57,9 @@ let auth_required ?(name = "AuthRequired") msg = raise (AuthError (name, msg))
 let forbidden ?(name = "Forbidden") msg = raise (ForbiddenError (name, msg))
 
 let not_found ?(name = "NotFound") msg = raise (NotFoundError (name, msg))
+
+let too_many_requests ~retry_after message =
+  raise (TooManyRequestsError {message; retry_after})
 
 let not_implemented msg = raise (NotImplementedError msg)
 
@@ -77,6 +85,8 @@ let printer = function
       Some (Printf.sprintf "Not found (%s): %s" error message)
   | PayloadTooLargeError ->
       Some "Request body too large"
+  | TooManyRequestsError {message; _} ->
+      Some (Printf.sprintf "Too many requests: %s" message)
   | NotImplementedError message ->
       Some (Printf.sprintf "Not implemented: %s" message)
   | UpstreamFailureError message ->
@@ -91,8 +101,9 @@ let printer = function
       None
 
 let exn_to_response exn =
-  let format_response error msg status =
-    Dream.json ~status @@ Yojson.Safe.to_string
+  let format_response ?headers error msg status =
+    Dream.json ~status ?headers
+    @@ Yojson.Safe.to_string
     @@ `Assoc [("error", `String error); ("message", `String msg)]
   in
   match exn with
@@ -115,6 +126,10 @@ let exn_to_response exn =
       Log.debug (fun log -> log "request body too large") ;
       format_response "PayloadTooLarge" "request entity too large"
         `Payload_Too_Large
+  | TooManyRequestsError {message; retry_after} ->
+      Log.debug (fun log -> log "too many requests: %s" message) ;
+      format_response "RateLimitExceeded" message `Too_Many_Requests
+        ~headers:[("Retry-After", string_of_int retry_after)]
   | NotImplementedError message ->
       Log.debug (fun log -> log "not implemented: %s" message) ;
       format_response "MethodNotImplemented" message `Not_Implemented

@@ -352,21 +352,27 @@ let forwarded_headers response =
 (* in seconds, for receiving a request's body, and then for getting a response *)
 let proxy_timeout = ref 30.0
 
-(* a time limit doesn't stop [Dream.body], which can still return after it has
-   passed. if the client has left by then, what it returns is incomplete, so
-   nothing that uses the body can be under the same limit *)
-let proxied_body req =
-  (* these can also be files, for services that take uploads *)
-  Util.Http.allow_body req ~max_size:(max Env.blob_upload_limit max_json_size) ;
-  let%lwt body =
-    try%lwt
-      Lwt_unix.with_timeout !proxy_timeout (fun () ->
-          Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
-    with Lwt_unix.Timeout ->
-      Errors.internal_error ~msg:"timed out waiting for the request body" ()
+(* these can also be files, for services that take uploads. has to be closed *)
+let proxied_body (ctx : context) ~did : Util.Contents.t Lwt.t =
+  let file =
+    Util.Temp_file.create ~prefix:".request-" Util.Constants.data_dir
   in
-  let%lwt () = Auth.assert_sender_unchanged req in
-  Lwt.return body
+  let close () = Util.Temp_file.close file in
+  let receive () =
+    let%lwt () =
+      Incoming_file.receive ctx.req file ~what:"request body" ~owner:did
+        ~app:(Auth.Verifiers.find_app ctx.req ctx.auth)
+        ~max_size:(max Env.blob_upload_limit max_json_size)
+        ~max_duration:!proxy_timeout
+    in
+    Auth.assert_sender_unchanged ctx.req
+  in
+  match%lwt receive () with
+  | () ->
+      Lwt.return {(Util.Temp_file.contents file) with close}
+  | exception exn ->
+      let%lwt () = close () in
+      Lwt.reraise exn
 
 let service_proxy ?lxm ?aud (ctx : context) =
   let {did; service_did; fragment; token_aud; token_lxm} =
@@ -403,23 +409,32 @@ let service_proxy ?lxm ?aud (ctx : context) =
             , Dream.header ctx.req "atproto-accept-labelers" )
           ; ("authorization", Some ("Bearer " ^ jwt)) ]
       in
+      let post () =
+        let%lwt req_body = proxied_body ctx ~did in
+        try%lwt
+          let%lwt exchange =
+            Lwt_unix.with_timeout !proxy_timeout (fun () ->
+                Util.Http.post uri ~headers ~public_only:true ~idle_timeout:30
+                  ~body:(Body.of_stream (Util.Contents.to_stream req_body))
+                  ~body_size:req_body.size )
+          in
+          (* a service can answer before it has all of it *)
+          let close () = Lwt.finalize exchange.close req_body.close in
+          Lwt.return {exchange with close}
+        with exn ->
+          let%lwt () = req_body.close () in
+          Lwt.reraise exn
+      in
       let%lwt ({response= res; _} as exchange) =
         try%lwt
-          let%lwt send =
-            match Dream.method_ ctx.req with
-            | `GET ->
-                Lwt.return (fun () ->
-                    Util.Http.get uri ~headers ~public_only:true
-                      ~idle_timeout:30 )
-            | `POST ->
-                let%lwt req_body = proxied_body ctx.req in
-                Lwt.return (fun () ->
-                    Util.Http.post uri ~headers ~public_only:true
-                      ~idle_timeout:30 ~body:(Body.of_string req_body) )
-            | _ ->
-                Errors.invalid_request "unsupported method"
-          in
-          Lwt_unix.with_timeout !proxy_timeout send
+          match Dream.method_ ctx.req with
+          | `GET ->
+              Lwt_unix.with_timeout !proxy_timeout (fun () ->
+                  Util.Http.get uri ~headers ~public_only:true ~idle_timeout:30 )
+          | `POST ->
+              post ()
+          | _ ->
+              Errors.invalid_request "unsupported method"
         with
         | Lwt_unix.Timeout ->
             Errors.internal_error ~msg:"proxy request timed out" ()

@@ -675,6 +675,12 @@ let test_break () =
     Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
     Lwt.return_unit
   in
+  (* what has started already is finished before the file is closed, so it can also work *)
+  let check_stopped name reading =
+    let%lwt _ = Lwt_result.catch (fun () -> reading) in
+    Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
+    Lwt.return_unit
+  in
   let check_change (name, change) (path, (contents : Util.Contents.t), _) =
     change path ;
     let%lwt () = check_failed name (contents.read ()) in
@@ -706,13 +712,13 @@ let test_break () =
       (* closed while they're opened again *)
       let reading = closed.read () in
       let%lwt () = closed.close () in
-      let%lwt () = check_failed "closed meanwhile" reading in
+      let%lwt () = check_stopped "closed meanwhile" reading in
       let%lwt () = check_failed "closed before" (closed.read ()) in
       let reading = cancelled.read () in
       Lwt.cancel reading ;
       let%lwt () = cancelled.close () in
       let%lwt () = take_a_break () in
-      let%lwt () = check_failed "cancelled" reading in
+      let%lwt () = check_stopped "cancelled" reading in
       let%lwt second = contents.read () >|= Option.get in
       let%lwt () = take_a_break () in
       let read = first ^ second in
@@ -1288,7 +1294,9 @@ let () =
          let%lwt () = Lwt_unix.sleep 0.01 in
          wait ()
      in
-     wait () ) ;
+     let%lwt () = wait () in
+     (* the first test counts open files, and the server still has to close this one *)
+     Lwt_unix.sleep 0.2 ) ;
   let get ?read ?expect_told path =
     test path (leaves ?read ?expect_told (request path))
   in

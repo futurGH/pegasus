@@ -76,7 +76,7 @@ let copy_archive {actor; client; is_late; _} ~nsid ~params check
             Util.Turns.while_reading turn archive
             |> Space.Spool.save file |> check
           in
-          save (Space.Spool.read file) checked ) )
+          save (Util.Temp_file.read file) checked ) )
 
 let fetch_meta ctx ({listed= {uri; _}; _} : Moving.t) check save =
   copy_archive ctx check save ~nsid:"com.atproto.space.exportSpaceMeta"

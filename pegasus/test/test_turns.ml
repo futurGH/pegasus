@@ -267,6 +267,61 @@ let test_many () =
   let%lwt () = Lwt.join (List.init 200 work) in
   nothing_left turns ; Lwt.return_unit
 
+(* someone who can't start in time isn't in anyone's way *)
+let test_max_wait () =
+  let turns = Turns.create_with_limits ~max:2 ~max_of_owner:1 ~max_of_group:2 in
+  let turn owner = Turns.create_turn turns ~owner ~group:"g" in
+  let start ?max_wait owner =
+    let turn = turn owner in
+    let%lwt started =
+      try%lwt
+        let%lwt () = Turns.start ?max_wait turn in
+        Lwt.return_true
+      with Turns.Waited_too_long -> Lwt.return_false
+    in
+    Lwt.return (turn, started)
+  in
+  let%lwt a, started = start "a" ~max_wait:0. in
+  check bool "doesn't have to wait" true started ;
+  let%lwt b, _ = start "b" in
+  let late = start "a" ~max_wait:0.05 in
+  let patient = start "c" ~max_wait:10. in
+  check int "one of an owner" 1 (Turns.count_waiting turns ~owner:"a") ;
+  check int "two of the group" 2 (Turns.count_waiting_in_group turns ~group:"g") ;
+  check int "another group" 0 (Turns.count_waiting_in_group turns ~group:"a") ;
+  let%lwt late, started = late in
+  check bool "too late" false started ;
+  check int "not waiting anymore" 0 (Turns.count_waiting turns ~owner:"a") ;
+  check int "one is left" 1 (Turns.count_waiting_in_group turns ~group:"g") ;
+  (* it has nothing to give back *)
+  Turns.stop late ;
+  let%lwt () = settle () in
+  check bool "still has to wait" true (Lwt.is_sleeping patient) ;
+  Turns.stop a ;
+  let%lwt c, started = patient in
+  check bool "in time" true started ;
+  Turns.stop b ;
+  Turns.stop c ;
+  let%lwt last, started = start "a" ~max_wait:0. in
+  check bool "again" true started ;
+  (* one that gets its turn at the moment when it gives up either has it or doesn't *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun _ ->
+        let next = start "a" ~max_wait:0.002 in
+        let%lwt () = Lwt_unix.sleep 0.002 in
+        Turns.stop last ;
+        let%lwt next, started = next in
+        check bool "counts" started next.is_running ;
+        check int "running"
+          (if started then 1 else 0)
+          (List.length turns.running) ;
+        Turns.stop next ;
+        Turns.start last )
+      (List.init 50 Fun.id)
+  in
+  Turns.stop last ; nothing_left turns ; Lwt.return_unit
+
 let () =
   let test name f = test_case name `Quick (fun () -> Lwt_main.run (f ())) in
   run "turns"
@@ -276,6 +331,7 @@ let () =
         ; test "groups" test_groups
         ; test "limits" test_limits
         ; test "wanted" test_wanted
+        ; test "waiting too long" test_max_wait
         ; test "errors" test_errors
         ; test "waiting" test_waiting
         ; test "many" test_many ] ) ]

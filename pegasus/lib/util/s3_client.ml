@@ -123,7 +123,7 @@ let is_refusal : error -> bool = function
   | Redirect _ | Throttled | Forbidden | Not_found ->
       true
   | Unknown (status, _) ->
-      400 <= status && status < 500
+      300 <= status && status < 500
   | Failed _ ->
       false
 
@@ -146,15 +146,65 @@ let error_to_string : error -> string = function
 (* in seconds, for the start of an answer *)
 let answer_timeout = ref 60.
 
-(* aws-s3 only returns a file once all of it is in memory. so this sends the request by
-   itself, and only lets aws-s3 sign it. [first] is where in the file to start *)
+let error_code =
+  Re.(
+    compile (seq [str "<Code>"; group (rep1 (compl [char '<'])); str "</Code>"]) )
+
+(* s3 says what's wrong at the start of its answer. aws-s3's errors don't have a place for it
+   if it's a common one, so it also goes into the log *)
+let explain_refusal ~meth ~path
+    ({response; body; _} : Hermes.Http_backend.exchange) : error Lwt.t =
+  let status = Cohttp.(Response.status response |> Code.code_of_status) in
+  let%lwt start =
+    if meth = `HEAD || status < 300 then Lwt.return_none
+    else
+      try%lwt
+        Lwt_unix.with_timeout 10. (fun () ->
+            Lwt_stream.get (Cohttp_lwt.Body.to_stream body) )
+      with _ -> Lwt.return_none
+  in
+  let code =
+    match Option.bind start (Re.exec_opt error_code) with
+    | Some found ->
+        Re.Group.get found 1
+    | None ->
+        Cohttp.Code.reason_phrase_of_code status
+  in
+  let logged error =
+    Logs.warn (fun m ->
+        m "S3 answered %d to a %s of %s: %s" status
+          (Cohttp.Code.string_of_method meth)
+          path code ) ;
+    error
+  in
+  Lwt.return
+    ( match status with
+    | 403 ->
+        logged Forbidden
+    | 404 when code <> "NoSuchBucket" ->
+        Not_found
+    | 500 | 503 ->
+        logged Throttled
+    | _ ->
+        Unknown (status, code) )
+
+(* aws-s3 only sends or returns a file if all of it is in memory. so this sends the request
+   by itself, and only lets aws-s3 sign it. [first] is where in the file to start, and
+   [body] has the hash of its contents *)
 let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
-    ?(first = 0) meth : (Hermes.Http_backend.exchange, error) Lwt_result.t =
+    ?(first = 0) ?(timeout = !answer_timeout) ?body meth :
+    (Hermes.Http_backend.exchange, error) Lwt_result.t =
   let open Aws_s3.Authorization in
   let module Headers = Aws_s3__Headers in
   let date, time = Aws_s3__Time.iso8601_of_time (Unix.gettimeofday ()) in
   let path = Printf.sprintf "/%s/%s" bucket key in
-  let payload_sha = to_hex (hash_sha256 "") in
+  let payload_sha =
+    match body with
+    | Some (sha256, _) ->
+        to_hex (Digestif.SHA256.of_raw_string sha256)
+    | None ->
+        to_hex (hash_sha256 "")
+  in
   let scheme, default_port =
     match endpoint.scheme with `Http -> ("http", 80) | `Https -> ("https", 443)
   in
@@ -192,17 +242,21 @@ let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
     |> Cohttp.Header.of_list
   in
   match%lwt
-    Lwt_unix.with_timeout !answer_timeout (fun () ->
-        Hermes.Http_backend.start ~unread_timeout:!Contents.unread_timeout
-          ~headers meth uri )
+    Lwt_unix.with_timeout timeout (fun () ->
+        let start =
+          Hermes.Http_backend.start ~unread_timeout:!Contents.unread_timeout
+        in
+        match body with
+        | Some (_, contents) ->
+            start ~headers meth uri
+              ~body:(Cohttp_lwt.Body.of_stream (Contents.to_stream contents))
+              ~body_size:contents.size
+        | None ->
+            start ~headers meth uri )
   with
   | exception exn ->
       Lwt.return_error (Failed exn)
   | {response; close; _} as exchange -> (
-      let refused error =
-        let%lwt () = close () in
-        Lwt.return_error error
-      in
       let starts_at_first () =
         Cohttp.Header.get (Cohttp.Response.headers response) "Content-Range"
         |> Option.map String.lowercase_ascii
@@ -213,20 +267,14 @@ let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
       match Cohttp.Response.status response with
       | `OK when first = 0 ->
           Lwt.return_ok exchange
+      | #Cohttp.Code.success_status when meth = `PUT ->
+          Lwt.return_ok exchange
       | `Partial_content when first > 0 && starts_at_first () ->
           Lwt.return_ok exchange
-      | `Forbidden ->
-          refused Forbidden
-      | `Not_found ->
-          refused Not_found
-      | `Internal_server_error | `Service_unavailable ->
-          refused Throttled
-      | status ->
-          refused
-            (Unknown
-               ( Cohttp.Code.code_of_status status
-               , Cohttp.Code.reason_phrase_of_code
-                   (Cohttp.Code.code_of_status status) ) ) )
+      | _ ->
+          let%lwt error = explain_refusal ~meth ~path exchange in
+          let%lwt () = close () in
+          Lwt.return_error error )
 
 let content_length {Hermes.Http_backend.response; _} :
     (int, error) Stdlib.result =
@@ -245,32 +293,26 @@ let get_size ~credentials ~endpoint ~bucket ~key () : (int, error) Lwt_result.t
   start ~credentials ~endpoint ~bucket ~key `HEAD
   |> Lwt.map (fun answer -> Result.bind answer content_length)
 
-(* everything that's in a response's body, for which there has to be enough memory *)
-let receive_all ~max_size ({body; close; _} : Hermes.Http_backend.exchange) :
-    Contents.t Lwt.t =
-  let size = ref 0 and parts = Queue.create () in
-  let buffer = Buffer.create Contents.chunk_size in
-  let finish_part () =
-    if Buffer.length buffer > 0 then Queue.add (Buffer.contents buffer) parts ;
-    Buffer.clear buffer
+(* everything that's in a response's body. it's written to [temp_dir] if it's large *)
+let receive_all ~timeout ~max_size ~temp_dir
+    ({body; close; _} : Hermes.Http_backend.exchange) : Contents.t Lwt.t =
+  let file = Temp_file.create ~prefix:"s3-" temp_dir in
+  let write part =
+    if file.size + String.length part > max_size then
+      Lwt.fail_with "the file is too large"
+    else Temp_file.write file (Bytes.unsafe_of_string part)
   in
-  let receive part =
-    size := !size + String.length part ;
-    if !size > max_size then failwith "the file is too large" ;
-    Buffer.add_string buffer part ;
-    if Buffer.length buffer >= Contents.chunk_size then finish_part ()
+  let receive () =
+    Lwt_unix.with_timeout timeout (fun () ->
+        Lwt_stream.iter_s write (Cohttp_lwt.Body.to_stream body) )
   in
-  let%lwt () =
-    Lwt.finalize
-      (fun () -> Lwt_stream.iter receive (Cohttp_lwt.Body.to_stream body))
-      close
-  in
-  finish_part () ;
-  Lwt.return
-    Contents.
-      { size= !size
-      ; read= (fun () -> Lwt.return (Queue.take_opt parts))
-      ; close= (fun () -> Queue.clear parts ; Lwt.return_unit) }
+  match%lwt Lwt.finalize receive close with
+  | () ->
+      Lwt.return
+        {(Temp_file.contents file) with close= (fun () -> Temp_file.close file)}
+  | exception exn ->
+      let%lwt () = Temp_file.close file in
+      Lwt.reraise exn
 
 let etag_syntax = Re.(compile (alt [seq [bos; str "W/"]; char '"']))
 
@@ -319,10 +361,10 @@ let can_try_again = function
   | Redirect _ | Forbidden | Not_found ->
       false
 
-(* a file whose size isn't known is read completely first. it can take [timeout] seconds,
+(* all of a file whose size isn't known is received first. it can take [timeout] seconds,
    and have [max_size] bytes *)
-let get_contents ~credentials ~endpoint ~bucket ~key ~timeout ~max_size () :
-    (Contents.t, error) Lwt_result.t =
+let get_contents ~credentials ~endpoint ~bucket ~key ~timeout ~max_size
+    ~temp_dir () : (Contents.t, error) Lwt_result.t =
   let get first = start ~credentials ~endpoint ~bucket ~key ~first `GET in
   let fail reason = Lwt.fail_with ("S3: " ^ reason) in
   match%lwt get 0 with
@@ -330,9 +372,7 @@ let get_contents ~credentials ~endpoint ~bucket ~key ~timeout ~max_size () :
       Lwt.return_error e
   | Ok ({response; _} as exchange)
     when Cohttp.Response.encoding response = Chunked -> (
-    match%lwt
-      Lwt_unix.with_timeout timeout (fun () -> receive_all ~max_size exchange)
-    with
+    match%lwt receive_all ~timeout ~max_size ~temp_dir exchange with
     | contents ->
         Lwt.return_ok contents
     | exception exn ->
@@ -420,6 +460,22 @@ let get_contents ~credentials ~endpoint ~bucket ~key ~timeout ~max_size () :
           else Lwt.return_some (Buffer.contents buffer)
         in
         Lwt.return_ok Contents.{size; read; close} )
+
+(* [sha256] is the hash of the contents, which s3 checks. closes them *)
+let put_contents ~credentials ~endpoint ~bucket ~key ~timeout ~sha256
+    (contents : Contents.t) : (unit, error) Lwt_result.t =
+  let put () =
+    start ~credentials ~endpoint ~bucket ~key ~timeout ~body:(sha256, contents)
+      `PUT
+  in
+  match%lwt Lwt.finalize put contents.close with
+  | Ok {response; close; _} ->
+      let%lwt () = close () in
+      if Cohttp.(Header.mem (Response.headers response) "ETag") then
+        Lwt.return_ok ()
+      else Lwt.return_error (Failed (Failure "didn't say that it has the file"))
+  | Error e ->
+      Lwt.return_error e
 
 let key_element =
   Re.(compile (seq [str "<Key>"; group (rep1 (compl [char '<'])); str "</Key>"]))

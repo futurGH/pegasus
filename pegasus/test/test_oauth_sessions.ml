@@ -172,6 +172,25 @@ let access_error db ?(collection = "app.example.allowed") token =
   Lwt.return
     (Dream.status_to_int (Dream.status response), to_string_option error)
 
+(* which app a request with a token is from *)
+let app_of db token =
+  let target = "/xrpc/com.atproto.repo.uploadBlob" in
+  let req =
+    Dream.request ~method_:`POST ~target
+      ~headers:
+        [ ("Authorization", "DPoP " ^ token)
+        ; ("DPoP", dpop ~method_:"POST" ~target ~token ()) ]
+      ""
+  in
+  let%lwt response =
+    Xrpc.handler ~auth:OAuth
+      (fun ctx ->
+        Option.value (Auth.Verifiers.find_app ctx.req ctx.auth) ~default:"none"
+        |> Dream.respond )
+      {req; db}
+  in
+  Dream.body response
+
 let access db ?collection token =
   access_error db ?collection token |> Lwt.map fst
 
@@ -364,6 +383,10 @@ let test_compatibility_and_binding db =
   in
   let%lwt status = access db legacy in
   check int "legacy token still works" 200 status ;
+  let%lwt app = app_of db token in
+  check string "app" client_id app ;
+  let%lwt app = app_of db legacy in
+  check string "app of a legacy token" "" app ;
   let%lwt status, refreshed =
     refresh db (response |> member "refresh_token" |> to_string)
   in

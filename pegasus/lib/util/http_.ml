@@ -138,11 +138,11 @@ type exchange = Hermes.Http_backend.exchange =
 
 (* the response's body is read as it arrives, without a limit on its size; see
    [Hermes.Http_backend.start] *)
-let start ?(public_only = false) ?idle_timeout ?max_size ?body ~headers meth uri
-    =
+let start ?(public_only = false) ?idle_timeout ?max_size ?body ?body_size
+    ~headers meth uri =
   let headers = Http.Header.add_unless_exists headers "User-Agent" user_agent in
   Hermes.Http_backend.start ?ctx:(ctx_for ~public_only) ?idle_timeout ?max_size
-    ?body ~headers meth uri
+    ?body ?body_size ~headers meth uri
 
 let get ?public_only ?idle_timeout ?(headers = Http.Header.init ()) uri =
   let send uri =
@@ -155,8 +155,8 @@ let get ?public_only ?idle_timeout ?(headers = Http.Header.init ()) uri =
   in
   follow_redirects send uri
 
-let post ?public_only ?idle_timeout ~headers ~body uri =
-  start ?public_only ?idle_timeout ~body ~headers `POST uri
+let post ?public_only ?idle_timeout ?body_size ~headers ~body uri =
+  start ?public_only ?idle_timeout ~body ?body_size ~headers `POST uri
 
 (* the whole response, which can be up to [max_size] bytes including its headers *)
 let request_whole ~public_only ~max_size ?body ~headers meth uri =
@@ -351,6 +351,9 @@ let send_contents ~what ~headers (contents : Contents.t) =
               log "failed to send all of %s: %s" what (Printexc.to_string exn) ) ;
           Lwt.fail Incomplete_response )
 
+let content_length req : int option =
+  Option.bind (Dream.header req "content-length") int_of_string_opt
+
 (* sends a response from another service as it arrives. raises an exception if it isn't
    complete, or the client doesn't keep up *)
 let pass_on ?status ?headers ({body; close; _} : exchange) =
@@ -385,10 +388,7 @@ let allow_body req ~max_size = Dream.set_field req max_body_size max_size
 let limit_body handler req =
   let open Dream_pure in
   let body = Message.server_stream req in
-  let length =
-    Option.bind (Dream.header req "content-length") int_of_string_opt
-    |> Option.value ~default:0
-  in
+  let length = Option.value (content_length req) ~default:0 in
   let received = ref 0 in
   let is_reading = ref false and is_done = ref false in
   let read ~data ~close ~exn =
@@ -433,27 +433,6 @@ let limit_body handler req =
       skip_rest () ;
       Lwt.return_unit )
 
-(* like [Dream.body], which needs several times the body's size in memory *)
-let large_body req : bytes Lwt.t =
-  let stream = Dream.body_stream req in
-  let rec read chunks size =
-    match%lwt Dream.read stream with
-    | Some chunk ->
-        read (chunk :: chunks) (size + String.length chunk)
-    | None ->
-        let body = Bytes.create size in
-        let _ =
-          List.fold_left
-            (fun stop chunk ->
-              let start = stop - String.length chunk in
-              Bytes.blit_string chunk 0 body start (String.length chunk) ;
-              start )
-            size chunks
-        in
-        Lwt.return body
-  in
-  read [] 0
-
 let connection_closed : unit Lwt.t Dream.field = Dream.new_field ()
 
 (* reads the next chunk of a request's body each time it's called. raises [Client_gone]
@@ -474,19 +453,18 @@ let body_reader req : unit -> string option Lwt.t =
    is for each chunk. [what] it is goes into the errors *)
 let body_chunks ~what ~max_stall ~max_duration req : bytes Lwt_seq.t =
   let read = body_reader req in
-  let started_at = Unix.gettimeofday () in
-  let too_slow () =
-    Errors.invalid_request ("it took too long to get the " ^ what)
-  in
+  (* what's done with the chunks doesn't count *)
+  let time_left = ref max_duration in
   let rec next () =
-    if Unix.gettimeofday () -. started_at > max_duration then too_slow () ;
-    match%lwt Lwt_unix.with_timeout max_stall read with
+    let started_at = Unix.gettimeofday () in
+    match%lwt Lwt_unix.with_timeout (Float.min max_stall !time_left) read with
     | None ->
         Lwt.return Lwt_seq.Nil
     | Some chunk ->
+        time_left := !time_left -. (Unix.gettimeofday () -. started_at) ;
         Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, next))
     | exception Lwt_unix.Timeout ->
-        too_slow ()
+        Errors.invalid_request ("it took too long to get the " ^ what)
     | exception Client_gone ->
         Errors.invalid_request
           (Printf.sprintf "the end of the %s is missing" what)

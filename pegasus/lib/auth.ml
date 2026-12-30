@@ -15,7 +15,11 @@ type credentials =
   | Admin
   | Access of {did: string}
   | Refresh of {did: string; jti: string}
-  | OAuth of {did: string; proof: Oauth.Dpop.proof; scopes: Oauth.Scopes.t}
+  | OAuth of
+      { did: string
+      ; client_id: string option  (** not known for tokens without a session *)
+      ; proof: Oauth.Dpop.proof
+      ; scopes: Oauth.Scopes.t }
   | DPoP of {proof: Oauth.Dpop.proof}
   | SpaceCredential of {space: string; audience: string}
       (** for reading what the account [audience] has in a space, or what its
@@ -440,7 +444,7 @@ module Verifiers = struct
     | Ok proof ->
         Lwt.return_ok (DPoP {proof})
 
-  let oauth_scope db claims ~did ~jkt ~now =
+  let oauth_session db claims ~did ~jkt ~now =
     let open Yojson.Safe.Util in
     match claims |> member "sid" with
     | `Null ->
@@ -448,14 +452,16 @@ module Verifiers = struct
            refreshing an existing session upgrades it to the compact token format *)
         Lwt.return_ok
           ( claims |> member "scope" |> to_string_option
-          |> Option.value ~default:"" )
+            |> Option.value ~default:""
+          , None )
     | `String session_id when session_id <> "" -> (
       match%lwt
         Oauth.Queries.get_oauth_token_by_session db ~session_id ~did
           ~dpop_jkt:jkt
       with
-      | Some (scope, session_expires_at) when now * 1000 < session_expires_at ->
-          Lwt.return_ok scope
+      | Some (scope, client_id, session_expires_at)
+        when now * 1000 < session_expires_at ->
+          Lwt.return_ok (scope, Some client_id)
       | _ ->
           Lwt.return_error (Errors.DpopResourceError "invalid_token") )
     | _ ->
@@ -501,13 +507,13 @@ module Verifiers = struct
                 (* apps only get a new token if they're told this *)
                 Lwt.return_error (Errors.DpopResourceError "invalid_token")
               else
-                let%lwt scope =
-                  oauth_scope db claims ~did ~jkt:proof.jkt ~now
+                let%lwt session =
+                  oauth_session db claims ~did ~jkt:proof.jkt ~now
                 in
-                match scope with
+                match session with
                 | Error e ->
                     Lwt.return_error e
-                | Ok scope -> (
+                | Ok (scope, client_id) -> (
                     let scopes = Oauth.Scopes.of_string scope in
                     if not (Oauth.Scopes.has_atproto scopes) then
                       Lwt.return_error
@@ -520,7 +526,7 @@ module Verifiers = struct
                       match%lwt find_account ~did ?iat db with
                       | Some actor ->
                           check_deactivated ~allow_deactivated ctx actor
-                            (OAuth {did; proof; scopes})
+                            (OAuth {did; client_id; proof; scopes})
                       | None ->
                           Lwt.return_error
                           @@ Errors.dpop_resource "invalid_token" )
@@ -741,6 +747,18 @@ module Verifiers = struct
     | _ ->
         authorization ~allow_deactivated ctx
 
+  (* the app that sent a request, or none if it's from the account's owner. services have a
+     token that the account has signed, which doesn't say whose it is, so all of them count
+     as the same one *)
+  let find_app req (credentials : credentials) : string option =
+    match credentials with
+    | OAuth {client_id; _} ->
+        Some (Option.value client_id ~default:"")
+    | _ when is_service_auth_token req ->
+        Some "a service"
+    | _ ->
+        None
+
   (* what [credentials] are now, for a request that [space_read] has accepted and that's
      still being answered. it can go on if its token has expired since, or if there's a
      newer one, but not if they were signed out of the account everywhere, or if the app
@@ -770,9 +788,11 @@ module Verifiers = struct
         let%lwt () = assert_sender_unchanged req in
         match Result.bind (parse_dpop req) Jwt.decode_jwt with
         | Ok (_, claims) when not (is_revoked claims) ->
-            oauth_scope db claims ~did ~jkt:proof.jkt ~now:(Util.Time.now_s ())
-            |> Lwt_result.map (fun scope ->
-                OAuth {did; proof; scopes= Oauth.Scopes.of_string scope} )
+            oauth_session db claims ~did ~jkt:proof.jkt
+              ~now:(Util.Time.now_s ())
+            |> Lwt_result.map (fun (scope, client_id) ->
+                OAuth
+                  {did; client_id; proof; scopes= Oauth.Scopes.of_string scope} )
         | _ ->
             Lwt.return_error (Errors.DpopResourceError "invalid_token") )
     | _ ->

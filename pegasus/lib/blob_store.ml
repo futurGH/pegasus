@@ -47,7 +47,12 @@ let error_to_string = function Not_allowed e | Refused e | No_answer e -> e
 
 (* what we need from s3 *)
 type s3 =
-  { put: key:string -> string -> (unit, error) Lwt_result.t
+  { put:
+         key:string
+      -> sha256:string
+      -> Util.Contents.t
+      -> (unit, error) Lwt_result.t
+        (** closes the contents *)
   ; get: key:string -> (Util.Contents.t option, error) Lwt_result.t
         (** none if there's no such file *)
   ; size: key:string -> (int option, error) Lwt_result.t
@@ -86,14 +91,15 @@ let connect_s3
     check_answer ?missing (S3.with_timeout timeout f)
   in
   { put=
-      (fun ~key data ->
-        request s3_transfer_timeout
-          (S3.put ~credentials ~endpoint ~bucket ~key ~data)
-        |> Lwt_result.map ignore )
+      (fun ~key ~sha256 contents ->
+        S3.put_contents ~credentials ~endpoint ~bucket ~key ~sha256 contents
+          ~timeout:s3_transfer_timeout
+        |> check_answer )
   ; get=
       (fun ~key ->
         S3.get_contents ~credentials ~endpoint ~bucket ~key
-          ~timeout:s3_transfer_timeout ~max_size:Env.blob_upload_limit ()
+          ~timeout:s3_transfer_timeout ~max_size:Env.blob_upload_limit
+          ~temp_dir:Util.Constants.data_dir ()
         |> Lwt_result.map Option.some |> check_answer ~missing:None )
   ; size=
       (fun ~key ->
@@ -172,68 +178,38 @@ let with_s3 f =
 let local_path ~did ~cid =
   Filename.concat (Util.Constants.user_blobs_location did) cid
 
-(* makes sure that the names of new files in it survive a power cut *)
-let sync_dir dir : unit =
-  let fd = Unix.openfile dir [O_RDONLY; O_CLOEXEC] 0 in
-  Fun.protect
-    ~finally:(fun () -> Unix.close fd)
-    (fun () ->
-      (* some file systems don't have this *)
-      try Unix.fsync fd with Unix.Unix_error (EINVAL, _, _) -> () )
-
 let temp_prefix = ".blob-"
 
-let put_local ~did ~cid data : unit =
-  let file = local_path ~did ~cid:(Cid.to_string cid) in
-  let dir = Filename.dirname file in
-  Core_unix.mkdir_p dir ~perm:0o755 ;
-  let temp = Filename.temp_file ~temp_dir:dir temp_prefix ".tmp" in
-  try
-    (* the row that points to it can't get to the disk before it does, since a copy
-       in s3 could be deleted right after *)
-    Out_channel.with_open_bin temp (fun oc ->
-        Out_channel.output_bytes oc data ;
-        Out_channel.flush oc ;
-        Unix.fsync (Unix.descr_of_out_channel oc) ) ;
-    Unix.rename temp file ;
-    sync_dir dir
-  with exn ->
-    (try if Sys.file_exists temp then Sys.remove temp with _ -> ()) ;
-    raise exn
+(* for contents that are on their way to where they belong. ones that stay on this server are
+   written to the folder where they'll be, so that they don't have to be copied *)
+let with_new_file ~did (f : Util.Temp_file.t -> 'a Lwt.t) : 'a Lwt.t =
+  let stays_here = not (uploads_to_s3 ()) in
+  let file =
+    Util.Temp_file.create ~prefix:temp_prefix ~has_name:stays_here
+      ~is_hashed:true
+      ( if stays_here then Util.Constants.user_blobs_location did
+        else Util.Constants.data_dir )
+  in
+  Lwt.finalize (fun () -> f file) (fun () -> Util.Temp_file.close file)
 
 let delete_local ~did ~cid : unit =
   let file = local_path ~did ~cid:(Cid.to_string cid) in
   if Sys.file_exists file then Sys.remove file
 
-let run_local f : ('a, error) Lwt_result.t =
-  match%lwt Lwt_preemptive.detach f () with
+let catch_local f : ('a, error) Lwt_result.t =
+  match%lwt f () with
   | result ->
       Lwt.return_ok result
   | exception exn ->
       Lwt.return_error (Refused (Printexc.to_string exn))
 
+let run_local f = catch_local (Lwt_preemptive.detach f)
+
 (* unfinished ones, from when the server stopped while it was writing them *)
 let delete_old_temp_files ~did : (unit, error) Lwt_result.t =
-  let dir = Util.Constants.user_blobs_location did in
-  let hour_ago = Unix.gettimeofday () -. 3600. in
-  let delete name =
-    let file = Filename.concat dir name in
-    if String.starts_with ~prefix:temp_prefix name then
-      try if (Unix.stat file).st_mtime < hour_ago then Sys.remove file
-      with Unix.Unix_error _ | Sys_error _ -> ()
-  in
-  run_local (fun () ->
-      if Sys.file_exists dir then Array.iter delete (Sys.readdir dir) )
-
-let put ~did ~cid ~storage data : (unit, error) Lwt_result.t =
-  let put_s3 key = with_s3 (fun s3 -> s3.put ~key (Bytes.to_string data)) in
-  match storage with
-  | Local ->
-      run_local (fun () -> put_local ~did ~cid data)
-  | S3 ->
-      put_s3 (s3_public_key ~did ~cid)
-  | S3_private key ->
-      put_s3 key
+  catch_local (fun () ->
+      Util.Temp_file.delete_old_ones ~prefix:temp_prefix
+        (Util.Constants.user_blobs_location did) )
 
 (* for a local file, with none if it doesn't exist *)
 let if_exists f : ('a option, error) Lwt_result.t =
@@ -273,6 +249,39 @@ let fetch ~did ~cid ~storage : (Util.Contents.t option, error) Lwt_result.t =
       get_s3 (s3_public_key ~did ~cid)
   | S3_private key ->
       get_s3 key
+
+(* where the contents of a file come from *)
+type source =
+  | New_file of Util.Temp_file.t
+  | Local_file  (** the one that the same blob has on this server *)
+
+let put ~did ~(cid : Cid.t) ~storage source : (unit, error) Lwt_result.t =
+  let path = local_path ~did ~cid:(Cid.to_string cid) in
+  let put_s3 key =
+    with_s3
+    @@ fun s3 ->
+    let open Lwt_result.Syntax in
+    let* contents =
+      match source with
+      | New_file file ->
+          Lwt.return_ok (Util.Temp_file.contents file)
+      | Local_file ->
+          catch_local (fun () -> Util.Contents.of_path path)
+    in
+    s3.put ~key ~sha256:(Bytes.to_string cid.digest.contents) contents
+  in
+  match (storage, source) with
+  | Local, New_file file ->
+      catch_local (fun () -> Util.Temp_file.save file path)
+  | Local, Local_file ->
+      (* it could have been put there by hand a moment ago *)
+      catch_local (fun () ->
+          let%lwt () = Util.Temp_file.sync path in
+          Util.Temp_file.sync (Filename.dirname path) )
+  | S3, _ ->
+      put_s3 (s3_public_key ~did ~cid)
+  | S3_private key, _ ->
+      put_s3 key
 
 (* none if there's no file *)
 let size ~did ~cid ~storage : (int option, error) Lwt_result.t =

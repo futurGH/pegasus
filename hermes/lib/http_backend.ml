@@ -115,10 +115,12 @@ let make_body_reader response ic ~is_at_eof ~error :
 (* sends a request over its own connection, which is closed at the end of the
    response, or when no more of it arrives for [idle_timeout] seconds, or when
    nobody asks for more of it for [unread_timeout] seconds. reading the body fails
-   with [Response_cut_off] if the server doesn't send all of it *)
+   with [Response_cut_off] if the server doesn't send all of it.
+
+   a [body] that's a stream needs its [body_size], or all of it is read first *)
 let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
     ?(max_header_size = 64 * 1024) ?max_size ?(body = Cohttp_lwt.Body.empty)
-    ~headers meth uri =
+    ?body_size ~headers meth uri =
   let module Net = Cohttp_lwt_unix.Net in
   let module Request = Cohttp_lwt_unix.Request in
   let module Response = Cohttp_lwt_unix.Response in
@@ -162,11 +164,18 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
       Lwt_timeout.start timer )
   in
   let close () = Lwt_timeout.stop timer ; close () in
-  let closing_on_error f =
+  let closing_on_error ?(close = close) f =
     try%lwt f ()
     with exn ->
       let%lwt () = close () in
       Lwt.reraise exn
+  in
+  (* the system would still send what it already has of the request, after the caller was
+     told that it failed *)
+  let give_up () =
+    ( try Lwt_unix.setsockopt_optint fd SO_LINGER (Some 0)
+      with Unix.Unix_error _ -> () ) ;
+    close ()
   in
   (* a server can answer and hang up before it has read the whole request. the
      answer can still be read then, unless tls is told that a write failed *)
@@ -207,7 +216,19 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
     |> Input_channel.create
   in
   let write_request () =
-    let%lwt body_length, body = Cohttp_lwt.Body.length body in
+    let%lwt body_length, body =
+      match body_size with
+      | Some size ->
+          let parts = Cohttp_lwt.Body.to_stream body in
+          (* there's no use for the rest if nobody gets it *)
+          let next () =
+            if !hung_up then Lwt.return_none else Lwt_stream.get parts
+          in
+          Lwt.return
+            (Int64.of_int size, Cohttp_lwt.Body.of_stream (Lwt_stream.from next))
+      | None ->
+          Cohttp_lwt.Body.length body
+    in
     let headers = Cohttp.Header.replace headers "Connection" "close" in
     let request =
       Request.make_for_client ~headers ~chunked:false ~body_length meth uri
@@ -232,7 +253,7 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
           ("invalid response from " ^ Uri.to_string uri ^ ": " ^ reason)
   in
   let%lwt response =
-    closing_on_error (fun () ->
+    closing_on_error ~close:give_up (fun () ->
         let reading = read_response () in
         (* the answer can come before all of the body is sent. the rest is still
            sent while the answer is read, until the connection is closed *)

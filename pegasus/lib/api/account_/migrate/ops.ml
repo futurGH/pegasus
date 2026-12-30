@@ -420,11 +420,57 @@ let import_blobs_batch ~address ~did ~cids client =
     | Error _ ->
         Lwt.return [None]
   in
+  let store cid_str mimetype (file : Util.Temp_file.t) =
+    match Cid.of_string cid_str with
+    | Error e ->
+        Log.warn (fun log ->
+            log "migration %s: source returned invalid blob CID %s: %s" did
+              cid_str e ) ;
+        Lwt.return_false
+    | Ok cid when not (User_store.has_hash cid (Util.Temp_file.sha256 file)) ->
+        Log.warn (fun log ->
+            log "migration %s: blob contents do not match CID %s" did cid_str ) ;
+        Lwt.return_false
+    | Ok cid -> (
+      try%lwt
+        let%lwt user_db = User_store.connect did in
+        let%lwt mimetype =
+          match mimetype with
+          | Some mimetype ->
+              Lwt.return mimetype
+          | None -> (
+            match%lwt User_store.get_declared_mimetype user_db cid with
+            | Some mimetype ->
+                Lwt.return mimetype
+            | None ->
+                let%lwt start = Util.Temp_file.read_at file 0 in
+                Lwt.return (Util.Mime_sniff.sniff start) )
+        in
+        let%lwt () = User_store.store_blob user_db cid mimetype file in
+        bytes := !bytes + file.size ;
+        Lwt.return_true
+      with exn ->
+        Log.warn (fun log ->
+            log "migration %s: failed to store blob %s: %s" did cid_str
+              (Printexc.to_string exn) ) ;
+        Lwt.return_false )
+  in
   let fetch_one cid_str =
     let rec attempt ~places remaining =
       let space = List.nth places (remaining mod List.length places) in
-      match%lwt Remote.fetch_blob ?space ~did ~cid:cid_str client with
-      | Error (Wait_until time) ->
+      match%lwt
+        Blob_store.with_new_file ~did (fun file ->
+            match%lwt
+              Remote.fetch_blob ?space ~did ~cid:cid_str client file
+            with
+            | Ok mimetype ->
+                store cid_str mimetype file |> Lwt_result.ok
+            | Error e ->
+                Lwt.return_error e )
+      with
+      | Ok is_stored ->
+          Lwt.return is_stored
+      | Error (Remote.Wait_until time) ->
           wait_until := Some time ;
           Lwt.return_false
       | Error Too_large ->
@@ -440,43 +486,6 @@ let import_blobs_batch ~address ~did ~cids client =
           Log.warn (fun log ->
               log "migration %s: blob %s failed after retries: %s" did cid_str e ) ;
           Lwt.return_false
-      | Ok (data, mimetype) -> (
-        match Cid.of_string cid_str with
-        | Error e ->
-            Log.warn (fun log ->
-                log "migration %s: source returned invalid blob CID %s: %s" did
-                  cid_str e ) ;
-            Lwt.return_false
-        | Ok cid -> (
-            let actual = Cid.create cid.codec data in
-            if not (Cid.equal actual cid) then (
-              Log.warn (fun log ->
-                  log "migration %s: blob contents do not match CID %s" did
-                    cid_str ) ;
-              Lwt.return_false )
-            else
-              try%lwt
-                let%lwt user_db = User_store.connect did in
-                let%lwt mimetype =
-                  match mimetype with
-                  | Some mimetype ->
-                      Lwt.return mimetype
-                  | None ->
-                      User_store.get_declared_mimetype user_db cid
-                      |> Lwt.map (function
-                        | Some mimetype ->
-                            mimetype
-                        | None ->
-                            Util.Mime_sniff.sniff data )
-                in
-                let%lwt _ = User_store.put_blob user_db cid mimetype data in
-                bytes := !bytes + Bytes.length data ;
-                Lwt.return_true
-              with exn ->
-                Log.warn (fun log ->
-                    log "migration %s: failed to store blob %s: %s" did cid_str
-                      (Printexc.to_string exn) ) ;
-                Lwt.return_false ) )
     in
     Lwt_pool.use pool (fun () ->
         if !wait_until <> None || is_late () then Lwt.return_false

@@ -1480,7 +1480,11 @@ let test_deleted_during_tidying db =
         blobs
     in
     (* it waits for an hour before it deletes this one *)
-    let%lwt _ = User_store.write_file us (cid 5) Local (data 5) in
+    let%lwt _ =
+      Blob_store.with_new_file ~did (fun file ->
+          let%lwt () = Util.Temp_file.write file (data 5) in
+          User_store.write_file us (cid 5) Local (New_file file) )
+    in
     let%lwt () = Lwt_list.iter_s (User_store.delete_blob us) blobs in
     let%lwt () =
       if pauses < 0 then User_store.wait_for_tidying us

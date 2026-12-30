@@ -78,9 +78,44 @@ let credentials = Aws_s3.Credentials.make ~access_key:"a" ~secret_key:"b" ()
 let delete endpoint () =
   S3.delete ~credentials ~endpoint ~bucket:"test" ~key:"a" ()
 
-let put endpoint data () =
-  S3.put ~credentials ~endpoint ~bucket:"test" ~key:"a" ~data ()
+let sha256 data = Digestif.SHA256.(to_raw_string (digest_string data))
+
+(* in parts, like a file. [closed] is how often it was closed. it can't be read after that *)
+let contents_of ?(closed = ref 0) ?(read_late = ref false) ?size data :
+    Util.Contents.t =
+  let offset = ref 0 in
+  let read () =
+    if !closed > 0 then read_late := true ;
+    let length = min Util.Contents.chunk_size (String.length data - !offset) in
+    if length = 0 then Lwt.return_none
+    else
+      let part = String.sub data !offset length in
+      offset := !offset + length ;
+      (* others also get a turn while a file is read *)
+      let%lwt () = Lwt.pause () in
+      Lwt.return_some part
+  in
+  { size= Option.value size ~default:(String.length data)
+  ; read
+  ; close= (fun () -> incr closed ; Lwt.return_unit) }
+
+(* data that's in memory, and a file *)
+let put ~timeout endpoint data () =
+  S3.with_timeout timeout
+    (S3.put ~credentials ~endpoint ~bucket:"test" ~key:"a" ~data)
   |> Lwt_result.map ignore
+
+let put_file ~timeout endpoint data () =
+  let closed = ref 0 and read_late = ref false in
+  let%lwt result =
+    S3.put_contents ~credentials ~endpoint ~bucket:"test" ~key:"a" ~timeout
+      ~sha256:(sha256 data)
+      (contents_of ~closed ~read_late data)
+  in
+  check bool "closed" true (!closed > 0) ;
+  let%lwt () = Lwt_unix.sleep 0.02 in
+  check bool "read after that" false !read_late ;
+  Lwt.return result
 
 (* more than what fits into the buffers of both sockets *)
 let large_file = String.make 50_000_000 'x'
@@ -117,12 +152,12 @@ let test_no_answer =
    after its file was deleted *)
 let test_unfinished_upload () =
   List.iter
-    (fun data ->
+    (fun (put, data) ->
       let started, start = Lwt.wait () in
       with_server ~wait:started
         (fun endpoint connections ->
           let%lwt actual =
-            S3.with_timeout 0.2 (put endpoint data) |> error_to_string
+            put ~timeout:0.2 endpoint data () |> error_to_string
           in
           check result "gives up" (Error "timed out") actual ;
           let%lwt () = Lwt_unix.sleep 0.05 in
@@ -132,22 +167,54 @@ let test_unfinished_upload () =
             (String.length received < String.length data) ;
           Lwt.return_unit )
         () )
-    [ large_file
-    ; (* the system has all of this one already, but the server doesn't *)
-      String.make 1_000_000 'x' ]
+    (* the system has all of the second one already, but the server doesn't *)
+    [ (put, large_file)
+    ; (put, String.make 1_000_000 'x')
+    ; (put_file, large_file)
+    ; (put_file, String.make 1_000_000 'x') ]
 
 (* it doesn't have to be sent if the answer doesn't depend on it either *)
-let test_early_answer =
-  with_server ~answer:"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
-    ~wait:(Lwt_unix.sleep 0.05) (fun endpoint connections ->
-      let%lwt actual =
-        S3.with_timeout 5. (put endpoint large_file) |> error_to_string
-      in
-      check result "refused" (Error "forbidden") actual ;
-      let%lwt received = next connections in
-      check bool "incomplete" true
-        (String.length received < String.length large_file) ;
-      Lwt.return_unit )
+let test_early_answer () =
+  List.iter
+    (fun put ->
+      with_server ~answer:"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+        ~wait:(Lwt_unix.sleep 0.05)
+        (fun endpoint connections ->
+          let%lwt actual =
+            put ~timeout:5. endpoint large_file () |> error_to_string
+          in
+          check result "refused" (Error "forbidden") actual ;
+          let%lwt received = next connections in
+          check bool "incomplete" true
+            (String.length received < String.length large_file) ;
+          Lwt.return_unit )
+        () )
+    [put; put_file]
+
+(* for a body that's sent somewhere else *)
+let test_streams () =
+  let read ?size data =
+    let closed = ref 0 in
+    let%lwt parts =
+      contents_of ~closed ?size data
+      |> Util.Contents.to_stream |> Lwt_stream.to_list |> Lwt_result.ok
+      |> fun parts -> Lwt.catch (fun () -> parts) Lwt.return_error
+    in
+    Lwt.return (Result.map (String.concat "") parts, !closed)
+  in
+  let run f = Lwt_main.run f in
+  let data = String.init 200_000 (fun i -> Char.chr (i mod 256)) in
+  List.iter
+    (fun data ->
+      let result, closed = run (read data) in
+      check bool "the same" true (result = Ok data) ;
+      check int "closed at the end" 1 closed )
+    [""; "a"; data] ;
+  List.iter
+    (fun size ->
+      let result, _ = run (read ~size data) in
+      check bool "wrong size" true (result = Error Util.Contents.Wrong_size) )
+    [0; 100; 199_999; 200_001]
 
 let answer ?(body = "<Error><Code>Some</Code><Message>x</Message></Error>")
     status =
@@ -184,6 +251,111 @@ let test_refusals () =
     ; answer "504 Gateway Timeout"
     ; answer ~body:"<html>" "502 Bad Gateway"
     ; answer ~body:"<html>" "504 Gateway Timeout" ]
+
+(* what s3 says is wrong is in the log, or in the error *)
+let test_error_codes () =
+  let logged = ref [] in
+  let report _ level ~over continue message =
+    message (fun ?header:_ ?tags:_ format ->
+        Format.kasprintf
+          (fun text ->
+            if level = Logs.Warning then logged := text :: !logged ;
+            over () ;
+            continue () )
+          format )
+  in
+  let reporter = Logs.reporter () and level = Logs.level () in
+  Logs.set_reporter {report} ;
+  Logs.set_level (Some Logs.Warning) ;
+  Fun.protect ~finally:(fun () ->
+      Logs.set_reporter reporter ; Logs.set_level level )
+  @@ fun () ->
+  let get endpoint =
+    S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a" ~timeout:5.
+      ~max_size:1000
+      ~temp_dir:(Filename.get_temp_dir_name ())
+      ()
+    |> Lwt_result.map ignore
+  in
+  let get_size endpoint =
+    S3.get_size ~credentials ~endpoint ~bucket:"test" ~key:"a" ()
+    |> Lwt_result.map ignore
+  in
+  let put endpoint = put_file ~timeout:5. endpoint "hello" () in
+  List.iter
+    (fun (name, request, status, code, error, log) ->
+      logged := [] ;
+      let body = Printf.sprintf "<Error><Code>%s</Code></Error>" code in
+      with_server ~answer:(answer ~body status)
+        (fun endpoint _ ->
+          let%lwt actual = error_to_string (request endpoint) in
+          check result (name ^ ": " ^ status) (Error error) actual ;
+          Lwt.return_unit )
+        () ;
+      check (list string) (name ^ ": " ^ status ^ ": log") log !logged )
+    [ ( "get"
+      , get
+      , "403 Forbidden"
+      , "SignatureDoesNotMatch"
+      , "forbidden"
+      , ["S3 answered 403 to a GET of /test/a: SignatureDoesNotMatch"] )
+    ; ( "put"
+      , put
+      , "503 Service Unavailable"
+      , "SlowDown"
+      , "throttled"
+      , ["S3 answered 503 to a PUT of /test/a: SlowDown"] )
+    ; ( "size"
+      , get_size
+      , "403 Forbidden"
+      , "Unread"
+      , "forbidden"
+      , ["S3 answered 403 to a HEAD of /test/a: Forbidden"] )
+      (* files that aren't there are nothing special, but all of them can't be missing *)
+    ; ("get", get, "404 Not Found", "NoSuchKey", "not found", [])
+    ; ( "get"
+      , get
+      , "404 Not Found"
+      , "NoSuchBucket"
+      , "unknown error 404: NoSuchBucket"
+      , [] )
+    ; ( "put"
+      , put
+      , "400 Bad Request"
+      , "BadDigest"
+      , "unknown error 400: BadDigest"
+      , [] ) ]
+
+(* s3 always says which version of a file it has now *)
+let test_upload_answers () =
+  List.iter
+    (fun (answer, expected, is_refusal) ->
+      with_server ~answer
+        (fun endpoint _ ->
+          let%lwt actual = put_file ~timeout:5. endpoint "hello" () in
+          ( match actual with
+          | Error e ->
+              check bool "refused" is_refusal (S3.is_refusal e)
+          | Ok () ->
+              () ) ;
+          let%lwt actual = error_to_string (Lwt.return actual) in
+          check result (String.escaped answer) expected actual ;
+          Lwt.return_unit )
+        () )
+    [ ( "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nContent-Length: 0\r\n\r\n"
+      , Ok ()
+      , false )
+    ; ( answer ~body:"" "200 OK"
+      , Error {|failed: Failure("didn't say that it has the file")|}
+      , false )
+    ; (answer "403 Forbidden", Error "forbidden", true)
+    ; (answer "400 Bad Request", Error "unknown error 400: Some", true)
+    ; ( answer ~body:"" "301 Moved Permanently"
+      , Error "unknown error 301: Moved Permanently"
+      , true )
+    ; ( answer ~body:"<html>" "502 Bad Gateway"
+      , Error "unknown error 502: Bad Gateway"
+      , false ) ]
 
 (* looking up the host and connecting can take longer than the timeout *)
 let test_connected_too_late =
@@ -294,7 +466,8 @@ let test_blob_store () =
           string_of_int (String.length contents)
     in
     check_one "put" put (fun s3 ->
-        s3.put ~key:"a" "data" >|= show (fun () -> "done") ) ;
+        s3.put ~key:"a" ~sha256:(sha256 "data") (contents_of "data")
+        >|= show (fun () -> "done") ) ;
     check_one "get" get (fun s3 ->
         match%lwt s3.get ~key:"a" with
         | Ok (Some contents) ->
@@ -379,7 +552,8 @@ let test_blob_store () =
   (* the same way in all requests *)
   let key = "blobs/did:web:localhost%3A80/a" in
   let sent_key = " /test/blobs/did:web:localhost:80/a HTTP/1.1" in
-  check_request "puts" ("PUT" ^ sent_key) (fun s3 -> s3.put ~key "data") ;
+  check_request "puts" ("PUT" ^ sent_key) ~is_ours:true (fun s3 ->
+      s3.put ~key ~sha256:(sha256 "data") (contents_of "data") ) ;
   check_request "gets" ("GET" ^ sent_key) ~is_ours:true (fun s3 -> s3.get ~key) ;
   check_request "asks for the size" ("HEAD" ^ sent_key) ~is_ours:true (fun s3 ->
       s3.size ~key ) ;
@@ -468,7 +642,9 @@ let with_file ?(hangs_up = fun _ -> true) answer f =
       in
       let get () =
         S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a"
-          ~timeout:0.5 ~max_size:1_000_000 ()
+          ~timeout:0.5 ~max_size:1_000_000
+          ~temp_dir:(Filename.get_temp_dir_name ())
+          ()
         |> error_to_string
       in
       f get requests )
@@ -640,8 +816,9 @@ let test_interrupted_file () =
       String.sub answer 0
         (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 4) )
 
-(* all of it is read first then *)
+(* all of it is received first then *)
 let test_unknown_size () =
+  let open_files () = Array.length (Sys.readdir "/dev/fd") in
   let chunked parts =
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
     ^ String.concat ""
@@ -650,7 +827,7 @@ let test_unknown_size () =
            parts )
   in
   let get_all answer =
-    let result = ref (Error "") in
+    let result = ref (Error "") and open_files_before = open_files () in
     with_file ~hangs_up:never
       (fun _ _ -> answer)
       (fun get requests ->
@@ -670,6 +847,7 @@ let test_unknown_size () =
         in
         Lwt.return_unit )
       () ;
+    check int "files open" open_files_before (open_files ()) ;
     !result
   in
   check bool "all of it" true
@@ -786,9 +964,12 @@ let () =
         ; test_case "unfinished upload" `Quick test_unfinished_upload
         ; test_case "early answer" `Quick test_early_answer
         ; test_case "refusals" `Quick test_refusals
+        ; test_case "answers to uploads" `Quick test_upload_answers
+        ; test_case "what's wrong" `Quick test_error_codes
         ; test_case "connected too late" `Quick test_connected_too_late ] )
     ; ( "files"
-      , [ test_case "whole files" `Quick test_file
+      , [ test_case "sent" `Quick test_streams
+        ; test_case "whole files" `Quick test_file
         ; test_case "interrupted" `Quick test_interrupted_file
         ; test_case "unknown size" `Quick test_unknown_size
         ; test_case "after a break" `Quick test_break

@@ -46,6 +46,7 @@ module Http_backend : sig
     -> ?max_header_size:int
     -> ?max_size:int
     -> ?body:Cohttp_lwt.Body.t
+    -> ?body_size:int
     -> headers:Cohttp.Header.t
     -> Cohttp.Code.meth
     -> Uri.t
