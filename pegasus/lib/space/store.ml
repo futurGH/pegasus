@@ -1791,22 +1791,6 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
 
 (* imports of what an account had on another server *)
 
-(* [items] a few at a time: at most [max_length], or [max_size] bytes *)
-let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
-  let rec take batch length total items () =
-    if length >= max_length || total >= max_size then
-      Lwt.return (Lwt_seq.Cons (List.rev batch, take [] 0 0 items))
-    else
-      match%lwt items () with
-      | Lwt_seq.Cons (item, rest) ->
-          take (item :: batch) (length + 1) (total + size item) rest ()
-      | Nil when length = 0 ->
-          Lwt.return Lwt_seq.Nil
-      | Nil ->
-          Lwt.return (Lwt_seq.Cons (List.rev batch, Lwt_seq.empty))
-  in
-  take [] 0 0 items
-
 (* calls [save] with every batch of [items], which are sorted by [key], and with the
    range of keys that nothing else in it can have: they come after [after], and not after
    [upto]. the last range has no items *)
@@ -1822,7 +1806,7 @@ let iter_ranges ~key ~size items (save : after:string -> upto:string -> _) :
         go upto rest
   in
   go ""
-    (in_batches items ~max_length:!writes_per_batch ~max_size:(1024 * 1024)
+    (Util.in_batches items ~max_length:!writes_per_batch ~max_size:(1024 * 1024)
        ~size )
 
 (* saves [records] at once, whatever is at their paths *)

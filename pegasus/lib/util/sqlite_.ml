@@ -130,6 +130,39 @@ let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
 let uri_of_file file =
   Uri.make ~scheme:"sqlite3" ~path:(Uri.pct_encode ~component:`Path file) ()
 
+(* sqlite deletes its temporary files as soon as it has opened them. /tmp can be a part of
+   the memory, and imports check how much space there is here *)
+let () =
+  if Sys.getenv_opt "SQLITE_TMPDIR" = None then
+    Unix.putenv "SQLITE_TMPDIR" Constants.data_dir
+
+(* a database in a temporary file, for what could be too large for the memory. it's gone
+   once [f] is done *)
+let with_temporary (f : Caqti_lwt.connection -> 'a Lwt.t) : 'a Lwt.t =
+  let run conn =
+    let open Lwt_result.Syntax in
+    let module C = (val conn : Caqti_lwt.CONNECTION) in
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    (* it's never committed, or every change would have to be written right away. what was
+       there before a transaction goes into the journal, which is nothing here *)
+    let* _ =
+      C.find ((unit ->! string) ~oneshot:true "PRAGMA journal_mode=MEMORY") ()
+    in
+    let* () = C.start () in
+    Lwt.finalize
+      (fun () -> Lwt.map Result.ok (f conn))
+      (fun () ->
+        (* gives the space back. after an error, caqti can't close the database until the
+           next garbage collection *)
+        Lwt.map ignore (C.rollback ()) )
+  in
+  match%lwt Caqti_lwt_unix.with_connection (Uri.make ~scheme:"sqlite3" ()) run with
+  | Ok result ->
+      Lwt.return result
+  | Error e ->
+      raise (Caqti_error.Exn e)
+
 (* gives [f] an sqlite handle, and closes it afterwards. nothing is changed about the
    database's settings.
 

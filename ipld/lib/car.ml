@@ -90,11 +90,14 @@ let collect_stream (stream : stream) : bytes Lwt.t =
 let blocks_to_car (root : Cid.t) (blocks : block_stream) : bytes Lwt.t =
   blocks_to_stream root blocks |> collect_stream
 
-(* reads a car stream into a series of blocks
-   returns (roots, blocks) *)
-let read_car_stream (stream : stream) : (Cid.t list * block_stream) Lwt.t =
+(* it's decoded, which takes up a lot more memory *)
+let max_header_size = 64 * 1024
+
+(* reads a car stream into a series of blocks, each with its cid in up to
+   [max_section_size] bytes. returns (roots, blocks) *)
+let read_car_stream ?(max_section_size = 64 * 1024 * 1024) (stream : stream) :
+    (Cid.t list * block_stream) Lwt.t =
   let open Lwt.Infix in
-  let max_section_size = 64 * 1024 * 1024 in
   let reader = Byte_reader.of_stream stream in
   let read_exact n =
     if n < 0 || n > max_section_size then
@@ -143,6 +146,8 @@ let read_car_stream (stream : stream) : (Cid.t list * block_stream) Lwt.t =
     match header_size_opt with
     | None ->
         failwith "could not parse car header"
+    | Some n when n > max_header_size ->
+        failwith "CAR header is too large"
     | Some n ->
         n
   in
