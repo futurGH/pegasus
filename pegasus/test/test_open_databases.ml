@@ -416,10 +416,8 @@ let execute file sql =
 (* like after an update *)
 let test_failing_migration =
   with_db (fun db ->
-      let undo =
-        "DELETE FROM schema_migrations WHERE id = (SELECT MAX(id) FROM \
-         schema_migrations WHERE id < 10000);"
-      in
+      (* it adds a column, which fails if it's there already *)
+      let name = "space_registration_credential" in
       let applied = ref [] in
       let%lwt () =
         change_file (fun file ->
@@ -431,29 +429,21 @@ let test_failing_migration =
             applied := migrations ;
             let%lwt () = settle () in
             let%lwt () = User_store.with_closed did Lwt.return in
-            execute file undo )
-      in
-      let last =
-        List.filter
-          (fun (m : Migrations.migration) ->
-            m.id < Migrations.first_code_migration )
-          !applied
-        |> List.fold_left
-             (fun last (m : Migrations.migration) -> Int.max last m.id)
-             0
+            execute file
+              (Printf.sprintf "DELETE FROM schema_migrations WHERE name = '%s';"
+                 name ) )
       in
       check_broken db
-        ~expected:
-          "failed to run migration space_registration_credential: duplicate"
+        ~expected:(Printf.sprintf "failed to run migration %s: duplicate" name)
         ~repair:(fun () ->
-          let {name; applied_at; _} : Migrations.migration =
-            List.find (fun (m : Migrations.migration) -> m.id = last) !applied
+          let {id; applied_at; _} : Migrations.migration =
+            List.find (fun (m : Migrations.migration) -> m.name = name) !applied
           in
           execute (file_of did)
             (Printf.sprintf
                "INSERT INTO schema_migrations (id, name, applied_at) VALUES \
                 (%d, '%s', %d);"
-               last name applied_at ) ) )
+               id name applied_at ) ) )
 
 let list_repos db =
   let req = Dream.request ~target:"/xrpc/test" "" in
