@@ -211,7 +211,7 @@ let check_account ~operations counts (actor : actor) db =
   | Ok (Blocked obstacle) ->
       let hint =
         match (obstacle, actor.kem_key) with
-        | (Did_web | No_rotation_key), Some key ->
+        | (Did_web | No_rotation_key | Unreplaceable_key), Some key ->
             ". The key is " ^ Plc.did_key_of_multikey key
         | Removed, _ ->
             to_put_back

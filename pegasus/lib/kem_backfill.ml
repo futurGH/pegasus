@@ -33,6 +33,7 @@ module Types = struct
     | Moved
     | No_rotation_key
     | Foreign_key
+    | Unreplaceable_key  (** like [Foreign_key], and without our rotation key *)
     | Removed
 end
 
@@ -302,8 +303,11 @@ let find_in_plc ?endpoint ~permission (actor : Data_store.Types.actor) =
         match List.assoc_opt Plc.kem_method op.verification_methods with
         | Some _ as listed when listed = held ->
             Ok Listed
-        | _ when not (List.mem rotation_key op.rotation_keys) ->
-            Ok (Blocked No_rotation_key)
+        | listed when not (List.mem rotation_key op.rotation_keys) ->
+            Ok
+              (Blocked
+                 (if listed = None then No_rotation_key else Unreplaceable_key)
+              )
         | Some _ when permission <> Replace ->
             Ok (Blocked Foreign_key)
         | None when permission <> Restore && had_key ~held past ->
@@ -503,6 +507,10 @@ let obstacle_to_string = function
   | Foreign_key ->
       "its DID document has a KEM key that this server doesn't have, so apps \
        can't read what it has in spaces"
+  | Unreplaceable_key ->
+      "its DID document has a KEM key that this server doesn't have, so apps \
+       can't read what it has in spaces, and only its owner can replace the \
+       key, because this server's rotation key isn't in the document"
   | Removed ->
       "its DID document had a KEM key before, which has been removed"
 
@@ -553,16 +561,20 @@ let process ?endpoint ~did db : outcome Lwt.t =
             finish Published None
         | Obstructed obstacle ->
             let reason = obstacle_to_string obstacle in
-            if obstacle = Foreign_key then
-              (* happens after an older main database was restored *)
-              Log.warn (fun log ->
-                  log
-                    "no KEM key added for %s: %s. run kem-keys publish %s to \
-                     replace it"
-                    did reason did )
-            else
-              Log.info (fun log ->
-                  log "no KEM key added for %s: %s" did reason ) ;
+            ( match obstacle with
+            (* these happen after an older main database was restored *)
+            | Foreign_key ->
+                Log.warn (fun log ->
+                    log
+                      "no KEM key added for %s: %s. run kem-keys publish %s to \
+                       replace it"
+                      did reason did )
+            | Unreplaceable_key ->
+                Log.warn (fun log ->
+                    log "no KEM key added for %s: %s" did reason )
+            | _ ->
+                Log.info (fun log ->
+                    log "no KEM key added for %s: %s" did reason ) ) ;
             finish Skipped (Some reason)
         | Rejected reason ->
             Log.err (fun log ->

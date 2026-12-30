@@ -93,7 +93,8 @@ let renew did db : unit Lwt.t =
         (fun space -> save (fun tx -> Store.renew_repo tx space ~previous:None))
         repos
 
-(* the spaces of others that an account here has a repo in *)
+(* the spaces of others that an account here has a repo in. none if they can't be looked up.
+   that doesn't have to work for the others to be done *)
 let list_repos did : Space_uri.space list Lwt.t =
   let list conn =
     let open Lwt_result.Syntax in
@@ -103,15 +104,30 @@ let list_repos did : Space_uri.space list Lwt.t =
       Store.Queries.list_repos conn
       |> Lwt_result.map (List.filter_map Space_uri.parse_space)
   in
+  let failed reason =
+    if User_store.has_file did then
+      Log.err (fun log ->
+          log
+            "couldn't look up which spaces %s has written to: %s. their lists \
+             of writers can be out of date until it writes to them again"
+            did reason ) ;
+    Lwt.return_nil
+  in
   match%lwt User_store.peek did list with
   | Ok repos ->
       Lwt.return
         (List.filter
            (fun (space : Space_uri.space) -> space.authority <> did)
            repos )
-  (* that's in the log anyway whenever it's needed *)
-  | Error _ ->
-      Lwt.return_nil
+  | Error reason ->
+      failed reason
+  | exception (Lwt.Canceled as exn) ->
+      Lwt.reraise exn
+  | exception exn ->
+      failed
+        (Option.value
+           (Util.Sqlite.explain_error exn)
+           ~default:(Printexc.to_string exn) )
 
 (* one account with trouble doesn't keep the others from this. returns the ones that it
    worked for *)
@@ -169,14 +185,15 @@ let tell_others ~is_main_restored ~dids ~restored db : unit Lwt.t =
           db )
   in
   Outbox.wake () ;
-  (* if the server is stopped before this, or something didn't work, all of it is done again
-     the next time that it's started *)
+  (* if the server is stopped before this, or the notices couldn't be saved, all of it is
+     done again the next time that it's started *)
   if List.compare_lengths told others < 0 then Lwt.return_unit
   else
     let%lwt _ =
       for_each "finish restoring the database" renewed (fun did ->
-          let%lwt {db; _} = User_store.connect did in
-          Util.Sqlite.use_pool db forget_mark )
+          let%lwt store = User_store.connect did in
+          User_store.with_write_lock store (fun () ->
+              Util.Sqlite.use_pool store.db forget_mark ) )
     in
     let%lwt () = Util.Sqlite.use_pool db forget_mark in
     Log.info (fun log -> log "finished telling others what was restored") ;

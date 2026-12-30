@@ -128,8 +128,10 @@ To restore a backup:
 4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/store/{account}.db`. `{account}` is a DID with `_` instead of `:`.
 5. If an account has a `did:web` with a port, put the colon before the port back, like in `store/did_web_example.com:8080.db`.
 6. If any blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`), and run it again if it reports errors. It finds blobs that were moved after the backup was made, and deletes files that were waiting to be deleted. Until you do this, the PDS doesn't move or delete anything in S3. Don't go back to the databases from step 2 afterwards. Files that were uploaded after the backup was made stay in the bucket.
-7. Start the PDS. It recognizes the backups that it made itself, and tells apps and other servers what your accounts have in [spaces](#spaces) now. If you've restored any other copy, [say so](#other-copies) before this step.
-8. Run `pegasus kem-keys check` (with Docker, `docker compose exec pds pegasus kem-keys check`). It finds accounts whose second key was added after the backup was made. Apps can't read what these have in spaces until you've [replaced it](pegasus/docs/kem-key-backfill.md#after-restoring-an-older-pegasusdb).
+7. If the backup is from before you updated to a version that has `pegasus mark-restored`, or you've used any other copy, run that now, like [below](#other-copies). The PDS recognizes newer backups by itself.
+8. Start the PDS. It tells apps and other servers what your accounts have in [spaces](#spaces) now.
+9. Run `pegasus kem-keys check` (with Docker, `docker compose exec pds pegasus kem-keys check`). It finds accounts whose second key was added after the backup was made. Apps can't read what these have in spaces until you've [replaced it](pegasus/docs/kem-key-backfill.md#after-restoring-an-older-pegasusdb).
+10. If any accounts have moved to another server since the backup was made, they're active here again, so deactivate them at `/admin/users`. `kem-keys check` says that their DID document belongs to another server.
 
 If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one. Then it's one of the [other copies](#other-copies).
 
@@ -139,7 +141,7 @@ To only restore one account, stop the PDS, and replace the account's `.db` file 
 
 #### <a id="other-copies"></a>Other copies
 
-The PDS can't tell that a database is older than it should be if it didn't make that copy itself, for example if you've copied `PDS_DATA_DIR`, gone back to a snapshot of the disk, or recovered a damaged database. Apps and other servers ignore some of what's in [spaces](#spaces) then, because they've already seen something newer. So after you've put the copies in their place, and before you start the PDS, run `pegasus mark-restored` (with Docker, `docker compose run --rm pds mark-restored`), or `pegasus mark-restored {did}` if you've only replaced the database of one account. There's no harm in doing it when it wasn't needed.
+The PDS can't tell that a database is older than it should be if it didn't make that copy itself, for example if you've copied `PDS_DATA_DIR`, gone back to a snapshot of the disk, or recovered a damaged database. It also can't tell with backups from versions that didn't have the command below. Apps and other servers ignore some of what's in [spaces](#spaces) then, because they've already seen something newer. So after you've put the copies in their place, and before you start the PDS, run `pegasus mark-restored` (with Docker, `docker compose run --rm pds mark-restored`), or `pegasus mark-restored {did}` if you've only replaced the database of one account. There's no harm in doing it when it wasn't needed.
 
 Only copy databases while the PDS is stopped, and copy the files that end in `-wal` along with them.
 
@@ -166,7 +168,7 @@ Each account needs a second key in its DID document, which apps use to check wha
 1. Set `PDS_SPACES_ENABLED=false` before you update.
 2. Update, and start the PDS.
 3. Follow [these steps](pegasus/docs/kem-key-backfill.md#running-it) to add the keys.
-4. Remove the setting, and restart the PDS.
+4. Remove the setting, and start the PDS again. With Docker, run `docker compose up -d`, because `docker compose restart` keeps the old settings.
 
 If you use your own `docker-compose.yaml`, make sure that it passes `PDS_SPACES_ENABLED` and `PDS_SPACES_LOG_DAYS` on to the container like [the one here](docker-compose.yaml) does. Otherwise they have no effect. The PDS logs whether spaces are on when it starts.
 

@@ -35,6 +35,8 @@ Accounts whose keys were made or published after the backup have another key in 
 
 If there's a newer copy of the database that can still be read, use that one instead. Otherwise, run `pegasus kem-keys generate`, back up the database, and publish each of these accounts by itself. The server also logs a warning with the command when such an account uses a space.
 
+This doesn't work if the server's rotation key isn't in the document. Then only the account's owner can replace the key, with the one that `check` shows.
+
 ## What can go wrong
 
 Each update is a signed operation in a public, append-only log, against the identity of an account we don't own. These are the failures that the procedure is built around:
@@ -81,7 +83,7 @@ For each account, the server:
 | Published | The document lists our key | Go to step 7 if an earlier attempt may have submitted it without getting that far, otherwise to step 8 |
 | Ready | `did:plc`, names our signing key and address, includes our rotation key, no KEM key | Continue |
 | Moved | The document names another signing key or server | Skip |
-| No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key |
+| No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key, or replace the one that's there |
 | Foreign key | The document lists a KEM key that isn't ours | Skip, unless an admin publishes this account by itself |
 | Removed | An earlier operation has our key, or any KEM key since the account came to this server, but the latest one has none | Skip, unless an admin publishes this account by itself |
 | Tombstoned | The latest operation is a tombstone | Skip |

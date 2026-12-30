@@ -7,36 +7,44 @@ type outcome =
   | Arrived
   | Not_owed  (** it isn't true anymore *)
   | Refused of string  (** there's no point in trying again *)
-  | Refused_for_now of string  (** that could be over soon *)
+  | Refused_for_now of string  (** that could be over soon, or not be from it *)
   | Failed of string  (** there was no answer *)
   | On_hold  (** the account that it's from is deactivated *)
 
-(* why the authority of a space doesn't want to know about a repo, however often it's told.
-   other implementations have no name of their own for someone who may not write.
+(* how often a notice is tried at least, also after its time is over, which can be because
+   the server wasn't running. with the usual delays, that takes an hour or two, or more
+   than a day if it's for an app *)
+let min_attempts = 8
+
+(* whether the authority of a space doesn't want to know about a repo, however often it's
+   told. [attempts] is how many have failed before.
+
+   the authority can have moved a moment ago, which this server only finds out if it looks
+   that up again half a minute later. so nothing is final the first time. other
+   implementations have no name of their own for someone who may not write, and that one
+   can also be from what's in front of the server.
 
    everything else can be over a minute later, and nobody would notice if this was given up:
    the clock of one of the servers is wrong, a key that was replaced is still known there,
    or what's in front of the server has a problem *)
-let is_final = function
-  | "SpaceNotFound" | "SpaceDeleted" | "Forbidden" ->
-      true
+let is_final error ~attempts =
+  match error with
+  | "SpaceNotFound" | "SpaceDeleted" ->
+      attempts > 0
+  | "Forbidden" ->
+      attempts + 1 >= min_attempts
   | _ ->
       false
 
-(* tells the authority of a space about the state of [actor]'s repo in it. the authority
-   can have moved a moment ago, which this server only finds out if it looks that up again
-   half a minute later. so nothing is final [the_first_time], except for on this server *)
+(* tells the authority of a space about the state of [actor]'s repo in it *)
 let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
-    ({rev; hash} : Store.repo) ~the_first_time db : outcome Lwt.t =
+    ({rev; hash} : Store.repo) ~attempts db : outcome Lwt.t =
   let data = Lthash.digest hash in
-  let refused reason =
-    if the_first_time then Refused_for_now reason else Refused reason
-  in
   let outcome_of_answer : Remote.answer -> outcome = function
     | Accepted _ ->
         Arrived
-    | Rejected {reason; error= Some error} when is_final error ->
-        refused reason
+    | Rejected {reason; error= Some error} when is_final error ~attempts ->
+        Refused reason
     | Rejected {reason; _} ->
         Refused_for_now reason
     | Unavailable reason ->
@@ -44,7 +52,9 @@ let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
   in
   let tell : Remote.host -> outcome Lwt.t = function
     | Nowhere ->
-        Lwt.return (refused "the account isn't on this server")
+        let reason = "the account isn't on this server" in
+        Lwt.return
+          (if attempts > 0 then Refused reason else Refused_for_now reason)
     | Here _ -> (
       match%lwt
         Changes.receive space ~is_here:true ~repo:actor.did ~rev ~data db
@@ -87,8 +97,9 @@ let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
       | _ ->
           Lwt.return outcome )
 
-(* apps don't have to know anything to understand what they're told. so if one refuses that
-   itself, it doesn't want it *)
+(* an app that doesn't want to know this is told a few more times, since nothing shows
+   whether it was the app that refused. what's in front of it can have names for errors too,
+   and an app that never hears that a space was deleted keeps everything in it *)
 let tell_app ({endpoint; token} : Store.registration) ~space update :
     outcome Lwt.t =
   let open Lexicon.NotifySpaceUpdate.Main in
@@ -99,9 +110,7 @@ let tell_app ({endpoint; token} : Store.registration) ~space update :
     ( match answer with
     | Accepted _ ->
         Arrived
-    | Rejected {reason; error= Some _} ->
-        Refused reason
-    | Rejected {reason; error= None} ->
+    | Rejected {reason; _} ->
         Refused_for_now reason
     | Unavailable reason ->
         Failed reason )
@@ -124,7 +133,7 @@ let deliver ({did; space= uri; kind; attempts; _} : Outbox.notice) db :
         | None ->
             Lwt.return Not_owed
         | Some repo ->
-            tell_authority actor space repo ~the_first_time:(attempts = 0) db )
+            tell_authority actor space repo ~attempts db )
       | Space_deleted app -> (
         match%lwt read (fun conn -> Store.get_space conn space) with
         | Some (Deleted _) ->
@@ -139,8 +148,7 @@ let deliver ({did; space= uri; kind; attempts; _} : Outbox.notice) db :
           then tell_app app ~space:uri (RegistrationExpired {space_rev})
           else Lwt.return Not_owed )
 
-(* an app that can't be told that its registration has expired, or doesn't want to be,
-   isn't told anything anymore *)
+(* an app that can't be told that its registration has expired isn't told anything anymore *)
 let give_up (notice : Outbox.notice) db : unit Lwt.t =
   let%lwt () =
     match (notice.kind, Space_uri.parse_space notice.space) with
@@ -152,10 +160,6 @@ let give_up (notice : Outbox.notice) db : unit Lwt.t =
         Lwt.return_unit
   in
   Outbox.remove notice db
-
-(* also after its time is over, which can be because the server wasn't running. with the
-   usual delays, that takes a few hours, or more than a day if it's for an app *)
-let min_attempts = 8
 
 let process (notice : Outbox.notice) db : unit Lwt.t =
   let started = Unix.gettimeofday () in

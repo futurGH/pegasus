@@ -129,7 +129,8 @@ let delete_registrations (space : Space_uri.space)
    it's nobody else's business that there is one. [limit_new_writers] is called before
    one is added that the space's authority has never heard of. [is_here] is whether the
    repo is on this server too. its rev is right then, also if it's from when the clock was
-   ahead
+   ahead. if it's on another server since, that one's revs can be lower, and are the right
+   ones
 
    a writer that was removed is only back with a newer rev than before. but after a few
    days, nobody knows that rev anymore, see retention.ml. so then the last thing that they
@@ -176,10 +177,12 @@ let receive ?(limit_new_writers = ignore) ?(is_here = false)
             let%lwt () = Store.put_writer tx space ~did:repo ~rev ~data in
             Lwt.return_none
           in
+          let is_known =
+            Option.fold known ~none:false ~some:(fun known ->
+                known = rev || (known > rev && not (Clock.is_in_future known)) )
+          in
           match policy with
-          | _
-            when Option.fold known ~none:false ~some:(fun known -> known >= rev)
-            ->
+          | _ when is_known ->
               Lwt.return_none
           | Error _ ->
               Store.space_not_found ()

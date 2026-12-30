@@ -547,11 +547,11 @@ let test_answers db origin =
       (fun (status, error) ->
         answer_error notify_repo_update status error ;
         expect_after 2 error ~is_final:true )
-      [ (400, "SpaceNotFound")
-      ; (404, "SpaceNotFound")
-      ; (400, "SpaceDeleted")
-      ; (403, "Forbidden") ]
+      [(400, "SpaceNotFound"); (404, "SpaceNotFound"); (400, "SpaceDeleted")]
   in
+  (* that's also what something in front of the server can say *)
+  answer_error notify_repo_update 403 "Forbidden" ;
+  let%lwt () = expect_after 8 "Forbidden" ~is_final:true in
   (* what the server says can be different soon *)
   let%lwt () =
     Lwt_list.iter_s
@@ -936,7 +936,7 @@ let test_moved_authority db origin =
   (* it says no, and is still the one to ask *)
   publish forum ~endpoint:origin ;
   make_known forum ;
-  answer_error notify_repo_update 403 "Forbidden" ;
+  answer_error notify_repo_update 400 "SpaceDeleted" ;
   forget_received () ;
   let%lwt _ = put db lobby path ~value:(record "d") in
   let%lwt () = run db in
@@ -2040,6 +2040,20 @@ let test_same_server db _ =
         fail "no writer"
   in
   let%lwt () = check_outbox db "nothing left" [] in
+  (* someone who was here at that time, and has lower revs on another server now *)
+  let%lwt () = tell db (notice space) in
+  let%lwt authority = User_store.connect did in
+  let%lwt () =
+    execute authority.db
+      (Printf.sprintf "UPDATE space_writer SET repo_rev = '%s' WHERE did = '%s'"
+         later reader_did )
+  in
+  let now = rev_at !time in
+  let%lwt () = tell db (notice space ~rev:now) in
+  let expected = [(other_did, Some rev); (reader_did, Some now)] in
+  let%lwt () = check_writers "the right one" space expected in
+  let%lwt () = tell db (notice space ~rev:(rev_at (!time - hour))) in
+  let%lwt () = check_writers "an old one" space expected in
   let%lwt own = create_space db "own2" in
   let%lwt _ = write own in
   let%lwt () = check_writers "not allowed" own [] in
@@ -3341,6 +3355,8 @@ let app_schedule =
   (* 72 hours are over after 67:11 + 12 hours *)
   [1; 11; 71; 431; 1151; 1871; 2591; 3311; 4031; 4751]
 
+let lose_notices db = execute db "DELETE FROM space_notice"
+
 let test_expiry_retries db origin =
   set_up_app () ;
   let%lwt space = create_public db in
@@ -3369,13 +3385,19 @@ let test_expiry_retries db origin =
         check_outbox db (string_of_int status) [("expired", space, "secret")] )
       [404; 403]
   in
-  (* an app that doesn't want to renew it says no *)
+  (* so an app that doesn't want to renew it is told as often as any other *)
+  let%lwt () = lose_notices db in
+  forget_received () ;
+  let%lwt start = expire_one () in
   answer_error notify_space_update 400 "InvalidToken" ;
   let%lwt () = run db in
-  let%lwt () = check_outbox db "refused" [] in
-  let%lwt () = check_registrations "dropped at once" space [] in
-  (* not if it registered while it was told *)
+  let%lwt () = check_attempts db ~count ~start app_schedule in
+  let%lwt () = check_registrations "refused" space [] in
+  (* not if it registered while it was told for the last time *)
   let%lwt _ = expire_one () in
+  let%lwt () =
+    execute db "UPDATE space_notice SET attempts = 7, expires_at = 1"
+  in
   let%lwt store = User_store.connect did in
   answer_with notify_space_update (fun _ ->
       let%lwt () =
@@ -3460,6 +3482,28 @@ let test_deletion db origin =
   let start = !time in
   let%lwt () = execute db "DELETE FROM space_notice WHERE token <> 'active'" in
   let%lwt () = check_attempts db ~count ~start app_schedule in
+  (* something in front of an app can have names for errors too *)
+  time := Util.Time.now_ms () ;
+  let%lwt _ = create_public db in
+  let%lwt _ = register db space origin in
+  let%lwt _ = delete () in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (status, error) ->
+        answer_error notify_space_update status error ;
+        let%lwt () = run db in
+        let%lwt () = advance day in
+        check_outbox db error [("deleted", space, "secret")] )
+      [ (404, "Not Found")
+      ; (403, "Forbidden")
+      ; (501, "MethodNotImplemented")
+      ; (400, "InvalidToken") ]
+  in
+  set_up_app () ;
+  forget_received () ;
+  let%lwt () = run db in
+  let%lwt () = check_outbox db "told in the end" [] in
+  check int "once" 1 (count_received notify_space_update ()) ;
   (* a space that's created again isn't gone *)
   time := Util.Time.now_ms () ;
   let%lwt _ = create_public db in
@@ -3961,7 +4005,6 @@ let test_random_changes db origin =
     (List.nth revs (List.length revs - 1)) ;
   Lwt.return_unit
 
-(* neither secrets nor which spaces there are *)
 (* databases that were replaced with older copies *)
 
 let copy_of ?(is_ours = true) did =
@@ -4001,8 +4044,6 @@ let check_marks db what expected =
   let%lwt marks = Lwt_list.map_s is_marked [did; other_did] in
   let%lwt main = is_main_marked db in
   Lwt.return (check (list bool) (what ^ ", marks") expected (main :: marks))
-
-let lose_notices db = execute db "DELETE FROM space_notice"
 
 let write_there db ~repo space text = write_as ~repo db space ~text
 
@@ -4234,6 +4275,45 @@ let test_restoring_with_trouble db _ =
   in
   try_with "missing" (fun () -> Lwt.return (remove_store other_did))
 
+(* a database that can't be opened for now doesn't make every start tell everyone about
+   everything again. it has a mark of its own if it was restored *)
+let test_restoring_later db _ =
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt _ = put db space path in
+  let%lwt () = write_there db ~repo:other_did space "a" in
+  let%lwt () = run db in
+  let%lwt _ = Space.Restored.mark_all () in
+  let%lwt () = stop other_did in
+  let in_the_way = Util.Constants.user_db_filepath other_did ^ "-wal" in
+  Unix.symlink "/nowhere/a" in_the_way ;
+  let%lwt () =
+    match%lwt is_marked other_did with
+    | exception Caqti_error.Exn _ ->
+        Lwt.return_unit
+    | _ ->
+        fail "it can be opened"
+  in
+  let%lwt before = get_latest space in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = is_main_marked db >|= check bool "all done" false in
+  let%lwt () = is_marked did >|= check bool "done" false in
+  let%lwt renewed = get_latest space in
+  check bool "renewed" true (renewed.rev > before.rev) ;
+  let%lwt () = Space.Restored.run db in
+  let%lwt again = get_latest space in
+  check string "only once" renewed.rev again.rev ;
+  Sys.remove in_the_way ;
+  let%lwt () = is_marked other_did >|= check bool "still marked" true in
+  let%lwt before = get_latest ~repo:other_did space in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = check_marks db "in the end" [false; false; false] in
+  let%lwt after = get_latest ~repo:other_did space in
+  check bool "it's renewed too" true (after.rev > before.rev) ;
+  check_listed "listed" space
+
 (* copies that the server didn't make have to be marked by an admin *)
 let test_marking db _ =
   let mark did = Space.Restored.mark_account did in
@@ -4297,6 +4377,7 @@ let test_restored_while_deactivated db origin =
   Lwt.return
     (check int "once it's back" 1 (count_received notify_repo_update ()))
 
+(* neither secrets nor which spaces there are *)
 let test_logs db origin =
   let logged = Buffer.create 1000 in
   let report src _level ~over k msgf =
@@ -4448,6 +4529,7 @@ let () =
         ; test "of the whole server" test_restored_server
         ; test "interrupted" test_restoring_interrupted
         ; test "damaged databases" test_restoring_with_trouble
+        ; test "one that can't be opened" test_restoring_later
         ; test "marked by an admin" test_marking
         ; test "while deactivated" test_restored_while_deactivated ] )
     ; ( "everything"

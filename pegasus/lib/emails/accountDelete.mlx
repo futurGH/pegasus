@@ -8,8 +8,7 @@ let describe_spaces ~spaces ~is_active =
   in
   if spaces = 0 then None
   else if is_active then
-    Some
-      (Printf.sprintf "This also deletes %s, for everyone in %s." your them)
+    Some (Printf.sprintf "This also deletes %s, for everyone in %s." your them)
   else
     Some
       (Printf.sprintf

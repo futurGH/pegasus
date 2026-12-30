@@ -1140,7 +1140,7 @@ let test_replaced ~endpoint directory =
   in
   refuse "not-ours-to-change"
     (fun op -> {op with rotation_keys= [new_did_key ()]})
-    No_rotation_key
+    Unreplaceable_key
 
 let test_hold ~endpoint directory =
   let did = new_account directory "alice" in

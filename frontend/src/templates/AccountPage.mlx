@@ -121,14 +121,14 @@ let[@react.component] make
   let fileInputRef : Dom.element Js.nullable React.ref =
     useRef Js.Nullable.null
   in
-  let spacesNote =
+  let spacesNote ~className =
     if spaces = 0 then null
     else
       let your, them =
         if spaces = 1 then ("your space", "it")
         else ("your " ^ string_of_int spaces ^ " spaces", "them")
       in
-      <p className="text-mist-100">
+      <p className>
         (string
            ( ( if deactivated then
                  "Unless you've moved to another server, this also deletes "
@@ -225,7 +225,7 @@ let[@react.component] make
                           (string
                              "Enter the confirmation code sent to your email." )
                         </p>
-                        spacesNote
+                        (spacesNote ~className:"text-mist-100 text-sm")
                         <Input
                           name="token"
                           label="Confirmation code"
@@ -266,7 +266,7 @@ let[@react.component] make
                              "This action is irreversible. A confirmation code \
                               will be sent to your email." )
                         </p>
-                        spacesNote
+                        (spacesNote ~className:"text-mist-100")
                         (showError deleteErrorState)
                         <div className="flex flex-row gap-x-3 mt-2">
                           <Button
