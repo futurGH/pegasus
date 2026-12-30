@@ -156,6 +156,7 @@ let view_handler =
                     else "inline"
                   in
                   Util.Http.send_contents blob.contents
+                    ~what:(User_store.describe_blob user_db cid)
                     ~headers:
                       [ ("Content-Type", Blob_store.content_type blob.mimetype)
                       ; ("Content-Disposition", content_disposition)

@@ -3,7 +3,7 @@
 type t =
   { size: int
   ; read: unit -> string option Lwt.t  (** the next part, none at the end *)
-  ; close: unit -> unit Lwt.t }
+  ; close: unit -> unit Lwt.t  (** can be called again *) }
 
 exception Wrong_size
 
@@ -56,9 +56,49 @@ let of_path path : t Lwt.t =
               Lwt.return_none
           | length ->
               left := !left - length ;
+              (* whoever gets it can take a while with the last part *)
+              let%lwt () = if !left = 0 then close () else Lwt.return_unit in
               Lwt.return_some (Bytes.sub_string buffer 0 length)
       in
       Lwt.return {size; read; close}
+
+let of_string data : t =
+  let offset = ref 0 in
+  let read () =
+    let length = min chunk_size (String.length data - !offset) in
+    if length = 0 then Lwt.return_none
+    else
+      let part = String.sub data !offset length in
+      offset := !offset + length ;
+      Lwt.return_some part
+  in
+  {size= String.length data; read; close= (fun () -> Lwt.return_unit)}
+
+(* reads the first part already. if that fails, they're closed, and it's still possible to
+   do something else *)
+let start_reading {size; read; close} : t Lwt.t =
+  let first () =
+    match%lwt read () with
+    | None when size > 0 ->
+        Lwt.fail Wrong_size
+    | part ->
+        Lwt.return part
+  in
+  match%lwt first () with
+  | part ->
+      let first = ref part in
+      let read () =
+        match !first with
+        | Some part ->
+            first := None ;
+            Lwt.return_some part
+        | None ->
+            read ()
+      in
+      Lwt.return {size; read; close}
+  | exception exn ->
+      let%lwt () = close () in
+      Lwt.reraise exn
 
 (* raises Wrong_size if it doesn't have [size] bytes. a large file doesn't hold up everything
    else, even if nothing has to be waited for *)

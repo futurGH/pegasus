@@ -311,16 +311,37 @@ let stream ?status ?headers handler =
        Stream.no_writer ) ;
   Lwt.return res
 
-(* a response with something that can be too large for the memory. closes it at the end *)
-let send_contents ~headers (contents : Contents.t) =
+(* in seconds, how long a client may take to make room for the next part of a file. a
+   video can be paused before all of it has arrived, for example *)
+let max_unread = ref 600.
+
+(* a response with something that can be too large for the memory. closes it at the end.
+   [what] it is goes into the log *)
+let send_contents ~what ~headers (contents : Contents.t) =
   let headers = ("Content-Length", string_of_int contents.size) :: headers in
   stream ~headers (fun stream ->
-      let%lwt () =
-        Lwt.finalize
-          (fun () -> Contents.iter (Dream.write stream) contents)
-          contents.close
+      let send f =
+        try%lwt Lwt_unix.with_timeout !max_unread f
+        with Lwt_unix.Timeout -> Lwt.fail Incomplete_response
       in
-      Dream.close stream )
+      let send_part part = send (fun () -> Dream.write stream part) in
+      try%lwt
+        let%lwt () =
+          Lwt.finalize
+            (fun () -> Contents.iter send_part contents)
+            contents.close
+        in
+        (* a flush only waits for what was sent before the last one *)
+        let%lwt () = send (fun () -> Dream.flush stream) in
+        let%lwt () = send (fun () -> Dream.flush stream) in
+        Dream.close stream
+      with
+      | (Client_gone | Incomplete_response) as exn ->
+          Lwt.reraise exn
+      | exn ->
+          Logs.err (fun log ->
+              log "failed to send all of %s: %s" what (Printexc.to_string exn) ) ;
+          Lwt.fail Incomplete_response )
 
 let max_body_size : int Dream.field = Dream.new_field ()
 

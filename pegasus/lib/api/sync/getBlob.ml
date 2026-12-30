@@ -43,6 +43,7 @@ let handler =
             with
             | Some {mimetype; contents; _} ->
                 Util.Http.send_contents contents
+                  ~what:(User_store.describe_blob db cid_parsed)
                   ~headers:(headers_for ~cid:cid_parsed ~mimetype)
             | None ->
                 Errors.internal_error ~msg:"blob data not found" () ) ) )

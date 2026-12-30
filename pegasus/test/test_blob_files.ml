@@ -70,6 +70,9 @@ let request name key f =
 (* how many files haven't been closed yet *)
 let open_files = ref 0
 
+(* s3 starts to answer, and then the connection ends *)
+let is_cut_off = ref false
+
 (* in several parts *)
 let contents_of data : Util.Contents.t =
   incr open_files ;
@@ -77,10 +80,12 @@ let contents_of data : Util.Contents.t =
   { size
   ; read=
       (fun () ->
-        let length = min (1 + (size / 3)) (size - !offset) in
-        let part = String.sub data !offset length in
-        offset := !offset + length ;
-        Lwt.return (if part = "" then None else Some part) )
+        if !is_cut_off then Lwt.fail_with "cut off"
+        else
+          let length = min (1 + (size / 3)) (size - !offset) in
+          let part = String.sub data !offset length in
+          offset := !offset + length ;
+          Lwt.return (if part = "" then None else Some part) )
   ; close= (fun () -> decr open_files ; Lwt.return_unit) }
 
 let fake_s3 : Blob_store.s3 =
@@ -180,6 +185,7 @@ let copy_db ?(is_ours = true) (store : User_store.t) =
 let with_store f () =
   Hashtbl.reset objects ;
   open_files := 0 ;
+  is_cut_off := false ;
   Queue.clear late ;
   requests := [] ;
   (problem := fun _ _ -> None) ;
@@ -1943,6 +1949,49 @@ let test_missing_file =
         (Hashtbl.length User_store.places) ;
       Lwt.return_unit )
 
+(* the client is told, instead of getting a part of it *)
+let test_unreadable_file =
+  with_store (fun db store _ ->
+      let%lwt cid = upload store "hello" in
+      let%lwt () = public_create "a" [cid] in
+      let check_status name expected =
+        let%lwt status, _, body = get_blob db cid in
+        check int name expected status ;
+        if status = 200 then check string (name ^ ": all of it") "hello" body ;
+        Lwt.return_unit
+      in
+      let%lwt () = check_status "a file" 200 in
+      let path = Blob_store.local_path ~did ~cid:(Cid.to_string cid) in
+      Sys.remove path ;
+      Unix.mkdir path 0o755 ;
+      let%lwt () = check_status "a folder" 500 in
+      Unix.rmdir path ;
+      let%lwt () = check_status "no file" 500 in
+      use_s3 ~cdn:false () ;
+      let%lwt _ = upload store "hello" in
+      let%lwt () = check_status "a file in s3" 200 in
+      is_cut_off := true ;
+      let%lwt () = check_status "s3 doesn't send it" 500 in
+      is_cut_off := false ;
+      let%lwt () = check_status "and later it does" 200 in
+      (* or takes too long for a file that should be moved *)
+      let is_closed = ref false in
+      let%lwt result =
+        User_store.check_contents cid ~timeout:0.05
+          { size= max_int
+          ; read=
+              (fun () ->
+                let%lwt () = Lwt_unix.sleep 0.001 in
+                Lwt.return_some "a" )
+          ; close=
+              (fun () ->
+                is_closed := true ;
+                Lwt.return_unit ) }
+      in
+      check bool "stops" true (Result.is_error result) ;
+      check bool "closed" true !is_closed ;
+      Lwt.return_unit )
+
 (* a version from before s3_key was used for a while, without s3. it leaves the s3_key
    of blobs that are uploaded again *)
 let test_older_version =
@@ -2315,6 +2364,7 @@ let () =
           ; ("migrate every account", test_migrate_every_account)
           ; ("checking files", test_checking_files)
           ; ("missing file", test_missing_file)
+          ; ("unreadable file", test_unreadable_file)
           ; ("after an older version", test_older_version)
           ; ("random, with restores", test_random_restores)
           ; ("move to s3", test_move_to_s3)

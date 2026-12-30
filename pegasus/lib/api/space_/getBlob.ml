@@ -28,6 +28,7 @@ let handler =
         with
         | Some {mimetype; contents; _} ->
             Util.Http.send_contents contents
+              ~what:(User_store.describe_blob store cid)
               ~headers:(Sync.GetBlob.headers_for ~cid ~mimetype)
         | None ->
             not_found () ) )

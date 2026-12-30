@@ -409,22 +409,27 @@ let requested_part request =
   | None ->
       0
 
-let answer_with_file request =
+let answer_with_file ?(etag = ["ETag: \"1\""])
+    ?(size = string_of_int (String.length file)) request =
   let first = requested_part request in
   let rest = String.sub file first (String.length file - first) in
-  if first = 0 then head "200 OK" (String.length rest) ^ rest
+  if first = 0 then head "200 OK" (String.length rest) ~headers:etag ^ rest
   else
     head "206 Partial Content" (String.length rest)
       ~headers:
-        [ Printf.sprintf "Content-Range: bytes %d-%d/%d" first
+        ( Printf.sprintf "Content-Range: bytes %d-%d/%s" first
             (String.length file - 1)
-            (String.length file) ]
+            size
+        :: etag )
     ^ rest
 
-(* sends what [answer] returns for each request and hangs up, or only does that once the
-   client has if it isn't [impatient]. [f] gets the client's contents and a function that
-   waits for all of its requests, with how much of each answer was sent *)
-let with_file ?(impatient = true) answer f =
+let never _ = false
+
+(* sends what [answer] returns for each request. after that it hangs up if [hangs_up], or
+   only once the client has. both get the number of the request. [f] gets the client's
+   contents and a function that waits for all requests, with how much of each answer was
+   sent *)
+let with_file ?(hangs_up = fun _ -> true) answer f =
   let count = ref 0 in
   with_connections
     (fun client ->
@@ -432,7 +437,8 @@ let with_file ?(impatient = true) answer f =
       let buffer = Bytes.create 4096 in
       let%lwt length = Lwt_unix.read client buffer 0 4096 in
       let request = Bytes.sub_string buffer 0 length in
-      let answer = answer !count request in
+      let n = !count in
+      let answer = answer n request in
       let rec send sent =
         if sent = String.length answer then Lwt.return sent
         else
@@ -447,7 +453,7 @@ let with_file ?(impatient = true) answer f =
       in
       let%lwt sent = send 0 in
       let%lwt () =
-        if impatient then Lwt.return_unit
+        if hangs_up n then Lwt.return_unit
         else
           try%lwt Lwt_unix.read client buffer 0 1 >|= ignore
           with Unix.Unix_error _ -> Lwt.return_unit
@@ -459,7 +465,8 @@ let with_file ?(impatient = true) answer f =
         Lwt_list.map_s (fun _ -> next connections) (List.init !count ignore)
       in
       let get () =
-        S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a" ()
+        S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a"
+          ~timeout:0.5 ()
         |> error_to_string
       in
       f get requests )
@@ -498,8 +505,17 @@ let test_file () =
    take a long time *)
 let test_interrupted_file () =
   let cut_off n request =
-    let answer = answer_with_file request in
-    if n < 4 then String.sub answer 0 (String.length answer / 2) else answer
+    let whole = answer_with_file request in
+    match n with
+    | 1 | 2 | 5 ->
+        String.sub whole 0 (String.length whole / 2)
+    (* it can't be reached for a moment *)
+    | 3 ->
+        answer "503 Slow Down"
+    | 4 ->
+        ""
+    | _ ->
+        whole
   in
   with_file cut_off
     (fun get requests ->
@@ -507,14 +523,48 @@ let test_interrupted_file () =
       let%lwt actual = read_all contents in
       check_file "goes on" actual ;
       let%lwt requests = requests () in
-      check int "requests" 4 (List.length requests) ;
+      check int "requests" 6 (List.length requests) ;
       List.iter (fun (request, _) -> check_signature request) requests ;
       check bool "where it stopped" true
-        (List.sort_uniq compare (parts requests) = parts requests) ;
+        ( match parts requests with
+        | [a; b; c; d; e; f] ->
+            a < b && b < c && c = d && d = e && e < f
+        | _ ->
+            false ) ;
       Lwt.return_unit )
     () ;
-  let fails name ~requests:expected answer =
-    with_file
+  (* a few bytes at a time, but that's not all it ever sends *)
+  let cut_off n request =
+    let whole = answer_with_file request in
+    let start = Str.search_forward (Str.regexp_string "\r\n\r\n") whole 0 + 4 in
+    match n with
+    | 4 | 8 ->
+        String.sub whole 0 (start + 70_000)
+    | n when n < 12 ->
+        String.sub whole 0 (start + 1000)
+    | _ ->
+        whole
+  in
+  with_file cut_off
+    (fun get _ ->
+      let%lwt contents = open_file get in
+      let%lwt actual = read_all contents in
+      check_file "goes on many times" actual ;
+      Lwt.return_unit )
+    () ;
+  (* one that doesn't say as much about it *)
+  with_file
+    (fun n request ->
+      if n = 1 then String.sub (answer_with_file request) 0 100_000
+      else answer_with_file request ~etag:[] ~size:"*" )
+    (fun get _ ->
+      let%lwt contents = open_file get in
+      let%lwt actual = read_all contents in
+      check_file "the same as far as it says" actual ;
+      Lwt.return_unit )
+    () ;
+  let fails ?hangs_up name ~requests:expected answer =
+    with_file ?hangs_up
       (fun n request ->
         if n = 1 then String.sub (answer_with_file request) 0 100_000
         else answer request )
@@ -527,9 +577,21 @@ let test_interrupted_file () =
         Lwt.return_unit )
       ()
   in
-  fails "no answer" ~requests:2 (fun _ -> "") ;
+  fails "no answer" ~requests:7 (fun _ -> "") ;
+  fails "busy" ~requests:7 (fun _ -> answer "503 Slow Down") ;
   fails "not allowed anymore" ~requests:2 (fun _ -> answer "403 Forbidden") ;
+  let before = !S3.answer_timeout in
+  S3.answer_timeout := 0.2 ;
+  fails "takes too long" ~requests:2 ~hangs_up:(fun n -> n = 1) (fun _ -> "") ;
+  S3.answer_timeout := before ;
   fails "sends all of it" ~requests:2 (fun _ -> answer_with_file "") ;
+  fails "another file" ~requests:2 (answer_with_file ~etag:["ETag: \"2\""]) ;
+  fails "another size" ~requests:2 (answer_with_file ~size:"300001") ;
+  (* a bit more of it arrives each time, but it would take forever *)
+  fails "ends early again and again" ~requests:7 (fun request ->
+      let answer = answer_with_file request in
+      String.sub answer 0
+        (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 1000) ) ;
   fails "sends another part" ~requests:2 (fun request ->
       let left = String.length file - requested_part request in
       head "206 Partial Content" left
@@ -540,19 +602,108 @@ let test_interrupted_file () =
       String.sub answer 0
         (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 4) )
 
-let test_unknown_size =
-  with_file ~impatient:false
-    (fun _ _ -> "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na")
+(* all of it is read first then *)
+let test_unknown_size () =
+  let chunked parts =
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    ^ String.concat ""
+        (List.map
+           (fun part -> Printf.sprintf "%x\r\n%s\r\n" (String.length part) part)
+           parts )
+  in
+  let get_all answer =
+    let result = ref (Error "") in
+    with_file ~hangs_up:never
+      (fun _ _ -> answer)
+      (fun get requests ->
+        let%lwt actual = get () in
+        (* only returns once the connection is closed *)
+        let%lwt _ = requests () in
+        let%lwt () =
+          match actual with
+          | Error e ->
+              result := Error e ;
+              Lwt.return_unit
+          | Ok contents ->
+              let%lwt data = read_all contents in
+              check int "size" (String.length data) contents.size ;
+              result := Ok data ;
+              contents.close ()
+        in
+        Lwt.return_unit )
+      () ;
+    !result
+  in
+  check bool "all of it" true
+    (get_all (chunked [file; "end"; ""]) = Ok (file ^ "end")) ;
+  check bool "empty" true (get_all (chunked [""]) = Ok "") ;
+  check bool "the end is missing" true
+    (Result.is_error (get_all (chunked [file]))) ;
+  check bool "it isn't clear where it ends" true
+    (Result.is_error (get_all "HTTP/1.1 200 OK\r\n\r\nabc"))
+
+(* a connection isn't kept for someone who doesn't read, but they still get everything *)
+let test_break =
+  with_file ~hangs_up:never
+    (fun _ request -> answer_with_file request)
     (fun get requests ->
-      let%lwt result = get () in
-      check bool "fails" true (Result.is_error result) ;
-      (* only returns once the connection is closed *)
-      let%lwt _ = requests () in
+      let before = !S3.unread_timeout in
+      S3.unread_timeout := 1 ;
+      let%lwt contents = open_file get in
+      let%lwt first = contents.read () >|= Option.get in
+      (* returns once the connection is closed *)
+      let%lwt first_requests = requests () in
+      check int "requests" 1 (List.length first_requests) ;
+      S3.unread_timeout := before ;
+      let%lwt rest =
+        read_all {contents with size= contents.size - String.length first}
+      in
+      check_file "goes on" (first ^ rest) ;
       Lwt.return_unit )
+
+(* nothing is requested after that, whether more of the file is still arriving, or the
+   connection has ended and it's about to go on *)
+let test_closed_early () =
+  List.iter
+    (fun hangs_up ->
+      with_file ~hangs_up
+        (fun n request ->
+          let answer = answer_with_file request in
+          if n = 1 then String.sub answer 0 1000 else answer )
+        (fun get requests ->
+          let%lwt contents = open_file get in
+          let reading = Lwt_result.catch contents.read in
+          let%lwt () = Lwt_unix.sleep 0.03 in
+          let%lwt () = contents.close () in
+          let%lwt result = reading in
+          check bool "fails" true (Result.is_error result) ;
+          let%lwt () = Lwt_unix.sleep 0.1 in
+          let%lwt requests = requests () in
+          check int "requests" 1 (List.length requests) ;
+          Lwt.return_unit )
+        () )
+    [never; (fun _ -> true)] ;
+  (* or the rest has just been requested *)
+  let close = ref (fun () -> Lwt.return_unit) in
+  with_file
+    ~hangs_up:(fun n -> n = 1)
+    (fun n request ->
+      let answer = answer_with_file request in
+      if n = 1 then String.sub answer 0 1000 else (Lwt.async !close ; answer) )
+    (fun get requests ->
+      let%lwt contents = open_file get in
+      close := contents.close ;
+      let%lwt result = Lwt_result.catch contents.read in
+      check bool "fails" true (Result.is_error result) ;
+      (* returns once the connections are closed *)
+      let%lwt requests = requests () in
+      check int "requests" 2 (List.length requests) ;
+      Lwt.return_unit )
+    ()
 
 (* a file isn't received faster than it's read, and not at all anymore once it's closed *)
 let test_unread_file =
-  with_file ~impatient:false
+  with_file ~hangs_up:never
     (fun _ _ -> head "200 OK" (String.length large_file) ^ large_file)
     (fun get requests ->
       let%lwt contents = open_file get in
@@ -579,5 +730,7 @@ let () =
       , [ test_case "whole files" `Quick test_file
         ; test_case "interrupted" `Quick test_interrupted_file
         ; test_case "unknown size" `Quick test_unknown_size
+        ; test_case "after a break" `Quick test_break
+        ; test_case "closed early" `Quick test_closed_early
         ; test_case "read slowly" `Quick test_unread_file ] )
     ; ("blob store", [test_case "answers" `Quick test_blob_store]) ]

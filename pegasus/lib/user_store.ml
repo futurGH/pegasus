@@ -1205,9 +1205,10 @@ let start_using_file ?copied_from t cid storage
   | result ->
       Lwt.return result
 
-(* whether these are a blob's contents. [f] also gets all of them. closes them *)
-let check_contents (cid : Cid.t) ?(f = ignore) contents :
-    (bool, Blob_store.error) Lwt_result.t =
+(* whether these are a blob's contents. [f] also gets all of them. closes them. a blob
+   can't be moved for longer than it takes to send a file to s3 *)
+let check_contents ?(timeout = Blob_store.s3_transfer_timeout) (cid : Cid.t)
+    ?(f = ignore) contents : (bool, Blob_store.error) Lwt_result.t =
   let hash = ref Digestif.SHA256.empty in
   let read () =
     Util.Contents.iter
@@ -1217,12 +1218,18 @@ let check_contents (cid : Cid.t) ?(f = ignore) contents :
         Lwt.return_unit )
       contents
   in
-  match%lwt Lwt.finalize read contents.close with
+  match%lwt
+    Lwt.finalize (fun () -> Lwt_unix.with_timeout timeout read) contents.close
+  with
   | () ->
       let digest = Digestif.SHA256.(to_raw_string (get !hash)) in
       Lwt.return_ok (String.equal digest (Bytes.to_string cid.digest.contents))
   | exception exn ->
       Lwt.return_error (Blob_store.No_answer (Printexc.to_string exn))
+
+(* for the log *)
+let describe_blob t cid =
+  Printf.sprintf "blob %s of %s" (Cid.to_string cid) t.did
 
 let fetch_file t ({cid; storage; _} : blob) =
   Blob_store.fetch ~did:t.did ~cid ~storage
@@ -1315,7 +1322,7 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
     Printf.ksprintf
       (fun e ->
         Log.warn (fun log ->
-            log "failed to move blob %s of %s: %s" (Cid.to_string cid) t.did e ) )
+            log "failed to move %s: %s" (describe_blob t cid) e ) )
       fmt
   in
   Lwt_pool.use moves
@@ -2242,8 +2249,7 @@ let rec open_blob ?(attempts = 3) t cid : open_blob option Lwt.t =
       | _ -> (
           let failed e =
             Log.err (fun log ->
-                log "failed to read blob %s of %s: %s" (Cid.to_string cid) t.did
-                  e ) ;
+                log "failed to read %s: %s" (describe_blob t cid) e ) ;
             Lwt.return_none
           in
           match%lwt find_file t blob fetched with

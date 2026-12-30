@@ -92,7 +92,8 @@ let connect_s3
         |> Lwt_result.map ignore )
   ; get=
       (fun ~key ->
-        S3.get_contents ~credentials ~endpoint ~bucket ~key ()
+        S3.get_contents ~credentials ~endpoint ~bucket ~key
+          ~timeout:s3_transfer_timeout ()
         |> Lwt_result.map Option.some |> check_answer ~missing:None )
   ; size=
       (fun ~key ->
@@ -244,13 +245,27 @@ let if_exists f : ('a option, error) Lwt_result.t =
   | exception exn ->
       Lwt.return_error (Refused (Printexc.to_string exn))
 
-(* none if there's no file *)
+(* none if there's no file. it's open and its first part has been read already, so it's
+   clear that it can be read *)
 let fetch ~did ~cid ~storage : (Util.Contents.t option, error) Lwt_result.t =
-  let get_s3 key = with_s3 (fun s3 -> s3.get ~key) in
+  let get_s3 key =
+    match%lwt with_s3 (fun s3 -> s3.get ~key) with
+    | Ok (Some contents) -> (
+      match%lwt Util.Contents.start_reading contents with
+      | contents ->
+          Lwt.return_ok (Some contents)
+      | exception exn ->
+          Lwt.return_error (No_answer (Printexc.to_string exn)) )
+    | answer ->
+        Lwt.return answer
+  in
   match storage with
   | Local ->
       if_exists (fun () ->
-          Util.Contents.of_path (local_path ~did ~cid:(Cid.to_string cid)) )
+          let%lwt contents =
+            Util.Contents.of_path (local_path ~did ~cid:(Cid.to_string cid))
+          in
+          Util.Contents.start_reading contents )
   | S3 ->
       get_s3 (s3_public_key ~did ~cid)
   | S3_private key ->
