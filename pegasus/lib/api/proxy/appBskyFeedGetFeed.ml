@@ -1,5 +1,8 @@
 open Lexicons.App.Bsky.Feed.GetFeed.Main
 
+(* for feed generators, which only have a short text and an avatar. in bytes *)
+let max_record_size = 128 * 1024
+
 let handler =
   Xrpc.handler ~auth:Authorization (fun ctx ->
       let input = Xrpc.parse_query ctx.req params_of_yojson in
@@ -24,7 +27,8 @@ let handler =
             in
             let%lwt record =
               try%lwt
-                Remote_record.fetch ~pds:pds_host ~did:repo ~collection ~rkey
+                Remote_record.fetch_up_to ~max_size:max_record_size
+                  ~pds:pds_host ~did:repo ~collection ~rkey
               with e ->
                 Log.err (fun log ->
                     log "failed to fetch feed generator record: %s"

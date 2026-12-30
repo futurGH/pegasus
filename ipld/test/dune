@@ -2,10 +2,12 @@
  (names
   test_cid
   test_dag_cbor
+  test_cbor_json
   test_car
   test_lthash
   test_star
-  test_json_input)
+  test_json_input
+  test_json_scanner)
  (package ipld)
  (libraries ipld lwt.unix str alcotest yojson)
  (deps

@@ -64,6 +64,15 @@ let routes =
     ; Dream.get "/endless-pausing" (stream chunk ~pause:Lwt.pause)
     ; Dream.get "/endless-slow"
         (stream chunk ~pause:(fun () -> Lwt_unix.sleep 0.001))
+    ; Dream.get "/json" (fun _ ->
+          Util.Http.stream
+            ~headers:[("Content-Type", Dream.application_json)]
+            (fun stream ->
+              Lwt_list.iter_s
+                (fun data ->
+                  let%lwt () = Dream.write stream data in
+                  Dream.flush stream )
+                ["["; Printf.sprintf "\"%s\"" chunk; "]"] ) )
     ; Dream.get "/failing" (failing Not_found)
     ; Dream.get "/incomplete" (failing Util.Http.Incomplete_response)
     ; Dream.get "/failing-at-once" (fun _ ->
@@ -136,13 +145,13 @@ let body_of_chunks response =
   go (Str.search_forward (Str.regexp_string "\r\n\r\n") response 0 + 4) ;
   Buffer.contents body
 
-let request ?(meth = "GET") ?(headers = []) path =
+let request ?(meth = "GET") ?(version = "1.1") ?(headers = []) path =
   String.concat "\r\n"
-    ( ((meth ^ " " ^ path ^ " HTTP/1.1") :: "Host: localhost" :: headers)
+    ( ((meth ^ " " ^ path ^ " HTTP/" ^ version) :: "Host: localhost" :: headers)
     @ ["\r\n"] )
 
-let upgrade =
-  request "/ws"
+let upgrade ?version () =
+  request "/ws" ?version
     ~headers:
       [ "Connection: Upgrade"
       ; "Upgrade: websocket"
@@ -228,6 +237,63 @@ let test_whole path length () =
   Alcotest.(check int) "received" length count ;
   close socket
 
+(* http/1.0 has no chunks. for json, the end of the connection is enough *)
+let test_old_http () =
+  let get ?version ?headers path =
+    let%lwt socket = connect () in
+    let%lwt () = write socket (request path ?version ?headers) in
+    let%lwt response = read_until_closed socket in
+    let%lwt () = close socket in
+    let separator = "\r\n\r\n" in
+    let start = Str.search_forward (Str.regexp_string separator) response 0 in
+    let headers =
+      String.sub response 0 start
+      |> String.lowercase_ascii |> String.split_on_char '\n'
+      |> List.map String.trim
+    in
+    let body = Str.string_after response (start + 4) in
+    let has header = List.mem header headers in
+    Lwt.return (response, body, has)
+  in
+  let expected = Printf.sprintf "[\"%s\"]" chunk in
+  let is_chunked has = has "transfer-encoding: chunked" in
+  let check_json name ?headers () =
+    let%lwt _, body, has = get "/json" ~version:"1.0" ?headers in
+    Alcotest.(check bool) (name ^ ": no chunks") false (is_chunked has) ;
+    Alcotest.(check bool) (name ^ ": will close") true (has "connection: close") ;
+    Alcotest.(check bool)
+      (name ^ ": type") true
+      (has "content-type: application/json") ;
+    Alcotest.(check bool) (name ^ ": all of it") true (body = expected) ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_json "json" () in
+  let%lwt () = check_json "kept open" ~headers:["Connection: keep-alive"] () in
+  let%lwt response, _, has = get "/json" ~headers:["Connection: close"] in
+  Alcotest.(check bool) "newer clients get chunks" true (is_chunked has) ;
+  Alcotest.(check bool) "all of them" true (body_of_chunks response = expected) ;
+  (* nobody could tell if the end of this was missing *)
+  let%lwt response, _, has = get "/stream" ~version:"1.0" in
+  Alcotest.(check bool) "others get chunks too" true (is_chunked has) ;
+  Alcotest.(check int)
+    "all of them" 6_000_000
+    (String.length (body_of_chunks response)) ;
+  let%lwt _, body, has = get "/small" ~version:"1.0" in
+  Alcotest.(check bool) "has its length" true (has "content-length: 2") ;
+  Alcotest.(check string) "small" "ok" body ;
+  let%lwt socket = connect () in
+  let%lwt () = write socket (upgrade () ~version:"1.0") in
+  let buffer = Bytes.create 1000 in
+  let%lwt length = Lwt_unix.read socket buffer 0 1000 in
+  let response = Bytes.sub_string buffer 0 length |> String.lowercase_ascii in
+  Alcotest.(check bool)
+    "websocket" true
+    (String.starts_with response ~prefix:"http/1.1 101") ;
+  Alcotest.(check bool)
+    "without chunks" false
+    (Util.str_contains response ~affix:"transfer-encoding") ;
+  close socket
+
 (* some systems refuse to end both sides of a connection if one was ended already *)
 let test_shut_down () =
   let check ended =
@@ -259,7 +325,7 @@ let test_shut_down () =
 let test_close_frame () =
   told := 0 ;
   let%lwt socket = connect () in
-  let%lwt () = write socket upgrade in
+  let%lwt () = write socket (upgrade ()) in
   let%lwt _ = Lwt_unix.read socket (Bytes.create 1000) 0 1000 in
   let%lwt () = write socket "\x88\x82\x00\x00\x00\x00\x03\xe8" in
   let%lwt rest =
@@ -717,7 +783,7 @@ let () =
         ; get "/endless-pausing" ~expect_told:all
         ; get "/endless-slow" ~expect_told:all
         ; test "repo" test_repo
-        ; test "websocket" (leaves upgrade ~expect_told:all)
+        ; test "websocket" (leaves (upgrade ()) ~expect_told:all)
         ; test "half an upload"
             (test_upload ["Content-Length: 10000"] (String.make 5000 'a'))
         ; test "half a chunked upload"
@@ -728,6 +794,7 @@ let () =
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
+        ; test "old http versions" test_old_http
         ; test "ending both sides" test_shut_down
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )

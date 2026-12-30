@@ -192,16 +192,18 @@ let request_ip req =
       client
 
 (* what the addresses that one person can use have in common. for ipv6 that's the
-   first half, since most connections get at least that many *)
-let network_of_ip ip =
+   first half, since most connections get at least that many. some get a lot more, up to
+   what has the first 48 [bits] in common, but that can also be many people *)
+let network_of_ip ?(bits = 64) ip =
   match Ipaddr.V6.of_string ip with
   | Ok ip ->
-      Ipaddr.V6.Prefix.(to_string (prefix (make 64 ip)))
+      Ipaddr.V6.Prefix.make bits ip
+      |> Ipaddr.V6.Prefix.prefix |> Ipaddr.V6.Prefix.to_string
   | Error _ ->
       ip
 
 (* what limits for a sender count by *)
-let request_network req = network_of_ip (request_ip req)
+let request_network ?bits req = network_of_ip ?bits (request_ip req)
 
 let str_contains ~affix str =
   let re = Str.regexp_string affix in

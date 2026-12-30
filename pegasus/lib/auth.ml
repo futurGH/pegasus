@@ -494,13 +494,12 @@ module Verifiers = struct
                 claims |> member "cnf" |> member "jkt" |> to_string
               in
               let now = int_of_float (Unix.gettimeofday ()) in
-              if jkt_claim <> proof.jkt then
-                Lwt.return_error @@ Errors.invalid_request "dpop key mismatch"
-              else if exp <= now then
-                Lwt.return_error
-                @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
-              else if Oauth.Dpop.is_token_revoked ~did ~iat then
-                Lwt.return_error @@ Errors.dpop_resource "invalid_token"
+              if
+                jkt_claim <> proof.jkt || exp <= now
+                || Oauth.Dpop.is_token_revoked ~did ~iat
+              then
+                (* apps only get a new token if they're told this *)
+                Lwt.return_error (Errors.DpopResourceError "invalid_token")
               else
                 let%lwt scope =
                   oauth_scope db claims ~did ~jkt:proof.jkt ~now
@@ -741,6 +740,44 @@ module Verifiers = struct
         space_credential ctx
     | _ ->
         authorization ~allow_deactivated ctx
+
+  (* what [credentials] are now, for a request that [space_read] has accepted and that's
+     still being answered. it can go on if its token has expired since, or if there's a
+     newer one, but not if they were signed out of the account everywhere, or if the app
+     was *)
+  let space_read_again {req; db} (credentials : credentials) :
+      (credentials, exn) Lwt_result.t =
+    match credentials with
+    | SpaceCredential {space; _} -> (
+      match%lwt
+        Space.Token.check_credential_again ~headers:(Dream.headers req)
+          ~is_revoked:(fun jti ->
+            Data_store.is_space_credential_revoked ~space ~jti db )
+      with
+      | Ok () ->
+          Lwt.return_ok credentials
+      | Error e ->
+          Lwt.return_error @@ refuse_space_credential e )
+    | OAuth {did; proof; _} -> (
+        let open Yojson.Safe.Util in
+        (* signing out one app revokes the tokens of all, but the others can get new ones.
+           if there's a session, that says whether it was this one *)
+        let is_revoked claims =
+          member "sid" claims = `Null
+          && Oauth.Dpop.is_token_revoked ~did
+               ~iat:(claims |> member "iat" |> to_int)
+        in
+        let%lwt () = assert_sender_unchanged req in
+        match Result.bind (parse_dpop req) Jwt.decode_jwt with
+        | Ok (_, claims) when not (is_revoked claims) ->
+            oauth_scope db claims ~did ~jkt:proof.jkt ~now:(Util.Time.now_s ())
+            |> Lwt_result.map (fun scope ->
+                OAuth {did; proof; scopes= Oauth.Scopes.of_string scope} )
+        | _ ->
+            Lwt.return_error (Errors.DpopResourceError "invalid_token") )
+    | _ ->
+        let%lwt () = assert_sender_unchanged req in
+        Lwt.return_ok credentials
 
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)

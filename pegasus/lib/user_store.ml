@@ -53,6 +53,12 @@ module Types = struct
 
   type block = {cid: Cid.t; data: Blob.t}
 
+  (* what there is where a record was looked for *)
+  type stored_record =
+    | Stored of block
+    | Too_large  (** it's there, but it can't be read *)
+    | Not_found
+
   type record = {path: string; cid: Cid.t; value: Lex.repo_record; since: Tid.t}
 
   type blob = {cid: Cid.t; mimetype: string; storage: Blob_store.storage}
@@ -192,10 +198,11 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun path -> `String path) paths)) )
 
+  (* what's on a page, without the records themselves. see read_records *)
   let list_records =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path < %string{cursor} OR %string{cursor} = '')
               ORDER BY since DESC, path DESC LIMIT %int{limit}
@@ -213,11 +220,26 @@ module Queries = struct
   let list_records_reverse =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path > %string{cursor} OR %string{cursor} = '')
               ORDER BY since ASC, path ASC LIMIT %int{limit}
         |sql}]
+
+  (* the records at the paths in a list, in the same order. if there's none at one of
+     them, its cid is null. the data is null if it's too large, which has another limit
+     for the first few. see [read_until_full] *)
+  let read_records =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    (t2 (t3 int int int) string ->* t2 (option CID.t) (option Blob.t))
+      {sql| SELECT record.cid,
+              CASE WHEN length(CAST(record.data AS BLOB))
+                  <= CASE WHEN wanted.key < ? THEN ? ELSE ? END
+                THEN record.data END
+            FROM json_each(?) AS wanted
+            LEFT JOIN records AS record ON record.path = wanted.value
+      |sql}
 
   let put_record =
     [%rapper
@@ -2239,14 +2261,58 @@ let get_records_by_cids t cids : (Cid.t * Blob.t) list Lwt.t =
     Util.Sqlite.use_pool t.db @@ Queries.get_records_by_cids cids
     >|= List.map (fun ({cid; data} : block) -> (cid, data))
 
-let list_records t ?(limit = 100) ?(cursor = "") ?(reverse = false) collection :
-    record list Lwt.t =
-  let fn =
+(* the paths of the records on a page, and since when each has been there *)
+let list_records ?(limit = 100) ?(cursor = "") ?(reverse = false) collection
+    conn : ((string * Tid.t) list, Caqti_error.t) Lwt_result.t =
+  let list =
     if reverse then Queries.list_records_reverse else Queries.list_records
   in
-  Util.Sqlite.use_pool t.db @@ fn ~collection ~limit ~cursor
-  >|= List.map (fun (path, cid, data, since) ->
-      {path; cid; value= Lex.of_cbor data; since} )
+  list ~collection ~limit ~cursor conn
+
+(* in bytes. records can be up to 1 MB now, but could be larger in repos that were imported
+   from elsewhere *)
+let max_record_size = 10 * 1024 * 1024
+
+(* the first of the records that [query] is for: as many as fit into [max_size] bytes
+   together, and the first [always] of them even if they don't, though never one with
+   more than [max_record_size] bytes *)
+let read_until_full conn query parameters ~always ~max_size :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  let rows = ref 0 and size = ref 0 in
+  let fits : Cid.t option * bytes option -> bool = function
+    | Some _, None when !rows >= always ->
+        false
+    | _, data ->
+        incr rows ;
+        size := !size + Option.fold data ~none:0 ~some:Bytes.length ;
+        !rows <= always || !size <= max_size
+  in
+  Util.Sqlite.take_while conn query
+    ((always, max_record_size, max_size), parameters)
+    ~f:fits
+  |> Lwt_result.map
+       (List.map (function
+         | Some cid, Some data ->
+             Stored {cid; data}
+         | Some _, None ->
+             Too_large
+         | None, _ ->
+             Not_found ))
+
+(* the first of the records at [paths], as they're stored *)
+let read_records ?(always = 0) ~max_size paths conn :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  List.map (fun path -> `String path) paths
+  |> (fun paths -> Yojson.Safe.to_string (`List paths))
+  |> read_until_full conn Queries.read_records ~always ~max_size
+
+(* a record as it's stored. none if it's more than [max_size] bytes, or isn't there *)
+let get_small_record t path ~max_size : bytes option Lwt.t =
+  match%lwt Util.Sqlite.use_pool t.db (read_records [path] ~max_size) with
+  | [Stored {data; _}] ->
+      Lwt.return_some data
+  | _ ->
+      Lwt.return_none
 
 let count_records t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_records ()

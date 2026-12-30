@@ -164,9 +164,13 @@ let access_error db ?(collection = "app.example.allowed") token =
       {req; db}
   in
   let%lwt body = Dream.body response in
+  let error = Yojson.Safe.from_string body |> member "error" in
+  (* this is what apps look at *)
+  if error = `String "invalid_token" then
+    check (option string) "header" (Some {|DPoP error="invalid_token"|})
+      (Dream.header response "WWW-Authenticate") ;
   Lwt.return
-    ( Dream.status_to_int (Dream.status response)
-    , Yojson.Safe.from_string body |> member "error" |> to_string_option )
+    (Dream.status_to_int (Dream.status response), to_string_option error)
 
 let access db ?collection token =
   access_error db ?collection token |> Lwt.map fst
@@ -371,8 +375,8 @@ let test_compatibility_and_binding db =
   let%lwt () =
     Lwt_list.iter_s
       (fun (name, replacements) ->
-        let%lwt status = access db (rewrite token replacements) in
-        check bool name true (status >= 400 && status < 500) ;
+        let%lwt found = access_error db (rewrite token replacements) in
+        check (pair int (option string)) name (401, Some "invalid_token") found ;
         Lwt.return_unit )
       [ ( "session cannot authorize a different user"
         , [("sub", `String "did:plc:other")] )

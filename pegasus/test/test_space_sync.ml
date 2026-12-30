@@ -2254,6 +2254,7 @@ let test_bursts db =
                 ~headers:
                   [("X-Forwarded-For", Printf.sprintf "192.0.2.%d" address)]
             in
+            let%lwt _ = Dream.body response in
             let status = Dream.status_to_int (Dream.status response) in
             let count = Hashtbl.find_opt statuses status in
             Hashtbl.replace statuses status (1 + Option.value count ~default:0) ;
@@ -2283,6 +2284,476 @@ let test_bursts db =
     "all of them get it"
     [(200, 540)]
     (List.of_seq (Hashtbl.to_seq statuses))
+
+(* records that are read again while they're sent *)
+
+let big = "com.example.big/a"
+
+let put_big ?(letter = 'x') ?(size = 900_000) db path =
+  put db lobby path ~value:(record (String.make size letter))
+
+let whole_or_none body = try Some (Json.from_string body) with _ -> None
+
+(* others take all the turns there are for large responses, until they're told to stop *)
+let hold_turns () =
+  let turns =
+    List.init Record_response.turns.max (fun i ->
+        Util.Turns.create_turn Record_response.turns
+          ~owner:(Printf.sprintf "someone %d" i) )
+  in
+  let%lwt () = Lwt_list.iter_s Util.Turns.start turns in
+  Lwt.return (fun () -> List.iter Util.Turns.stop turns)
+
+let no_turns_left () =
+  check int "nobody has a turn" 0 (List.length Record_response.turns.running) ;
+  check int "nobody waits" 0 (List.length Record_response.turns.waiting) ;
+  check int "nobody reads" 0 (Hashtbl.length Space.Turns.accounts)
+
+let test_large_records db =
+  let sizes =
+    [400_000; 500_000; 5; 40_000; 90_000; 200_000; 600_000; 400_000]
+  in
+  let paths =
+    List.mapi
+      (fun i size -> (Printf.sprintf "com.example.big/%d" i, size))
+      sizes
+  in
+  let%lwt () =
+    Lwt_list.iter_s (fun (path, size) -> put_big db path ~size >|= ignore) paths
+  in
+  let reader = get_credential lobby in
+  let%lwt records =
+    Lwt_list.map_s
+      (fun (path, size) ->
+        let expected ~secret request =
+          let uri = Printf.sprintf "%s/%s/%s" lobby did path in
+          let data =
+            Mist.Lex.to_cbor_block
+              (`LexMap
+                 ( Mist.Lex.repo_record_of_yojson
+                     (`Assoc
+                        [ ("$type", `String "com.example.big")
+                        ; ("text", `String (String.make size 'x')) ] )
+                 |> Result.get_ok ) )
+          in
+          Mac.record_headers ~secret request ~uri ~cid:(fst data)
+        in
+        let%lwt header, verify = ask_for_mac db Record () in
+        let%lwt response =
+          request db "getRecord"
+            ~auth:(Headers (header :: sign reader))
+            ~query:(query_of (at lobby path []))
+        in
+        check int path 200 (Dream.status_to_int (Dream.status response)) ;
+        verify response expected ;
+        check (option string) "private" (Some "private")
+          (Dream.header response "Cache-Control") ;
+        let%lwt body = Dream.body response in
+        let value = member "value" (Json.from_string body) in
+        check int path size (String.length (text "text" value)) ;
+        Lwt.return (path, value) )
+      paths
+  in
+  let get_value kind page path =
+    List.find
+      (fun item -> text "collection" item ^ "/" ^ text "rkey" item = path)
+      Json.Util.(to_list (member kind page))
+    |> member "value"
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, kind, order) ->
+        (* all of them are 2.2 MB, which doesn't fit without one of 400 KB *)
+        let first, last =
+          let paths = List.map fst paths |> List.sort order in
+          (List.filteri (fun i _ -> i < 7) paths, List.nth paths 7)
+        in
+        let%lwt response = read ~reader db name (in_repo lobby []) in
+        let%lwt body = Dream.body response in
+        let page = Json.from_string body in
+        check int (name ^ ": how many") 7
+          (List.length Json.Util.(to_list (member kind page))) ;
+        List.iter
+          (fun path ->
+            check bool
+              (name ^ " " ^ path)
+              true
+              (get_value kind page path = List.assoc path records) )
+          first ;
+        let cursor = ("cursor", member "cursor" page) in
+        let%lwt page = succeed db name (in_repo lobby [cursor]) in
+        check bool (name ^ ": the last one") true
+          (get_value kind page last = List.assoc last records) ;
+        check bool "that's all" true (member "cursor" page = `Null) ;
+        Lwt.return_unit )
+      [ ("listRecords", "records", fun a b -> compare b a)
+      ; ("listRepoOps", "ops", compare) ]
+  in
+  no_turns_left () ; Lwt.return_unit
+
+(* only the latest version is there, so nothing is read for the others *)
+let test_replaced_versions db =
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun letter -> put_big db big ~letter >|= ignore)
+      ['a'; 'b'; 'c'; 'd']
+  in
+  let%lwt _ = succeed db "deleteRecord" (at lobby big []) in
+  let%lwt () = put_big db big ~letter:'e' >|= ignore in
+  let%lwt page = get_ops db in
+  check (list string) "values"
+    ["-"; "-"; "-"; "-"; "-"; "e"]
+    (List.map
+       (fun op ->
+         match member "value" op with
+         | `Null ->
+             "-"
+         | value ->
+             String.sub (text "text" value) 0 1 )
+       (ops_of page) ) ;
+  let%lwt store = User_store.connect did in
+  let%lwt found =
+    Store.read store (fun conn ->
+        let%lwt ops = Store.list_ops conn (parsed lobby) ~limit:10 in
+        Store.read_records conn (parsed lobby)
+          (List.map
+             (fun ({path; cid; _} : Store.op) ->
+               Option.map (fun _ -> (path, cid)) cid )
+             ops )
+          ~max_size:1_000_000 )
+  in
+  check (list bool) "only one of them"
+    [false; false; false; false; false; true]
+    (List.map
+       (function User_store.Types.Stored _ -> true | _ -> false)
+       found ) ;
+  no_turns_left () ;
+  Lwt.return_unit
+
+(* whether the connection is closed instead of ending the response like a complete one *)
+let is_cut_off response =
+  match Dream.field response Util.Http.response_failed with
+  | Some failed ->
+      not (Lwt.is_sleeping failed)
+  | None ->
+      false
+
+let test_changes_while_sending db =
+  let%lwt () = put_big db big >|= ignore in
+  let reader = get_credential lobby in
+  let start name fields =
+    let%lwt response = read ~reader db name fields in
+    check int name 200 (Dream.status_to_int (Dream.status response)) ;
+    Lwt.return response
+  in
+  let methods =
+    [ ("getRecord", at lobby big [])
+    ; ("listRecords", in_repo lobby [])
+    ; ("listRepoOps", in_repo lobby []) ]
+  in
+  let whole response =
+    let%lwt body = Dream.body response >|= whole_or_none in
+    check bool "is cut off" (body = None) (is_cut_off response) ;
+    Lwt.return body
+  in
+  (* nobody can get half of one version and half of another, or go on once the account is
+     deactivated *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, fields) ->
+        let%lwt response = start name fields in
+        let%lwt () = Lwt_unix.sleep 0.2 in
+        no_turns_left () ;
+        let%lwt body = whole response in
+        check bool (name ^ " can wait") true (Option.is_some body) ;
+        let%lwt response = start name fields in
+        let%lwt () = Lwt_unix.sleep 0.2 in
+        let%lwt () = put_big db big ~letter:'y' >|= ignore in
+        let%lwt body = whole response in
+        check bool (name ^ " breaks off") true (body = None) ;
+        let%lwt () = put_big db big >|= ignore in
+        let%lwt response = start name fields in
+        let%lwt () = Lwt_unix.sleep 0.2 in
+        let%lwt () = Data_store.deactivate_actor did db in
+        let%lwt body = whole response in
+        check bool (name ^ " ends") true (body = None) ;
+        let%lwt () = Data_store.activate_actor did db in
+        no_turns_left () ; Lwt.return_unit )
+      methods
+  in
+  (* before anything was sent, there's nothing that could be wrong *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, fields) ->
+        let%lwt let_go = hold_turns () in
+        let reading = start name fields in
+        let%lwt () = Lwt_unix.sleep 0.05 in
+        check bool (name ^ " waits") true (Lwt.is_sleeping reading) ;
+        let%lwt () = put_big db big ~letter:'z' >|= ignore in
+        let_go () ;
+        let%lwt response = reading in
+        let%lwt body = whole response in
+        let body = Json.to_string (Option.get body) in
+        let has letter =
+          Util.str_contains body ~affix:(String.make 100 letter)
+        in
+        check (pair bool bool)
+          (name ^ " has the new one")
+          (false, name <> "listRepoOps")
+          (has 'x', has 'z') ;
+        let%lwt () = put_big db big >|= ignore in
+        Lwt.return_unit )
+      methods
+  in
+  let%lwt let_go = hold_turns () in
+  let reading = read ~reader db "getRecord" (at lobby big []) in
+  let%lwt () = Lwt_unix.sleep 0.05 in
+  let%lwt _ = succeed db "deleteRecord" (at lobby big []) in
+  let_go () ;
+  let%lwt found = Lwt.bind reading error_of in
+  check result "deleted" (400, "RecordNotFound") found ;
+  no_turns_left () ;
+  Lwt.return_unit
+
+(* a page ends together with the access that it was requested with, but it goes on if only
+   its token isn't the current one anymore *)
+let test_access_ends db =
+  let wait_until time = Lwt_unix.sleep (time -. Unix.gettimeofday ()) in
+  let jti token =
+    let _, payload = Result.get_ok (Jwt.decode_jwt token) in
+    text "jti" payload
+  in
+  let revoked () =
+    let reader = get_credential lobby in
+    let revoke () =
+      Data_store.revoke_space_credentials ~space:lobby
+        ~until:(Util.Time.now_s () + 3600)
+        [jti reader.credential]
+        db
+    in
+    (Fun.const (sign reader), revoke)
+  in
+  let expired () =
+    let now = Util.Time.now_s () and key = new_key () in
+    let credential =
+      Jwt.sign_jwt
+        ~typ:Token.(typ Credential)
+        ~kid:"#atproto" ~signing_key:(k256 forum_key)
+        (`Assoc
+           [ ("iss", `String forum)
+           ; ("sub", `String lobby)
+           ; ("cnf", `Assoc [("kid", `String (did_key key))])
+           ; ("iat", `Int (now - 60)) (* clocks can be 5 s apart *)
+           ; ("exp", `Int (now - 3))
+           ; ("jti", `String "expires soon") ] )
+    in
+    ( Fun.const (sign {credential; key})
+    , fun () -> wait_until (Float.of_int (now + 2)) )
+  in
+  let new_password () =
+    ( Fun.const (my_headers ())
+    , fun () -> Data_store.update_password ~did ~password:"another one" db )
+  in
+  (* also takes back the token that a page was requested with *)
+  let refreshed () =
+    let access, refresh = Jwt.generate_jwt did in
+    let bearer token = [("Authorization", "Bearer " ^ token)] in
+    ( Fun.const (bearer access)
+    , fun () ->
+        let%lwt response =
+          Api.Server.RefreshSession.handler
+            {req= Dream.request ~headers:(bearer refresh) ""; db}
+        in
+        check int "refreshed" 200 (Dream.status_to_int (Dream.status response)) ;
+        Lwt.return_unit )
+  in
+  let token_expired () =
+    let now = Util.Time.now_s () in
+    let token =
+      Jwt.sign_jwt ~typ:"at+jwt" ~signing_key:Env.jwt_key
+        (`Assoc
+           [ ("scope", `String "com.atproto.access")
+           ; ("aud", `String Env.did)
+           ; ("sub", `String did)
+           ; ("iat", `Int now)
+           ; ("exp", `Int (now + 2))
+           ; ("jti", `String "expires soon") ] )
+    in
+    ( Fun.const [("Authorization", "Bearer " ^ token)]
+    , fun () -> wait_until (Float.of_int (now + 3)) )
+  in
+  let scope =
+    Printf.sprintf "space:%s?authority=*&action=read_self" space_type
+  in
+  let app ?claims change =
+    ( (fun target -> auth_headers (App scope) ?claims ~method_:`GET ~target)
+    , change )
+  in
+  let sign_out_apps () =
+    (* tokens only have whole seconds *)
+    let%lwt () = Lwt_unix.sleep 1.1 in
+    Oauth.Dpop.revoke_tokens_for_did did ;
+    Lwt.return_unit
+  in
+  let app_with_session ?(claims = []) id change =
+    let now = Util.Time.now_ms () in
+    let later = now + Util.Time.hour in
+    let%lwt () =
+      Oauth.Queries.insert_oauth_token db
+        { session_id= id
+        ; refresh_token= id
+        ; client_id= id
+        ; did
+        ; dpop_jkt= jwk_thumbprint
+        ; client_auth= None
+        ; scope= "atproto " ^ scope
+        ; created_at= now
+        ; last_refreshed_at= now
+        ; session_expires_at= later
+        ; expires_at= later
+        ; last_ip= "127.0.0.1"
+        ; last_user_agent= None }
+    in
+    Lwt.return (app ~claims:(("sid", `String id) :: claims) change)
+  in
+  let change_session id change () =
+    Util.Sqlite.use_pool db (fun conn ->
+        Migrations.execute_raw conn
+          (Printf.sprintf "UPDATE oauth_tokens SET %s WHERE session_id = '%s'"
+             change id ) )
+  in
+  let app_token_expired () =
+    let now = Util.Time.now_s () in
+    app_with_session "expired"
+      ~claims:[("exp", `Int (now + 2))]
+      (fun () -> wait_until (Float.of_int (now + 3)))
+  in
+  let app_refreshed () =
+    app_with_session "refreshed"
+      (change_session "refreshed" "refresh_token = 'the next one'")
+  in
+  let other_app_signed_out () = app_with_session "other" sign_out_apps in
+  let app_signed_out () =
+    app_with_session "signed-out" (fun () ->
+        Oauth.Queries.delete_oauth_tokens_by_client db ~did
+          ~client_id:"signed-out" )
+  in
+  let less_scope () =
+    app_with_session "scope" (change_session "scope" "scope = 'atproto'")
+  in
+  let%lwt () = put_big db big >|= ignore in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, goes_on, prepare) ->
+        let%lwt headers, change = prepare () in
+        let start (method_, fields) =
+          let%lwt mac =
+            match profile_of method_ with
+            | Some profile ->
+                Lwt.map
+                  (fun (header, _) -> [header])
+                  (ask_for_mac db profile ())
+            | None ->
+                Lwt.return []
+          in
+          let headers = mac @ headers ("/xrpc/com.atproto.space." ^ method_) in
+          let%lwt response =
+            request ~auth:(Headers headers) ~query:(query_of fields) db method_
+          in
+          check int
+            (name ^ ": " ^ method_)
+            200
+            (Dream.status_to_int (Dream.status response)) ;
+          Lwt.return (method_, response)
+        in
+        let methods =
+          [ ("getRecord", at lobby big [])
+          ; ("listRecords", in_repo lobby [])
+          ; ("listRepoOps", in_repo lobby []) ]
+        in
+        let finish expected (method_, response) =
+          let%lwt body = Dream.body response in
+          check bool
+            (Printf.sprintf "%s: all of %s" name method_)
+            expected
+            (Option.is_some (whole_or_none body)) ;
+          check bool
+            (Printf.sprintf "%s: %s is cut off" name method_)
+            (not expected) (is_cut_off response) ;
+          Lwt.return_unit
+        in
+        let%lwt responses = Lwt_list.map_s start methods in
+        let%lwt () = Lwt_unix.sleep 0.15 in
+        no_turns_left () ;
+        let%lwt () = Lwt_list.iter_s (finish true) responses in
+        let%lwt responses = Lwt_list.map_s start methods in
+        let%lwt () = Lwt_unix.sleep 0.15 in
+        no_turns_left () ;
+        let%lwt () = change () in
+        let%lwt () = Lwt_list.iter_s (finish goes_on) responses in
+        no_turns_left () ; Lwt.return_unit )
+      [ ("app's token expired", true, app_token_expired)
+      ; ("app refreshed", true, app_refreshed)
+      ; ("other app signed out", true, other_app_signed_out)
+      ; ("refreshed", true, fun () -> Lwt.return (refreshed ()))
+      ; ("token expired", true, fun () -> Lwt.return (token_expired ()))
+      ; ("revoked", false, fun () -> Lwt.return (revoked ()))
+      ; ("expired", false, fun () -> Lwt.return (expired ()))
+      ; ("app signed out", false, app_signed_out)
+      ; ("less scope", false, less_scope)
+      ; ( "app without a session"
+        , false
+        , fun () -> Lwt.return (app sign_out_apps) )
+      ; ("new password", false, fun () -> Lwt.return (new_password ())) ]
+  in
+  Hashtbl.remove Oauth.Dpop.revocation_cache did ;
+  Lwt.return_unit
+
+(* a record that can't be read doesn't keep anyone from the other ones *)
+let test_too_large db =
+  let paths = List.map (( ^ ) "com.example.post/") ["a"; "b"; "c"] in
+  let%lwt () =
+    Lwt_list.iter_s (fun path -> put db lobby path >|= ignore) paths
+  in
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    Util.Sqlite.use_pool store.db (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        C.exec
+          Caqti_request.Infix.(
+            Caqti_type.(int ->. unit)
+              ~oneshot:true
+              "UPDATE space_record SET data = zeroblob(?) WHERE path LIKE '%/b'" )
+          (User_store.max_record_size + 1) )
+  in
+  (* what has a value on all of the pages *)
+  let rec read_all ?(cursor = []) name kind =
+    let%lwt page = succeed db name (in_repo lobby cursor) in
+    let items =
+      List.map
+        (fun item -> (text "rkey" item, member "value" item <> `Null))
+        Json.Util.(to_list (member kind page))
+    in
+    match member "cursor" page with
+    | `Null ->
+        Lwt.return items
+    | cursor ->
+        read_all ~cursor:[("cursor", cursor)] name kind
+        |> Lwt.map (List.append items)
+  in
+  let expect = check (list (pair string bool)) in
+  let%lwt found = read_all "listRecords" "records" in
+  expect "listRecords" [("c", true); ("a", true)] found ;
+  let%lwt found = read_all "listRepoOps" "ops" in
+  expect "listRepoOps" [("a", true); ("b", false); ("c", true)] found ;
+  let%lwt response =
+    request ~auth:me db "getRecord"
+      ~query:(query_of (at lobby "com.example.post/b" []))
+  in
+  let%lwt found = error_of response in
+  check result "getRecord" (500, "InternalServerError") found ;
+  no_turns_left () ;
+  Lwt.return_unit
 
 (* writes between everything that's read, by many readers *)
 let test_busy db =
@@ -2361,4 +2832,10 @@ let () =
         ; test "wal size" test_wal_limit
         ; test "slow readers" test_slow_readers
         ; test "many at once" test_busy ] )
-    ; ("turns", [test "at once" test_turns; test "many readers" test_bursts]) ]
+    ; ("turns", [test "at once" test_turns; test "many readers" test_bursts])
+    ; ( "large records"
+      , [ test "pages" test_large_records
+        ; test "replaced versions" test_replaced_versions
+        ; test "changes meanwhile" test_changes_while_sending
+        ; test "access that ends" test_access_ends
+        ; test "too large" test_too_large ] ) ]

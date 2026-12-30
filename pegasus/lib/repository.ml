@@ -161,9 +161,6 @@ let get_record t path : record option Lwt.t = User_store.get_record t.db path
 
 let list_collections t : string list Lwt.t = User_store.list_collections t.db
 
-let list_records t ?limit ?cursor ?reverse collection =
-  User_store.list_records t.db ?limit ?cursor ?reverse collection
-
 let sign_commit t commit : signed_commit =
   let msg = commit |> commit_to_yojson |> Dag_cbor.encode_yojson in
   let signature = Kleidos.sign ~privkey:t.key ~msg in

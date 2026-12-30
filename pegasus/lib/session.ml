@@ -229,12 +229,18 @@ let is_logged_in req did =
   | None ->
       Lwt.return false
 
+(* in bytes. a profile only has a few short texts *)
+let max_profile_size = 64 * 1024
+
 let find_avatar did =
   try%lwt
     let%lwt us = User_store.connect did in
-    match%lwt User_store.get_record us "app.bsky.actor.profile/self" with
-    | Some {value= profile; _} -> (
-      match Mist.Lex.String_map.find_opt "avatar" profile with
+    match%lwt
+      User_store.get_small_record us "app.bsky.actor.profile/self"
+        ~max_size:max_profile_size
+    with
+    | Some data -> (
+      match Mist.Lex.(String_map.find_opt "avatar" (of_cbor data)) with
       | Some (`BlobRef {ref; _}) -> (
         match%lwt User_store.get_blob us ref with
         | Some {data; mimetype; _}
