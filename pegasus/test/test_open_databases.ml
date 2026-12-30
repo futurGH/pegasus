@@ -6,6 +6,10 @@ open Pegasus
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
+(* otherwise the relay's name would be looked up in the background, which can open a
+   socket while files are counted *)
+let () = Sequencer.Bus.last_notified := Util.Time.now_ms ()
+
 let nth_did n = Printf.sprintf "did:plc:opendatabases%d" n
 
 let did = nth_did 0
@@ -159,8 +163,11 @@ let test_unused =
       let%lwt () = Util.Closable.close_unused group in
       let%lwt () = wait_until_closed () in
       check bool "all of them are closed" true (open_files () <= files) ;
-      check (list bool) "everything is in the database" [true; false; false]
-        (List.map Sys.file_exists (files_of did)) ;
+      check bool "still exists" true (Sys.file_exists (file_of did)) ;
+      (* apple's sqlite leaves an empty one *)
+      let wal = file_of did ^ "-wal" in
+      check bool "everything is in the database" true
+        ((not (Sys.file_exists wal)) || (Unix.stat wal).st_size = 0) ;
       let%lwt again = User_store.connect did in
       check bool "it's the same store" true (store == again) ;
       let%lwt commit_now = commit_of did in
