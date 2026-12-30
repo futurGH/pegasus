@@ -15,7 +15,7 @@ let handler =
             let%lwt account_codes =
               Lwt_list.map_s
                 (fun _ ->
-                  let code = CreateInviteCode.generate_code account in
+                  let code = CreateInviteCode.generate_code () in
                   let%lwt () =
                     Data_store.create_invite ~code ~did:account
                       ~remaining:use_count db

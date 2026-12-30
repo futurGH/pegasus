@@ -1,7 +1,7 @@
 open React
 
-let make ?(title = "Pegasus") ?(children = null) ?(favicon = "/public/favicon.ico")
-    () =
+let make ?(title = "Pegasus") ?(children = null)
+    ?(favicon = "/public/favicon.ico") ?(stylesheet = "/public/index.css") () =
   <html lang="en">
     <head>
       <meta charSet="utf-8" />
@@ -27,7 +27,7 @@ let make ?(title = "Pegasus") ?(children = null) ?(favicon = "/public/favicon.ic
         type_="font/woff2"
         crossOrigin="anonymous"
       />
-      <link rel="stylesheet" href="/public/index.css" />
+      <link rel="stylesheet" href=stylesheet />
       <title>(string title)</title>
       <link rel="icon" type_="image/x-icon" href=favicon />
     </head>

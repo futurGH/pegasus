@@ -99,24 +99,23 @@ let adding_actor ~did ~handle ~email db add =
 
 let create_account ~email ~handle ~password ?invite_code ?did ?recovery_key db =
   (* validate invite code if required *)
-  let%lwt invite_valid =
+  let%lwt invite =
     match invite_code with
     | None when Env.invite_required = true ->
         Lwt.return_error InviteCodeRequired
     | Some code when Env.invite_required = true -> (
-        let%lwt invite = Data_store.get_invite ~code db in
-        match invite with
-        | Some i when i.remaining > 0 ->
-            Lwt.return_ok ()
-        | _ ->
-            Lwt.return_error InvalidInviteCode )
+      match%lwt Data_store.find_invite ~code db with
+      | Some i when i.remaining > 0 ->
+          Lwt.return_ok (Some i.code)
+      | _ ->
+          Lwt.return_error InvalidInviteCode )
     | _ ->
-        Lwt.return_ok ()
+        Lwt.return_ok invite_code
   in
-  match invite_valid with
+  match invite with
   | Error e ->
       Lwt.return_error e
-  | Ok () -> (
+  | Ok invite_code -> (
     (* validate handle *)
     match Identity_util.validate_handle handle with
     | Error (InvalidFormat e) | Error (TooLong e) | Error (TooShort e) ->

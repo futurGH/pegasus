@@ -1,13 +1,14 @@
 open Lexicons.Com.Atproto.Server.CreateInviteCode.Main
 
-let generate_code did =
-  String.sub
-    Digestif.SHA256.(digest_string (did ^ Mist.Tid.now ()) |> to_hex)
-    0 8
+(* like pds-example-com-abc23-567xy. the hostname has dashes instead of dots, so that
+   nobody takes a code for a link *)
+let generate_code () =
+  let hostname = String.map (function '.' -> '-' | c -> c) Env.hostname in
+  String.lowercase_ascii (hostname ^ "-" ^ Util.make_code ())
 
 let create_invite_code ~db ~did ~use_count =
   let remaining = Int.max 1 (Int.min use_count 5) in
-  let code = generate_code did in
+  let code = generate_code () in
   let%lwt () = Data_store.create_invite ~code ~did ~remaining db in
   Lwt.return code
 
