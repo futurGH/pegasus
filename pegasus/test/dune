@@ -28,9 +28,12 @@
   test_identity_update
   test_reserved_keys
   test_disconnects
+  test_repo_downloads
   test_accounts
   test_limits
   test_ttl_cache
+  test_closable
+  test_open_databases
   test_turns
   test_page_requests
   test_account_sessions
@@ -47,6 +50,7 @@
   test_space_policies
   test_space_apps
   test_space_notices
+  test_client_auth
   test_space_moves
   space_requests)
  (package pegasus)
@@ -148,10 +152,20 @@
 ; the same, with other services on this machine
 
 (tests
- (names test_space_apps test_space_notices)
- (modules test_space_apps test_space_notices)
+ (names test_space_apps test_space_notices test_client_auth)
+ (modules test_space_apps test_space_notices test_client_auth)
  (package pegasus)
- (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
+ (libraries
+  digestif
+  ipld
+  logs
+  pegasus
+  space_requests
+  zarith
+  lwt
+  lwt.unix
+  lwt_ppx
+  alcotest)
  (preprocess
   (pps lwt_ppx))
  (action

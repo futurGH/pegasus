@@ -47,6 +47,13 @@ let echo _ =
           in
           go () ) )
 
+(* sends a chunk, and then fails *)
+let failing exn _ =
+  Util.Http.stream (fun stream ->
+      let%lwt () = Dream.write stream chunk in
+      let%lwt () = Dream.flush stream in
+      Lwt.fail exn )
+
 let routes =
   Dream.router
     [ Dream.get "/small" (fun _ -> Dream.respond "ok")
@@ -66,6 +73,10 @@ let routes =
                   let%lwt () = Dream.write stream data in
                   Dream.flush stream )
                 ["["; Printf.sprintf "\"%s\"" chunk; "]"] ) )
+    ; Dream.get "/failing" (failing Not_found)
+    ; Dream.get "/incomplete" (failing Util.Http.Incomplete_response)
+    ; Dream.get "/failing-at-once" (fun _ ->
+          Util.Http.stream (fun _ -> Lwt.fail Not_found) )
     ; Dream.get "/ws" echo
     ; Dream.get "/repo" (fun req ->
           let%lwt db = Data_store.connect () in
@@ -268,6 +279,34 @@ let test_old_http () =
   Alcotest.(check string) "small" "ok" body ;
   Lwt.return_unit
 
+(* some systems refuse to end both sides of a connection if one was ended already *)
+let test_shut_down () =
+  let check ended =
+    let socket, client = Lwt_unix.(socketpair PF_UNIX SOCK_STREAM 0) in
+    List.iter (Lwt_unix.shutdown socket) ended ;
+    Util.Connection.shut_down socket ;
+    Util.Connection.shut_down socket ;
+    let check_ended name socket =
+      let%lwt received =
+        Lwt_unix.with_timeout 1. (fun () ->
+            Lwt_unix.read socket (Bytes.create 10) 0 10 )
+      in
+      Alcotest.(check int) name 0 received ;
+      Lwt.return_unit
+    in
+    let%lwt () = check_ended "sending" client in
+    let%lwt () = check_ended "receiving" socket in
+    let%lwt () = close socket in
+    (* does nothing then *)
+    Util.Connection.shut_down socket ;
+    close client
+  in
+  Lwt_list.iter_s check
+    [ []
+    ; [Unix.SHUTDOWN_RECEIVE]
+    ; [Unix.SHUTDOWN_SEND]
+    ; [Unix.SHUTDOWN_SEND; SHUTDOWN_RECEIVE] ]
+
 let test_close_frame () =
   told := 0 ;
   let%lwt socket = connect () in
@@ -382,7 +421,7 @@ let with_repo f () =
     (fun () ->
       Data_store.pool := None ;
       Hashtbl.remove User_store.pool_cache did ;
-      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      let%lwt () = Util.Sqlite.close db in
       remove () ; Lwt.return_unit )
 
 (* downloads need another database connection, which has to be closed too *)
@@ -516,7 +555,7 @@ let test_deleted_repo =
       in
       let%lwt current = User_store.connect did in
       Hashtbl.remove User_store.pool_cache did ;
-      let%lwt () = Caqti_lwt_unix.Pool.drain current.db in
+      let%lwt () = Util.Sqlite.close current.db in
       let file = Util.Constants.user_db_filepath did in
       List.iter
         (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
@@ -549,15 +588,85 @@ let test_deleted_repo =
       let%lwt () = close_shared () in
       check_no_readers () ; Lwt.return_unit )
 
-let test_other_errors () =
+let with_errors f =
   let hook = !Lwt.async_exception_hook and errors = ref [] in
   (Lwt.async_exception_hook := fun exn -> errors := exn :: !errors) ;
-  let%lwt res = Util.Http.stream (fun _ -> Lwt.fail Not_found) in
-  let%lwt body = Dream.body res in
-  Lwt.async_exception_hook := hook ;
-  Alcotest.(check string) "body" "" body ;
-  Alcotest.(check bool) "still reported" true (!errors = [Not_found]) ;
-  Lwt.return_unit
+  Lwt.finalize
+    (fun () -> f errors)
+    (fun () ->
+      Lwt.async_exception_hook := hook ;
+      Lwt.return_unit )
+
+let is_complete response = String.ends_with response ~suffix:"\r\n0\r\n\r\n"
+
+(* a client can only tell that something's missing if the response doesn't end like
+   others *)
+let test_failing path ~received ~reported () =
+  with_errors (fun errors ->
+      let files = open_files () in
+      let%lwt socket = connect () in
+      let%lwt () = write socket (request path) in
+      let%lwt response =
+        Lwt_unix.with_timeout 5. (fun () -> read_until_closed socket)
+      in
+      Alcotest.(check bool) "complete" false (is_complete response) ;
+      let count =
+        String.fold_left (fun n c -> if c = 'y' then n + 1 else n) 0 response
+      in
+      Alcotest.(check int) "received" received count ;
+      Alcotest.(check int) "reported" reported (List.length !errors) ;
+      let%lwt () = close socket in
+      eventually
+        (fun () ->
+          Printf.sprintf "%d files open instead of %d" (open_files ()) files )
+        (fun () -> open_files () <= files) )
+
+(* a repo that loses all of its records while it's sent, which only works if there's
+   enough room to keep them *)
+let test_changed_repo ~max_size =
+  with_repo (fun () ->
+      let default = !Replaced_records.max_repo_size in
+      Replaced_records.max_repo_size := max_size ;
+      let%lwt socket = connect () in
+      let%lwt () =
+        write socket
+          (request ~headers:["Connection: close"] ("/repo?did=" ^ did))
+      in
+      let first = Bytes.create 1000 in
+      let%lwt length = Lwt_unix.read socket first 0 1000 in
+      let%lwt repo = Repository.load did in
+      let%lwt all = User_store.get_all_record_cids repo.db in
+      let delete (path, _) : Repository.repo_write =
+        Delete
+          { type'= "com.atproto.repo.applyWrites#delete"
+          ; collection= "app.test.text"
+          ; rkey= List.nth (String.split_on_char '/' path) 1
+          ; swap_record= None }
+      in
+      let%lwt _ = Repository.apply_writes repo (List.map delete all) None in
+      let%lwt rest = read_until_closed socket in
+      Replaced_records.max_repo_size := default ;
+      let response = Bytes.sub_string first 0 length ^ rest in
+      let is_kept = max_size > 0 in
+      Alcotest.(check bool) "complete" is_kept (is_complete response) ;
+      Alcotest.(check bool)
+        "whole repo" is_kept
+        (String.length response > 6_000_000) ;
+      let%lwt () = close socket in
+      eventually
+        (fun () -> "still keeps something")
+        (fun () ->
+          Hashtbl.length Replaced_records.repos = 0
+          && !Replaced_records.total_size = 0
+          && Hashtbl.length User_store.readers = 0 ) )
+
+let test_other_errors () =
+  with_errors (fun errors ->
+      let%lwt res = Util.Http.stream (fun _ -> Lwt.fail Not_found) in
+      let%lwt body = Dream.body res in
+      Alcotest.(check string) "body" "" body ;
+      Alcotest.(check bool) "still reported" true (!errors = [Not_found]) ;
+      Lwt.return_unit )
 
 let () =
   Dream.initialize_log ~enable:false () ;
@@ -602,6 +711,7 @@ let () =
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
         ; test "old http versions" test_old_http
+        ; test "ending both sides" test_shut_down
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "simultaneous downloads"
@@ -609,4 +719,13 @@ let () =
         ; test "two turns" test_two_turns
         ; test "repeated records" test_repeated_records
         ; test "deleted repo" test_deleted_repo ] )
-    ; ("handlers", [test "other errors" test_other_errors]) ]
+    ; ( "handlers"
+      , [ test "other errors" test_other_errors
+        ; test "failing" (test_failing "/failing" ~received:60_000 ~reported:1)
+        ; test "incomplete"
+            (test_failing "/incomplete" ~received:60_000 ~reported:0)
+        ; test "failing at once"
+            (test_failing "/failing-at-once" ~received:0 ~reported:1)
+        ; test "changed repo" (test_changed_repo ~max_size:16_000_000)
+        ; test "changed repo without room" (test_changed_repo ~max_size:0) ] )
+    ]

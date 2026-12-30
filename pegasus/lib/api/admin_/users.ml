@@ -217,16 +217,10 @@ let post_handler =
                   match%lwt Identity_util.update_handle ~did ~handle ctx.db with
                   | Ok () ->
                       render_page ~success:"Handle updated." ()
-                  | Error (InvalidFormat e)
-                  | Error (TooLong e)
-                  | Error (TooShort e) ->
-                      render_page ~error:("Handle " ^ e) ()
-                  | Error HandleTaken ->
-                      render_page ~error:"Handle already taken" ()
-                  | Error CannotSign ->
-                      render_page ~error:Identity_util.cannot_change_handle ()
-                  | Error (InternalServerError _) ->
-                      render_page ~error:"Internal server error" () )
+                  | Error e ->
+                      render_page
+                        ~error:(Identity_util.describe_update_handle_error e)
+                        () )
               | Some "change_email" -> (
                 match
                   List.assoc_opt "email" fields
@@ -245,10 +239,17 @@ let post_handler =
                   let password =
                     List.assoc_opt "password" fields |> Option.value ~default:""
                   in
-                  let%lwt () =
-                    Data_store.update_password ~did ~password ctx.db
-                  in
-                  render_page ~success:"Password updated." ()
+                  if password = "" then
+                    render_page ~error:"Please enter a new password." ()
+                  else
+                    let%lwt () =
+                      Data_store.update_password ~did ~password ctx.db
+                    in
+                    render_page
+                      ~success:
+                        "Password updated. All browsers and apps were signed \
+                         out of the account."
+                      ()
               | Some "send_password_reset" -> (
                 match%lwt Data_store.get_actor_by_identifier did ctx.db with
                 | None ->

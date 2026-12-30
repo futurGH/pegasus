@@ -832,6 +832,20 @@ let test_signature_forms () =
   check bool "attestation" true (is_accepted Client_attestation attestation) ;
   check bool "attestation with a high s" true
     (is_accepted Client_attestation (with_high_s p256_order attestation)) ;
+  let k256_attestation =
+    let typ = Token.typ Client_attestation in
+    Jwt.sign_jwt ~typ ~kid:"1" ~signing_key
+      (`Assoc (claims_for Client_attestation))
+  in
+  check bool "k256 attestation" true
+    (is_accepted Client_attestation k256_attestation) ;
+  check bool "k256 attestation with a high s" true
+    (is_accepted Client_attestation (with_high_s k256_order k256_attestation)) ;
+  check bool "others with a high s" false
+    (Result.is_ok
+       (Jwt.verify_jwt
+          (with_high_s k256_order k256_attestation)
+          ~pubkey:(Kleidos.derive_pubkey signing_key) ) ) ;
   let delegation = p256_token Delegation in
   check bool "delegation" true (is_accepted Delegation delegation) ;
   check bool "delegation with a high s" false

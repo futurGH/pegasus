@@ -88,6 +88,13 @@ let () =
     | _ ->
         None )
 
+(* or they can't be read anymore *)
+let is_expected = function
+  | Record_replaced | Errors.DpopResourceError _ ->
+      true
+  | exn ->
+      Errors.is_xrpc_error exn
+
 (* the json before and after a property that's written separately, which comes last then *)
 let split_json (json : Yojson.Safe.t) name : string * string =
   let others =
@@ -330,7 +337,12 @@ let respond ?(headers = []) ?(not_found = fun () -> failwith "nothing to send")
             else Lwt.bind (next t ~max_length:max_piece) send
           in
           Lwt.finalize
-            (fun () -> send first)
+            (fun () ->
+              try%lwt send first
+              with exn when is_expected exn ->
+                Log.info (fun log ->
+                    log "stopped sending records: %s" (Printexc.to_string exn) ) ;
+                Lwt.fail Util.Http.Incomplete_response )
             (fun () -> Lwt.cancel t.idle ; let_go t ; Lwt.return_unit) )
   | exception Util.Http.Client_gone ->
       (* nobody gets this *)

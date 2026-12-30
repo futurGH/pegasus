@@ -1,3 +1,4 @@
+module Connection = Connection
 module Constants = Constants
 module Syntax = Syntax
 module Space_uri = Space_uri
@@ -5,6 +6,7 @@ module Rapper = Rapper_
 module Types = Types
 module Sqlite = Sqlite_
 module Time = Time
+module Closable = Closable
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff

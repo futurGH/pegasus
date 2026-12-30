@@ -44,6 +44,7 @@ let get_handler =
                   ; logged_in_users
                   ; csrf_token
                   ; handle= actor.handle
+                  ; new_handle= None
                   ; email= actor.email
                   ; deactivated
                   ; email_confirmed
@@ -103,7 +104,7 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              let render_page ?status ?error ?success () =
+              let render_page ?status ?error ?success ?new_handle () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
                 in
@@ -120,13 +121,19 @@ let post_handler =
                 let%lwt delete_pending =
                   Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
                 in
+                (* the handle can have been changed just now *)
+                let update_user (user : Session.actor) =
+                  if user.did = did then {user with handle= actor.handle}
+                  else user
+                in
                 Util.Html.render_page ?status ~title:"Account"
                   (module Frontend.AccountPage)
                   ~props:
-                    { current_user= {current_user with handle= actor.handle}
-                    ; logged_in_users
+                    { current_user= update_user current_user
+                    ; logged_in_users= List.map update_user logged_in_users
                     ; csrf_token
                     ; handle= actor.handle
+                    ; new_handle
                     ; email= actor.email
                     ; deactivated
                     ; email_confirmed
@@ -147,29 +154,29 @@ let post_handler =
                 | Some "save" -> (
                     let new_handle =
                       List.assoc_opt "handle" fields
-                      |> Option.value ~default:actor.handle
-                      |> String.trim |> String.lowercase_ascii
+                      |> Option.value ~default:"" |> Util.trim
+                      |> String.lowercase_ascii
                     in
-                    (* update handle if changed *)
-                    let%lwt handle_result =
-                      if new_handle <> actor.handle then
-                        Identity_util.update_handle ~did ~handle:new_handle
-                          ctx.db
-                      else Lwt.return_ok ()
+                    let%lwt result =
+                      if new_handle = "" then
+                        Lwt.return_error "Please enter a new handle."
+                      else
+                        (* one that the account has already may not be in the
+                           directory yet, and doesn't have to follow today's rules *)
+                        ( if new_handle = actor.handle then
+                            Identity_util.change_handle ~did ~handle:new_handle
+                              ctx.db
+                          else
+                            Identity_util.update_handle ~did ~handle:new_handle
+                              ctx.db )
+                        |> Lwt_result.map_error
+                             Identity_util.describe_update_handle_error
                     in
-                    match handle_result with
-                    | Error (InvalidFormat e)
-                    | Error (TooLong e)
-                    | Error (TooShort e) ->
-                        render_page ~error:("Handle " ^ e) ()
-                    | Error HandleTaken ->
-                        render_page ~error:"Handle already taken" ()
-                    | Error CannotSign ->
-                        render_page ~error:Identity_util.cannot_change_handle ()
-                    | Error (InternalServerError _) ->
-                        render_page ~error:"Internal server error" ()
+                    match result with
                     | Ok () ->
-                        render_page ~success:"Changes saved." () )
+                        render_page ~success:"Changes saved." ()
+                    | Error error ->
+                        render_page ~error ~new_handle () )
                 | Some "reactivate" -> (
                   match%lwt
                     Server.ActivateAccount.activate_account ~did ctx.db

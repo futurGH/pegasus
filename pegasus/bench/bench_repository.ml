@@ -423,7 +423,7 @@ let bench_mixed_ops () =
             else if op_type < 90 then
               match !existing with
               | (path, _, _, _) :: _ ->
-                  let%lwt _ = Mst.proof_for_key mst mst.root path in
+                  let%lwt _ = Mst.find_with_path mst path in
                   loop mst (i + 1)
               | [] ->
                   loop mst (i + 1)

@@ -55,7 +55,7 @@ let read_start ({body; _} : Util.Http.exchange) : (string * bool) Lwt.t =
 (* the rest of a response that started with [first]. reading it fails if all of it together
    isn't a record. parsing something of this size would take a while, but it could be
    anything that starts like one *)
-let check_rest ({body; _} as exchange : Util.Http.exchange) ~first :
+let check_rest ({body; _} as exchange : Util.Http.exchange) ~uri ~first :
     Util.Http.exchange =
   let scanner =
     Json_scanner.create
@@ -67,11 +67,19 @@ let check_rest ({body; _} as exchange : Util.Http.exchange) ~first :
   let chunks = Cohttp_lwt.Body.to_stream body in
   let next () =
     let%lwt chunk = Lwt_stream.get chunks in
-    Option.fold chunk
-      ~none:(fun () -> Json_scanner.finish scanner)
-      ~some:(fun chunk () -> Json_scanner.scan scanner chunk)
-      () ;
-    Lwt.return chunk
+    match
+      Option.fold chunk
+        ~none:(fun () -> Json_scanner.finish scanner)
+        ~some:(fun chunk () -> Json_scanner.scan scanner chunk)
+        ()
+    with
+    | () ->
+        Lwt.return chunk
+    | exception Json_scanner.Invalid reason ->
+        Log.info (fun log ->
+            log "stopped sending the response from %s, it isn't a record: %s"
+              (Uri.to_string uri) reason ) ;
+        Lwt.fail Util.Http.Incomplete_response
   in
   {exchange with body= Cohttp_lwt.Body.of_stream (Lwt_stream.from next)}
 
@@ -111,7 +119,7 @@ let respond ~pds ~did ~collection ~rkey : Dream.response Lwt.t =
           failwith e )
     | first, false ->
         Util.Http.pass_on
-          (check_rest exchange ~first)
+          (check_rest exchange ~uri ~first)
           ~first
           ~headers:
             ( ("Content-Type", Dream.application_json)

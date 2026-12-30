@@ -7,8 +7,8 @@ let insert_par_request conn req =
   @@ [%rapper
        execute
          {sql|
-        INSERT INTO oauth_requests (request_id, client_id, request_data, dpop_jkt, expires_at, created_at)
-        VALUES (%string{request_id}, %string{client_id}, %string{request_data}, %string?{dpop_jkt}, %int{expires_at}, %int{created_at})
+        INSERT INTO oauth_requests (request_id, client_id, request_data, dpop_jkt, client_auth, expires_at, created_at)
+        VALUES (%string{request_id}, %string{client_id}, %string{request_data}, %string?{dpop_jkt}, %string?{client_auth}, %int{expires_at}, %int{created_at})
       |sql}
          record_in]
        req
@@ -19,7 +19,7 @@ let get_par_request conn request_id =
        get_opt
          {sql|
         SELECT @string{request_id}, @string{client_id}, @string{request_data},
-               @string?{dpop_jkt}, @int{expires_at}, @int{created_at}
+               @string?{dpop_jkt}, @string?{client_auth}, @int{expires_at}, @int{created_at}
         FROM oauth_requests
         WHERE request_id = %string{request_id}
         AND expires_at > %int{now}
@@ -67,6 +67,12 @@ let activate_auth_code conn code did ~ip ~user_agent =
       |sql}]
        ~did ~authorized_at ~ip ~user_agent ~code
 
+let delete_auth_code conn code =
+  Util.Sqlite.use_pool conn
+  @@ [%rapper
+       execute {sql| DELETE FROM oauth_codes WHERE code = %string{code} |sql}]
+       ~code
+
 let consume_auth_code conn code =
   Util.Sqlite.use_pool conn
   @@ [%rapper
@@ -82,16 +88,36 @@ let consume_auth_code conn code =
          record_out]
        ~code
 
-let insert_oauth_token conn token =
-  Util.Sqlite.use_pool conn
-  @@ [%rapper
-       execute
-         {sql|
-         INSERT INTO oauth_tokens (session_id, refresh_token, client_id, did, dpop_jkt, scope, created_at, last_refreshed_at, session_expires_at, expires_at, last_ip, last_user_agent)
-         VALUES (%string{session_id}, %string{refresh_token}, %string{client_id}, %string{did}, %string{dpop_jkt}, %string{scope}, %int{created_at}, %int{last_refreshed_at}, %int{session_expires_at}, %int{expires_at}, %string{last_ip}, %string?{last_user_agent})
+let insert_token =
+  [%rapper
+    execute
+      {sql|
+         INSERT INTO oauth_tokens (session_id, refresh_token, client_id, did, dpop_jkt, client_auth, scope, created_at, last_refreshed_at, session_expires_at, expires_at, last_ip, last_user_agent)
+         VALUES (%string{session_id}, %string{refresh_token}, %string{client_id}, %string{did}, %string{dpop_jkt}, %string?{client_auth}, %string{scope}, %int{created_at}, %int{last_refreshed_at}, %int{session_expires_at}, %int{expires_at}, %string{last_ip}, %string?{last_user_agent})
       |sql}
-         record_in]
-       token
+      record_in]
+
+let insert_oauth_token conn token =
+  Util.Sqlite.use_pool conn @@ insert_token token
+
+(* for a consumed code, which is still there unless everyone was signed out of the
+   account since it was authorized. returns whether it is *)
+let insert_oauth_token_for_code conn ~code token =
+  let has_code =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (
+                SELECT 1 FROM oauth_codes WHERE code = %string{code}
+              ) AS @bool{has_code}
+        |sql}]
+  in
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Lwt_result.Syntax in
+      let* has_code = has_code ~code db in
+      let* () = if has_code then insert_token token db else Lwt.return_ok () in
+      Lwt.return_ok has_code )
 
 let get_oauth_token_by_refresh conn refresh_token =
   Util.Sqlite.use_pool conn
@@ -99,7 +125,7 @@ let get_oauth_token_by_refresh conn refresh_token =
        get_opt
          {sql|
         SELECT @string{session_id}, @string{refresh_token}, @string{client_id}, @string{did},
-               @string{dpop_jkt}, @string{scope}, @int{created_at},
+               @string{dpop_jkt}, @string?{client_auth}, @string{scope}, @int{created_at},
                @int{last_refreshed_at}, @int{session_expires_at}, @int{expires_at},
                @string{last_ip}, @string?{last_user_agent}
         FROM oauth_tokens
@@ -120,19 +146,23 @@ let get_oauth_token_by_session conn ~session_id ~did ~dpop_jkt =
       |sql}]
        ~session_id ~did ~dpop_jkt
 
-let update_oauth_token conn ~old_refresh_token ~new_refresh_token ~expires_at =
+(* false if the session ended or was refreshed by another request meanwhile *)
+let update_oauth_token conn ~old_refresh_token ~new_refresh_token ~client_auth
+    ~expires_at : bool Lwt.t =
   let now_ms = Util.Time.now_ms () in
-  Util.Sqlite.use_pool conn
+  Lwt.map Option.is_some @@ Util.Sqlite.use_pool conn
   @@ [%rapper
-       execute
+       get_opt
          {sql|
         UPDATE oauth_tokens
         SET refresh_token = %string{new_refresh_token},
+            client_auth = %string{client_auth},
             expires_at = %int{expires_at},
             last_refreshed_at = %int{now_ms}
         WHERE refresh_token = %string{old_refresh_token}
+        RETURNING @string{session_id}
       |sql}]
-       ~new_refresh_token ~expires_at ~now_ms ~old_refresh_token
+       ~new_refresh_token ~client_auth ~expires_at ~now_ms ~old_refresh_token
 
 let delete_oauth_token_by_refresh conn refresh_token =
   Util.Sqlite.use_pool conn
@@ -149,7 +179,7 @@ let get_oauth_tokens_by_did conn did =
        get_many
          {sql|
         SELECT @string{session_id}, @string{refresh_token}, @string{client_id}, @string{did},
-                @string{dpop_jkt}, @string{scope}, @int{created_at},
+                @string{dpop_jkt}, @string?{client_auth}, @string{scope}, @int{created_at},
                @int{last_refreshed_at}, @int{session_expires_at}, @int{expires_at},
                @string{last_ip}, @string?{last_user_agent}
         FROM oauth_tokens

@@ -36,7 +36,7 @@ let with_db f () =
          f db )
        (fun () ->
          Data_store.pool := None ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         let%lwt () = Util.Sqlite.close db in
          List.iter
            (fun suffix ->
              try Sys.remove (path ^ suffix) with Sys_error _ -> () )

@@ -27,7 +27,7 @@ let with_db store f =
       let%lwt () = Migrations.run_migrations store db in
       f db )
     (fun () ->
-      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      let%lwt () = Util.Sqlite.close db in
       List.iter
         (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
         [""; "-wal"; "-shm"] ;
@@ -1250,7 +1250,7 @@ let test_simultaneous_writes =
             Lwt_list.map_p
               (fun i -> write_from (if i mod 4 = 0 then second else store) i)
               (List.init 60 Fun.id) )
-          (fun () -> Caqti_lwt_unix.Pool.drain second_db)
+          (fun () -> Util.Sqlite.close second_db)
       in
       let revs =
         List.map
@@ -1288,7 +1288,7 @@ let test_deleted_store () =
      let%lwt () = User_store.wait_for_tidying store in
      let%lwt _ = User_store.count_blobs store in
      Hashtbl.remove User_store.pool_cache did ;
-     let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+     let%lwt () = Util.Sqlite.close store.db in
      List.iter
        (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
        [""; "-wal"; "-shm"] ;
@@ -1342,7 +1342,7 @@ let test_connected_twice () =
      check bool "still locked" true after ;
      let%lwt () =
        Lwt_list.iter_s
-         (fun (store : User_store.t) -> Caqti_lwt_unix.Pool.drain store.db)
+         (fun (store : User_store.t) -> Util.Sqlite.close store.db)
          [first; second]
      in
      let%lwt closed = is_locked file in
@@ -1390,7 +1390,7 @@ let test_old_store () =
              'text/plain', 'local'), ('bafkreiold', 'text/plain', 's3')"
             (Cid.to_string cid) )
      in
-     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     let%lwt () = Util.Sqlite.close db in
      Lwt.finalize
        (fun () ->
          (* the first thing that uses an account can be something that only reads *)
@@ -1419,8 +1419,8 @@ let test_old_store () =
            write_ ~space store [create "com.example.foo/a" "a" ~blobs:[cid]]
          in
          let%lwt () = User_store.wait_for_tidying store in
-         let%lwt () = Caqti_lwt_unix.Pool.drain readonly.db in
-         Caqti_lwt_unix.Pool.drain store.db )
+         let%lwt () = Util.Sqlite.close readonly.db in
+         Util.Sqlite.close store.db )
        (fun () ->
          Hashtbl.remove User_store.pool_cache did ;
          Sys.remove (Blob_store.local_path ~did ~cid:(Cid.to_string cid)) ;

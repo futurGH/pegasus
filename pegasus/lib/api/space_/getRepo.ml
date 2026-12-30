@@ -2,7 +2,7 @@ open Lexicons.Com.Atproto.Space.GetRepo.Main
 module Archive = Space.Archive
 
 (* the archive only ends the way it should if the reader gets all of it, so whoever
-   gets a part of it can tell *)
+   gets a part of it can tell, also without looking at how the response ended *)
 let stream reader archive response =
   try%lwt
     Archive.chunks archive
@@ -12,7 +12,7 @@ let stream reader archive response =
             Dream.flush response ) )
   with Archive.Ended reason ->
     Log.info (fun log -> log "stopped sending a space repo: %s" reason) ;
-    Lwt.return_unit
+    Lwt.fail Util.Http.Incomplete_response
 
 let handler =
   Common.read_handler (fun ctx ->

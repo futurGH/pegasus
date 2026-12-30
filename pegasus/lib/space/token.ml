@@ -291,13 +291,14 @@ open struct
   let check_signature kind ~get_signing_key token claims =
     (* only the tokens that are signed with an account's key have to use its form
        of signature. apps sign with whatever library they have *)
-    let require_low_s = kind <> Client_attestation in
+    let any_s = kind = Client_attestation in
     let matches multikey =
       match Kleidos.parse_multikey_str multikey with
       | exception _ ->
           false
       | pubkey ->
-          Result.is_ok (Jwt.verify_jwt ~require_low_s token ~pubkey)
+          Result.is_ok
+            (Jwt.verify_jwt ~require_low_s:(not any_s) ~any_s token ~pubkey)
     in
     match%lwt get_signing_key ~skip_cache:false with
     | Ok multikey when matches multikey ->
