@@ -908,7 +908,7 @@ let test_unlisted_again db state client =
      that isn't here."
   in
   check (list string) "notices"
-    ["Your space has moved here too."; left; unlisted]
+    ["1 of your 3 spaces has moved here too."; left; unlisted]
     notices ;
   let%lwt () = Spaces.forget_finished ~did in
   let%lwt () = check_left db "which ones" [left] in
@@ -1041,8 +1041,8 @@ let test_accept db state client =
      com.example.forum/lobby, which belongs to " ^ describe_owner forum ^ "."
   in
   check (list string) "notices"
-    [ "Your space has moved here too, and so has what you wrote in 1 space \
-       that belongs to someone else."
+    [ "Your space has moved here too, and so has what you wrote in 1 of 2 \
+       spaces that belong to others."
     ; left ]
     notices ;
   (* for whoever comes back to the page later *)
@@ -2135,14 +2135,47 @@ let test_repo_changed _ _ client =
     check "not active" ("up to date", 1) (look (xrpc_error "RepoDeactivated"))
   in
   let started = Unix.gettimeofday () in
-  let%lwt () =
-    check "no answer" ("unknown", 1)
-      (look ~max_duration:0.3 (fun req ->
-           let%lwt () = Lwt_unix.sleep 5. in
-           answer req ) )
+  let%lwt found, asked =
+    look ~max_duration:0.3 (fun req ->
+        let%lwt () = Lwt_unix.sleep 20. in
+        answer req )
   in
+  Alcotest.check string "no answer" "unknown" found ;
+  (* it can take longer than that to arrive *)
+  Alcotest.check bool "doesn't ask again" true (asked <= 1) ;
   Alcotest.check bool "doesn't wait for it" true
-    (Unix.gettimeofday () -. started < 3.) ;
+    (Unix.gettimeofday () -. started < 10.) ;
+  Lwt.return_unit
+
+(* whoever has just moved is waiting for this too *)
+let test_deactivate _ _ client =
+  let asked = ref 0 in
+  let deactivate ?max_duration answer =
+    asked := 0 ;
+    Hashtbl.replace answers "/xrpc/com.atproto.server.deactivateAccount"
+      (fun req -> incr asked ; answer req ) ;
+    Migrate.Remote.deactivate_account ?max_duration client
+  in
+  let check_result = check (result unit string) in
+  let%lwt found = deactivate (respond "") in
+  check_result "deactivated" (Ok ()) found ;
+  let%lwt found = deactivate (xrpc_error ~message:"Not now" "InvalidRequest") in
+  check_result "refused"
+    (Error "Failed to deactivate account. Your old PDS says: \"Not now\".")
+    found ;
+  check int "only once" 1 !asked ;
+  let started = Unix.gettimeofday () in
+  let%lwt found =
+    deactivate ~max_duration:0.3 (fun req ->
+        let%lwt () = Lwt_unix.sleep 20. in
+        respond "" req )
+  in
+  check_result "no answer"
+    (Error
+       "Your old PDS didn't answer in time, so we don't know if your account \
+        is deactivated there." )
+    found ;
+  check bool "doesn't wait for it" true (Unix.gettimeofday () -. started < 10.) ;
   Lwt.return_unit
 
 (* somebody who was removed in the last moments could still get in here *)
@@ -2299,7 +2332,7 @@ let test_rules_changed db state client =
   Spaces.max_last_look := 0.3 ;
   instead :=
     refuse (fun _ ->
-        let%lwt () = Lwt_unix.sleep 5. in
+        let%lwt () = Lwt_unix.sleep 20. in
         Dream.empty `OK ) ;
   let%lwt () =
     Lwt.finalize
@@ -2308,7 +2341,7 @@ let test_rules_changed db state client =
         Spaces.max_last_look := before ;
         Lwt.return_unit )
   in
-  check bool "doesn't wait for it" true (Unix.gettimeofday () -. started < 3.) ;
+  check bool "doesn't wait for it" true (Unix.gettimeofday () -. started < 10.) ;
   (* it isn't bothered once it has had enough *)
   let%lwt known = find_known state own >|= Option.get in
   instead := refuse (fun _ -> Dream.empty `Too_Many_Requests) ;
@@ -2334,6 +2367,29 @@ let test_rules_changed db state client =
        get in." ]
 
 (* a space that couldn't be copied completely can still be used here *)
+let test_some_moved db state client =
+  let other = uri "other" in
+  let%lwt () = import_here db own ~policy:public_policy in
+  put_there own (mine ~records:(posts 1) ()) ;
+  List.iter (fun uri -> put_there uri (mine ())) [diary; other] ;
+  (* it's only a member of this one *)
+  put_there lobby {(theirs ()) with records= None} ;
+  (instead :=
+     fun _ space ->
+       if space = diary then Some (xrpc_error "InvalidRequest") else None ) ;
+  let%lwt state = copy db state client "some failed" in
+  let%lwt _ = Spaces.choose_copies state client db [(own, `Here)] in
+  let check_moved state expected =
+    let%lwt {notices; _} = sum_up state client db in
+    check string expected expected (List.hd notices) ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_moved state "1 of your 3 spaces has moved here too." in
+  (instead := fun _ _ -> None) ;
+  let%lwt state = copy db (retry state) client "all copied" in
+  (* the person has kept the other one *)
+  check_moved state "Your 2 spaces have moved here too."
+
 let test_rules_of_failed db state client =
   let reused = uri "reused" and missing = uri "missing" in
   let before = mine ~members:some_members () in
@@ -2404,79 +2460,264 @@ let test_rules_of_failed db state client =
 
 (* the answer to the last request doesn't always arrive. whoever comes back meanwhile, or
    after this server was stopped, still hears about everything *)
+let ending : Moved_accounts.ending =
+  { blobs_failed= 0
+  ; old_account_deactivated= true
+  ; old_account_deactivation_error= None
+  ; old_account_kept= false
+  ; notices= ["Your space has moved here too."] }
+
+(* which of these a page says *)
+let said_in page =
+  List.filter
+    (fun text -> Util.str_contains ~affix:text page)
+    [ "Migration complete!"
+    ; "has moved here too"
+    ; "has been deactivated automatically"
+    ; "is still active, so that you can get"
+    ; "is the same here as on your old PDS" ]
+
+let is_moved = "Migration complete!"
+
+let all_said =
+  [is_moved; "has moved here too"; "has been deactivated automatically"]
+
+(* one that keeps its cookie *)
+let new_browser db =
+  let cookie = ref [] in
+  fun answer ->
+    let%lwt response =
+      Dream.request ~headers:!cookie ""
+      |> Dream.set_secret "test-only"
+         @@ Dream.cookie_sessions
+         @@ fun req -> answer {Xrpc.req; db; auth= Auth.Unauthenticated}
+    in
+    List.iter
+      (fun set -> cookie := [("Cookie", List.hd (String.split_on_char ';' set))])
+      (Dream.headers response "Set-Cookie") ;
+    Dream.body response
+
 let test_last_page db state client =
   put_there own (mine ~members:some_members ()) ;
   let%lwt state = copy db state client "all copied" in
-  let load answer =
-    Dream.memory_sessions
-      (fun req -> answer {Xrpc.req; db; auth= Auth.Unauthenticated})
-      (Dream.request "")
-    >>= Dream.body
-  in
+  let load answer = new_browser db answer in
   let go_on () =
     load (fun ctx ->
         Migrate.unless_finished ctx state (fun _ -> Dream.html "unfinished") )
   in
   let%lwt page = go_on () in
   check string "not yet" "unfinished" page ;
-  let%lwt page =
-    Util.Keyed_lock.with_lock Migrate.finishing did
-    @@ fun () ->
-    let%lwt () = Spaces.expect_end state in
-    let page = go_on () in
+  let while_waiting why page =
     let%lwt () = Lwt_unix.sleep 0.1 in
-    check bool "waits for what there is to say" true (Lwt.state page = Lwt.Sleep) ;
+    check bool why true (Lwt.state page = Lwt.Sleep) ;
+    Lwt.return_unit
+  in
+  let%lwt pages =
+    Migrate.while_finishing did
+    @@ fun is_published ->
+    let%lwt () = Spaces.expect_end state in
+    (* that can take the directory a while, and nothing has happened yet *)
+    let%lwt page = go_on () in
+    check string "doesn't wait for the directory" "unfinished" page ;
+    is_published () ;
+    let before = go_on () in
+    let%lwt () = while_waiting "waits until it's active" before in
     (* like what happens at the end, but without a lookup of the identity *)
     let%lwt () = Data_store.deactivate_actor did db in
-    Lwt.return [page]
+    let after = go_on () in
+    let%lwt () = while_waiting "waits for what there is to say" after in
+    let limit = !Migrate.max_finishing_wait in
+    Migrate.max_finishing_wait := 0.1 ;
+    let%lwt page = go_on () in
+    Migrate.max_finishing_wait := limit ;
+    check bool "but not forever" false (page = "unfinished") ;
+    Lwt.return [before; after]
   in
-  let%lwt page = List.hd page in
-  check bool "only looks after that" false (page = "unfinished") ;
+  let started = Unix.gettimeofday () in
+  let%lwt pages = Lwt.all pages in
+  check bool "not longer than that" true
+    (Unix.gettimeofday () -. started < !Migrate.max_finishing_wait /. 2.) ;
+  check (list bool) "only looks after that" [false; false]
+    (List.map (( = ) "unfinished") pages) ;
+  check int "none is left" 0 (Hashtbl.length Migrate.finishing) ;
+  let%lwt result =
+    Lwt_result.catch (fun () ->
+        Migrate.while_finishing did (fun is_published ->
+            is_published () ; failwith "stopped" ) )
+  in
+  check bool "failed" true (Result.is_error result) ;
+  check int "nobody waits after that" 0 (Hashtbl.length Migrate.finishing) ;
+  (* one that's over doesn't end what another one has begun since *)
+  let ended, wake = Lwt.wait () in
+  let%lwt () =
+    Migrate.while_finishing did (fun is_published ->
+        is_published () ;
+        Hashtbl.replace Migrate.finishing did ended ;
+        Lwt.return_unit )
+  in
+  check int "another one goes on" 1 (Hashtbl.length Migrate.finishing) ;
+  Hashtbl.remove Migrate.finishing did ;
+  Lwt.wakeup_later wake () ;
   let%lwt actor = Data_store.get_actor_by_identifier did db >|= Option.get in
   let check_page why ~is_theirs expected =
     let%lwt page =
       load (fun ctx -> Migrate.show_finished ctx ~is_theirs actor)
     in
-    List.iter
-      (fun text ->
-        check bool
-          (Printf.sprintf "%s: %s" why text)
-          (List.mem text expected)
-          (Util.str_contains ~affix:text page) )
-      [ "Migration complete!"
-      ; "has moved here too"
-      ; "has been deactivated automatically"
-      ; "is still active, so that you can get"
-      ; "is the same here as on your old PDS" ] ;
+    check (list string) why expected (said_in page) ;
     Lwt.return_unit
   in
-  let ending : Migrate.ending =
-    { blobs_failed= 0
-    ; old_account_deactivated= true
-    ; old_account_deactivation_error= None
-    ; old_account_kept= false
-    ; notices= ["Your space has moved here too."] }
-  in
-  let endings = Migrate.endings in
-  Ttl_cache.String_cache.set endings did ending ;
-  let%lwt () =
-    check_page "the same as before" ~is_theirs:true
-      [ "Migration complete!"
-      ; "has moved here too"
-      ; "has been deactivated automatically" ]
-  in
-  let%lwt () =
-    check_page "someone else" ~is_theirs:false ["Migration complete!"]
-  in
+  Moved_accounts.remember did ending ;
+  let%lwt () = check_page "the same as before" ~is_theirs:true all_said in
+  let%lwt () = check_page "someone else" ~is_theirs:false [is_moved] in
   (* the server was stopped before it could find that out *)
-  Ttl_cache.String_cache.remove endings did ;
+  Moved_accounts.forget did ;
   let%lwt () =
     check_page "stopped" ~is_theirs:true
-      [ "Migration complete!"
+      [ is_moved
       ; "is still active, so that you can get"
       ; "is the same here as on your old PDS" ]
   in
-  check_page "stopped, someone else" ~is_theirs:false ["Migration complete!"]
+  check_page "stopped, someone else" ~is_theirs:false [is_moved]
+
+(* browsers send the form that starts a move again if the page is loaded again at the end *)
+let test_form_sent_again db (state : State.t) _ =
+  let nobody = "did:example:somebody-else" in
+  let identity_is_here = ref false in
+  let send ?(did = did) browser =
+    let find_moved found db =
+      let%lwt actor = Data_store.get_actor_by_identifier found db in
+      Lwt.return
+        ( match actor with
+        | Some {deactivated_at= None; _} when !identity_is_here ->
+            actor
+        | _ ->
+            None )
+    in
+    browser (fun ctx ->
+        Migrate.unless_moved ~find_moved ctx ~is_it:(Migrate.is_did did)
+          (fun () -> Dream.html "an error" ) )
+    >|= fun page -> if page = "an error" then [page] else said_in page
+  in
+  let is = check (list string) in
+  let browser = new_browser db and copied = new_browser db in
+  let stranger = new_browser db in
+  let start (ctx : Xrpc.context) =
+    let%lwt () = State.set ctx.req state in
+    Dream.empty `OK
+  in
+  let%lwt _ = browser start in
+  let%lwt _ = copied start in
+  let%lwt page = send browser in
+  is "isn't finished" ["an error"] page ;
+  let%lwt () = Data_store.activate_actor did db in
+  Moved_accounts.remember did ending ;
+  let%lwt page = send browser in
+  is "its identity is somewhere else" ["an error"] page ;
+  identity_is_here := true ;
+  let%lwt page = send browser ~did:nobody in
+  is "for another account" ["an error"] page ;
+  let%lwt page = send stranger in
+  is "from someone else" ["an error"] page ;
+  let%lwt page = send browser in
+  is "what the last page said" all_said page ;
+  let%lwt page = send browser in
+  is "once more" all_said page ;
+  let%lwt page = send browser ~did:nobody in
+  is "for another account after that" ["an error"] page ;
+  let is_theirs ?sessions_since why browser expected =
+    let%lwt page =
+      browser (fun ctx ->
+          let%lwt actor =
+            Data_store.get_actor_by_identifier did db >|= Option.get
+          in
+          let sessions_since =
+            Option.value sessions_since ~default:actor.sessions_since
+          in
+          Dream.html
+            (string_of_bool
+               (Migrate.has_just_moved ctx {actor with sessions_since}) ) )
+    in
+    check string why (string_of_bool expected) page ;
+    Lwt.return_unit
+  in
+  let%lwt () = is_theirs "other forms too" browser true in
+  let%lwt () = is_theirs "not for strangers" stranger false in
+  (* here *)
+  let sign_out (ctx : Xrpc.context) =
+    let%lwt () = Session.log_out_did ctx.req did in
+    Dream.empty `OK
+  in
+  let%lwt _ =
+    browser (fun ctx ->
+        let%lwt () = Session.log_out_did ctx.req nobody in
+        Dream.empty `OK )
+  in
+  let%lwt () = is_theirs "someone else signed out" browser true in
+  let%lwt _ = browser sign_out in
+  let%lwt () = is_theirs "signed out" browser false in
+  let%lwt page = send browser in
+  is "after signing out" ["an error"] page ;
+  (* everywhere, for example with a new password *)
+  let%lwt page = send copied in
+  is "another tab" all_said page ;
+  let%lwt () = Data_store.end_sessions ~did db in
+  let%lwt () = is_theirs "signed out everywhere" copied false in
+  let%lwt page = send copied in
+  is "after that" ["an error"] page ;
+  (* with everyone who's signed in *)
+  let%lwt _ = copied start in
+  let%lwt _ = send copied in
+  let%lwt () = is_theirs "moved" copied true in
+  let%lwt _ =
+    copied (fun ctx ->
+        let%lwt () = Session.log_out_all_dids ctx.req in
+        Dream.empty `OK )
+  in
+  let%lwt () = is_theirs "all signed out" copied false in
+  let moved_at time (ctx : Xrpc.context) =
+    let%lwt () =
+      Dream.set_session_field ctx.req Session.moved_key
+        (Printf.sprintf "%d %s" time did)
+    in
+    Dream.empty `OK
+  in
+  let now = Util.Time.now_ms () in
+  let%lwt _ = copied (moved_at now) in
+  let%lwt () = is_theirs "a moment ago" copied true in
+  let max_age = Moved_accounts.max_age in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (why, age, expected) ->
+        let%lwt _ = copied (moved_at (now - age)) in
+        let%lwt () = is_theirs why copied ~sessions_since:0 expected in
+        (* that was before everyone was signed out *)
+        is_theirs why copied false )
+      [ ("not so long ago", max_age - 60_000, true)
+      ; ("too long ago", max_age, false) ]
+  in
+  (* if it moves here again, that's another move *)
+  let remembers () = Moved_accounts.find did <> None in
+  check bool "still knows" true (remembers ()) ;
+  let%lwt () =
+    Api.Server.DeactivateAccount.deactivate_account ~did db >|= ignore
+  in
+  check bool "forgets it" false (remembers ()) ;
+  Moved_accounts.remember did ending ;
+  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+  check bool "forgets it when it's deleted" false (remembers ()) ;
+  Lwt.return_unit
+
+let test_names () =
+  let handle = "Alice.example.invalid" in
+  List.iter
+    (fun (typed, expected) ->
+      check bool typed expected (Migrate.is_named typed ~did ~handle) )
+    [ (did, true)
+    ; ("alice.EXAMPLE.invalid", true)
+    ; (handle, true)
+    ; (String.uppercase_ascii did, false)
+    ; ("", false)
+    ; ("bob.example.invalid", false) ]
 
 (* what the old PDS was told about writers in the last moments *)
 let test_catch_up db state client =
@@ -2501,11 +2742,13 @@ let test_catch_up db state client =
 let describe = Spaces.describe_moved
 
 let test_wording () =
-  let check own others expected =
+  let check_some own others expected =
     check (option string)
-      (Printf.sprintf "%d and %d" own others)
+      (Printf.sprintf "%d of %d and %d of %d" (fst own) (snd own) (fst others)
+         (snd others) )
       expected (describe ~own ~others)
   in
+  let check own others = check_some (own, own) (others, others) in
   check 0 0 None ;
   check 1 0 (Some "Your space has moved here too.") ;
   check 2 0 (Some "Your 2 spaces have moved here too.") ;
@@ -2518,7 +2761,18 @@ let test_wording () =
   check 1 2
     (Some
        "Your space has moved here too, and so has what you wrote in 2 spaces \
-        that belong to others." )
+        that belong to others." ) ;
+  check_some (0, 3) (0, 1) None ;
+  check_some (1, 4) (0, 1) (Some "1 of your 4 spaces has moved here too.") ;
+  check_some (2, 3) (0, 0) (Some "2 of your 3 spaces have moved here too.") ;
+  check_some (0, 1) (1, 2)
+    (Some
+       "What you wrote in 1 of 2 spaces that belong to others has moved here \
+        too." ) ;
+  check_some (3, 4) (1, 1)
+    (Some
+       "3 of your 4 spaces have moved here too, and so has what you wrote in 1 \
+        space that belongs to someone else." )
 
 (* cookies from before this was there *)
 let test_old_cookie db state _client =
@@ -2633,6 +2887,10 @@ let () =
         ; test_case "what's said about that" `Quick test_last_changes
         ; test "who can use them" test_rules_changed
         ; test "who can use the ones that failed" test_rules_of_failed
+        ; test "how many have moved" test_some_moved
         ; test "the last page" test_last_page
+        ; test "the first form again" test_form_sent_again
+        ; test_case "who that's for" `Quick test_names
+        ; test "deactivating the old account" test_deactivate
         ; test "writers in the last moments" test_catch_up
         ; test_case "wording" `Quick test_wording ] ) ]

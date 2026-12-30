@@ -1170,26 +1170,36 @@ type summary =
   ; last_changes: last_changes  (** which the notices don't mention *)
   ; copied: Moving.t list  (** the account's own ones that were *) }
 
-(* [others] is in how many spaces of other accounts it has a repo *)
+(* [own] and [others] are how many have moved, and out of how many. the second ones belong to
+   other accounts, and this one has a repo in them *)
 let describe_moved ~own ~others =
   let own =
     match own with
-    | 0 ->
+    | 0, _ ->
         None
-    | 1 ->
+    | 1, 1 ->
         Some "Your space has moved here too"
-    | n ->
-        Some (Printf.sprintf "Your %d spaces have moved here too" n)
+    | moved, all when moved = all ->
+        Some (Printf.sprintf "Your %d spaces have moved here too" moved)
+    | moved, all ->
+        Some
+          (Printf.sprintf "%d of your %d spaces %s moved here too" moved all
+             (if moved = 1 then "has" else "have") )
   in
   let others =
     match others with
-    | 0 ->
+    | 0, _ ->
         None
-    | 1 ->
+    | 1, 1 ->
         Some "what you wrote in 1 space that belongs to someone else"
-    | n ->
+    | moved, all when moved = all ->
         Some
-          (Printf.sprintf "what you wrote in %d spaces that belong to others" n)
+          (Printf.sprintf "what you wrote in %d spaces that belong to others"
+             moved )
+    | moved, all ->
+        Some
+          (Printf.sprintf
+             "what you wrote in %d of %d spaces that belong to others" moved all )
   in
   match (own, others) with
   | None, None ->
@@ -1321,13 +1331,24 @@ let summarize (state : State.t) client db : summary Lwt.t =
   let%lwt store = User_store.connect did in
   let%lwt known = list_known store state in
   let done_ = List.filter (fun space -> not (is_failed space)) known in
-  let is_moved ({copied; _} as space : Moving.t) =
-    (* going back to an older copy isn't moving it *)
-    (not (is_kept space))
-    && (is_own_one ~did space || copied.repo <> Some No_repo)
-  in
+  (* the old PDS lists the ones of others that the account has no repo in too *)
   let own, written_in =
-    List.filter is_moved done_ |> List.partition (is_own_one ~did)
+    List.partition (is_own_one ~did) known
+    |> fun (own, others) ->
+    ( own
+    , List.filter
+        (fun ({copied; _} as space : Moving.t) ->
+          is_failed space || copied.repo <> Some No_repo )
+        others )
+  in
+  let count_moved spaces =
+    (* going back to an older copy isn't moving it. the person has chosen that, so it only
+       has to add up if others are missing *)
+    let moved =
+      List.filter (fun space -> not (is_failed space || is_kept space)) spaces
+      |> List.length
+    in
+    (moved, if List.exists is_failed spaces then List.length spaces else moved)
   in
   let%lwt listed, compared =
     Lwt.both
@@ -1404,8 +1425,8 @@ let summarize (state : State.t) client db : summary Lwt.t =
         && not state.spaces.unlisted_accepted
     ; notices=
         Option.to_list
-          (describe_moved ~own:(List.length own)
-             ~others:(List.length written_in) )
+          (describe_moved ~own:(count_moved own)
+             ~others:(count_moved written_in) )
         @ left.notices
         @ Option.to_list unlisted_notice
         @ kept_notices

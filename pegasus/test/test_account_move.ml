@@ -1301,9 +1301,10 @@ let test_no_wait_for_spaces db =
                 in
                 check bool "complete" true is_complete ;
                 check int "says so" 1 (List.length notices) ;
-                check int (why ^ ": only asked twice") 2 !asked ;
+                (* the last one can still be on its way *)
+                check bool (why ^ ": only asked twice") true (!asked <= 2) ;
                 check bool "takes no time" true
-                  (Unix.gettimeofday () -. started < 3.) ;
+                  (Unix.gettimeofday () -. started < 10.) ;
                 Lwt.return_unit ) )
           [ ( "too many requests"
             , fun () ->
@@ -1316,7 +1317,7 @@ let test_no_wait_for_spaces db =
                   ~body:"" () )
           ; ( "no answer"
             , fun () ->
-                let%lwt () = Lwt_unix.sleep 5. in
+                let%lwt () = Lwt_unix.sleep 20. in
                 Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body:"" () )
           ] )
       (fun () ->

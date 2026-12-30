@@ -202,7 +202,33 @@ let log_in_did ?since req did =
               {session with current_did= Some did}
               ((did, sessions_since) :: get_accounts session) )
 
+(* the account that was moved here in this browser, which isn't always signed in after that.
+   only for loading the last page of the move again *)
+let moved_key = "pegasus.moved"
+
+let remember_move req did =
+  Dream.set_session_field req moved_key
+    (Printf.sprintf "%d %s" (Util.Time.now_ms ()) did)
+
+(* and when that was *)
+let find_move req =
+  Option.bind (Dream.session_field req moved_key) (fun move ->
+      match String.split_on_char ' ' move with
+      | [time; did] ->
+          int_of_string_opt time |> Option.map (fun time -> (did, time))
+      | _ ->
+          None )
+
+let forget_move req = Dream.drop_session_field req moved_key
+
 let log_out_did req did =
+  let%lwt () =
+    match find_move req with
+    | Some (moved, _) when moved = did ->
+        forget_move req
+    | _ ->
+        Lwt.return_unit
+  in
   match%lwt get_session req with
   | Some session ->
       let accounts = List.remove_assoc did (get_accounts session) in
@@ -216,6 +242,7 @@ let log_out_did req did =
       Lwt.return_unit
 
 let log_out_all_dids req =
+  let%lwt () = forget_move req in
   match%lwt get_session req with
   | Some session ->
       set_session req (with_accounts {session with current_did= None} [])

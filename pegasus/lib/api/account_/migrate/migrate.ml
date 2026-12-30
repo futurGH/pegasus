@@ -195,38 +195,53 @@ let get_moved_account did db =
   | _ ->
       Lwt.return_none
 
-(** what the last page says *)
-type ending =
-  { blobs_failed: int
-  ; old_account_deactivated: bool
-  ; old_account_deactivation_error: string option
-  ; old_account_kept: bool
-  ; notices: string list }
-
 let show_ending ctx ?state ?did ?handle
-    { blobs_failed
-    ; old_account_deactivated
-    ; old_account_deactivation_error
-    ; old_account_kept
-    ; notices } =
+    ({ blobs_failed
+     ; old_account_deactivated
+     ; old_account_deactivation_error
+     ; old_account_kept
+     ; notices } :
+      Moved_accounts.ending ) =
   render ctx ?state ?did ?handle ~blobs_failed ~old_account_deactivated
     ?old_account_deactivation_error ~old_account_kept ~notices "complete"
 
-(* what the last page has said to whoever moved an account here, by its did. their browser
-   doesn't always get that answer, for example if they've loaded the page again before it was
-   there *)
-let endings : ending Ttl_cache.String_cache.t =
-  Ttl_cache.String_cache.create ~capacity:1000 Util.Time.hour ()
+(* for accounts that are about to become active here, from when their identity points here
+   until it's clear what there is to say about the move *)
+let finishing : (string, unit Lwt.t) Hashtbl.t = Hashtbl.create 8
 
-(* held while an account becomes active here, and until it's clear what there is to say
-   about that *)
-let finishing = Util.Keyed_lock.create ()
+(* [f] calls the function that it gets when that begins *)
+let while_finishing did f =
+  let ended, wake = Lwt.wait () in
+  Lwt.finalize
+    (fun () -> f (fun () -> Hashtbl.replace finishing did ended))
+    (fun () ->
+      ( match Hashtbl.find_opt finishing did with
+      | Some latest when latest == ended ->
+          Hashtbl.remove finishing did
+      | _ ->
+          () ) ;
+      Lwt.wakeup_later wake () ; Lwt.return_unit )
+
+(* in seconds, for whoever loads the page in the meantime *)
+let max_finishing_wait = ref 30.
+
+(* the same as State.check_unfinished, but if the move is being finished right now, it's
+   finished when this returns *)
+let check_unfinished (state : State.t) db =
+  let%lwt result = State.check_unfinished state db in
+  match Hashtbl.find_opt finishing state.did with
+  | None ->
+      Lwt.return result
+  | Some ended ->
+      let%lwt () = Lwt.pick [ended; Lwt_unix.sleep !max_finishing_wait] in
+      if Result.is_error result then Lwt.return result
+      else State.check_unfinished state db
 
 (* [is_theirs] is whether this browser is known to belong to the account's owner *)
 let show_finished (ctx : Xrpc.context) ~is_theirs
     ({did; handle; _} : Data_store.Types.actor) =
   let%lwt ending =
-    match Ttl_cache.String_cache.get endings did with
+    match Moved_accounts.find did with
     | Some ending when is_theirs ->
         Lwt.return ending
     | _ ->
@@ -240,7 +255,7 @@ let show_finished (ctx : Xrpc.context) ~is_theirs
           else Lwt.return {Spaces.is_complete= true; notices= []}
         in
         Lwt.return
-          { blobs_failed
+          { Moved_accounts.blobs_failed
           ; old_account_deactivated= false
           ; old_account_deactivation_error= None
           ; old_account_kept= not is_complete
@@ -252,24 +267,62 @@ let show_finished (ctx : Xrpc.context) ~is_theirs
         "If you're asked to sign in, use the password from your old PDS."
         :: ending.notices }
 
+(* the last page, for a browser that has started moving the account, if it's here now *)
+let show_if_moved ?(find_moved = get_moved_account) (ctx : Xrpc.context) ~did
+    ~otherwise =
+  match%lwt find_moved did ctx.db with
+  | Some actor ->
+      let%lwt () = State.clear ctx.req in
+      let%lwt () = Session.remember_move ctx.req did in
+      let%lwt () = Server.ActivateAccount.renew_if_moved ~did ctx.db in
+      show_finished ctx ~is_theirs:true actor
+  | None ->
+      otherwise ()
+
 (* the move can have been finished in the meantime, from another browser or by the
    same form being sent twice. that's what the person should hear about then, and
    not why this request failed *)
 let unless_finished (ctx : Xrpc.context) (state : State.t) f =
-  let%lwt () = Util.Keyed_lock.with_lock finishing state.did Lwt.return in
-  match%lwt State.check_unfinished state ctx.db with
+  match%lwt check_unfinished state ctx.db with
   | Ok actor ->
       f actor
-  | Error e -> (
-      let%lwt () = State.clear ctx.req in
-      match%lwt get_moved_account state.did ctx.db with
-      | Some actor ->
-          let%lwt () =
-            Server.ActivateAccount.renew_if_moved ~did:actor.did ctx.db
-          in
-          show_finished ctx ~is_theirs:true actor
-      | None ->
+  | Error e ->
+      show_if_moved ctx ~did:state.did ~otherwise:(fun () ->
+          let%lwt () = State.clear ctx.req in
           render_error ctx e )
+
+(* whether this browser has just moved the account here, as long as nobody has signed out
+   since, here or everywhere. it may not have been told that it's signed in *)
+let has_just_moved (ctx : Xrpc.context)
+    ({did; sessions_since; _} : Data_store.Types.actor) =
+  match Session.find_move ctx.req with
+  | Some (moved, time) ->
+      moved = did && time >= sessions_since
+      && Util.Time.now_ms () - time < Moved_accounts.max_age
+  | None ->
+      false
+
+(* for the form that starts a move. browsers send it again if the page is loaded again
+   while the last step is still being done, or after that. [is_it] is whether it's for the
+   account with that did and handle *)
+let unless_moved ?(find_moved = get_moved_account) (ctx : Xrpc.context) ~is_it f
+    =
+  match State.get ctx.req with
+  | Some ({did; handle; _} as state) when is_it ~did ~handle ->
+      (* waits if that's just being finished *)
+      let%lwt _ = check_unfinished state ctx.db in
+      show_if_moved ctx ~find_moved ~did ~otherwise:f
+  | _ -> (
+    match Session.find_move ctx.req with
+    | None ->
+        f ()
+    | Some (did, _) -> (
+      match%lwt find_moved did ctx.db with
+      | Some ({handle; _} as actor)
+        when is_it ~did ~handle && has_just_moved ctx actor ->
+          show_finished ctx ~is_theirs:true actor
+      | _ ->
+          f () ) )
 
 (* for a step that continues an unfinished move. every form says which account it's
    for, because there's only one unfinished move per browser, and another tab can
@@ -287,8 +340,10 @@ let with_state (ctx : Xrpc.context) fields f =
       in
       match moved with
       | Some actor ->
-          let%lwt is_theirs = Session.is_logged_in ctx.req actor.did in
-          show_finished ctx ~is_theirs actor
+          let%lwt is_logged_in = Session.is_logged_in ctx.req actor.did in
+          show_finished ctx
+            ~is_theirs:(is_logged_in || has_just_moved ctx actor)
+            actor
       | None ->
           render_error ctx
             "There's no unfinished migration in this browser. If yours has \
@@ -814,6 +869,7 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
   let did = state.did in
   let%lwt () = Session.log_in_did ctx.req did in
   let%lwt () = State.clear ctx.req in
+  let%lwt () = Session.remember_move ctx.req did in
   let%lwt missing = Ops.count_missing_blobs ~did () in
   let state =
     {state with blobs_failed= Result.value missing ~default:state.blobs_failed}
@@ -903,13 +959,13 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
                  to add." ) ]
   in
   let ending =
-    { blobs_failed= state.blobs_failed
+    { Moved_accounts.blobs_failed= state.blobs_failed
     ; old_account_deactivated
     ; old_account_deactivation_error
     ; old_account_kept
     ; notices }
   in
-  Ttl_cache.String_cache.set endings did ending ;
+  Moved_accounts.remember did ending ;
   let%lwt page = show_ending ctx ~state ending in
   Lwt.return (page, spaces.copied)
 
@@ -945,7 +1001,7 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
   in
   (* nothing else can change the repo while this runs, or before the account is
      active. after that, nobody replaces it anymore *)
-  let prepare () =
+  let prepare ~is_published () =
     let open Lwt_result.Syntax in
     let* _ =
       State.check_unfinished state ctx.db
@@ -958,6 +1014,7 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
     in
     let%lwt () = Spaces.expect_end state in
     let* () = Option.value publish ~default:Lwt.return_ok () in
+    is_published () ;
     let%lwt login =
       Ops.update_login ~did ~email:state.email
         ~new_password_hash:state.new_password_hash ctx.db
@@ -965,10 +1022,11 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
     Lwt.return_ok login
   in
   match%lwt
-    Util.Keyed_lock.with_lock finishing did
-    @@ fun () ->
+    while_finishing did
+    @@ fun is_published ->
     match%lwt
-      Server.ActivateAccount.activate_if ~is_confirmed:true ~did ctx.db ~prepare
+      Server.ActivateAccount.activate_if ~is_confirmed:true ~did ctx.db
+        ~prepare:(prepare ~is_published)
     with
     | Ok login ->
         complete ctx ~old_client state login |> Lwt_result.ok
@@ -1166,9 +1224,37 @@ let update_identity (ctx : Xrpc.context) ~old_client ~plc_token (state : State.t
             in
             finish ~publish ctx ~old_client state ~on_error ) )
 
+let is_did expected ~did ~handle:_ = did = expected
+
+(* for what was typed in, if it's not clear whose it is *)
+let is_named identifier ~did ~handle =
+  identifier = did
+  || String.lowercase_ascii identifier = String.lowercase_ascii handle
+
+(* for an account whose identity points here *)
+let show_account_here (ctx : Xrpc.context) did ~render_error =
+  let%lwt () =
+    match State.get ctx.req with
+    | Some state when state.did = did ->
+        (* it can have been updated a moment ago, by a request that has yet to hear that it
+           was *)
+        Lwt.pick
+          [ Lwt.protected (User_store.with_account_lock did Lwt.return)
+          ; Lwt_unix.sleep 15. ]
+    | _ ->
+        Lwt.return_unit
+  in
+  unless_moved ctx ~is_it:(is_did did)
+  @@ fun () ->
+  let%lwt e = describe_account_here did ctx.db in
+  render_error e
+
 let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
     ~did ~handle ~old_pds ~old_signing_key =
-  let render_error = render_error ~identifier ?invite_code in
+  let render_error ctx e =
+    unless_moved ctx ~is_it:(is_did did) (fun () ->
+        render_error ctx ~identifier ?invite_code e )
+  in
   match Hermes.get_session old_client with
   | None ->
       render_error ctx "Internal error: session not found after login"
@@ -1189,13 +1275,13 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
             Option.bind session.email Identity_util.validate_email
             |> Option.value ~default:(Printf.sprintf "%s@%s" did Env.hostname)
           in
-          (* what was said about an earlier move doesn't matter anymore *)
-          Ttl_cache.String_cache.remove endings did ;
           let import ~handle ~new_password_hash =
             match%lwt Data_store.get_actor_by_identifier did ctx.db with
             | None | Some {deactivated_at= None; _} ->
                 render_error ctx State.already_active
             | Some {deactivated_at; _} ->
+                (* what was said about an earlier move doesn't matter anymore *)
+                Moved_accounts.forget did ;
                 import_data ctx ~old_client ~on_error:(render_error ctx)
                   { did
                   ; handle
@@ -1242,19 +1328,6 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
           | Error e ->
               render_error ctx e ) ) )
 
-(* if the page is loaded again while the last step is still being done, browsers can send
-   the form that led to it, which is this one *)
-let show_account_here (ctx : Xrpc.context) did ~render_error =
-  let show_error _ =
-    let%lwt e = describe_account_here did ctx.db in
-    render_error e
-  in
-  match State.get ctx.req with
-  | Some state when state.did = did ->
-      unless_finished ctx state show_error
-  | _ ->
-      show_error ()
-
 let handle_start_migration (ctx : Xrpc.context) fields =
   let identifier =
     List.assoc_opt "identifier" fields
@@ -1275,20 +1348,23 @@ let handle_start_migration (ctx : Xrpc.context) fields =
   else
     match%lwt Remote.resolve_identity identifier with
     | Error e ->
-        render_error ctx e
+        unless_moved ctx ~is_it:(is_named identifier) (fun () ->
+            render_error ctx e )
     | Ok (did, _, old_pds, _) when State.is_this_pds old_pds ->
         show_account_here ctx did ~render_error:(render_error ctx)
     | Ok (did, handle, old_pds, old_signing_key) -> (
-      match%lwt
-        Remote.create_session ~service:old_pds ~identifier ~password ()
-      with
-      | Remote.AuthError e ->
-          render_error ctx e
-      | Remote.AuthNeeds2FA ->
-          render ctx ~identifier ~old_pds ?invite_code "enter_2fa"
-      | Remote.AuthSuccess old_client ->
-          start ctx ~old_client ~identifier ~password ~invite_code ~did ~handle
-            ~old_pds ~old_signing_key )
+        let unless_moved = unless_moved ctx ~is_it:(is_did did) in
+        match%lwt
+          Remote.create_session ~service:old_pds ~identifier ~password ()
+        with
+        | Remote.AuthError e ->
+            unless_moved (fun () -> render_error ctx e)
+        | Remote.AuthNeeds2FA ->
+            unless_moved (fun () ->
+                render ctx ~identifier ~old_pds ?invite_code "enter_2fa" )
+        | Remote.AuthSuccess old_client ->
+            start ctx ~old_client ~identifier ~password ~invite_code ~did
+              ~handle ~old_pds ~old_signing_key )
 
 let handle_submit_2fa (ctx : Xrpc.context) fields =
   let identifier =
@@ -1313,22 +1389,26 @@ let handle_submit_2fa (ctx : Xrpc.context) fields =
   else
     match%lwt Remote.resolve_identity identifier with
     | Error e ->
-        ask_again ~old_pds e
+        unless_moved ctx ~is_it:(is_named identifier) (fun () ->
+            ask_again ~old_pds e )
     | Ok (did, _, old_pds, _) when State.is_this_pds old_pds ->
         show_account_here ctx did ~render_error:(render_error ctx)
     (* Re-resolve the service instead of trusting the hidden form value. *)
     | Ok (did, handle, old_pds, old_signing_key) -> (
-      match%lwt
-        Remote.create_session ~service:old_pds ~identifier ~password
-          ~auth_factor_token ()
-      with
-      | Remote.AuthError e ->
-          ask_again ~old_pds e
-      | Remote.AuthNeeds2FA ->
-          ask_again ~old_pds "Invalid authentication code. Please try again."
-      | Remote.AuthSuccess old_client ->
-          start ctx ~old_client ~identifier ~password ~invite_code ~did ~handle
-            ~old_pds ~old_signing_key )
+        let ask_again e =
+          unless_moved ctx ~is_it:(is_did did) (fun () -> ask_again ~old_pds e)
+        in
+        match%lwt
+          Remote.create_session ~service:old_pds ~identifier ~password
+            ~auth_factor_token ()
+        with
+        | Remote.AuthError e ->
+            ask_again e
+        | Remote.AuthNeeds2FA ->
+            ask_again "Invalid authentication code. Please try again."
+        | Remote.AuthSuccess old_client ->
+            start ctx ~old_client ~identifier ~password ~invite_code ~did
+              ~handle ~old_pds ~old_signing_key )
 
 let handle_choose_repo (ctx : Xrpc.context) fields choice =
   with_state ctx fields

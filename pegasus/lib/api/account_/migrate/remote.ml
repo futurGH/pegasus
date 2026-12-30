@@ -442,13 +442,21 @@ let fetch_preferences client =
             (Printexc.to_string exn) ) ;
       Lwt.return_error ("Failed to fetch preferences: " ^ Printexc.to_string exn)
 
-let deactivate_account client =
-  try%lwt
-    let%lwt () = [%xrpc post "com.atproto.server.deactivateAccount"] client in
-    Lwt.return_ok ()
-  with exn ->
-    Lwt.return_error
-      (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
+(* whoever has just moved is waiting for this too *)
+let deactivate_account ?(max_duration = 10.) client =
+  let deactivate () =
+    [%xrpc post "com.atproto.server.deactivateAccount"] client
+  in
+  match%lwt Lwt_unix.with_timeout max_duration deactivate with
+  | () ->
+      Lwt.return_ok ()
+  | exception Lwt_unix.Timeout ->
+      Lwt.return_error
+        "Your old PDS didn't answer in time, so we don't know if your account \
+         is deactivated there."
+  | exception exn ->
+      Lwt.return_error
+        (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
 
 type plc_data =
   { rotation_keys: string list
