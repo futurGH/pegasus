@@ -36,6 +36,8 @@ type t =
         (** the old PDS had too many requests for some that the cursor has passed *)
   ; blobs_tried: bool [@default false]  (** each of them, at least once *)
   ; blobs_untried: int [@default 0]
+  ; blobs_too_large: int [@default 0]
+        (** how many of those that were tried are larger than this PDS allows *)
   ; plc_requested: bool
         (** only the identity is left to update, by the person entering their
             code or editing their did.json *)

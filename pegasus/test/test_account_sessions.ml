@@ -922,6 +922,7 @@ let add_sessions ?(created_at = Util.Time.now_ms ()) ?(name = "") db did =
       ; client_id= "client"
       ; request_data= "{}"
       ; dpop_jkt= None
+      ; client_auth= None
       ; expires_at
       ; created_at }
   in
@@ -945,6 +946,7 @@ let add_sessions ?(created_at = Util.Time.now_ms ()) ?(name = "") db did =
       ; client_id= "client"
       ; did
       ; dpop_jkt= "jkt"
+      ; client_auth= None
       ; scope= "atproto"
       ; created_at
       ; last_refreshed_at= created_at
@@ -1390,6 +1392,7 @@ let test_unfinished_sign_ins db =
       ; client_id= "client"
       ; did
       ; dpop_jkt= "jkt"
+      ; client_auth= None
       ; scope= "atproto"
       ; created_at= now
       ; last_refreshed_at= now
@@ -1515,6 +1518,7 @@ let add_app_request ~did db id =
                   ; ("code_challenge", "")
                   ; ("code_challenge_method", "S256") ] ) )
       ; dpop_jkt= None
+      ; client_auth= None
       ; expires_at
       ; created_at= now }
   in

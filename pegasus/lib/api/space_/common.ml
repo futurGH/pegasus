@@ -284,7 +284,7 @@ let change_settings (ctx : Xrpc.context) space ~did
 
 (* archives from other servers *)
 
-let max_archive_size = ref (1024 * 1024 * 1024)
+let max_archive_size = ref Env.max_repo_import_size
 
 (* in bytes. an archive costs one point, and another one for each time it has this many *)
 let size_per_point = 1024 * 1024

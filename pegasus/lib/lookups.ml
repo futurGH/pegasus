@@ -2,11 +2,11 @@
    large numbers. each is only looked up once at a time. if that failed, or if a newer one
    than what's known was asked for, that isn't done again right away *)
 
-type 'a t =
+type ('a, 'e) t =
   { cache: 'a Ttl_cache.String_cache.t
-  ; settled: string option Ttl_cache.String_cache.t
+  ; settled: 'e option Ttl_cache.String_cache.t
         (** what isn't looked up again yet, with the error if it couldn't be *)
-  ; running: (string, ('a, string) result Lwt.t) Hashtbl.t
+  ; running: (string, ('a, 'e) result Lwt.t) Hashtbl.t
   ; mutable changes: int  (** how often something was forgotten *) }
 
 (* for how long something isn't looked up again if that was done on request *)
@@ -36,7 +36,7 @@ let forget t key =
   t.changes <- t.changes + 1
 
 (* looks something up, whatever is known. [settle] is only called if it's still true *)
-let look_up t ?(settle = ignore) ~look_up key : ('a, string) result Lwt.t =
+let look_up t ?(settle = ignore) ~look_up key : ('a, 'e) result Lwt.t =
   let changes = t.changes in
   let%lwt result = look_up key in
   if t.changes = changes then (
@@ -44,7 +44,7 @@ let look_up t ?(settle = ignore) ~look_up key : ('a, string) result Lwt.t =
     settle result ) ;
   Lwt.return result
 
-let find t ?(skip_cache = false) ~look_up:look key : ('a, string) result Lwt.t =
+let find t ?(skip_cache = false) ~look_up:look key : ('a, 'e) result Lwt.t =
   let settle result =
     let error, ttl_ms =
       match result with
