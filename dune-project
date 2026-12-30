@@ -68,6 +68,7 @@
   (caqti-lwt (>= 1.9.0))
   (cohttp (>= 6.1.1))
   (cohttp-lwt-unix (>= 6.1.1))
+  (core_unix (>= 0.16.0))
   (dns-client-lwt (>= 10.2.0))
   dream
   (emile (>= 1.1))
@@ -114,7 +115,6 @@
   (ocaml (= 5.4.1))
   (dune (>= 3.23))
   lwt
-  (core_unix (>= 0.16.0))
   (re (>= 1.13.2))
   (yojson (>= 3.0.0))
   (lwt_ppx (>= 5.9.1))
