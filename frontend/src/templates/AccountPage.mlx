@@ -765,8 +765,13 @@ let[@react.component] make
                                   Js.Promise.resolve ()
                                 end
                                 else begin
-                                  setImportError (fun _ ->
-                                      Some "Import failed. Please try again." ) ;
+                                  let error =
+                                    if Fetch.Response.status response = 413 then
+                                      "This file is larger than this PDS \
+                                       allows."
+                                    else "Import failed. Please try again."
+                                  in
+                                  setImportError (fun _ -> Some error) ;
                                   Js.Promise.resolve ()
                                 end )
                             |> Js.Promise.catch (fun e ->

@@ -8,8 +8,9 @@ let post_handler =
       let%lwt client =
         try%lwt Client.fetch_client_metadata req.client_id
         with e ->
-          Errors.log_exn e ;
-          Errors.invalid_request "failed to fetch client metadata"
+          let (Unavailable reason | Wrong reason) = Client.error_of_exn e in
+          Errors.oauth "invalid_client_metadata"
+            ("failed to fetch client metadata: " ^ reason)
       in
       if req.response_type <> "code" then
         Errors.invalid_request "only response_type=code supported"
@@ -18,6 +19,11 @@ let post_handler =
       else if not (List.mem req.redirect_uri client.redirect_uris) then
         Errors.invalid_request "invalid redirect_uri"
       else
+        let%lwt client_auth =
+          Client_auth.authenticate ctx.db Nothing ~metadata:client
+            ~client_id:req.client_id ~assertion_type:req.client_assertion_type
+            ~assertion:req.client_assertion ()
+        in
         let request_id =
           "req-"
           ^ Uuidm.to_string (Uuidm.v4_gen (Random.State.make_self_init ()) ())
@@ -27,8 +33,11 @@ let post_handler =
         let request : oauth_request =
           { request_id
           ; client_id= req.client_id
-          ; request_data= Yojson.Safe.to_string (par_request_to_yojson req)
+          ; request_data=
+              {req with client_assertion_type= None; client_assertion= None}
+              |> par_request_to_yojson |> Yojson.Safe.to_string
           ; dpop_jkt= Some proof.jkt
+          ; client_auth= Some (Client_auth.to_string client_auth)
           ; expires_at
           ; created_at= Util.Time.now_ms () }
         in

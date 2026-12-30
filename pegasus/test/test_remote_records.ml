@@ -197,6 +197,7 @@ let test_login_hint endpoint () =
                  ; client_assertion_type= None
                  ; client_assertion= None } )
         ; dpop_jkt= None
+        ; client_auth= None
         ; expires_at= now + Util.Time.hour
         ; created_at= now }
     in

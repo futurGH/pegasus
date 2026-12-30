@@ -112,6 +112,7 @@ let issue ?(code = "code") db scope =
       ; client_id
       ; request_data
       ; dpop_jkt= Some jkt
+      ; client_auth= None
       ; expires_at= now + 60000
       ; created_at= now }
   in
@@ -398,6 +399,9 @@ let test_deleted_account db =
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;
+  (* an app that doesn't have a key *)
+  Ttl_cache.String_cache.set Oauth.Client_auth.methods client_id
+    Oauth.Client_auth.No_key ;
   run "oauth sessions"
     [ ( "behavior"
       , [ ( "large grants, refresh, revocation"
