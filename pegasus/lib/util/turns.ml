@@ -1,46 +1,138 @@
 (* for work that keeps the processor or the database busy for a while. everyone who's
    doing that slows down everything else, so only a few can at once, and each owner only
-   once *)
+   once, unless it has another limit.
+
+   owners can belong to a group. the groups take turns, however many owners each has, and
+   so do the owners in a group *)
+type group =
+  { name: string
+  ; mutable members: (string * unit Lwt.u) list
+        (** the owners of what's waiting. the first one is next *) }
+
 type t =
   { max: int
-  ; mutable running: string list  (** their owners *)
-  ; mutable waiting: (string * unit Lwt.u) list  (** the first one is next *) }
+  ; max_of_owner: int
+  ; max_of_group: int
+  ; mutable running: (string * string) list  (** their groups and owners *)
+  ; mutable waiting: group list  (** the first one is next *)
+  ; is_waiting: unit Lwt_condition.t  (** when someone has to wait *) }
 
-type turn = {turns: t; owner: string; mutable is_running: bool}
+type turn = {turns: t; owner: string; group: string; mutable is_running: bool}
 
-let create ~max = {max; running= []; waiting= []}
+let create_with_limits ~max ~max_of_owner ~max_of_group =
+  { max
+  ; max_of_owner
+  ; max_of_group
+  ; running= []
+  ; waiting= []
+  ; is_waiting= Lwt_condition.create () }
 
-let can_start t owner =
-  List.compare_length_with t.running t.max < 0 && not (List.mem owner t.running)
+let create ~max = create_with_limits ~max ~max_of_owner:1 ~max_of_group:max
+
+(* [group] is the owner's own if there's none *)
+let create_turn ?group turns ~owner =
+  {turns; owner; group= Option.value group ~default:owner; is_running= false}
+
+(* the first one goes behind everyone else once one of its owners had a turn *)
+let move_behind t ~group ~owner =
+  match List.partition (fun {name; _} -> name = group) t.waiting with
+  | [({members; _} as group)], others ->
+      let is_own (other, _) = other = owner in
+      ( if List.exists is_own members then
+          let own, others = List.partition is_own members in
+          group.members <- others @ own ) ;
+      t.waiting <- others @ [group]
+  | _ ->
+      ()
+
+(* the first one that could start while [running] are, and its group *)
+let find_next t ~running =
+  let is_below max is_same =
+    List.compare_length_with (List.filter is_same running) max < 0
+  in
+  let find_member group =
+    if is_below t.max_of_group (fun (name, _) -> name = group.name) then
+      List.find_opt
+        (fun (owner, _) ->
+          is_below t.max_of_owner (fun (_, other) -> other = owner) )
+        group.members
+      |> Option.map (fun member -> (group, member))
+    else None
+  in
+  if is_below t.max (Fun.const true) then List.find_map find_member t.waiting
+  else None
 
 (* starts everyone who doesn't have to wait anymore *)
-let start_next t =
-  let is_waiting (owner, start) =
-    if can_start t owner then (
-      t.running <- owner :: t.running ;
+let rec start_next t =
+  let next = find_next t ~running:t.running in
+  match next with
+  | None ->
+      ()
+  | Some (group, ((owner, start) as member)) ->
+      group.members <- List.filter (( != ) member) group.members ;
+      if List.is_empty group.members then
+        t.waiting <- List.filter (( != ) group) t.waiting
+      else move_behind t ~group:group.name ~owner ;
+      t.running <- (group.name, owner) :: t.running ;
       Lwt.wakeup_later start () ;
-      false )
-    else true
-  in
-  t.waiting <- List.filter is_waiting t.waiting
+      start_next t
 
 let start turn =
+  let {turns; owner; group; _} = turn in
   let started, start = Lwt.wait () in
-  turn.turns.waiting <- turn.turns.waiting @ [(turn.owner, start)] ;
-  start_next turn.turns ;
+  let member = (owner, start) in
+  ( match List.find_opt (fun {name; _} -> name = group) turns.waiting with
+  | Some group ->
+      group.members <- group.members @ [member]
+  | None ->
+      turns.waiting <- turns.waiting @ [{name= group; members= [member]}] ) ;
+  start_next turns ;
+  if Lwt.is_sleeping started then Lwt_condition.broadcast turns.is_waiting () ;
   let%lwt () = started in
   turn.is_running <- true ;
   Lwt.return_unit
 
+(* all that are running, without this one *)
+let others {turns; owner; group; is_running} =
+  let is_own = ( = ) (group, owner) in
+  let rec remove = function
+    | [] ->
+        []
+    | turn :: others when is_own turn ->
+        others
+    | other :: others ->
+        other :: remove others
+  in
+  if is_running then remove turns.running else turns.running
+
 let stop turn =
   if turn.is_running then (
+    let {turns; owner; group; _} = turn in
+    turns.running <- others turn ;
     turn.is_running <- false ;
-    turn.turns.running <-
-      List.filter (fun owner -> owner <> turn.owner) turn.turns.running ;
-    start_next turn.turns )
+    move_behind turns ~group ~owner ;
+    start_next turns )
+
+(* whether someone who's waiting could start if this one stopped *)
+let is_wanted turn =
+  Option.is_some (find_next turn.turns ~running:(others turn))
+
+let rec until_wanted turn : unit Lwt.t =
+  if is_wanted turn then Lwt.return_unit
+  else
+    let%lwt () = Lwt_condition.wait turn.turns.is_waiting in
+    until_wanted turn
+
+let count_waiting turns ~owner =
+  List.fold_left
+    (fun count {members; _} ->
+      List.fold_left
+        (fun count (other, _) -> if other = owner then count + 1 else count)
+        count members )
+    0 turns.waiting
 
 let with_turn turns ~owner (f : turn -> 'a Lwt.t) : 'a Lwt.t =
-  let turn = {turns; owner; is_running= false} in
+  let turn = create_turn turns ~owner in
   let%lwt () = start turn in
   Lwt.finalize (fun () -> f turn) (fun () -> stop turn ; Lwt.return_unit)
 

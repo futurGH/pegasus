@@ -15,6 +15,9 @@ let running = ref 0
 
 let told = ref 0
 
+(* how much the handlers of streams had ready to send *)
+let written = ref 0
+
 let track f =
   incr running ;
   Lwt.finalize f (fun () -> decr running ; Lwt.return_unit)
@@ -27,10 +30,11 @@ let stream ?(pause = Lwt.return) ?(times = max_int) data _ =
       track (fun () ->
           let rec go n =
             if n = 0 then Lwt.return_unit
-            else
+            else (
+              incr written ;
               let%lwt () = Dream.write stream data in
               let%lwt () = pause () in
-              go (n - 1)
+              go (n - 1) )
           in
           try%lwt go times with exn -> incr told ; raise exn ) )
 
@@ -64,6 +68,15 @@ let routes =
     ; Dream.get "/endless-pausing" (stream chunk ~pause:Lwt.pause)
     ; Dream.get "/endless-slow"
         (stream chunk ~pause:(fun () -> Lwt_unix.sleep 0.001))
+    ; Dream.get "/json" (fun _ ->
+          Util.Http.stream
+            ~headers:[("Content-Type", Dream.application_json)]
+            (fun stream ->
+              Lwt_list.iter_s
+                (fun data ->
+                  let%lwt () = Dream.write stream data in
+                  Dream.flush stream )
+                ["["; Printf.sprintf "\"%s\"" chunk; "]"] ) )
     ; Dream.get "/failing" (failing Not_found)
     ; Dream.get "/incomplete" (failing Util.Http.Incomplete_response)
     ; Dream.get "/failing-at-once" (fun _ ->
@@ -136,13 +149,13 @@ let body_of_chunks response =
   go (Str.search_forward (Str.regexp_string "\r\n\r\n") response 0 + 4) ;
   Buffer.contents body
 
-let request ?(meth = "GET") ?(headers = []) path =
+let request ?(meth = "GET") ?(version = "1.1") ?(headers = []) path =
   String.concat "\r\n"
-    ( ((meth ^ " " ^ path ^ " HTTP/1.1") :: "Host: localhost" :: headers)
+    ( ((meth ^ " " ^ path ^ " HTTP/" ^ version) :: "Host: localhost" :: headers)
     @ ["\r\n"] )
 
-let upgrade =
-  request "/ws"
+let upgrade ?version () =
+  request "/ws" ?version
     ~headers:
       [ "Connection: Upgrade"
       ; "Upgrade: websocket"
@@ -228,6 +241,63 @@ let test_whole path length () =
   Alcotest.(check int) "received" length count ;
   close socket
 
+(* http/1.0 has no chunks. for json, the end of the connection is enough *)
+let test_old_http () =
+  let get ?version ?headers path =
+    let%lwt socket = connect () in
+    let%lwt () = write socket (request path ?version ?headers) in
+    let%lwt response = read_until_closed socket in
+    let%lwt () = close socket in
+    let separator = "\r\n\r\n" in
+    let start = Str.search_forward (Str.regexp_string separator) response 0 in
+    let headers =
+      String.sub response 0 start
+      |> String.lowercase_ascii |> String.split_on_char '\n'
+      |> List.map String.trim
+    in
+    let body = Str.string_after response (start + 4) in
+    let has header = List.mem header headers in
+    Lwt.return (response, body, has)
+  in
+  let expected = Printf.sprintf "[\"%s\"]" chunk in
+  let is_chunked has = has "transfer-encoding: chunked" in
+  let check_json name ?headers () =
+    let%lwt _, body, has = get "/json" ~version:"1.0" ?headers in
+    Alcotest.(check bool) (name ^ ": no chunks") false (is_chunked has) ;
+    Alcotest.(check bool) (name ^ ": will close") true (has "connection: close") ;
+    Alcotest.(check bool)
+      (name ^ ": type") true
+      (has "content-type: application/json") ;
+    Alcotest.(check bool) (name ^ ": all of it") true (body = expected) ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_json "json" () in
+  let%lwt () = check_json "kept open" ~headers:["Connection: keep-alive"] () in
+  let%lwt response, _, has = get "/json" ~headers:["Connection: close"] in
+  Alcotest.(check bool) "newer clients get chunks" true (is_chunked has) ;
+  Alcotest.(check bool) "all of them" true (body_of_chunks response = expected) ;
+  (* nobody could tell if the end of this was missing *)
+  let%lwt response, _, has = get "/stream" ~version:"1.0" in
+  Alcotest.(check bool) "others get chunks too" true (is_chunked has) ;
+  Alcotest.(check int)
+    "all of them" 6_000_000
+    (String.length (body_of_chunks response)) ;
+  let%lwt _, body, has = get "/small" ~version:"1.0" in
+  Alcotest.(check bool) "has its length" true (has "content-length: 2") ;
+  Alcotest.(check string) "small" "ok" body ;
+  let%lwt socket = connect () in
+  let%lwt () = write socket (upgrade () ~version:"1.0") in
+  let buffer = Bytes.create 1000 in
+  let%lwt length = Lwt_unix.read socket buffer 0 1000 in
+  let response = Bytes.sub_string buffer 0 length |> String.lowercase_ascii in
+  Alcotest.(check bool)
+    "websocket" true
+    (String.starts_with response ~prefix:"http/1.1 101") ;
+  Alcotest.(check bool)
+    "without chunks" false
+    (Util.str_contains response ~affix:"transfer-encoding") ;
+  close socket
+
 (* some systems refuse to end both sides of a connection if one was ended already *)
 let test_shut_down () =
   let check ended =
@@ -259,7 +329,7 @@ let test_shut_down () =
 let test_close_frame () =
   told := 0 ;
   let%lwt socket = connect () in
-  let%lwt () = write socket upgrade in
+  let%lwt () = write socket (upgrade ()) in
   let%lwt _ = Lwt_unix.read socket (Bytes.create 1000) 0 1000 in
   let%lwt () = write socket "\x88\x82\x00\x00\x00\x00\x03\xe8" in
   let%lwt rest =
@@ -373,6 +443,34 @@ let with_repo f () =
       let%lwt () = Util.Sqlite.close db in
       remove () ; Lwt.return_unit )
 
+(* a client that only takes a little at a time *)
+let connect_slow () =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  Lwt_unix.setsockopt_int socket SO_RCVBUF 4096 ;
+  let%lwt () =
+    Lwt_unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port))
+  in
+  Lwt.return socket
+
+let rec wait_until_same ?last f =
+  let value = f () in
+  if last = Some value && value > 0 then Lwt.return value
+  else
+    let%lwt () = Lwt_unix.sleep 0.3 in
+    wait_until_same ~last:value f
+
+(* a handler shouldn't get anything ready for a client that has left *)
+let test_nothing_more leave () =
+  let%lwt socket = connect_slow () in
+  let%lwt () = write socket (request "/endless") in
+  let%lwt before = wait_until_same (fun () -> !written) in
+  let%lwt () = leave socket in
+  let%lwt () =
+    eventually (fun () -> "handler still running") (fun () -> !running = 0)
+  in
+  Alcotest.(check int) "written" before !written ;
+  Lwt.return_unit
+
 (* downloads need another database connection, which has to be closed too *)
 let test_repo =
   with_repo (fun () ->
@@ -401,13 +499,71 @@ let test_repo =
           Printf.sprintf "%d files open instead of %d" (open_files ()) files )
         (fun () -> open_files () <= files) )
 
+(* slow clients. what's read ahead for all of them together is limited, and they still get
+   the whole repo once they go on *)
+let test_waiting =
+  let default = !Util.Read_ahead.max_total_size in
+  with_repo (fun () ->
+      let is_done = ref false in
+      Lwt.finalize
+        (fun () ->
+          let max_size = 2 * !Repository.max_part_size in
+          Util.Read_ahead.max_total_size := max_size ;
+          let largest = ref 0 in
+          let rec watch () =
+            largest := max !largest !Util.Read_ahead.total_size ;
+            if !is_done then Lwt.return_unit
+            else
+              let%lwt () = Lwt_unix.sleep 0.001 in
+              watch ()
+          in
+          let watching = watch () in
+          let start () =
+            let%lwt socket = connect_slow () in
+            let%lwt () =
+              write socket
+                (request ~headers:["Connection: close"] ("/repo?did=" ^ did))
+            in
+            Lwt.return socket
+          in
+          let%lwt sockets = Lwt_list.map_p start (List.init clients ignore) in
+          let%lwt kept =
+            wait_until_same (fun () -> Hashtbl.length Util.Read_ahead.kept)
+          in
+          if kept = 0 || kept >= clients then
+            Alcotest.failf "something kept for %d of %d" kept clients ;
+          let finish socket =
+            Lwt_unix.setsockopt_int socket SO_RCVBUF 1_000_000 ;
+            let%lwt response = read_until_closed socket in
+            let%lwt () = close socket in
+            Lwt.return (body_of_chunks response)
+          in
+          let%lwt repos = Lwt_list.map_p finish sockets in
+          let%lwt repo = Repository.load did in
+          let%lwt expected = Car.collect_stream (Repository.export_car repo) in
+          List.iter
+            (fun repo ->
+              Alcotest.(check bool)
+                "same repo" true
+                (String.equal repo (Bytes.to_string expected)) )
+            repos ;
+          is_done := true ;
+          let%lwt () = watching in
+          if !largest > max_size then Alcotest.failf "%d bytes kept" !largest ;
+          Alcotest.(check int) "nothing left" 0 !Util.Read_ahead.total_size ;
+          Lwt.return_unit )
+        (fun () ->
+          is_done := true ;
+          Util.Read_ahead.max_total_size := default ;
+          Lwt.return_unit ) )
+
 (* an import that stops in the middle changes nothing, and doesn't leave anything
    behind *)
 let test_import =
   with_repo (fun () ->
       let download () =
         let%lwt repo = Repository.load did in
-        let%lwt stream = Repository.export_car repo in
+        let stream = Repository.export_car repo in
         Lwt.map Bytes.to_string (Car.collect_stream stream)
       in
       let%lwt repo = download () in
@@ -480,7 +636,7 @@ let test_turns =
       let export i =
         let%lwt user_db, close = User_store.open_reader did in
         let%lwt repo = Repository.load ~user_db did in
-        let%lwt stream = Repository.export_car repo in
+        let stream = Repository.export_car repo in
         let%lwt () =
           Lwt_seq.iter
             (fun chunk -> received.(i) <- received.(i) + Bytes.length chunk)
@@ -502,7 +658,7 @@ let test_turns =
       check_no_readers () ;
       Lwt.return_unit )
 
-(* only two read from the database at the same time, unless they take long *)
+(* a network only reads from the database twice at the same time, unless that takes long *)
 let test_two_turns =
   with_repo (fun () ->
       let promise, resolver = Lwt.wait () in
@@ -511,12 +667,14 @@ let test_two_turns =
             Repository.with_export_turn (fun () ->
                 Lwt.map (fun () -> i) promise ) )
       in
-      let download =
+      let start ?ip () =
         let%lwt repo = Repository.load did in
-        let%lwt stream = Repository.export_car repo in
-        Lwt_seq.iter ignore stream
+        Repository.export_car ?ip repo |> Lwt_seq.iter ignore
       in
-      let%lwt () = Lwt_unix.sleep 0.5 in
+      let download = start () in
+      let%lwt () =
+        Lwt_unix.with_timeout 0.5 (fun () -> start ~ip:"10.0.0.1" ())
+      in
       Alcotest.(check bool) "has to wait" true (Lwt.is_sleeping download) ;
       let%lwt () = Lwt_unix.with_timeout 5. (fun () -> download) in
       Alcotest.(check bool)
@@ -568,7 +726,7 @@ let test_deleted_repo =
             | Nil ->
                 Alcotest.fail "the repo is too small"
         in
-        Lwt.bind (Repository.export_car repo) (skip 10)
+        skip 10 (Repository.export_car repo)
       in
       let%lwt current = User_store.connect did in
       Hashtbl.remove User_store.pool_cache did ;
@@ -716,8 +874,10 @@ let () =
         ; get "/endless-small" ~expect_told:all
         ; get "/endless-pausing" ~expect_told:all
         ; get "/endless-slow" ~expect_told:all
+        ; test "nothing more after closing" (test_nothing_more close)
+        ; test "nothing more after a reset" (test_nothing_more reset)
         ; test "repo" test_repo
-        ; test "websocket" (leaves upgrade ~expect_told:all)
+        ; test "websocket" (leaves (upgrade ()) ~expect_told:all)
         ; test "half an upload"
             (test_upload ["Content-Length: 10000"] (String.make 5000 'a'))
         ; test "half a chunked upload"
@@ -728,11 +888,13 @@ let () =
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
+        ; test "old http versions" test_old_http
         ; test "ending both sides" test_shut_down
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
+        ; test "waiting clients" test_waiting
         ; test "two turns" test_two_turns
         ; test "repeated records" test_repeated_records
         ; test "deleted repo" test_deleted_repo ] )

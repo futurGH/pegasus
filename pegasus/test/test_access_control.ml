@@ -300,7 +300,7 @@ let test_import_without_directory db =
     (fun () ->
       let%lwt repo = Repository.load ~create:true did in
       let%lwt _ = Repository.put_initial_commit repo in
-      let%lwt car = Repository.export_car repo in
+      let car = Repository.export_car repo in
       let%lwt car = Car.collect_stream car in
       let access, _ = Jwt.generate_jwt did in
       let%lwt status, body =
@@ -1357,8 +1357,8 @@ let test_own_records () =
      cache_did own_did ~service_id:"#atproto_pds"
        ~service_endpoint:Env.host_endpoint ;
      let fetch rkey =
-       Remote_record.fetch ~pds:Env.host_endpoint ~did:own_did
-         ~collection:"app.example.thing" ~rkey
+       Remote_record.fetch_up_to ~max_size:1000 ~pds:Env.host_endpoint
+         ~did:own_did ~collection:"app.example.thing" ~rkey
      in
      let%lwt value = fetch "self" in
      check string "value" "local"
