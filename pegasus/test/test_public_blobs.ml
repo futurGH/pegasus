@@ -348,6 +348,85 @@ let test_pages_skip_unused_blobs =
       check (list string) "same with since" listed since ;
       Lwt.return_unit )
 
+let import store =
+  let%lwt repo = Repository.load did in
+  let%lwt car = Repository.export_car repo in
+  let%lwt car = Lwt_seq.to_list car in
+  let signing_keys _ =
+    Lwt.return
+      { Repository.current= Kleidos.derive_pubkey repo.key
+      ; earlier= (fun () -> Lwt.return []) }
+  in
+  match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.of_list car) with
+  | Ok _ ->
+      User_store.wait_for_tidying store
+  | Error exn ->
+      Lwt.reraise exn
+
+(* the server's clock is fast at first, and is set back while it runs. commits have to
+   go on from the last one then, and what's in them has to come after it as well *)
+let test_since_after_clock_change ahead =
+  with_repo (fun db store ->
+      let clock = !Mist.Tid.clock in
+      let set_ahead seconds = Mist.Tid.clock := fun () -> clock () +. seconds in
+      let write name =
+        let%lwt blob = upload store name in
+        let%lwt () = create name [blob] in
+        let%lwt commit = User_store.get_commit store in
+        let _, {User_store.Types.rev; _} = Option.get commit in
+        let%lwt record =
+          User_store.get_record store (collection ^ "/" ^ name)
+        in
+        let {User_store.Types.since; _} = Option.get record in
+        check bool "not later than its commit" true (since <= rev) ;
+        Lwt.return (Cid.to_string blob, rev)
+      in
+      let check_since name (_, rev) expected =
+        let%lwt listed = list_blobs ~params:("&since=" ^ rev) db in
+        check (list string) name
+          (List.map fst expected |> List.sort String.compare)
+          listed ;
+        Lwt.return_unit
+      in
+      Lwt.finalize
+        (fun () ->
+          let%lwt earlier = write "earlier" in
+          set_ahead ahead ;
+          let%lwt before = write "before" in
+          set_ahead 0. ;
+          let%lwt after = write "after" in
+          let%lwt last = write "last" in
+          let check_all () =
+            let%lwt () =
+              check_since "since the first" earlier [before; after; last]
+            in
+            let%lwt () =
+              check_since "since the clock was set back" before [after; last]
+            in
+            let%lwt () = check_since "since the one after" after [last] in
+            check_since "since the last" last []
+          in
+          let%lwt () = check_all () in
+          (* all of an imported repo is new, unless someone has its commit already *)
+          let%lwt () = import store in
+          let%lwt () =
+            check_since "imported" before [earlier; before; after; last]
+          in
+          let%lwt () =
+            check_since "imported, same commit" last
+              (if ahead > 0. then [] else [earlier; before; after; last])
+          in
+          let%lwt next = write "next" in
+          let%lwt () =
+            check_since "written after the import" last
+              ( if ahead > 0. then [next]
+                else [earlier; before; after; last; next] )
+          in
+          check_since "up to date" next [] )
+        (fun () ->
+          Mist.Tid.clock := clock ;
+          Lwt.return_unit ) )
+
 let put_data store path data =
   (* the importer's own insert, which doesn't store data as a blob *)
   Util.Sqlite.use_pool store.User_store.db
@@ -1029,7 +1108,12 @@ let () =
             test_update_and_delete
         ; test_case "a blob used by two records" `Quick
             test_shared_blob_outlives_one_record
-        ; test_case "paging" `Quick test_pages_skip_unused_blobs ] )
+        ; test_case "paging" `Quick test_pages_skip_unused_blobs
+        ; test_case "since" `Quick (test_since_after_clock_change 0.)
+        ; test_case "since, clock set back" `Quick
+            (test_since_after_clock_change 120.)
+        ; test_case "since, clock set back by a year" `Quick
+            (test_since_after_clock_change 31_536_000.) ] )
     ; ("admin", [test_case "viewer" `Quick test_admin_viewer])
     ; ( "backfill"
       , [ test_case "records from old imports" `Quick test_backfill

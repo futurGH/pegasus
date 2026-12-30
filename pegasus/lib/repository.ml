@@ -320,10 +320,11 @@ let prepare_writes t (writes : repo_write list) ~(previous : signed_commit) :
     let blobs =
       Util.find_blob_refs value |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
     in
+    (* also later than the last commit if the clock has been set back since, or
+       listBlobs would leave it out *)
+    let since = Tid.next (Some previous.rev) in
     records :=
-      String_map.add path
-        (User_store.Put {cid; data; since= Tid.now (); blobs})
-        !records ;
+      String_map.add path (User_store.Put {cid; data; since; blobs}) !records ;
     leaves := Block_map.set cid data !leaves ;
     let%lwt new_mst = Cached_mst.add !mst path cid in
     mst := new_mst ;
@@ -1014,7 +1015,8 @@ let import_car ?(signing_keys = published_signing_keys)
           in
           match Block_map.get cid all_blocks with
           | Some data ->
-              let since = Tid.now () in
+              (* the commit can be ahead of the clock *)
+              let since = max (Tid.now ()) commit.rev in
               let record = Lex.of_cbor data in
               let record_refs =
                 Util.find_blob_refs record
