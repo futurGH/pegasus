@@ -129,6 +129,10 @@ let rec lock fd =
   try Unix.lockf fd F_LOCK 0 with
   | Unix.Unix_error (EINTR, _, _) ->
       lock fd
+  | Unix.Unix_error (EDEADLK, _, _) ->
+      (* locks belong to processes, not threads. so if two processes each wait for a file that
+         the other one is looking at, it seems like that would never end *)
+      Unix.sleepf 0.001 ; lock fd
   | Unix.Unix_error _ ->
       ()
 
@@ -306,8 +310,9 @@ let contents t : Contents.t =
   in
   {size= t.size; read; close= (fun () -> Lwt.return_unit)}
 
-(* makes sure that what was written to a file survives a power cut. for a folder, that's the
-   names of the files in it *)
+(* makes sure that what was written to a file survives a power cut, except on macos, where
+   the disk can still have it in its cache. for a folder, that's the names of the files in
+   it *)
 let sync path : unit Lwt.t =
   let sync () =
     let fd = Unix.openfile path [O_RDONLY; O_CLOEXEC] 0 in

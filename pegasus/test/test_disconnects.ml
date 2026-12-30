@@ -1286,6 +1286,16 @@ let () =
     Alcotest.test_case name `Quick (fun () ->
         Lwt_main.run (Lwt_unix.with_timeout 30. f) )
   in
+  (* the next test may count the open files, and the server still has to close some *)
+  let test_and_close name f =
+    test name (fun () ->
+        let before = open_files () in
+        let%lwt () = f () in
+        eventually
+          (fun () ->
+            Printf.sprintf "%d files left open" (open_files () - before) )
+          (fun () -> open_files () <= before) )
+  in
   Lwt.async (fun () -> Util.Http.serve ~interface:"127.0.0.1" ~port routes) ;
   Lwt_main.run
     (let rec wait () =
@@ -1339,17 +1349,17 @@ let () =
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "files"
-      , [ test "sizes" test_file
-        ; test "shorter than expected" test_short_file
-        ; test "not read" test_unread_file
-        ; test "never read" test_never_read
-        ; test "end is never read" test_end_not_read
-        ; test "read slowly" test_read_slowly
-        ; test "started" test_start_reading
-        ; test "closed at the end" test_close_at_end
-        ; test "opened again" test_break
-        ; test "closed while it's used" test_close_while_in_use
-        ; test "take turns" test_file_takes_turns ] )
+      , [ test_and_close "sizes" test_file
+        ; test_and_close "shorter than expected" test_short_file
+        ; test_and_close "not read" test_unread_file
+        ; test_and_close "never read" test_never_read
+        ; test_and_close "end is never read" test_end_not_read
+        ; test_and_close "read slowly" test_read_slowly
+        ; test_and_close "started" test_start_reading
+        ; test_and_close "closed at the end" test_close_at_end
+        ; test_and_close "opened again" test_break
+        ; test_and_close "closed while it's used" test_close_while_in_use
+        ; test_and_close "take turns" test_file_takes_turns ] )
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
         ; test "waiting clients" test_waiting

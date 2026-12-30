@@ -290,9 +290,19 @@ let is_large_enough f = set Incoming_file.max_small_size mb f
 
 (* clients that start to send a large file, and then nothing *)
 let start_many ?owner ?app count =
+  let count_all () = List.length Incoming_file.turns.running + waiting () in
   let%lwt started =
     Lwt_list.map_s
-      (fun _ -> start ?owner ?app ~sends:enough large)
+      (fun _ ->
+        let before = count_all () in
+        let%lwt started = start ?owner ?app ~sends:enough large in
+        (* or a later one could get the turn *)
+        let%lwt () =
+          eventually
+            (fun () -> "neither has a turn nor waits for one")
+            (fun () -> count_all () > before)
+        in
+        Lwt.return started )
       (List.init count Fun.id)
   in
   Lwt.return (List.map snd started)
