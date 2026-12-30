@@ -54,7 +54,7 @@ let with_db f =
           f db )
         (fun () ->
           Data_store.pool := None ;
-          Caqti_lwt_unix.Pool.drain db ) )
+          Util.Sqlite.close db ) )
 
 let query db request params =
   Util.Sqlite.use_pool db (fun conn ->
@@ -447,7 +447,7 @@ let with_connections path f =
   let%lwt others = Lwt_list.map_s (fun _ -> connect path) [(); (); ()] in
   Lwt.finalize
     (fun () -> f (db :: others))
-    (fun () -> Lwt_list.iter_s Caqti_lwt_unix.Pool.drain (db :: others))
+    (fun () -> Lwt_list.iter_s Util.Sqlite.close (db :: others))
 
 let test_simultaneous_requests path =
   with_connections path (fun dbs ->
@@ -554,7 +554,7 @@ let test_upgrade path =
       let%lwt signing, _ = reserve_both db "did:plc:two" in
       check string "the first one counts" (public 1) signing ;
       Lwt.return_unit )
-    (fun () -> Caqti_lwt_unix.Pool.drain db)
+    (fun () -> Util.Sqlite.close db)
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;

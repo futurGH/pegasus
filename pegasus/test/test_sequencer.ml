@@ -516,7 +516,7 @@ let test_giving_up () =
       Alcotest.(check int) "only one of them wrote" 1 latest ;
       Lwt.return_unit )
 
-(* everyone who still waits is served before the pool closes *)
+(* everyone who still waits is served before the pool closes, but nobody else *)
 let test_closing_the_database () =
   with_db (fun conn ->
       let freed, free = Lwt.wait () in
@@ -528,13 +528,22 @@ let test_closing_the_database () =
           (Util.Sqlite.use_pool ~timeout:5. conn (fun _ -> Lwt.return_ok ()))
       in
       let before = List.map query (range 1 20) in
-      let closed = Caqti_lwt_unix.Pool.drain conn in
-      let after = List.map query (range 1 20) in
+      let closed = Util.Sqlite.close conn in
+      let refused n =
+        match%lwt query n with
+        | () ->
+            Alcotest.fail "should have been refused"
+        | exception Util.Closable.Ended ->
+            Lwt.return_unit
+      in
+      let after = List.map refused (range 1 20) in
       Lwt.wakeup_later free () ;
       let%lwt () = Lwt.join ((holder :: before) @ after) in
       let%lwt () = closed in
-      Alcotest.(check int) "closed" 0 (Caqti_lwt_unix.Pool.size conn) ;
-      query () )
+      Alcotest.(check int)
+        "closed" 0
+        (Caqti_lwt_unix.Pool.size conn.connections) ;
+      refused 0 )
 
 let test_cursor_parameter () =
   let parse = Api.Sync.SubscribeRepos.parse_cursor in

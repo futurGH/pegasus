@@ -283,10 +283,10 @@ let bench_proof_generation sizes =
       in
       let%lwt r =
         time_it
-          (Printf.sprintf "proof_for_key %d proofs, %d-record tree" num_proofs
+          (Printf.sprintf "find_with_path %d keys, %d-record tree" num_proofs
              size ) (fun () ->
             Lwt_list.iter_s
-              (fun k -> Mem_mst.proof_for_key mst mst.root k >|= fun _ -> ())
+              (fun k -> Mem_mst.find_with_path mst k >|= fun _ -> ())
               test_keys )
       in
       print_result r ;
@@ -417,7 +417,7 @@ let bench_key_lookup_patterns sizes =
           (Printf.sprintf "proof early keys (%d from %d tree)" num_lookups size)
           (fun () ->
             Lwt_list.iter_s
-              (fun k -> Mem_mst.proof_for_key mst mst.root k >|= fun _ -> ())
+              (fun k -> Mem_mst.find_with_path mst k >|= fun _ -> ())
               early_keys )
       in
       print_result r1 ;
@@ -432,7 +432,7 @@ let bench_key_lookup_patterns sizes =
           (Printf.sprintf "proof late keys (%d from %d tree)" num_lookups size)
           (fun () ->
             Lwt_list.iter_s
-              (fun k -> Mem_mst.proof_for_key mst mst.root k >|= fun _ -> ())
+              (fun k -> Mem_mst.find_with_path mst k >|= fun _ -> ())
               late_keys )
       in
       print_result r2 ;
@@ -445,7 +445,7 @@ let bench_key_lookup_patterns sizes =
           (Printf.sprintf "proof random keys (%d from %d tree)" num_lookups size)
           (fun () ->
             Lwt_list.iter_s
-              (fun k -> Mem_mst.proof_for_key mst mst.root k >|= fun _ -> ())
+              (fun k -> Mem_mst.find_with_path mst k >|= fun _ -> ())
               random_keys )
       in
       print_result r3 ; Lwt.return_unit )

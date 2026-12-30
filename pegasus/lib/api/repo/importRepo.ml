@@ -5,7 +5,7 @@ let handler =
       let did = Auth.get_authed_did_exn ctx.auth in
       Space.Spool.with_place did ~for_app:(Auth.is_oauth ctx.auth)
       @@ fun () ->
-      Util.Http.allow_body ctx.req ~max_size:max_int ;
+      Util.Http.allow_body ctx.req ~max_size:Env.max_repo_import_size ;
       let car_stream =
         Util.Http.body_chunks ctx.req ~what:"repository"
           ~max_stall:!Space.Archive.max_stall

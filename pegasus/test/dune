@@ -27,9 +27,12 @@
   test_identity_update
   test_reserved_keys
   test_disconnects
+  test_repo_downloads
   test_accounts
   test_limits
   test_ttl_cache
+  test_closable
+  test_open_databases
   test_turns
   test_page_requests
   test_account_sessions
@@ -41,11 +44,13 @@
   \
   test_proxy
   test_remote_records
+  test_upload_limits
   test_spaces
   test_space_sync
   test_space_policies
   test_space_apps
   test_space_notices
+  test_client_auth
   test_space_moves
   space_requests)
  (package pegasus)
@@ -95,6 +100,28 @@
          (setenv PDS_CRAWLERS relay.invalid
           (run %{test})))))))))))
 
+; the same, with lower limits for uploads
+
+(tests
+ (names test_upload_limits)
+ (modules test_upload_limits)
+ (package pegasus)
+ (libraries pegasus lwt lwt.unix lwt_ppx alcotest str)
+ (preprocess
+  (pps lwt_ppx))
+ (action
+  (setenv PDS_BLOB_UPLOAD_LIMIT 200000
+   (setenv PDS_MAX_REPO_IMPORT_SIZE 400000
+    (setenv PDS_DISABLE_SSRF_PROTECTION true
+     (setenv PDS_HOSTNAME oauth-test.invalid
+      (setenv PDS_DATA_DIR data-%{test}
+       (setenv PDS_ADMIN_PASSWORD test-only
+        (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+         (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+          (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+           (setenv PDS_CRAWLERS relay.invalid
+            (run %{test})))))))))))))
+
 ; have spaces turned on
 
 (library
@@ -125,10 +152,20 @@
 ; the same, with other services on this machine
 
 (tests
- (names test_space_apps test_space_notices)
- (modules test_space_apps test_space_notices)
+ (names test_space_apps test_space_notices test_client_auth)
+ (modules test_space_apps test_space_notices test_client_auth)
  (package pegasus)
- (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
+ (libraries
+  digestif
+  ipld
+  logs
+  pegasus
+  space_requests
+  zarith
+  lwt
+  lwt.unix
+  lwt_ppx
+  alcotest)
  (preprocess
   (pps lwt_ppx))
  (action

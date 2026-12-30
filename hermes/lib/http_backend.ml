@@ -1,31 +1,121 @@
 (* abstract http backend for dependency injection *)
 
-type response = Cohttp.Response.t * Cohttp_lwt.Body.t
+type exchange =
+  { response: Cohttp.Response.t
+  ; body: Cohttp_lwt.Body.t
+  ; close: unit -> unit Lwt.t
+        (** for when the rest of the body isn't needed. at its end, this happens
+            by itself *)
+  }
 
 module type S = sig
-  val get : headers:Cohttp.Header.t -> Uri.t -> response Lwt.t
+  val get : headers:Cohttp.Header.t -> Uri.t -> exchange Lwt.t
 
   val post :
-    headers:Cohttp.Header.t -> body:Cohttp_lwt.Body.t -> Uri.t -> response Lwt.t
+    headers:Cohttp.Header.t -> body:Cohttp_lwt.Body.t -> Uri.t -> exchange Lwt.t
 end
 
 exception Response_too_large of string
+
+exception Response_cut_off of string
 
 let () =
   Printexc.register_printer (function
     | Response_too_large url ->
         Some ("response from " ^ url ^ " is too large")
+    | Response_cut_off url ->
+        Some ("response from " ^ url ^ " was cut off")
     | _ ->
         None )
 
-type exchange =
-  { response: Cohttp.Response.t
-  ; body: Cohttp_lwt.Body.t
-  ; close: unit -> unit Lwt.t }
+(* reads the next part of a response's body each time it's called. cohttp's own reader
+   takes it for the end of the body if the connection ends earlier, or if there's
+   something other than a chunk where one should start. this one fails with [error] then.
+   [is_at_eof] is set once there's nothing more to read *)
+let make_body_reader response ic ~is_at_eof ~error :
+    unit -> Cohttp.Transfer.chunk Lwt.t =
+  let module Input_channel = Cohttp_lwt_unix.Private.Input_channel in
+  let cut_off () = Lwt.fail error in
+  let remaining = ref 0L in
+  let read_remaining () =
+    match%lwt Input_channel.read ic (Int64.to_int (min !remaining 0x8000L)) with
+    | "" ->
+        cut_off ()
+    | data ->
+        (remaining := Int64.(sub !remaining (of_int (String.length data)))) ;
+        Lwt.return data
+  in
+  (* [read_line_opt] also returns nothing for an empty line whose two bytes didn't
+     arrive together *)
+  let read_line () =
+    match%lwt Input_channel.read_line_opt ic with
+    | Some line ->
+        Lwt.return line
+    | None when !is_at_eof ->
+        cut_off ()
+    | None ->
+        Lwt.return ""
+  in
+  let rec skip_trailers () =
+    match%lwt read_line () with
+    | "" ->
+        Lwt.return Cohttp.Transfer.Done
+    | _ ->
+        skip_trailers ()
+  in
+  match Cohttp.Response.encoding response with
+  | Unknown -> (
+      fun () ->
+        match%lwt Input_channel.read ic 0x8000 with
+        | "" ->
+            Lwt.return Cohttp.Transfer.Done
+        | data ->
+            Lwt.return (Cohttp.Transfer.Chunk data) )
+  | Fixed length ->
+      remaining := length ;
+      fun () ->
+        if !remaining <= 0L then Lwt.return Cohttp.Transfer.Done
+        else
+          let%lwt data = read_remaining () in
+          Lwt.return
+            ( if !remaining = 0L then Cohttp.Transfer.Final_chunk data
+              else Chunk data )
+  | Chunked ->
+      let read_length () =
+        match%lwt read_line () with
+        | "" ->
+            cut_off ()
+        | line -> (
+          (* the parser also accepts a line without a number *)
+          match
+            (line.[0], Http.Private.Parser.parse_chunk_length (line ^ "\r\n"))
+          with
+          | ('0' .. '9' | 'a' .. 'f' | 'A' .. 'F'), Ok (length, _) ->
+              Lwt.return length
+          | _ ->
+              cut_off () )
+      in
+      fun () ->
+        let%lwt () =
+          if !remaining > 0L then Lwt.return_unit
+          else
+            let%lwt length = read_length () in
+            remaining := length ;
+            Lwt.return_unit
+        in
+        if !remaining = 0L then skip_trailers ()
+        else
+          let%lwt data = read_remaining () in
+          let%lwt line =
+            if !remaining = 0L then read_line () else Lwt.return ""
+          in
+          if line = "" then Lwt.return (Cohttp.Transfer.Chunk data)
+          else cut_off ()
 
 (* sends a request over its own connection, which is closed at the end of the
    response, or when no more of it arrives for [idle_timeout] seconds, or when
-   nobody asks for more of it for [unread_timeout] seconds *)
+   nobody asks for more of it for [unread_timeout] seconds. reading the body fails
+   with [Response_cut_off] if the server doesn't send all of it *)
 let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
     ?(max_header_size = 64 * 1024) ?max_size ?(body = Cohttp_lwt.Body.empty)
     ~headers meth uri =
@@ -102,13 +192,14 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
             Lwt.return (ic, oc) )
   in
   let max_size = Option.value max_size ~default:max_int in
-  let received = ref 0 in
+  let received = ref 0 and is_at_eof = ref false in
   let limit = ref (min max_size max_header_size) in
   let limited_ic =
     Lwt_io.make ~mode:Lwt_io.input (fun buffer pos len ->
         let%lwt read =
           Lwt_io.read_into_bigstring ic.Input_channel.chan buffer pos len
         in
+        if read = 0 then is_at_eof := true ;
         received := !received + read ;
         if !received > !limit then
           Lwt.fail (Response_too_large (Uri.to_string uri))
@@ -152,14 +243,17 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
     let%lwt () = close () in
     Lwt.return {response; body= Cohttp_lwt.Body.empty; close}
   else
-    let reader = Response.make_body_reader response limited_ic in
+    let read_body_chunk =
+      make_body_reader response limited_ic ~is_at_eof
+        ~error:(Response_cut_off (Uri.to_string uri))
+    in
     let finished = ref false in
     let next () =
       if !finished then Lwt.return_none
       else (
         restart_timer idle_timeout ;
         closing_on_error (fun () ->
-            match%lwt Response.read_body_chunk reader with
+            match%lwt read_body_chunk () with
             | Chunk chunk ->
                 restart_timer unread_timeout ;
                 Lwt.return_some chunk
@@ -178,11 +272,7 @@ let start ?ctx ?(idle_timeout = 60) ?(unread_timeout = 600)
 
 (* default implementation using cohttp-lwt-unix *)
 module Default : S = struct
-  let request ?body ~headers meth uri =
-    let%lwt {response; body; _} = start ?body ~headers meth uri in
-    Lwt.return (response, body)
+  let get ~headers uri = start ~headers `GET uri
 
-  let get ~headers uri = request ~headers `GET uri
-
-  let post ~headers ~body uri = request ~body ~headers `POST uri
+  let post ~headers ~body uri = start ~body ~headers `POST uri
 end

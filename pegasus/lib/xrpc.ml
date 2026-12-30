@@ -215,7 +215,9 @@ let parse_query (req : Dream.request)
 
 (* for requests with records or preferences. records can be up to 1 MB, and take up
    more space as json *)
-let allow_large_json req = Util.Http.allow_body req ~max_size:(5 * 1024 * 1024)
+let max_json_size = 5 * 1024 * 1024
+
+let allow_large_json req = Util.Http.allow_body req ~max_size:max_json_size
 
 let read_body (req : Dream.request)
     (of_yojson : Yojson.Safe.t -> ('a, string) result) : 'a Lwt.t =
@@ -355,7 +357,7 @@ let proxy_timeout = ref 30.0
    nothing that uses the body can be under the same limit *)
 let proxied_body req =
   (* these can also be files, for services that take uploads *)
-  Util.Http.allow_body req ~max_size:max_int ;
+  Util.Http.allow_body req ~max_size:(max Env.blob_upload_limit max_json_size) ;
   let%lwt body =
     try%lwt
       Lwt_unix.with_timeout !proxy_timeout (fun () ->

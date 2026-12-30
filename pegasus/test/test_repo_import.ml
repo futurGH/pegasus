@@ -481,11 +481,11 @@ let test_refused repo =
                   |> Lwt_seq.map (fun i ->
                       record (String.make (10 * kilobyte) 'a' ^ string_of_int i) )
                   ) ) )
-            "larger than 1 MB"
+            "larger than the 1 MB that"
         in
         refuses "many records that are the same"
           (car repo (fst shared) [shared; large])
-          "larger than 1 MB" )
+          "larger than the 1 MB that" )
   in
   (* what's saved about the blobs of a record has its path, too *)
   let blobs =
@@ -505,7 +505,7 @@ let test_refused repo =
   in
   let%lwt () =
     with_ref Incoming_repo.max_size megabyte (fun () ->
-        let%lwt () = refuses "many blobs" (with_blobs 11) "larger than 1 MB" in
+        let%lwt () = refuses "many blobs" (with_blobs 11) "larger than the 1 MB that" in
         import_exn repo (with_blobs 10) )
   in
   (* it's fine otherwise *)

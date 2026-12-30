@@ -34,7 +34,7 @@ let mb = 1024 * 1024
 
 (* for a whole repo, and for all of its records, and what's saved about their blobs.
    records that are the same are only sent once, but each of them counts here *)
-let max_size = ref (1024 * mb)
+let max_size = ref Env.max_repo_import_size
 
 (* records can be up to 1 MB. ones that were made here can be larger, but not larger than
    this *)
@@ -260,7 +260,8 @@ let with_new (f : t -> 'a Lwt.t) : 'a Lwt.t =
 (* receiving its blocks *)
 
 let too_large () =
-  Printf.ksprintf failwith "the repository is larger than %d MB"
+  Printf.ksprintf failwith
+    "the repository is larger than the %d MB that this PDS allows"
     (!max_size / mb)
 
 let put_blocks t (blocks : (Cid.t * bytes * (Cid.t list, string) result) list) =

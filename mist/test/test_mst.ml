@@ -1132,6 +1132,108 @@ let test_get_min_max_keys () =
   Alcotest.(check (option string)) "deep max" (Some "com.example/zzz") max_deep ;
   Lwt.return_ok ()
 
+(* what's read has to say whether a key is there and prove it, with nothing but the nodes on
+   the way to it *)
+let test_find_with_path () =
+  let store = Storage.Memory_blockstore.create () in
+  let key i = Printf.sprintf "com.example.record/%06d" i in
+  let value i = Cid.create Dcbor (Bytes.of_string (string_of_int i)) in
+  let of_assoc n = List.init n (fun i -> (key (2 * i), value i)) in
+  let path_blocks path = Storage.Block_map.of_seq (List.to_seq path) in
+  let check_tree n =
+    let%lwt ({root; _} as mst) = Mem_mst.of_assoc store (of_assoc n) in
+    let check key expected =
+      let%lwt found, path = Mem_mst.find_with_path mst key in
+      Alcotest.(check (option string))
+        key
+        (Option.map Cid.to_string expected)
+        (Option.map Cid.to_string found) ;
+      Alcotest.(check string)
+        "from the root" (Cid.to_string root)
+        (Cid.to_string (fst (List.hd path))) ;
+      let store =
+        Storage.Memory_blockstore.create ~blocks:(path_blocks path) ()
+      in
+      let%lwt again, _ =
+        Mem_mst.find_with_path (Mem_mst.create store root) key
+      in
+      Alcotest.(check bool) "proven" true (Option.equal Cid.equal found again) ;
+      Lwt_list.iter_s
+        (fun (missing, _) ->
+          let blocks = Storage.Block_map.remove missing (path_blocks path) in
+          let store = Storage.Memory_blockstore.create ~blocks () in
+          match%lwt Mem_mst.find_with_path (Mem_mst.create store root) key with
+          | _ ->
+              Alcotest.fail "a node is missing"
+          | exception Mst.Missing_node cid ->
+              Alcotest.(check string)
+                "missing" (Cid.to_string missing) (Cid.to_string cid) ;
+              Lwt.return_unit )
+        path
+    in
+    let%lwt () =
+      Lwt_list.iter_s
+        (fun i -> check (key (2 * i)) (Some (value i)))
+        (List.init n Fun.id)
+    in
+    Lwt_list.iter_s
+      (fun key -> check key None)
+      ("a.b/c" :: "zzz.b/c" :: List.init (n + 1) (fun i -> key ((2 * i) - 1)))
+  in
+  let%lwt () = Lwt_list.iter_s check_tree [0; 1; 2; 300] in
+  Lwt.return_ok ()
+
+let test_stream_with_missing_nodes () =
+  let store = Storage.Memory_blockstore.create () in
+  let value i = Cid.create Dcbor (Bytes.of_string (string_of_int i)) in
+  let%lwt mst =
+    Mem_mst.of_assoc store
+      (List.init 300 (fun i ->
+           (Printf.sprintf "com.example.record/%06d" i, value i) ) )
+  in
+  let count ?on_missing () =
+    Mem_mst.to_ordered_stream ?on_missing mst
+    |> Lwt_seq.fold_left
+         (fun (nodes, leaves) (item : Mst.ordered_item) ->
+           match item with
+           | Node _ ->
+               (nodes + 1, leaves)
+           | Leaf _ ->
+               (nodes, leaves + 1) )
+         (0, 0)
+  in
+  let missing = ref [] in
+  let on_missing cid =
+    missing := cid :: !missing ;
+    Lwt.return_unit
+  in
+  let%lwt nodes, leaves = count ~on_missing () in
+  Alcotest.(check int) "leaves" 300 leaves ;
+  Alcotest.(check int) "missing" 0 (List.length !missing) ;
+  let%lwt _, path = Mem_mst.find_with_path mst "com.example.record/000150" in
+  let removed = fst (List.nth path 1) in
+  let%lwt _ = Storage.Memory_blockstore.delete_block store removed in
+  let%lwt fewer_nodes, fewer_leaves = count ~on_missing () in
+  Alcotest.(check bool)
+    "without them" true
+    (fewer_nodes < nodes && 0 < fewer_leaves && fewer_leaves < leaves) ;
+  Alcotest.(check (list string))
+    "missing"
+    [Cid.to_string removed]
+    (List.map Cid.to_string !missing) ;
+  let%lwt without = count () in
+  Alcotest.(check (pair int int))
+    "not asked"
+    (fewer_nodes, fewer_leaves)
+    without ;
+  match%lwt
+    count ~on_missing:(fun cid -> Lwt.fail (Mst.Missing_node cid)) ()
+  with
+  | _ ->
+      Alcotest.fail "a node is missing"
+  | exception Mst.Missing_node _ ->
+      Lwt.return_ok ()
+
 let () =
   let open Alcotest in
   let run_test test =
@@ -1168,6 +1270,10 @@ let () =
             (fun () -> run_test test_leaves_leftover_empty_node_out_of_proof )
         ; test_case "links of a node" `Quick (fun () ->
               run_test test_read_links )
+        ; test_case "finds keys and what proves them" `Quick (fun () ->
+              run_test test_find_with_path )
+        ; test_case "streams what's there if nodes are missing" `Quick
+            (fun () -> run_test test_stream_with_missing_nodes )
         ; test_case "missing node is an error" `Quick (fun () ->
               run_test test_missing_node_is_an_error )
         ; test_case "insertion splits two layers down" `Quick (fun () ->

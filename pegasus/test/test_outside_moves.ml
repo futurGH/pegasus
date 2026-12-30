@@ -53,13 +53,13 @@ let with_db f () =
          let%lwt () =
            match Hashtbl.find_opt User_store.pool_cache did with
            | Some {db; _} ->
-               Caqti_lwt_unix.Pool.drain db
+               Util.Sqlite.close db
            | None ->
                Lwt.return_unit
          in
          Hashtbl.remove User_store.pool_cache did ;
          Data_store.pool := None ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         let%lwt () = Util.Sqlite.close db in
          List.iter
            (fun file ->
              List.iter

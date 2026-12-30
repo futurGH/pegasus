@@ -3,13 +3,11 @@ open Lexicons.Com.Atproto.Sync.GetRepo.Main
 let handler =
   Xrpc.handler (fun ctx ->
       let {did; _} = Xrpc.parse_query ctx.req params_of_yojson in
-      let%lwt user_db, close_db = User_store.open_reader did in
+      let%lwt repo, close_repo = Repository.open_for_export did in
       let%lwt car_stream =
-        try%lwt
-          let%lwt repo = Repository.load did ~ensure_active:true ~user_db in
-          Repository.export_car repo
+        try%lwt Repository.export_car repo
         with exn ->
-          let%lwt () = close_db () in
+          let%lwt () = close_repo () in
           raise exn
       in
       Util.Http.stream
@@ -18,9 +16,15 @@ let handler =
           let%lwt () =
             Lwt.finalize
               (fun () ->
-                Lwt_seq.iter_s
-                  (fun chunk -> Dream.write res_stream (Bytes.to_string chunk))
-                  car_stream )
-              close_db
+                try%lwt
+                  Lwt_seq.iter_s
+                    (fun chunk -> Dream.write res_stream (Bytes.to_string chunk))
+                    car_stream
+                with Repository.Commit_replaced as exn ->
+                  Log.info (fun log ->
+                      log "stopped sending the repo of %s: %s" did
+                        (Printexc.to_string exn) ) ;
+                  Lwt.fail Util.Http.Incomplete_response )
+              close_repo
           in
           Dream.close res_stream ) )

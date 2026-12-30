@@ -1,4 +1,11 @@
-type caqti_pool = (Caqti_lwt.connection, Caqti_error.t) Caqti_lwt_unix.Pool.t
+type pool =
+  { uri: Uri.t
+  ; connections: (Caqti_lwt.connection, Caqti_error.t) Caqti_lwt_unix.Pool.t
+  ; closable: Closable.t
+  ; on_unusable: exn -> exn }
+
+(* for databases that stay open once they've been used *)
+let always_open = Closable.create_group ()
 
 (* turns a caqti error into an exception *)
 let caqti_result_exn = function
@@ -41,8 +48,12 @@ let commit_to_disk (module Db : Rapper_helper.CONNECTION) f =
   let* () = set_synchronous "NORMAL" in
   Lwt.return result
 
-(* creates an sqlite pool *)
-let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =
+(* creates an sqlite pool. it opens the database when it's used, and [group] decides
+   when it's closed again, so it can be opened many times. whenever that fails, or it
+   turns out to be damaged, whoever needed it gets the exception that [on_unusable] makes
+   from the original one *)
+let connect ?(group = always_open) ?(on_unusable = Fun.id) ?(create = false)
+    ?(write = true) db_uri : pool Lwt.t =
   let uri =
     Uri.add_query_params' db_uri
       [("create", string_of_bool create); ("write", string_of_bool write)]
@@ -54,13 +65,33 @@ let connect ?(create = false) ?(write = true) db_uri : caqti_pool Lwt.t =
     if write then pool_config
     else Caqti_pool_config.(set max_use_count None pool_config)
   in
+  (* the pool wouldn't close a connection that it can't use *)
+  let init_or_close conn =
+    let module C = (val conn : Caqti_lwt.CONNECTION) in
+    match%lwt _init_connection conn with
+    | Ok () ->
+        Lwt.return_ok ()
+    | Error e ->
+        let%lwt () = C.disconnect () in
+        Lwt.return_error e
+  in
   match
-    Caqti_lwt_unix.connect_pool ~pool_config ~post_connect:_init_connection uri
+    Caqti_lwt_unix.connect_pool ~pool_config ~post_connect:init_or_close uri
   with
-  | Ok pool ->
-      Lwt.return pool
+  | Ok connections ->
+      let close () = Caqti_lwt_unix.Pool.drain connections in
+      Lwt.return
+        { uri= db_uri
+        ; connections
+        ; closable= Closable.create group ~close
+        ; on_unusable }
   | Error e ->
       raise (Caqti_error.Exn e)
+
+(* closes it for good, once everyone who's using it is done. see Closable.end_ *)
+let close ?because pool : unit Lwt.t = Closable.end_ ?because pool.closable
+
+let is_open pool = Closable.is_open pool.closable
 
 let with_connection db_uri f =
   match%lwt
@@ -194,6 +225,7 @@ let is_unusable exn =
           [ "file is not a database"
           ; "malformed"
           ; "unsupported file format"
+          ; "no such table"
           ; "no such column" ]
     | _ ->
         false
@@ -301,11 +333,9 @@ let copy db_uri ~file : string option Lwt.t =
               find_damage target )
             () ) )
 
-(* stays above 0, which closing a pool waits with. closing doesn't wake anyone who
-   still waits, so it has to come last *)
 let next_priority = ref 1e15
 
-let use_pool ?(timeout = 60.0) pool
+let use_pool ?(timeout = 60.0) ?on_unusable (pool : pool)
     (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) : 'a Lwt.t =
   (* those who wait get their turn in the order they came in. with the same
      priority they'd have no order *)
@@ -314,18 +344,44 @@ let use_pool ?(timeout = 60.0) pool
   (* the pool doesn't support cancellation, so a caller that gives up still waits
      for its turn, but then does nothing with it *)
   let gave_up = ref false in
-  let f conn = if !gave_up then Lwt.fail Lwt.Canceled else f conn in
-  match%lwt
+  let is_open = ref false in
+  let f conn =
+    is_open := true ;
+    if !gave_up then Lwt.fail Lwt.Canceled else f conn
+  in
+  let failed e =
+    let exn = Caqti_error.Exn e in
+    if !is_open && not (is_unusable exn) then raise exn
+    else raise (Option.value on_unusable ~default:pool.on_unusable exn)
+  in
+  let use () =
+    if !gave_up then Lwt.fail Lwt.Canceled
+    else
+      match%lwt Caqti_lwt_unix.Pool.use ~priority f pool.connections with
+      | Ok result ->
+          Lwt.return result
+      | Error e ->
+          failed e
+      | exception Sqlite3.Error msg when not !is_open ->
+          (* says which database it is *)
+          failed
+            (Caqti_error.connect_failed ~uri:pool.uri (Caqti_error.Msg msg))
+  in
+  try%lwt
     Lwt_unix.with_timeout timeout (fun () ->
-        Lwt.no_cancel (Caqti_lwt_unix.Pool.use ~priority f pool) )
-  with
-  | Ok res ->
-      Lwt.return res
-  | Error e ->
-      raise (Caqti_error.Exn e)
-  | exception exn ->
-      gave_up := true ;
-      Lwt.reraise exn
+        Lwt.no_cancel (Closable.use pool.closable use) )
+  with exn ->
+    gave_up := true ;
+    Lwt.reraise exn
+
+(* the database is open until [f] is done, without keeping others from using it *)
+let keep_open pool (f : unit -> 'a Lwt.t) : 'a Lwt.t =
+  Closable.use pool.closable (fun () ->
+      let%lwt () =
+        if Caqti_lwt_unix.Pool.size pool.connections > 0 then Lwt.return_unit
+        else use_pool pool (fun _ -> Lwt.return_ok ())
+      in
+      f () )
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)

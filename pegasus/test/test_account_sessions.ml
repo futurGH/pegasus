@@ -36,7 +36,7 @@ let with_db f () =
          f db )
        (fun () ->
          Data_store.pool := None ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         let%lwt () = Util.Sqlite.close db in
          List.iter
            (fun suffix ->
              try Sys.remove (path ^ suffix) with Sys_error _ -> () )
@@ -862,6 +862,7 @@ let add_sessions ?(created_at = Util.Time.now_ms ()) ?(name = "") db did =
       ; client_id= "client"
       ; request_data= "{}"
       ; dpop_jkt= None
+      ; client_auth= None
       ; expires_at
       ; created_at }
   in
@@ -885,6 +886,7 @@ let add_sessions ?(created_at = Util.Time.now_ms ()) ?(name = "") db did =
       ; client_id= "client"
       ; did
       ; dpop_jkt= "jkt"
+      ; client_auth= None
       ; scope= "atproto"
       ; created_at
       ; last_refreshed_at= created_at
@@ -983,7 +985,7 @@ let test_migration () =
        |> List.sort compare ) ;
      let%lwt result = Data_store.get_creations [] db in
      check int "no accounts" 0 (List.length result) ;
-     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     let%lwt () = Util.Sqlite.close db in
      List.iter
        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
        [""; "-wal"; "-shm"] ;
@@ -1016,7 +1018,7 @@ let test_migration_of_moves () =
      check counts "until now" [0; 0; 0; 0] result ;
      let%lwt result = get_counts db other_did in
      check counts "not from other accounts" [1; 1; 1; 1] result ;
-     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     let%lwt () = Util.Sqlite.close db in
      List.iter
        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
        [""; "-wal"; "-shm"] ;

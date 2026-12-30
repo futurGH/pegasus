@@ -27,7 +27,7 @@ let handler =
           Dream.respond ~headers
             (Bytes.unsafe_to_string (Bytes.concat Bytes.empty chunks))
       | () ->
-          (* whoever gets only a part of it can tell, because the end is missing *)
+          (* whoever gets only a part of it can also tell because the end is missing *)
           let send response =
             Spool.read file
             |> Lwt_seq.iter_s (fun chunk ->
@@ -41,5 +41,6 @@ let handler =
               Lwt.finalize
                 (fun () ->
                   try%lwt send response
-                  with Lwt_unix.Timeout -> Lwt.return_unit )
+                  with Lwt_unix.Timeout ->
+                    Lwt.fail Util.Http.Incomplete_response )
                 (fun () -> Spool.close file) ) )

@@ -1772,17 +1772,14 @@ let start_download ?address ?(space = lobby) () =
   let%lwt status, headers = read_head connection in
   Lwt.return (connection, status, headers)
 
-(* what the reader got is recognizably not all of it *)
-let check_cut_off ?(space = lobby) what (connection, status, headers) =
+(* the response ends in the middle, so the reader can tell *)
+let check_cut_off what (connection, status, headers) =
   check int what 200 status ;
-  let%lwt body =
-    try%lwt read_body connection headers with End_of_file -> Lwt.return ""
-  in
   let%lwt () =
-    match%lwt check_archive space body with
+    match%lwt read_body connection headers with
     | _ ->
         fail (what ^ ": looks complete")
-    | exception Star.Parse_error _ ->
+    | exception (End_of_file | Unix.Unix_error (ECONNRESET, _, _)) ->
         Lwt.return_unit
   in
   close connection
@@ -2156,7 +2153,12 @@ let test_slow_readers _ =
   let%lwt () =
     with_ref Archive.max_stall 0.3 (fun () -> check "one that doesn't read")
   in
-  with_ref Archive.max_duration 0. (fun () -> check "one that takes too long")
+  with_ref Archive.max_duration 0. (fun () ->
+      match%lwt start_download () with
+      | _ ->
+          fail "one that takes too long: has started"
+      | exception End_of_file ->
+          nothing_left ~files () )
 
 (* a few at a time, in the order in which they came *)
 let test_turns _ =
