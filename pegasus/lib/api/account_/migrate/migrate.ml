@@ -154,8 +154,20 @@ let show_space_problems (ctx : Xrpc.context) ?status ?error ?message
 
 (* where an unfinished move is. [by_itself] is whether the page sent the request
    without the person doing anything *)
-let show_step ctx ~(actor : Data_store.Types.actor) ?(by_itself = true) ?status
-    ?error ?message (state : State.t) =
+let show_step (ctx : Xrpc.context) ~(actor : Data_store.Types.actor)
+    ?(by_itself = true) ?status ?error ?message (state : State.t) =
+  let%lwt state =
+    if state.spaces.step = Blocked then
+      match%lwt Spaces.is_blocked state with
+      | true ->
+          Lwt.return state
+      | false ->
+          (* another browser has got past what this one stopped at *)
+          let state = {state with spaces= {state.spaces with step= To_list}} in
+          let%lwt () = State.set ctx.req state in
+          Lwt.return state
+    else Lwt.return state
+  in
   match state with
   | {local_repo= Ask _; _} ->
       render ctx ?status ~state ?error ?message "choose_repo"
@@ -759,7 +771,7 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
           Lwt.return (false, Some e)
   in
   (* after that, others are told that the account isn't there anymore *)
-  let%lwt () = Spaces.catch_up state old_client ctx.db in
+  let%lwt () = Spaces.catch_up state old_client ctx.db ~own:spaces.copied in
   let%lwt () = Spaces.forget_finished ~did in
   let%lwt email =
     Data_store.get_actor_by_identifier did ctx.db
@@ -1135,8 +1147,8 @@ let start (ctx : Xrpc.context) ~old_client ~identifier ~password ~invite_code
             with
             | Error e ->
                 render_error ctx e
-            | Ok (handle, new_password_hash) ->
-                let%lwt () = Spaces.start_over ~did in
+            | Ok {handle; new_password_hash; renewed} ->
+                let%lwt () = Spaces.start_over ?renewed ~did ~old_pds ctx.db in
                 import ~handle ~new_password_hash )
           | Error e ->
               render_error ctx e ) ) )
@@ -1322,7 +1334,10 @@ let handle_continue_without_spaces ?on_progress ctx fields =
   (* the form can have been sent twice *)
   if state.spaces.step = Copied then go_on state
   else
-    match%lwt Spaces.accept_problems state with
+    match%lwt Spaces.accept_problems state ctx.db with
+    | exception Remote_spaces.Not_unfinished ->
+        unless_finished ctx state (fun _ ->
+            render_error ctx ~state ~step:"error" State.already_active )
     | Some spaces ->
         go_on {state with spaces}
     | None ->

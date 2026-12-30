@@ -188,6 +188,23 @@ let parse_writer did (value : Dag_cbor.value Dag_cbor.String_map.t) : entry =
   | _ ->
       Star.fail "invalid writer: %S" did
 
+(* also passes the policy and the members of a space on to [feed]. that's what decides who can
+   use it, and it stays the same when somebody writes in it *)
+let watch_rules feed (pairs : Star.pair Lwt_seq.t) : Star.pair Lwt_seq.t =
+  Lwt_seq.map
+    (fun (({key; value} : Star.pair) as pair) ->
+      if section_of key <> Writer_section then (
+        let feed_part part =
+          let length = Bytes.create 8 in
+          Bytes.set_int64_be length 0 (Int64.of_int (Bytes.length part)) ;
+          feed length ;
+          feed part
+        in
+        feed_part (Bytes.of_string key) ;
+        feed_part value ) ;
+      pair )
+    pairs
+
 (* the policy of a space, and everything else, which is only checked while it's read *)
 let read_contents (pairs : Star.pair Lwt_seq.t) :
     (Policy.t * entry Lwt_seq.t) Lwt.t =

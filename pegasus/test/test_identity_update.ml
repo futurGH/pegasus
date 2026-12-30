@@ -140,14 +140,20 @@ let test_old_accounts () =
         "every key the account had"
         (Ok (List.map multikey [k1; k2; k3] |> List.sort String.compare))
         keys ;
+      let%lwt keys = Plc.get_signing_keys ~endpoint ~with_undone:true did in
+      check
+        (result (list string) string)
+        "and the one that was undone"
+        (Ok (List.map multikey [k1; k2; k3; undone] |> List.sort String.compare))
+        keys ;
       Lwt.return_unit )
     ()
 
 (* an account that's here may only be on its way, or have been here before *)
 let test_has_lived_here () =
-  let key, moved_away, on_its_way =
+  let key, moved_away, undone, on_its_way =
     let generate () = Kleidos.K256.generate_keypair () |> fst in
-    (generate (), generate (), generate ())
+    (generate (), generate (), generate (), generate ())
   in
   let did_key key =
     Plc.did_key_of_multikey (Kleidos.K256.privkey_to_multikey key)
@@ -170,7 +176,7 @@ let test_has_lived_here () =
     ; kem_key= None }
   in
   let ask ~endpoint key =
-    (* the directory knows this better than the database *)
+    (* it's looked up, because the database doesn't know this one *)
     let%lwt db = Data_store.connect ~create:true () in
     Api.Account_.Migrate.Ops.has_lived_here ~endpoint (actor key) db
   in
@@ -178,7 +184,8 @@ let test_has_lived_here () =
     (Yojson.Safe.to_string
        (`List
           [ entry "one" (create_operation (did_key key))
-          ; entry "two" (operation (did_key moved_away)) ] ) )
+          ; entry "two" (operation (did_key moved_away))
+          ; entry ~nullified:true "three" (operation (did_key undone)) ] ) )
     (fun ~endpoint ->
       Lwt_list.iter_s
         (fun (name, key, expected) ->
@@ -187,6 +194,7 @@ let test_has_lived_here () =
           Lwt.return_unit )
         [ ("its first key", key, true)
         ; ("a later one", moved_away, true)
+        ; ("one that was undone", undone, true)
         ; ("one that was never published", on_its_way, false) ] )
     () ;
   with_audit_log ~status:`Service_unavailable ""

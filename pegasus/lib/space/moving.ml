@@ -22,6 +22,9 @@ type copied =
   ; space_rev: string option
   ; meta: string option
         (** the hash of the archive with what isn't in a repo *)
+  ; rules: string option
+        (** the same of only the policy and the members, which don't change when somebody
+            writes in it *)
   ; local_space_rev: Tid.t option
         (** the rev that the space got here by copying it *) }
 
@@ -43,6 +46,9 @@ type t =
         (** when it was last the same on both servers, or copying it last failed *)
   ; problem: string option  (** why it couldn't be copied *)
   ; is_accepted: bool  (** the person chose to go on without it *)
+  ; must_ask: bool
+        (** the person was asked which copy to use before, and the one that's here is still
+            the old one *)
   ; older_copy: older_copy option }
 
 (* states are compared as text. there's no space in a rev or in base64 *)
@@ -99,8 +105,9 @@ module Queries = struct
         {sql| SELECT @string{uri}, @int{listed_at}, @string{repo},
                 @string?{space_rev}, @string?{copied_repo},
                 @string?{copied_space_rev}, @string?{copied_meta},
-                @string?{local_space_rev}, @int{checked_at},
-                @string?{problem}, @bool{is_accepted},
+                @string?{copied_rules}, @string?{local_space_rev},
+                @int{checked_at}, @string?{problem}, @bool{is_accepted},
+                @bool{must_ask},
                 @int?{records_here}, @int?{records_there},
                 @int?{members_here}, @int?{members_there}, @string?{choice}
               FROM moving_space WHERE move = %string{move}
@@ -120,6 +127,7 @@ module Queries = struct
     [%rapper
       execute
         {sql| UPDATE moving_space SET copied_meta = %string{meta},
+                copied_rules = %string{rules},
                 copied_space_rev = %string?{space_rev},
                 local_space_rev = %string?{local_space_rev}
               WHERE uri = %string{uri}
@@ -179,6 +187,8 @@ module Queries = struct
       execute
         {sql| UPDATE moving_space SET checked_at = %int{checked_at},
                 problem = %string{problem},
+                must_ask = must_ask OR
+                  (records_here IS NOT NULL AND choice IS NULL),
                 records_here = iif(choice IS NULL, NULL, records_here)
               WHERE uri = %string{uri}
         |sql}]
@@ -215,10 +225,21 @@ module Queries = struct
     [%rapper
       execute
         {sql| UPDATE moving_space SET problem = NULL, is_accepted = 0,
+                must_ask = CASE
+                  WHEN records_here IS NULL THEN must_ask
+                  WHEN choice = 'here' OR copied_repo IS NULL THEN 1
+                  ELSE 0 END,
                 copied_repo = iif(choice = 'here', NULL, copied_repo),
                 records_here = NULL, choice = NULL
         |sql}]
       ()
+
+  let rename_move =
+    [%rapper
+      execute
+        {sql| UPDATE moving_space SET move = %string{now}
+              WHERE move = %string{before}
+        |sql}]
 
   let delete uri =
     [%rapper
@@ -265,10 +286,12 @@ let list conn ~move : t list Lwt.t =
             , copied_repo
             , copied_space_rev
             , meta
+            , rules
             , local_space_rev
             , checked_at
             , problem
             , is_accepted
+            , must_ask
             , records_here
             , records_there
             , members_here
@@ -280,10 +303,12 @@ let list conn ~move : t list Lwt.t =
              { repo= Option.map state_of_string copied_repo
              ; space_rev= copied_space_rev
              ; meta
+             ; rules
              ; local_space_rev }
          ; checked_at
          ; problem
          ; is_accepted
+         ; must_ask
          ; older_copy=
              Option.map
                (fun records ->
@@ -304,9 +329,10 @@ let list_failed conn : string list Lwt.t =
   Lwt.return uris
 
 (* [space_rev] is the one it was listed with *)
-let put_copied_meta conn ~uri ~meta ~space_rev ~local_space_rev : unit Lwt.t =
+let put_copied_meta conn ~uri ~meta ~rules ~space_rev ~local_space_rev :
+    unit Lwt.t =
   let$! () =
-    Queries.put_copied_meta ~uri ~meta ~space_rev ~local_space_rev conn
+    Queries.put_copied_meta ~uri ~meta ~rules ~space_rev ~local_space_rev conn
   in
   Lwt.return_unit
 
@@ -367,9 +393,15 @@ let accept_problems conn : unit Lwt.t =
   let$! () = Queries.accept_problems conn in
   Lwt.return_unit
 
-(* what was copied stays known, but what the person chose doesn't *)
+(* what was copied stays known, but what the person chose doesn't. they're asked again then,
+   also if there isn't much more here anymore *)
 let start_over conn : unit Lwt.t =
   let$! () = Queries.start_over conn in
+  Lwt.return_unit
+
+(* the account wasn't used here since [before] *)
+let rename_move conn ~before ~now : unit Lwt.t =
+  let$! () = Queries.rename_move ~before ~now conn in
   Lwt.return_unit
 
 let delete conn ~uri : unit Lwt.t =

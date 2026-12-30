@@ -15,32 +15,45 @@ type context =
   ; is_late: unit -> bool  (** nothing new is started then *) }
 
 (* an account can move here more than once, and from different places *)
-let move_id ({old_pds; deactivated_at; _} : State.t) =
+let move_id ~old_pds deactivated_at =
   Printf.sprintf "%s %d" old_pds (Option.value deactivated_at ~default:0)
 
+let current_move ({old_pds; deactivated_at; _} : State.t) =
+  move_id ~old_pds deactivated_at
+
 let list_known store (state : State.t) : Moving.t list Lwt.t =
-  Store.read store (fun conn -> Moving.list conn ~move:(move_id state))
+  Store.read store (fun conn -> Moving.list conn ~move:(current_move state))
 
 let is_own ({authority; _} : Space_uri.space) ~did = authority = did
 
-let write store f : unit Lwt.t =
+(* raises Remote_spaces.Not_unfinished. the account can't become active in the middle of a
+   transaction of its store *)
+let assert_unfinished (state : State.t) db : unit Lwt.t =
+  match%lwt State.check_unfinished state db with
+  | Ok _ ->
+      Lwt.return_unit
+  | Error _ ->
+      Lwt.fail Remote_spaces.Not_unfinished
+
+(* notes how far the move has got. another browser can have finished it in the meantime,
+   and what it has noted last is what the person is told from then on *)
+let write (state : State.t) db store f : unit Lwt.t =
+  Store.transact store (fun ({conn; _} : Store.tx) ->
+      let%lwt () = assert_unfinished state db in
+      f conn )
+
+(* the same once the account is active here, by whoever has finished the move *)
+let write_at_the_end store f : unit Lwt.t =
   Store.transact store (fun ({conn; _} : Store.tx) -> f conn)
 
 (* saves something that was copied. nothing may be replaced here once the account is
    active, or what was done with it since would be undone. another browser can have
    continued the same move in the meantime, which doesn't matter *)
 let save {state; db; _} f : unit Lwt.t =
-  let check () =
-    match%lwt State.check_unfinished state db with
-    | Ok _ ->
-        Lwt.return_unit
-    | Error _ ->
-        Lwt.fail Remote_spaces.Not_unfinished
-  in
-  let%lwt () = check () in
+  let%lwt () = assert_unfinished state db in
   let%lwt store = User_store.connect state.did in
   Space.Changes.save ~tell_apps:false db store (fun tx ->
-      let%lwt () = check () in
+      let%lwt () = assert_unfinished state db in
       f tx )
 
 (* one space *)
@@ -99,7 +112,7 @@ let copy_meta ({state; _} as ctx) ({listed; copied; _} as known : Moving.t)
                "" )
          ~check_space:(check_space space)
   in
-  fetch_meta ctx known check (fun archive save_archive ->
+  fetch_meta ctx known check (fun archive (rules, save_archive) ->
       let meta = Digestif.SHA256.(get !hash |> to_hex) in
       let is_new = copied.meta <> Some meta in
       let%lwt () =
@@ -114,7 +127,7 @@ let copy_meta ({state; _} as ctx) ({listed; copied; _} as known : Moving.t)
                 if is_new then Store.get_space_rev tx.conn space
                 else Lwt.return copied.local_space_rev
               in
-              Moving.put_copied_meta tx.conn ~uri ~meta ~local_space_rev
+              Moving.put_copied_meta tx.conn ~uri ~meta ~rules ~local_space_rev
                 ~space_rev:listed.space_rev )
       in
       Lwt.return is_new )
@@ -194,14 +207,22 @@ let copy_repo ({actor; _} as ctx) ~is_listed
 
 (* copying a space replaces what's here from an earlier stay. that's wrong if it wasn't
    copied when the account left, and an app has only made a new one with the same name
-   since. returns how much there is here and there if it looks like that *)
+   since. returns how much there is here and there if it looks like that. once the person was
+   asked about it, only they can say that it's fine, also if an app has added something
+   there since *)
 let find_older_copy ({actor; store; _} as ctx) ~is_listed
-    ({listed; copied; older_copy; _} as known : Moving.t) space :
+    ({listed; copied; older_copy; must_ask; _} as known : Moving.t) space :
     ((Moving.size * Moving.size) option, error) Lwt_result.t =
   let open Lwt_result.Syntax in
   let is_own = is_own space ~did:actor.did in
-  let is_decided =
-    match older_copy with Some {choice= Some _; _} -> true | _ -> false
+  let is_decided, was_asked =
+    match older_copy with
+    | Some {choice= Some _; _} ->
+        (true, true)
+    | Some {choice= None; _} ->
+        (false, true)
+    | None ->
+        (false, must_ask)
   in
   if (not is_listed) || is_decided || copied.repo <> None then
     Lwt.return_ok None
@@ -227,11 +248,18 @@ let find_older_copy ({actor; store; _} as ctx) ~is_listed
           in
           Lwt.return ({Moving.records; members}, data) )
     in
+    let has_same_records =
+      match listed.repo with
+      | Repo {data= Some _ as listed; _} ->
+          listed = data
+      | _ ->
+          false
+    in
     let count_records () =
       match listed.repo with
       | No_repo ->
           Lwt.return_ok 0
-      | Repo {data= Some _ as listed; _} when listed = data ->
+      | Repo _ when has_same_records ->
           Lwt.return_ok here.records
       | Repo _ ->
           fetch_repo ctx known
@@ -257,9 +285,13 @@ let find_older_copy ({actor; store; _} as ctx) ~is_listed
       Option.fold ~none:false ~some:(fun there ->
           Ops.is_much_smaller ~here ~there )
     in
+    let would_replace =
+      (here.records > 0 && not has_same_records) || here.members > 0
+    in
     if
       is_much_smaller here.records records
       || is_much_smaller here.members members
+      || (was_asked && would_replace)
     then
       (* the person wants to know all of it, though *)
       let count known count =
@@ -431,7 +463,7 @@ let max_last_duration = ref 30.
 (* milliseconds for which nobody has to look again at a space that hasn't changed, if
    there's no time for that. only an account that has hundreds of them needs this. the list
    says whether something was written in a space, so what could be missed is a change of who
-   can use it *)
+   can use it, which is looked at again in the end *)
 let max_age = Util.Time.hour
 
 (* how many requests in a row can get nowhere *)
@@ -470,7 +502,8 @@ let is_given_up ({is_accepted; _} as space : Moving.t) =
 
 (* asks the old PDS which ones there are. returns when that was, which is after all of them
    were last checked, even if this server's clock has been set back since *)
-let list_spaces {state; client; store; is_late; _} : (int, error) Lwt_result.t =
+let list_spaces {state; client; db; store; is_late; _} :
+    (int, error) Lwt_result.t =
   let%lwt known = list_known store state in
   let now =
     List.fold_left
@@ -479,8 +512,8 @@ let list_spaces {state; client; store; is_late; _} : (int, error) Lwt_result.t =
   in
   let put spaces =
     let%lwt () =
-      write store (fun conn ->
-          Moving.put_listed conn ~move:(move_id state) ~now spaces )
+      write state db store (fun conn ->
+          Moving.put_listed conn ~move:(current_move state) ~now spaces )
     in
     Lwt.return_ok now
   in
@@ -499,14 +532,16 @@ let list_spaces {state; client; store; is_late; _} : (int, error) Lwt_result.t =
 (* copies the ones that weren't looked at yet since the list from [since]. returns when to
    go on if there were too many requests, whether something was new, how many didn't fail,
    and whether one was listed that isn't there *)
-let copy_listed ({client; store; is_late; _} as ctx) ~is_last ~since known =
+let copy_listed ({state; client; db; store; is_late; _} as ctx) ~is_last ~since
+    known =
   let wait_until = ref None and has_changed = ref false in
   let copied = ref 0 and is_gone = ref false in
   let pool = Lwt_pool.create 4 Lwt.return in
   let copy ({listed= {uri; _}; listed_at; checked_at; _} as space : Moving.t) =
     let now = max since (Util.Time.now_ms ()) in
+    let write = write state db store in
     let put_problem reason =
-      write store (fun conn -> Moving.put_problem conn ~uri ~now reason)
+      write (fun conn -> Moving.put_problem conn ~uri ~now reason)
     in
     let is_fresh = is_unchanged space && checked_at > now - max_age in
     match%lwt
@@ -517,12 +552,11 @@ let copy_listed ({client; store; is_late; _} as ctx) ~is_last ~since known =
           Lwt.return_error (Remote_spaces.describe client exn)
     with
     | Ok (Older_copy {here; there}) ->
-        write store (fun conn ->
-            Moving.put_older_copy conn ~uri ~now ~here ~there )
+        write (fun conn -> Moving.put_older_copy conn ~uri ~now ~here ~there)
     | Ok ((Unchanged | Changed) as result) ->
         incr copied ;
         if result = Changed then has_changed := true ;
-        write store (fun conn -> Moving.put_checked conn ~uri ~now)
+        write (fun conn -> Moving.put_checked conn ~uri ~now)
     | Error (Wait_until time) ->
         wait_until := Some time ;
         Lwt.return_unit
@@ -550,58 +584,22 @@ let copy_listed ({client; store; is_late; _} as ctx) ~is_last ~since known =
   in
   Lwt.return (!wait_until, !has_changed, !copied, !is_gone)
 
-(* everything here that belongs to the account, or that it has a repo in. it can be from
-   an earlier stay *)
-let list_local store ?authority () : Space_uri.space list Lwt.t =
-  let limit = 1000 in
-  let rec go acc cursor =
-    let%lwt page =
-      Store.read store (fun conn ->
-          Store.list_spaces ?authority ?cursor conn ~limit )
-    in
-    let uris = List.map (fun ({uri; _} : Store.listed_space) -> uri) page in
-    let acc =
-      List.rev_append (List.filter_map Space_uri.parse_space uris) acc
-    in
-    if List.length page < limit then Lwt.return (List.rev acc)
-    else go acc (Mist.Util.last uris)
+(* it can't be found out which spaces there are. they can't be copied anyway if spaces are off
+   here, so that's no reason to stop, unless the person was asked about some of them already.
+   most servers don't have any yet, and not all of them have a good way to say so *)
+let go_on_unlisted {state; store; _} (spaces : State.spaces) reason :
+    result Lwt.t =
+  let%lwt known = list_known store state in
+  let outcome, step =
+    if Env.spaces_enabled || List.exists has_failed known then
+      (Not_listed, State.Blocked)
+    else (All_copied, Copied)
   in
-  go [] None
-
-(* the ones that this move has nothing to do with *)
-let list_kept store ?authority (known : Moving.t list) :
-    Space_uri.space list Lwt.t =
-  let uris = Hashtbl.create 16 in
-  List.iter
-    (fun ({listed; _} : Moving.t) -> Hashtbl.replace uris listed.uri ())
-    known ;
-  list_local store ?authority ()
-  |> Lwt.map
-       (List.filter (fun space ->
-            not (Hashtbl.mem uris (Space_uri.space_to_string space)) ) )
-
-(* the account's own spaces that are still here from an earlier stay, and that it has
-   deleted on the old PDS since *)
-let delete_old_ones ({actor; client; store; is_late; _} as ctx) known :
-    unit Lwt.t =
-  let%lwt kept = list_kept store known ~authority:actor.did in
-  Lwt_list.iter_s
-    (fun space ->
-      if is_late () then Lwt.return_unit
-      else
-        match%lwt
-          Remote_spaces.was_deleted client (Space_uri.space_to_string space)
-        with
-        | true ->
-            save ctx (fun tx ->
-                match%lwt Store.get_space tx.conn space with
-                | Some (Active _) ->
-                    Store.delete_space tx space |> Lwt.map ignore
-                | _ ->
-                    Lwt.return_unit )
-        | false ->
-            Lwt.return_unit )
-    (List.take 50 kept)
+  Lwt.return
+    { outcome
+    ; spaces= {spaces with step; unlisted= Some reason; wait_until= 0}
+    ; has_changed= false
+    ; gets_on= false }
 
 let rec copy_all ({state; store; _} as ctx) ~is_last ~is_again : result Lwt.t =
   let {State.spaces; _} = state in
@@ -622,7 +620,8 @@ let rec copy_all ({state; store; _} as ctx) ~is_last ~is_again : result Lwt.t =
   | Error (Wait_until time) ->
       Lwt.return
         { outcome= Unfinished
-        ; spaces= {spaces with wait_until= int_of_float (ceil time)}
+        ; spaces=
+            {spaces with step= To_list; wait_until= int_of_float (ceil time)}
         ; has_changed= false
         ; gets_on= false }
   | Error e ->
@@ -633,11 +632,7 @@ let rec copy_all ({state; store; _} as ctx) ~is_last ~is_again : result Lwt.t =
         | _ ->
             "Your current PDS sent something that we don't understand."
       in
-      Lwt.return
-        { outcome= Not_listed
-        ; spaces= {spaces with step= Blocked; unlisted= Some reason}
-        ; has_changed= false
-        ; gets_on= false }
+      go_on_unlisted ctx spaces reason
   | Ok since ->
       let%lwt known = list_known store state in
       let%lwt wait_until, has_changed, copied, is_gone =
@@ -670,11 +665,6 @@ let rec copy_all ({state; store; _} as ctx) ~is_last ~is_again : result Lwt.t =
           else if undecided > 0 || List.exists has_failed done_ then Some_failed
           else All_copied
         in
-        let%lwt () =
-          if outcome = All_copied && (not is_last) && Env.spaces_enabled then
-            delete_old_ones ctx known
-          else Lwt.return_unit
-        in
         Lwt.return
           { outcome
           ; has_changed
@@ -699,12 +689,12 @@ let rec copy_all ({state; store; _} as ctx) ~is_last ~is_again : result Lwt.t =
                       0 ) } }
 
 (* what's left has the problem that [reason] says *)
-let give_up store (state : State.t) reason : unit Lwt.t =
+let give_up store db (state : State.t) reason : unit Lwt.t =
   match state.spaces.step with
   | Copying {since} ->
       let%lwt known = list_known store state in
       let now = max since (Util.Time.now_ms ()) in
-      write store (fun conn ->
+      write state db store (fun conn ->
           Lwt_list.iter_s
             (fun ({listed= {uri; _}; checked_at; _} : Moving.t) ->
               if checked_at < since then
@@ -750,26 +740,26 @@ let copy ~address ~is_last (state : State.t) client db : result Lwt.t =
           if spaces.wait_until > 0 then too_many_requests
           else "Your current PDS takes too long to answer."
         in
-        let spaces = {spaces with step= Blocked; stalled= 0; wait_until= 0} in
         match result.spaces.step with
         | Copying _ ->
             let%lwt () =
-              give_up store {state with spaces= result.spaces} reason
+              give_up store db {state with spaces= result.spaces} reason
+            in
+            let spaces =
+              {spaces with step= Blocked; stalled= 0; wait_until= 0}
             in
             Lwt.return {result with spaces; outcome= Some_failed}
         | _ ->
-            Lwt.return
-              { result with
-                spaces= {spaces with unlisted= Some reason}
-              ; outcome= Not_listed } )
+            go_on_unlisted ctx {spaces with stalled= 0} reason )
 
 (* the person goes on without what hasn't been copied. returns none if there's more of
-   that by now than they were told, which another browser can have found out *)
-let accept_problems (state : State.t) : State.spaces option Lwt.t =
+   that by now than they were told, which another browser can have found out. raises
+   Remote_spaces.Not_unfinished *)
+let accept_problems (state : State.t) db : State.spaces option Lwt.t =
   let {State.spaces; _} = state in
   let%lwt store = User_store.connect state.did in
   let%lwt () =
-    give_up store state
+    give_up store db state
       ( if spaces.wait_until > 0 then too_many_requests
         else "There wasn't enough time to copy it." )
   in
@@ -780,7 +770,7 @@ let accept_problems (state : State.t) : State.spaces option Lwt.t =
   else if failed > spaces.total - spaces.copied && not is_unlisted then
     Lwt.return_none
   else
-    let%lwt () = write store Moving.accept_problems in
+    let%lwt () = write state db store Moving.accept_problems in
     Lwt.return_some
       { spaces with
         step= Copied
@@ -807,7 +797,7 @@ let choose_copies (state : State.t) client db choices : bool Lwt.t =
         | Some `Here, Some parsed ->
             keep_older_copy ctx space parsed
         | Some `There, _ ->
-            write store (fun conn -> Moving.put_replaced conn ~uri)
+            write state db store (fun conn -> Moving.put_replaced conn ~uri)
         | _ ->
             Lwt.return_unit
       in
@@ -818,13 +808,27 @@ let choose_copies (state : State.t) client db choices : bool Lwt.t =
       let%lwt () = Lwt_list.iter_s choose undecided in
       list_undecided () |> Lwt.map List.is_empty
 
-(* a new move, or the same one from the start. what the person chose before doesn't
-   count *)
-let start_over ~did : unit Lwt.t =
+(* a new move, or the same one from the start. what the person chose before doesn't count.
+   [renewed] is for an account that's only known to be deactivated since another time now *)
+let start_over ?(renewed : Ops.renewed option) ~did ~old_pds db : unit Lwt.t =
   (* it's missing if the move stopped right after the account was saved *)
   if Sys.file_exists (Util.Constants.user_db_filepath did) then
     let%lwt store = User_store.connect did in
-    write store Moving.start_over
+    Store.transact store (fun {conn; _} ->
+        match%lwt Data_store.get_actor_by_identifier did db with
+        | Some {deactivated_at= Some _; _} ->
+            let%lwt () =
+              match renewed with
+              | Some {before; now} ->
+                  Moving.rename_move conn
+                    ~before:(move_id ~old_pds (Some before))
+                    ~now:(move_id ~old_pds (Some now))
+              | None ->
+                  Lwt.return_unit
+            in
+            Moving.start_over conn
+        | _ ->
+            Lwt.return_unit )
   else Lwt.return_unit
 
 (* what the person is told *)
@@ -852,6 +856,14 @@ let name_spaces ~did ~db ~max uris : (string list * int) Lwt.t =
   Lwt.return (names, List.length uris - List.length shown)
 
 let uri_of ({listed= {uri; _}; _} : Moving.t) = uri
+
+(* whether the person still has to say how to go on *)
+let is_blocked (state : State.t) : bool Lwt.t =
+  let%lwt store = User_store.connect state.did in
+  let%lwt known = list_known store state in
+  Lwt.return
+    ( state.spaces.unlisted <> None
+    || List.exists (fun space -> is_failed space || is_undecided space) known )
 
 (* the ones that can't be copied, by the reason for that *)
 let describe_problems (state : State.t) db :
@@ -931,6 +943,36 @@ let or_ignore what ~did ~default f =
         log "migration %s: failed to %s: %s" did what (Printexc.to_string exn) ) ;
     Lwt.return default
 
+(* everything here that belongs to the account, or that it has a repo in. it can be from
+   an earlier stay *)
+let list_local store : Space_uri.space list Lwt.t =
+  let limit = 1000 in
+  let rec go acc cursor =
+    let%lwt page =
+      Store.read store (fun conn -> Store.list_spaces ?cursor conn ~limit)
+    in
+    let uris = List.map (fun ({uri; _} : Store.listed_space) -> uri) page in
+    let acc =
+      List.rev_append (List.filter_map Space_uri.parse_space uris) acc
+    in
+    if List.length page < limit then Lwt.return (List.rev acc)
+    else go acc (Mist.Util.last uris)
+  in
+  go [] None
+
+(* the ones that this move has nothing to do with. the person can have deleted some of them
+   on the old PDS, or that was another one with the same name. so they decide what happens
+   with those *)
+let list_kept store (known : Moving.t list) : Space_uri.space list Lwt.t =
+  let uris = Hashtbl.create 16 in
+  List.iter
+    (fun ({listed; _} : Moving.t) -> Hashtbl.replace uris listed.uri ())
+    known ;
+  list_local store
+  |> Lwt.map
+       (List.filter (fun space ->
+            not (Hashtbl.mem uris (Space_uri.space_to_string space)) ) )
+
 (* the ones that were left on the old PDS. also for someone who comes back to the page
    after the move *)
 let describe_left ~did db : string option Lwt.t =
@@ -953,9 +995,9 @@ let describe_left ~did db : string option Lwt.t =
 
 (** what there is to say about the spaces when the account has moved *)
 type summary =
-  { is_complete: bool
-        (** as far as we know, nothing in them is only on the old PDS *)
-  ; notices: string list }
+  { is_complete: bool  (** nothing in them is only on the old PDS *)
+  ; notices: string list
+  ; copied: Moving.t list  (** the account's own ones that were *) }
 
 (* [others] is in how many spaces of other accounts it has a repo *)
 let describe_moved ~own ~others =
@@ -998,17 +1040,76 @@ let list_at_the_end client =
   | Ok No_spaces | Error _ ->
       Lwt.return_nil
 
+(* in seconds, for looking at all of them once more *)
+let max_last_look = ref 15.
+
+(* which of the account's own spaces have other rules or members on the old PDS than the ones
+   that were copied, and for which ones it doesn't say. the list doesn't show that *)
+let compare_rules client spaces : (Moving.t list * Moving.t list) Lwt.t =
+  let until = Unix.gettimeofday () +. !max_last_look in
+  let has_stopped = ref false in
+  let is_late () = !has_stopped || Unix.gettimeofday () > until in
+  let read ({listed= {uri; _}; _} : Moving.t) () =
+    Remote_spaces.fetch_archive client ~nsid:"com.atproto.space.exportSpaceMeta"
+      ~params:[("space", uri)]
+      (Space.Import.read_rules ~check_space:(fun space ->
+           if Space_uri.space_to_string space <> uri then
+             raise
+               (Remote_spaces.Refused "Your current PDS sent a different space.") )
+      )
+  in
+  let compare_one ({copied; _} as space : Moving.t) =
+    if is_late () then Lwt.return `Unknown
+    else
+      match%lwt
+        Lwt_unix.with_timeout
+          (until -. Unix.gettimeofday ())
+          (fun () -> Remote_spaces.with_attempts ~is_late (read space))
+      with
+      | Ok rules ->
+          Lwt.return (if Some rules = copied.rules then `Same else `Changed)
+      | Error Gone ->
+          Lwt.return `Changed
+      | Error (Wait_until _) ->
+          has_stopped := true ;
+          Lwt.return `Unknown
+      | Error (Failed _) ->
+          Lwt.return `Unknown
+      | exception Lwt_unix.Timeout ->
+          Lwt.return `Unknown
+  in
+  let pool = Lwt_pool.create 8 Lwt.return in
+  let%lwt results =
+    Lwt_list.map_p
+      (fun space ->
+        let%lwt result = Lwt_pool.use pool (fun () -> compare_one space) in
+        Lwt.return (space, result) )
+      spaces
+  in
+  let get wanted =
+    List.filter_map
+      (fun (space, result) -> if result = wanted then Some space else None)
+      results
+  in
+  Lwt.return (get `Changed, get `Unknown)
+
 let summarize (state : State.t) client db : summary Lwt.t =
   let did = state.did in
   or_ignore "sum up what happened to the spaces" ~did
     ~default:
       { is_complete= false
       ; notices= ["We couldn't find out if everything in your spaces is here."]
-      }
+      ; copied= [] }
   @@ fun () ->
   let%lwt store = User_store.connect did in
   let%lwt known = list_known store state in
   let left, others = List.partition is_failed known in
+  let own_copied =
+    List.filter
+      (fun ({copied; _} as space : Moving.t) ->
+        copied.meta <> None && is_own_one ~did space )
+      others
+  in
   let is_moved ({older_copy; copied; _} as space : Moving.t) =
     match older_copy with
     (* going back to an older copy isn't moving it *)
@@ -1020,7 +1121,9 @@ let summarize (state : State.t) client db : summary Lwt.t =
   let own, written_in =
     List.filter is_moved others |> List.partition (is_own_one ~did)
   in
-  let%lwt listed = list_at_the_end client in
+  let%lwt listed, (changed, unknown) =
+    Lwt.both (list_at_the_end client) (compare_rules client own_copied)
+  in
   let is_known_as_listed =
     let states = Hashtbl.create 16 in
     List.iter
@@ -1037,6 +1140,35 @@ let summarize (state : State.t) client db : summary Lwt.t =
   let is_behind = not (List.for_all is_known_as_listed listed) in
   let%lwt kept = list_kept store known in
   let%lwt left_notice = describe_left ~did db in
+  let describe_some spaces describe =
+    if List.is_empty spaces then Lwt.return_none
+    else
+      let%lwt names = list_names ~did ~db (List.map uri_of spaces) in
+      let count = List.length spaces in
+      let which =
+        if count = 1 then "one of your spaces"
+        else Printf.sprintf "%d of your spaces" count
+      in
+      Lwt.return_some
+        (describe ~which ~names
+           ~they:(if count = 1 then "it was" else "they were") )
+  in
+  let%lwt changed_notice =
+    describe_some changed (fun ~which ~names ~they ->
+        Printf.sprintf
+          "Access to %s was changed on your old PDS after %s copied, and that \
+           change isn't here: %s. Please make it here too, or somebody who was \
+           removed can still get in."
+          which they names )
+  in
+  let%lwt unknown_notice =
+    describe_some unknown (fun ~which ~names ~they ->
+        Printf.sprintf
+          "We couldn't check if access to %s was changed on your old PDS after \
+           %s copied: %s. If you removed somebody there, please check that \
+           they're removed here too."
+          which they names )
+  in
   let%lwt kept_notice =
     match kept with
     | [] ->
@@ -1051,17 +1183,45 @@ let summarize (state : State.t) client db : summary Lwt.t =
         Lwt.return_some
           (Printf.sprintf
              "%s from when this account was here before %s on your old PDS, \
-              and %s still here: %s."
+              and %s still here: %s. If you deleted %s there, please delete %s \
+              here too."
              (count_spaces count)
              (if count = 1 then "wasn't" else "weren't")
              (if count = 1 then "is" else "are")
-             names )
+             names
+             (if count = 1 then "it" else "some of them")
+             (if count = 1 then "it" else "them") )
+  in
+  let is_unlisted_and_off =
+    (not Env.spaces_enabled) && state.spaces.unlisted <> None
+  in
+  (* the person might not see this page, for example if they've sent the form twice. whoever
+     comes back is told about these too *)
+  let%lwt () =
+    match changed @ unknown with
+    | [] ->
+        Lwt.return_unit
+    | spaces ->
+        write_at_the_end store (fun conn ->
+            Lwt_list.iter_s
+              (fun space ->
+                Moving.put_problem conn ~uri:(uri_of space)
+                  ~now:(Util.Time.now_ms ())
+                  "Access to it may have changed on your old PDS." )
+              spaces )
   in
   let notices =
     List.filter_map Fun.id
       [ describe_moved ~own:(List.length own) ~others:(List.length written_in)
       ; left_notice
-      ; ( if not state.spaces.unlisted_accepted then None
+      ; changed_notice
+      ; unknown_notice
+      ; ( if is_unlisted_and_off then
+            Some
+              "We couldn't find out if your account has spaces on your old \
+               PDS. If it does, they aren't here, because this PDS doesn't \
+               have them turned on."
+          else if not state.spaces.unlisted_accepted then None
           else if List.is_empty known then
             Some
               "We couldn't find out if your account has spaces on your old \
@@ -1079,8 +1239,11 @@ let summarize (state : State.t) client db : summary Lwt.t =
   in
   Lwt.return
     { is_complete=
-        left = [] && (not is_behind) && not state.spaces.unlisted_accepted
-    ; notices }
+        List.for_all List.is_empty [left; changed; unknown]
+        && (not is_behind)
+        && not state.spaces.unlisted_accepted
+    ; notices
+    ; copied= own_copied }
 
 (* who has written to one of the account's own spaces since it was copied, as far as the
    old PDS was told *)
@@ -1103,23 +1266,14 @@ let list_new_writers client ({listed; copied; _} : Moving.t) :
 
 (* while the identity was updated, the old PDS can still have been told about what others
    wrote in the account's spaces. nobody else would tell this server, and the apps that
-   read them would miss it *)
-let catch_up (state : State.t) client db : unit Lwt.t =
-  let did = state.did in
+   read them would miss it. [own] are the ones that were copied *)
+let catch_up ({did; _} : State.t) client db ~own : unit Lwt.t =
   or_ignore "find out about writers" ~did ~default:()
   @@ fun () ->
   if not Env.spaces_enabled then Lwt.return_unit
   else
     let until = Unix.gettimeofday () +. 15. in
     let is_late () = Unix.gettimeofday () > until in
-    let%lwt store = User_store.connect did in
-    let%lwt known = list_known store state in
-    let own =
-      List.filter
-        (fun ({copied; problem; _} as space : Moving.t) ->
-          problem = None && copied.meta <> None && is_own_one ~did space )
-        known
-    in
     let%lwt listed =
       if List.is_empty own then Lwt.return_nil else list_at_the_end client
     in
@@ -1158,4 +1312,4 @@ let forget_finished ~did : unit Lwt.t =
   or_ignore "tidy up" ~did ~default:()
   @@ fun () ->
   let%lwt store = User_store.connect did in
-  write store Moving.delete_finished
+  write_at_the_end store Moving.delete_finished

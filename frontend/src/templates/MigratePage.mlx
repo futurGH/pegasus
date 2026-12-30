@@ -397,7 +397,11 @@ module ImportProgress = struct
           , blobs_failed
           , "continue_without_blobs" )
     in
-    let without = "continue without " ^ it_or_them left in
+    let is_only_looking = left = 0 && space_progress <> None in
+    let without =
+      "continue without "
+      ^ if is_only_looking then "looking for changes" else it_or_them left
+    in
     <div>
       ( if seconds_left > 0 then
           <div role="status" className="py-4">
@@ -417,7 +421,9 @@ module ImportProgress = struct
                         "If you don't want to wait, you can %s. Nothing is \
                          lost on your current PDS, and your account there \
                          stays active, so that you can still get %s."
-                        without (it_or_them left) ) )
+                        without
+                        ( if is_only_looking then "what's new there"
+                          else it_or_them left ) ) )
                 </p>
               else null )
           </div>
@@ -434,6 +440,11 @@ module ImportProgress = struct
           </div> )
       <form ref=(ReactDOM.Ref.domRef (Obj.magic form_ref))>
         <FormFields csrf_token action="continue_blobs" ?did />
+        <noscript>
+          <Button type_="submit" formMethod="post" className="w-full mb-2">
+            (string "continue")
+          </Button>
+        </noscript>
       </form>
       ( if is_long_wait then
           <form className="w-full mt-2">
@@ -499,8 +510,23 @@ module SpaceFailuresView = struct
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     let {failed; total; unlisted; is_off; groups; has_more_groups} = problems in
+    let is_only_looking = unlisted <> None && total > 0 && failed = 0 in
     let title, explanations, left =
       match unlisted with
+      | Some reason when total > 0 ->
+          ( "We couldn't find out if your spaces have changed"
+          , ( if failed > 0 then
+                [ reason
+                ; Printf.sprintf
+                    "%d of your %d spaces couldn't be copied before that."
+                    failed total ]
+              else
+                [ reason
+                ; ( if total = 1 then
+                      "What was in your space before that is here already."
+                    else "What was in your spaces before that is here already."
+                  ) ] )
+          , 2 )
       | Some reason ->
           ( "We couldn't find out if your account has spaces"
           , [ "Spaces are where some apps keep what you share with certain \
@@ -523,6 +549,10 @@ module SpaceFailuresView = struct
                     (total - failed) total ]
               else [] )
           , failed )
+    in
+    let without =
+      "continue without "
+      ^ if is_only_looking then "looking for changes" else it_or_them left
     in
     let explanations =
       if has_more_groups then
@@ -549,10 +579,13 @@ module SpaceFailuresView = struct
             (string
                (Printf.sprintf
                   "Nothing is lost on your current PDS. You can try again now \
-                   or later, or continue without %s. Your account there then \
-                   stays active, so that you can still get what's in %s, but \
-                   apps will only look for %s here."
-                  (it_or_them left) (it_or_them left) (it_or_them left) ) )
+                   or later, or %s. Your account there then stays active, so \
+                   that you can still get what's %s, but apps will only look \
+                   for %s here."
+                  without
+                  ( if is_only_looking then "new there"
+                    else "in " ^ it_or_them left )
+                  (it_or_them left) ) )
           </p>
         </div>
         <form className="w-full mb-3" onSubmit=handle_submit>
@@ -565,7 +598,7 @@ module SpaceFailuresView = struct
           <FormFields csrf_token action="continue_without_spaces" ?did />
           <Button
             type_="submit" formMethod="post" kind=`Secondary className="w-full">
-            (string ("continue without " ^ it_or_them left))
+            (string without)
           </Button>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
@@ -627,6 +660,14 @@ module ChooseSpacesForm = struct
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     let {copies; more} = spaces in
     let count = List.length copies + more in
+    let which =
+      if count = 1 then "one of your spaces"
+      else Printf.sprintf "%d of your spaces" count
+    in
+    (* an app can have added more there since the person was asked first *)
+    let is_mostly_missing {here; there; _} =
+      2 * there.records < here.records || 2 * there.members < here.members
+    in
     <div>
       ( if is_submitting then
           <LoadingSpinner messages=[|"Copying your spaces..."|] />
@@ -637,10 +678,10 @@ module ChooseSpacesForm = struct
                      p-4 mb-4">
           <h2 className="font-medium text-phoenix-100 mb-2">
             (string
-               (Printf.sprintf
-                  "Most of what was in %s isn't on your current PDS"
-                  ( if count = 1 then "one of your spaces"
-                    else Printf.sprintf "%d of your spaces" count ) ) )
+               ( if List.for_all is_mostly_missing copies then
+                   Printf.sprintf
+                     "Most of what was in %s isn't on your current PDS" which
+                 else Printf.sprintf "There are different copies of %s" which ) )
           </h2>
           <p className="text-sm text-mist-100">
             (string

@@ -74,14 +74,32 @@ let check_repo ~(check_commit : Mac.commit -> Util.Space_uri.space -> unit)
   in
   Lwt.return (commit, save)
 
-(* the first step of moving one of the account's own spaces, which could be here already,
-   for example from an earlier try. [check_space] raises an exception if this isn't the
-   right one. see [Store.import_writers] for [keep_after] *)
-let check_meta ?keep_after ~(check_space : Util.Space_uri.space -> unit)
-    (archive : Star.stream) : unit save Lwt.t =
+(* the hash of who can use a space. returns how to pass on what's read, and how to get the hash
+   once that's all *)
+let hash_rules () =
+  let state = ref Digestif.SHA256.empty in
+  ( Meta_archive.watch_rules (fun part ->
+        state := Digestif.SHA256.feed_bytes !state part )
+  , fun () -> Digestif.SHA256.(get !state |> to_hex) )
+
+(* the same one that [check_meta] returns *)
+let read_rules ~check_space (archive : Star.stream) : string Lwt.t =
   let%lwt space, pairs = Meta_archive.read archive in
   check_space space ;
-  let%lwt policy, entries = Meta_archive.read_contents pairs in
+  let watch, get_hash = hash_rules () in
+  let%lwt () = watch pairs |> read_all in
+  Lwt.return (get_hash ())
+
+(* the first step of moving one of the account's own spaces, which could be here already,
+   for example from an earlier try. [check_space] raises an exception if this isn't the
+   right one. see [Store.import_writers] for [keep_after]. also returns the hash of who can
+   use it *)
+let check_meta ?keep_after ~(check_space : Util.Space_uri.space -> unit)
+    (archive : Star.stream) : (string * unit save) Lwt.t =
+  let%lwt space, pairs = Meta_archive.read archive in
+  check_space space ;
+  let watch, get_hash = hash_rules () in
+  let%lwt policy, entries = Meta_archive.read_contents (watch pairs) in
   let member_count = ref 0 and latest_rev = ref None in
   let%lwt () =
     Lwt_seq.map
@@ -127,4 +145,4 @@ let check_meta ?keep_after ~(check_space : Util.Space_uri.space -> unit)
     in
     Store.apply_writes tx space writes |> Lwt.map ignore
   in
-  Lwt.return save
+  Lwt.return (get_hash (), save)

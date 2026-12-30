@@ -5,12 +5,19 @@ let get_account_status = Server.CheckAccountStatus.get_account_status
 (* what's used if there's no other address *)
 let no_email ~did = String.lowercase_ascii (did ^ "@" ^ Env.hostname)
 
-(* whether an account that's here was used here before, and is back now *)
+(* whether the identity of an account that's here has pointed here before. a tool doesn't
+   always say when it has moved one, so the directory is asked too, which also knows the
+   operations that were undone later *)
 let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
     (bool, string) Lwt_result.t =
   let did = actor.did in
-  if String.starts_with ~prefix:"did:plc:" did then (
-    match%lwt Plc.get_signing_keys ?endpoint did with
+  match%lwt Data_store.is_identity_confirmed ~did db with
+  | true ->
+      Lwt.return_ok true
+  | false when not (String.starts_with ~prefix:"did:plc:" did) ->
+      Lwt.return_ok false
+  | false -> (
+    match%lwt Plc.get_signing_keys ?endpoint ~with_undone:true did with
     | Ok keys ->
         let key = Plc.did_key_of_multikey actor.signing_key in
         Lwt.return_ok (List.exists (fun k -> "did:key:" ^ k = key) keys)
@@ -20,12 +27,11 @@ let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
         Lwt.return_error
           "We couldn't look up the history of your account's identity. Please \
            try again in a moment." )
-  else Data_store.is_identity_confirmed ~did db |> Lwt.map Result.ok
 
 (* whether an active account is only waiting for its move. tools can activate one before its
-   identity points here, and the owner might not have a way to sign in to it. it's only known
-   for sure from the plc directory, because a did:web can have pointed here in the meantime
-   without anyone telling this server *)
+   identity points here, and the owner might not have a way to sign in to it. a did:web can
+   have pointed here in the meantime without anyone telling this server, so that's never
+   known of one *)
 let was_activated_early ~has_lived_here (actor : Data_store.Types.actor) db :
     (bool, string) Lwt_result.t =
   if String.starts_with ~prefix:"did:plc:" actor.did then
@@ -579,13 +585,20 @@ let find_email ~did ~email db =
     | _ ->
         Lwt.return (email, None) )
 
+(** an account that isn't active still, but since another time than before *)
+type renewed = {before: int; now: int}
+
+type continued =
+  { handle: string  (** the one to use *)
+  ; new_password_hash: string option
+        (** if the password isn't the one that the account had here *)
+  ; renewed: renewed option }
+
 (* for an account that's here already, but isn't active: from before it moved away, or
    from a move that wasn't finished. its owner has just signed in to the old PDS, so
-   whatever was signed in here before isn't anymore. returns the handle to use, and the
-   hash of the password if it's not the one that the account had here *)
+   whatever was signed in here before isn't anymore *)
 let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
-    ~did ~handle ~email ~password db :
-    (string * string option, string) Lwt_result.t =
+    ~did ~handle ~email ~password db : (continued, string) Lwt_result.t =
   let open Lwt_result.Syntax in
   let* handle = update_handle ~did ~handle db in
   let find_actor () =
@@ -600,7 +613,7 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
   match%lwt Data_store.try_login ~id:did ~password db with
   | Some _ ->
       let%lwt () = Data_store.end_sessions ~did db in
-      Lwt.return_ok (handle, None)
+      Lwt.return_ok {handle; new_password_hash= None; renewed= None}
   | None ->
       let* actor = find_actor () in
       let* has_lived_here = has_lived_here actor db in
@@ -620,17 +633,21 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
             "This account is being moved from another browser too. Please \
              close all other tabs with this page, and try again."
       in
-      let%lwt () =
+      let%lwt renewed =
         if has_lived_here then
           (* it has things that are only here, and its identity isn't yet. so the new
              password has to wait for that. if the move isn't finished, the owner can
              still get a code by email. pages that were left open have to start over *)
-          Data_store.replace_login ~did ~email db
-            ~password_hash:
-              (Bcrypt.hash (Util.random_token ()) |> Bcrypt.string_of_hash)
-            ~also:
-              (Data_store.Queries.deactivate_actor ~did
-                 ~deactivated_at:(Util.Time.now_ms ()) )
+          let now = Util.Time.now_ms () in
+          let%lwt () =
+            Data_store.replace_login ~did ~email db
+              ~password_hash:
+                (Bcrypt.hash (Util.random_token ()) |> Bcrypt.string_of_hash)
+              ~also:
+                (Data_store.Queries.deactivate_actor ~did ~deactivated_at:now)
+          in
+          Lwt.return
+            (Option.map (fun before -> {before; now}) actor.deactivated_at)
         else
           let%lwt () =
             Server.DeleteAccount.delete_data ~did db ~also:(fun db ->
@@ -638,9 +655,10 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
                   ~password_hash db
                 |> Lwt_result.map ignore )
           in
-          Data_store.replace_login ~did ~email ~password_hash db
+          let%lwt () = Data_store.replace_login ~did ~email ~password_hash db in
+          Lwt.return_none
       in
-      Lwt.return_ok (handle, Some password_hash)
+      Lwt.return_ok {handle; new_password_hash= Some password_hash; renewed}
 
 type login_update =
   { password_updated: bool

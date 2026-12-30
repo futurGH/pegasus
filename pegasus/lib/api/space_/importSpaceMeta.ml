@@ -7,7 +7,10 @@ let handler =
   Common.handler ~allow_deactivated:true (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
       Common.import_archive ctx ~authority:did ~ops ~error:"InvalidSpaceMeta"
-        (Space.Import.check_meta ~check_space:(fun space ->
-             List.iter
-               (fun op -> ignore (Common.assert_authority ctx space op : string))
-               ops ) ) )
+        (fun archive ->
+          Space.Import.check_meta archive ~check_space:(fun space ->
+              List.iter
+                (fun op ->
+                  ignore (Common.assert_authority ctx space op : string) )
+                ops )
+          |> Lwt.map snd ) )

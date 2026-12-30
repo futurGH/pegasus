@@ -10,11 +10,13 @@ CREATE TABLE IF NOT EXISTS moving_space (
   listed_at INTEGER NOT NULL,
   repo TEXT NOT NULL,
   space_rev TEXT,
-  -- the same for what was copied, and the hash of the archive with everything about the space
-  -- that isn't in a repo. none if that hasn't been copied, or was replaced since
+  -- the same for what was copied, and the hashes of the archive with everything about the
+  -- space that isn't in a repo, and of only its policy and members. none if that hasn't been
+  -- copied, or was replaced since
   copied_repo TEXT,
   copied_space_rev TEXT,
   copied_meta TEXT,
+  copied_rules TEXT,
   -- the rev that the space got here by that
   local_space_rev TEXT,
   -- when it was last known to be the same on both servers, or when copying it last failed
@@ -30,5 +32,8 @@ CREATE TABLE IF NOT EXISTS moving_space (
   records_there INTEGER,
   members_here INTEGER,
   members_there INTEGER,
-  choice TEXT
+  choice TEXT,
+  -- whether they were asked before the move was started again, and what's here is still from
+  -- the earlier stay
+  must_ask INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;

@@ -246,21 +246,3 @@ let fetch_archive client ~nsid ~params (f : Star.stream -> 'a Lwt.t) :
       | exn ->
           Lwt.return_error (describe client exn) )
     (fun () -> !close ())
-
-(* whether a space was there, and its owner has deleted it. servers tell everyone, so that
-   apps can find out *)
-let was_deleted client uri : bool Lwt.t =
-  let credential_key =
-    let _, public_key = Kleidos.P256.generate_keypair () in
-    Kleidos.P256.pubkey_to_did_key public_key
-  in
-  match%lwt
-    Com.Atproto.Space.AuthorizeSpaceSync.Main.call ~space:uri ~credential_key
-      client
-  with
-  | _ ->
-      Lwt.return_false
-  | exception Hermes.Xrpc_error {error= "SpaceDeleted"; _} ->
-      Lwt.return_true
-  | exception _ ->
-      Lwt.return_false
