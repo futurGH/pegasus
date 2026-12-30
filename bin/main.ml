@@ -349,13 +349,16 @@ let static_routes =
   [Dream.get "/public/**" (Dream.static ~loader:public_loader "")]
 
 let () =
-  match Public.read "client.js" with
-  | Some js ->
-      Util.Html.client_script :=
-        "/public/client.js?v="
-        ^ String.sub (Digest.to_hex (Digest.string js)) 0 12
-  | None ->
-      ()
+  List.iter
+    (fun (url, path) ->
+      match Public.read path with
+      | Some asset ->
+          url :=
+            Printf.sprintf "/public/%s?v=%s" path
+              (String.sub (Digest.to_hex (Digest.string asset)) 0 12)
+      | None ->
+          () )
+    [(Util.Html.client_script, "client.js"); (Util.Html.stylesheet, "index.css")]
 
 let serve () =
   Printexc.record_backtrace true ;

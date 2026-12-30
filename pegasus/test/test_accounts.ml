@@ -349,6 +349,151 @@ let create_ok ?name ?email ?invite_code ~did db =
   | Error _ ->
       fail "expected the account to be created"
 
+let remaining db code =
+  Data_store.get_invite ~code db
+  |> Lwt.map (Option.map (fun (i : Data_store.Types.invite_code) -> i.remaining))
+
+let test_invite_codes db =
+  let start = String.concat "-" (String.split_on_char '.' Env.hostname) in
+  let format =
+    Re.Pcre.regexp ("^" ^ Re.Pcre.quote start ^ "-[a-z2-7]{5}-[a-z2-7]{5}$")
+  in
+  let authorization =
+    "Basic " ^ Base64.encode_string ("admin:" ^ Env.admin_password)
+  in
+  let post handler body =
+    let req =
+      Dream.request ~method_:`POST
+        ~headers:
+          [ ("Authorization", authorization)
+          ; ("Content-Type", "application/json") ]
+        (Yojson.Safe.to_string (`Assoc body))
+    in
+    let%lwt status, body = call db handler req in
+    check int body 200 status ;
+    Lwt.return (Yojson.Safe.from_string body)
+  in
+  let open Yojson.Safe.Util in
+  let%lwt one =
+    post Api.Server.CreateInviteCode.handler [("useCount", `Int 2)]
+  in
+  let one = one |> member "code" |> to_string in
+  let%lwt many =
+    post Api.Server.CreateInviteCodes.handler
+      [ ("codeCount", `Int 100)
+      ; ("useCount", `Int 1)
+      ; ("forAccounts", `List [`String "admin"; `String "did:web:a.invalid"]) ]
+  in
+  let many =
+    many |> member "codes" |> to_list
+    |> List.concat_map (fun account ->
+        account |> member "codes" |> to_list |> List.map to_string )
+  in
+  let codes = one :: many in
+  check int "all of them" 201 (List.length (List.sort_uniq compare codes)) ;
+  List.iter (fun code -> check bool code true (Re.execp format code)) codes ;
+  let%lwt remaining_uses = remaining db one in
+  check (option int) "can be used twice" (Some 2) remaining_uses ;
+  let%lwt () = create_ok ~name:"first" ~did:(next_did ()) ~invite_code:one db in
+  let%lwt remaining_uses = remaining db one in
+  check (option int) "used once" (Some 1) remaining_uses ;
+  (* what codes looked like before, and one that an admin has chosen *)
+  Lwt_list.iteri_s
+    (fun i code ->
+      let%lwt () =
+        Data_store.create_invite ~code ~did:"admin" ~remaining:1 db
+      in
+      let name = Printf.sprintf "other%d" i in
+      let%lwt () = create_ok ~name ~did:(next_did ()) ~invite_code:code db in
+      let%lwt remaining_uses = remaining db code in
+      check (option int) code (Some 0) remaining_uses ;
+      Lwt.return_unit )
+    ["1a2b3c4d"; "Friends of the server!"]
+
+(* phones start with a capital letter *)
+let test_typed_invite_codes db =
+  let add code = Data_store.create_invite ~code ~did:"admin" ~remaining:1 db in
+  let next = ref 0 in
+  let try_code invite_code =
+    incr next ;
+    create db ~did:(next_did ()) ~invite_code
+      ~name:(Printf.sprintf "typed%d" !next)
+  in
+  let accepted typed ~used =
+    let%lwt created = try_code typed in
+    check bool (typed ^ " is accepted") true (Result.is_ok created) ;
+    let%lwt remaining_uses = remaining db used in
+    check (option int) (typed ^ " uses " ^ used) (Some 0) remaining_uses ;
+    Lwt.return_unit
+  in
+  let refused typed =
+    let%lwt created = try_code typed in
+    check bool (typed ^ " is refused") true
+      (created = Error Api.Server.CreateAccount.InvalidInviteCode) ;
+    Lwt.return_unit
+  in
+  let%lwt first = invite db in
+  let%lwt () = accepted (String.capitalize_ascii first) ~used:first in
+  let%lwt () = refused (String.capitalize_ascii first) in
+  let%lwt second = invite db in
+  let%lwt () = accepted (String.uppercase_ascii second) ~used:second in
+  let%lwt () = add "1a2b3c4d" in
+  let%lwt () = accepted "1A2b3c4d" ~used:"1a2b3c4d" in
+  (* two that an admin has chosen *)
+  let%lwt () = add "friends" in
+  let%lwt () = add "Friends" in
+  let%lwt () = accepted "Friends" ~used:"Friends" in
+  let%lwt () = refused "Friends" in
+  let%lwt remaining_uses = remaining db "friends" in
+  check (option int) "the other one isn't used" (Some 1) remaining_uses ;
+  let%lwt () = accepted "friends" ~used:"friends" in
+  let%lwt () = add "Family" in
+  let%lwt () = refused "family" in
+  accepted "Family" ~used:"Family"
+
+let test_list_invites db =
+  let listed () =
+    let%lwt status, body =
+      call db Api.Admin.GetInviteCodes.handler
+        (request "/xrpc/com.atproto.admin.getInviteCodes"
+           ~headers:
+             [ ( "Authorization"
+               , "Basic " ^ Base64.encode_string ("admin:" ^ Env.admin_password)
+               ) ] )
+    in
+    check int body 200 status ;
+    let open Yojson.Safe.Util in
+    Yojson.Safe.from_string body
+    |> member "codes"
+    |> convert_each (fun code -> member "code" code |> to_string)
+    |> Lwt.return
+  in
+  let%lwt () =
+    (* used up ones stay. they sort before the new ones, and after them *)
+    Lwt_list.iter_s
+      (fun i ->
+        Data_store.create_invite db ~did:"admin" ~remaining:0
+          ~code:(Printf.sprintf (if i mod 2 = 0 then "%08x" else "zz%06x") i) )
+      (List.init 120 Fun.id)
+  in
+  let%lwt first = invite db in
+  let%lwt second = invite db in
+  let%lwt () =
+    Data_store.update_invite ~code:first ~did:"did:web:a.invalid" ~remaining:5
+      db
+  in
+  let%lwt codes = listed () in
+  check int "up to 100" 100 (List.length codes) ;
+  check (list string) "newest first"
+    [second; first; "zz000077"; "00000076"]
+    (List.filteri (fun i _ -> i < 4) codes) ;
+  let%lwt () = Data_store.delete_invite ~code:second db in
+  let%lwt third = invite db in
+  let%lwt codes = listed () in
+  check (list string) "also after one was deleted" [third; first]
+    (List.filteri (fun i _ -> i < 2) codes) ;
+  Lwt.return_unit
+
 let list_repos ?(query = "") db =
   let%lwt status, body =
     call db Api.Sync.ListRepos.handler
@@ -364,10 +509,6 @@ let list_repos ?(query = "") db =
 
 let page = pair (list string) (option string)
 
-let remaining db code =
-  Data_store.get_invite ~code db
-  |> Lwt.map (Option.map (fun (i : Data_store.Types.invite_code) -> i.remaining))
-
 let test_failed_creation db =
   let did = next_did () in
   let path = user_db_path did in
@@ -378,7 +519,9 @@ let test_failed_creation db =
   Sys.remove path ;
   Sys.mkdir path 0o755 ;
   let%lwt () =
-    match%lwt create ~did ~invite_code db with
+    match%lwt
+      create ~did ~invite_code:(String.uppercase_ascii invite_code) db
+    with
     | _ ->
         fail "expected an error"
     | exception _ ->
@@ -1130,6 +1273,9 @@ let () =
         ; ("at the same time", `Quick, with_db test_simultaneous_creation)
         ; ("with the same names", `Quick, with_db test_simultaneous_names)
         ; ("using the invite", `Quick, with_db test_invite_is_used_with_account)
+        ; ("with any invite code", `Quick, with_db test_invite_codes)
+        ; ("with a typed invite code", `Quick, with_db test_typed_invite_codes)
+        ; ("newest invite codes first", `Quick, with_db test_list_invites)
         ; ("with the longest did", `Quick, with_db test_longest_did) ] )
     ; ( "list"
       , [ ("all accounts that have a repo", `Quick, with_db test_list_repos)

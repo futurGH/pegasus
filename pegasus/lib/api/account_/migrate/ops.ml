@@ -64,9 +64,9 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
               | true, None, _ | true, _, None ->
                   Lwt.return_error "An invite code is required"
               | true, Some code, _ -> (
-                match%lwt Data_store.get_invite ~code db with
+                match%lwt Data_store.find_invite ~code db with
                 | Some i when i.remaining > 0 ->
-                    Lwt.return_ok (Some code)
+                    Lwt.return_ok (Some i.code)
                 | _ ->
                     Lwt.return_error "Invalid invite code" )
               | false, _, _ ->

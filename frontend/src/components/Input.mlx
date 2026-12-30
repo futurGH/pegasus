@@ -10,10 +10,20 @@ let initial_value value defaultValue =
   ((if value = None then defaultValue else value), None)
 [@@platform native]
 
+(* the bindings of the [input] element don't know this one *)
+let without_autocorrect input =
+  cloneElement input [%mel.obj {autoCorrect= "off"}]
+[@@platform js]
+
+let without_autocorrect input =
+  cloneElement input [JSX.String ("autocorrect", "autoCorrect", "off")]
+[@@platform native]
+
+(* [verbatim] is for what has to be typed exactly, so that phones don't change it *)
 let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
     ?(sr_only = false) ?value ?defaultValue ?placeholder ?autoComplete ?pattern
     ?inputMode ?(required = false) ?(disabled = false) ?trailing
-    ?(showIndicator = true) ?onChange ?onKeyDown () =
+    ?(showIndicator = true) ?(verbatim = false) ?onChange ?onKeyDown () =
   let id = Option.value id ~default:name in
   let value, defaultValue = initial_value value defaultValue in
   let placeholder = if label <> None && sr_only then label else placeholder in
@@ -26,6 +36,8 @@ let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
       ?autoComplete
       ?pattern
       ?inputMode
+      ?autoCapitalize=(if verbatim then Some "none" else None)
+      ?spellCheck=(if verbatim then Some false else None)
       required
       disabled
       ?value
@@ -36,6 +48,7 @@ let[@react.component] make ?id ~name ?(className = "") ?(type_ = "text") ?label
                  placeholder:font-medium focus-visible:outline-none"
     />
   in
+  let input = if verbatim then without_autocorrect input else input in
   <div className="text-mist-100 focus-within:text-mana-100">
     ( match label with
     | Some label ->

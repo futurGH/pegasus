@@ -196,7 +196,8 @@ module CredentialsForm = struct
                   name="invite_code"
                   type_="text"
                   label="Invite code"
-                  placeholder="a1b2c3d4"
+                  placeholder="pds-example-com-abc23-567xy"
+                  verbatim=true
                   ?defaultValue=invite_code
                   showIndicator=false
                 />

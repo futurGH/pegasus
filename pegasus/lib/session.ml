@@ -29,7 +29,9 @@ let cache_ttl = 300.0
 
 module Raw = struct
   let set_session req data =
-    let session_id = Option.value data.session_id ~default:(Mist.Tid.now ()) in
+    let session_id =
+      Option.value data.session_id ~default:(Util.random_token ())
+    in
     let data_with_id = {data with session_id= Some session_id} in
     Hashtbl.replace cache session_id
       {timestamp= Unix.time (); data= data_with_id} ;
@@ -52,7 +54,7 @@ module Raw = struct
               Hashtbl.replace cache session_id {timestamp= Unix.time (); data} ;
               Lwt.return_some data )
         | None ->
-            let session_id = Mist.Tid.now () in
+            let session_id = Util.random_token () in
             let data_with_id = {data with session_id= Some session_id} in
             Hashtbl.replace cache session_id
               {timestamp= Unix.time (); data= data_with_id} ;
