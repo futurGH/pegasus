@@ -364,6 +364,39 @@ module Decoder = struct
     if len < 0L then invalid_arg "decode_string_key: negative length" ;
     read_string t (Int64.to_int len)
 
+  (* what comes after the first byte of a tag. only cids have one *)
+  let decode_link t : Cid.t =
+    let tag = read_uint_8 t in
+    if tag = 42 then (
+      let prelude = read_uint_8 t in
+      let type_code = prelude lsr 5 in
+      if type_code <> 2 then
+        invalid_arg
+          ( "decode_first: expected type 2 for CID; got "
+          ^ string_of_int type_code ) ;
+      let info = Int64.of_int (prelude land 0x1f) in
+      let len = read_argument t info in
+      if len < 0L then invalid_arg "decode_first: negative CID length" ;
+      match read_cid t (Int64.to_int len) with
+      | Ok cid ->
+          cid
+      | Error msg ->
+          invalid_arg ("decode_first: CID decode error: " ^ msg) )
+    else invalid_arg ("decode_first: unsupported tag " ^ string_of_int tag)
+
+  let decode_simple t info : [`Boolean of bool | `Null | `Float of float] =
+    match info with
+    | 20L | 21L ->
+        `Boolean (info = 21L) (* true/false *)
+    | 22L ->
+        `Null
+    | 27L ->
+        `Float (read_float_64 t)
+    | _ ->
+        invalid_arg
+          ( "decode_first: unsupported info value for major type 7: "
+          ^ Int64.to_string info )
+
   let decode_first buf =
     let t = {buf; pos= 0} in
     let rec decode_first' depth =
@@ -425,37 +458,9 @@ module Decoder = struct
           in
           `Map (decode_map [] (Int64.to_int len))
       | 6 ->
-          (* tag *)
-          let tag = read_uint_8 t in
-          if tag = 42 then (
-            let prelude = read_uint_8 t in
-            let type_code = prelude lsr 5 in
-            if type_code <> 2 then
-              invalid_arg
-                ( "decode_first: expected type 2 for CID; got "
-                ^ string_of_int type_code ) ;
-            let info = Int64.of_int (prelude land 0x1f) in
-            let len = read_argument t info in
-            if len < 0L then invalid_arg "decode_first: negative CID length" ;
-            match read_cid t (Int64.to_int len) with
-            | Ok cid ->
-                `Link cid
-            | Error msg ->
-                invalid_arg ("decode_first: CID decode error: " ^ msg) )
-          else invalid_arg ("decode_first: unsupported tag " ^ string_of_int tag)
-      | 7 -> (
-        (* boolean, null, or float *)
-        match info with
-        | 20L | 21L ->
-            `Boolean (info = 21L) (* true/false *)
-        | 22L ->
-            `Null
-        | 27L ->
-            `Float (read_float_64 t)
-        | _ ->
-            invalid_arg
-              ( "decode_first: unsupported info value for major type 7: "
-              ^ Int64.to_string info ) )
+          `Link (decode_link t)
+      | 7 ->
+          (decode_simple t info :> value)
       | _ ->
           invalid_arg
             ("decode_first: unsupported major type " ^ string_of_int major_type)
@@ -475,6 +480,67 @@ module Decoder = struct
   let decode_to_yojson buf =
     let value = decode buf in
     to_yojson value
+
+  (* what [skim] says about a value *)
+  type skimmed = Text of string | Link of Cid.t | Integer | Map | Other
+
+  (* fails for the same data as [decode], but doesn't build the value. that can take up
+     a hundred times as much memory as the data, if there are many small items in it.
+     [on_map] gets the properties of every map, once it has gone through what's in
+     them. only the ones in [names] have to be kept, the number of others is counted. if
+     a name is there more than once, the first one counts, like in [decode] *)
+  let skim ~names
+      ~(on_map :
+         depth:int -> properties:(string * skimmed) list -> others:int -> unit )
+      buf : skimmed =
+    let t = {buf; pos= 0} in
+    let rec skim_value depth =
+      if depth > Json_input.max_existing_depth then
+        invalid_arg
+          (Printf.sprintf "nested more than %d levels deep"
+             Json_input.max_existing_depth ) ;
+      if t.pos >= Bytes.length t.buf then
+        invalid_arg "decode_first: no more bytes to decode" ;
+      let prelude = read_uint_8 t in
+      let info = Int64.of_int (prelude land 0x1f) in
+      let read_length () = Int64.to_int (read_argument t info) in
+      match prelude lsr 5 with
+      | 0 | 1 ->
+          ignore (read_length ()) ;
+          Integer
+      | 2 ->
+          ignore (read_bytes t (read_length ())) ;
+          Other
+      | 3 ->
+          Text (read_string t (read_length ()))
+      | 4 ->
+          for _ = 1 to read_length () do
+            ignore (skim_value (depth + 1))
+          done ;
+          Other
+      | 5 ->
+          let properties = ref [] and others = ref 0 in
+          for _ = 1 to read_length () do
+            let name = decode_string_key t in
+            let value = skim_value (depth + 1) in
+            if not (List.mem name names) then incr others
+            else if not (List.mem_assoc name !properties) then
+              properties := (name, value) :: !properties
+          done ;
+          on_map ~depth ~properties:!properties ~others:!others ;
+          Map
+      | 6 ->
+          Link (decode_link t)
+      | _ ->
+          ignore (decode_simple t info) ;
+          Other
+    in
+    let value = skim_value 0 in
+    let left = Bytes.length t.buf - t.pos in
+    if left > 0 then
+      invalid_arg
+        (Printf.sprintf "decode: extra bytes after valid CBOR data (%d)" left) ;
+    value
 end
 
 let encode = Encoder.encode
@@ -484,6 +550,15 @@ let decode = Decoder.decode
 let encode_yojson = Encoder.encode_yojson
 
 let decode_to_yojson = Decoder.decode_to_yojson
+
+type skimmed = Decoder.skimmed =
+  | Text of string
+  | Link of Cid.t
+  | Integer
+  | Map
+  | Other
+
+let skim = Decoder.skim
 
 (* whether atproto's data can have this. it has no floats, and text is always valid *)
 let rec is_in_data_model : value -> bool = function

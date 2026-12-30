@@ -153,7 +153,7 @@ let friendly_exception = function
         (Util.Sqlite.explain_error exn)
         ~default:"this PDS can't use its database"
   | exn ->
-      Printexc.to_string exn
+      Incoming_repo.explain_error exn
 
 let describe_commit ({commit; _} : Repository.t) =
   Option.map
@@ -249,7 +249,6 @@ module Turns = struct
         Lwt.return_unit )
 end
 
-(* a repo is kept in memory until all of it is there *)
 let repo_imports = Turns.create ()
 
 (* like State.check_unfinished, but also makes sure that the account has a database.

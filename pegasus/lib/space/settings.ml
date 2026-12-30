@@ -186,7 +186,7 @@ let import ?keep_after (tx : Store.tx) space policy ~members ~writers
   let%lwt () = Store.import_space tx space ~policy:(Policy.to_yojson policy) in
   let%lwt () = Store.delete_members tx space in
   let%lwt () =
-    Store.in_batches members ~max_length:1000 ~max_size:max_int
+    Util.in_batches members ~max_length:1000 ~max_size:max_int
       ~size:(Fun.const 0)
     |> Lwt_seq.iter_s (Store.put_members tx space)
   in

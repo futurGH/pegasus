@@ -37,7 +37,8 @@
   test_page_requests
   test_account_sessions
   test_access_control
-  test_outside_moves)
+  test_outside_moves
+  test_repo_import)
  (modules
   :standard
   \
