@@ -98,8 +98,15 @@ let create_account ~email ~handle ~password ~did ~service_auth_token
 let friendly_exception = function
   | Failure message
   | Invalid_argument message
-  | Repository.Keys_unavailable message ->
+  | Repository.Keys_unavailable message
+  | Errors.InternalServerError (_, message) ->
       message
+  (* these have a query in them *)
+  | Caqti_error.Exn _ as exn ->
+      Log.err (fun log -> log "migration: %s" (Printexc.to_string exn)) ;
+      Option.value
+        (Util.Sqlite.explain_error exn)
+        ~default:"this PDS can't use its database"
   | exn ->
       Printexc.to_string exn
 
@@ -108,9 +115,10 @@ let describe_commit ({commit; _} : Repository.t) =
     (fun (cid, commit) -> (Cid.to_string cid, commit.User_store.Types.rev))
     commit
 
+(* none if there's no repo here. fails if there is one, but it can't be read *)
 let get_local_commit did =
   try%lwt Repository.load did |> Lwt.map describe_commit
-  with _ -> Lwt.return_none
+  with Errors.InvalidRequestError _ -> Lwt.return_none
 
 (* returns the cid and rev of the commit that's here now *)
 let import_repo ?signing_keys ?before_replacing ~did car_stream =
@@ -136,7 +144,7 @@ let count_local_records did =
   try%lwt
     let%lwt {db= us; _} = Repository.load did in
     User_store.count_records us
-  with _ -> Lwt.return 0
+  with Errors.InvalidRequestError _ -> Lwt.return 0
 
 (* the repo on the old PDS replaces the one that's here. that's wrong if records
    went missing there, for example because an earlier move didn't copy them, and
@@ -282,11 +290,18 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
           Lwt.return_error
             (Failed ("Failed to import repository: " ^ friendly_exception e)) )
   in
+  let read_local_commit did =
+    try%lwt get_local_commit did |> Lwt.map Result.ok
+    with exn ->
+      Lwt.return_error
+        (Failed ("Failed to read your repository: " ^ friendly_exception exn))
+  in
   match%lwt check_unfinished state db with
   | Error e ->
       Lwt.return_error (Failed e)
   | Ok _ -> (
-      let%lwt local = get_local_commit did in
+      let open Lwt_result.Syntax in
+      let* local = read_local_commit did in
       match (state.local_repo, local) with
       | Keep {head}, Some (cid, _) when cid = head ->
           Lwt.return_ok (Unchanged {state with head= Some head})
@@ -447,7 +462,7 @@ let list_missing_blobs ~did ~limit ~cursor =
     let%lwt blobs = User_store.list_missing_blobs ~limit ~cursor us in
     Lwt.return_ok (List.map (fun (_, cid) -> Cid.to_string cid) blobs)
   with exn ->
-    Lwt.return_error ("Failed to list missing blobs: " ^ Printexc.to_string exn)
+    Lwt.return_error ("Failed to list missing blobs: " ^ friendly_exception exn)
 
 let list_all_missing_blobs ~did =
   let open Lwt_result.Syntax in
@@ -468,7 +483,7 @@ let check_account_status ~did =
         Lwt.return_error "Failed to load account data"
   with exn ->
     Lwt.return_error
-      ("Failed to check account status: " ^ Printexc.to_string exn)
+      ("Failed to check account status: " ^ friendly_exception exn)
 
 let count_missing_blobs ?cursor ~did () =
   try%lwt
@@ -476,7 +491,7 @@ let count_missing_blobs ?cursor ~did () =
     let%lwt count = User_store.count_missing_blobs ?cursor us in
     Lwt.return_ok count
   with exn ->
-    Lwt.return_error ("Failed to count missing blobs: " ^ Printexc.to_string exn)
+    Lwt.return_error ("Failed to count missing blobs: " ^ friendly_exception exn)
 
 (* an account that was here before can have a new handle by now, and it can change
    until the identity moves. returns the one to use, which is the one from before

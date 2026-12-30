@@ -29,6 +29,7 @@
   lwt
   lwt.unix
   mist
+  mtime.clock.os
   re
   safepass
   server-reason-react.reactDom

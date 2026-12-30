@@ -576,9 +576,7 @@ let load ?create ?(ensure_active = false) ?user_db ?reader did : t Lwt.t =
         Lwt.return db
     | None -> (
       try%lwt User_store.connect ?create did
-      with _ ->
-        Errors.invalid_request ~name:"RepoNotFound"
-          "your princess is in another castle" )
+      with Errors.InvalidRequestError _ -> raise User_store.repo_not_found )
   in
   let%lwt actor =
     match%lwt Data_store.get_actor_by_identifier did ds_conn with

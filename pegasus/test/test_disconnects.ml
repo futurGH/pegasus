@@ -366,7 +366,7 @@ let with_repo f () =
     (fun () ->
       Data_store.pool := None ;
       Hashtbl.remove User_store.pool_cache did ;
-      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      let%lwt () = Util.Sqlite.close db in
       remove () ; Lwt.return_unit )
 
 (* downloads need another database connection, which has to be closed too *)
@@ -500,7 +500,7 @@ let test_deleted_repo =
       in
       let%lwt current = User_store.connect did in
       Hashtbl.remove User_store.pool_cache did ;
-      let%lwt () = Caqti_lwt_unix.Pool.drain current.db in
+      let%lwt () = Util.Sqlite.close current.db in
       let file = Util.Constants.user_db_filepath did in
       List.iter
         (fun suffix -> try Sys.remove (file ^ suffix) with Sys_error _ -> ())
