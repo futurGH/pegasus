@@ -168,10 +168,12 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
 
+  (* in bytes. they're saved as text, so without the cast, it'd count characters, and
+     only up to the first one that's zero *)
   let list_record_sizes paths =
     [%rapper
       get_many
-        {sql| SELECT @CID{cid}, @int{LENGTH(data)} FROM records
+        {sql| SELECT @CID{cid}, @int{LENGTH(CAST(data AS BLOB))} FROM records
               WHERE path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
       ~paths:

@@ -393,6 +393,34 @@ let test_too_much_at_once =
          if kept () > 2_000 then Alcotest.failf "%d bytes kept" (kept ()) ;
          expect_replaced finish ) )
 
+(* the length of the second one is saved with a zero in it, and the third one has fewer
+   characters than bytes *)
+let test_sizes =
+  with_repo (fun () ->
+      let texts = ["abc"; String.make 256 'x'; "\u{e9}\u{1f98b}"] in
+      let texts = List.mapi (fun i text -> (rkey i, text)) texts in
+      let%lwt () =
+        write (List.map (fun (rkey, text) -> (rkey, Some text)) texts)
+      in
+      let paths = List.map (fun (rkey, _) -> collection ^ "/" ^ rkey) texts in
+      let%lwt {db; _} = load () in
+      let%lwt sizes =
+        Util.Sqlite.use_pool db.db (User_store.Queries.list_record_sizes paths)
+      in
+      let%lwt records =
+        User_store.get_records_by_cids db (List.map fst sizes)
+      in
+      let sort sizes =
+        List.sort compare
+          (List.map (fun (cid, size) -> (Cid.to_string cid, size)) sizes)
+      in
+      Alcotest.(check (list (pair string int)))
+        "sizes"
+        (sort (List.map (fun (cid, data) -> (cid, Bytes.length data)) records))
+        (sort sizes) ;
+      Alcotest.(check int) "records" 3 (List.length sizes) ;
+      Lwt.return_unit )
+
 (* the same record is replaced twice, and only the first reader needs the first time *)
 let test_replaced_twice () =
   Fun.flip Lwt.finalize forget_kept
@@ -800,6 +828,7 @@ let () =
     ; ( "limits"
       , [ test "too many replaced records" test_too_much
         ; test "too many at once" test_too_much_at_once
+        ; test "sizes of records" test_sizes
         ; test "too many of all accounts" test_too_much_in_total ] )
     ; ( "requests"
       , [ test "records and what proves them" test_records
