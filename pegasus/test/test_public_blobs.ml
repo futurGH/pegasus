@@ -919,7 +919,16 @@ let test_failed_backfill_frees_space =
       let wal_size () =
         (Unix.stat (Util.Constants.user_db_filepath did ^ "-wal")).st_size
       in
-      let largest = ref 0 in
+      (* the sizes that it had. looking every time that something happens can't miss any,
+         however fast that is *)
+      let sizes = ref [] in
+      let rec watch backfill =
+        sizes := wal_size () :: !sizes ;
+        if Lwt.is_sleeping backfill then
+          let%lwt () = Lwt.pause () in
+          watch backfill
+        else backfill
+      in
       let%lwt () =
         execute store
           "CREATE TRIGGER fail BEFORE INSERT ON schema_migrations BEGIN SELECT \
@@ -927,15 +936,9 @@ let test_failed_backfill_frees_space =
       in
       let%lwt () = Util.Sqlite.truncate_wal store.db in
       check int "empty before" 0 (wal_size ()) ;
-      let backfill = User_store.backfill_blob_refs store.db in
-      let%lwt _ =
-        wait_until (fun () ->
-            largest := max !largest (wal_size ()) ;
-            Lwt.return (not (Lwt.is_sleeping backfill)) )
-      in
-      let%lwt backfilled = backfill in
+      let%lwt backfilled = watch (User_store.backfill_blob_refs store.db) in
       check bool "failed" false backfilled ;
-      check bool "needed space" true (!largest > 0) ;
+      check bool "needed space" true (List.exists (( < ) 0) !sizes) ;
       check int "empty after" 0 (wal_size ()) ;
       Lwt.return_unit )
 
