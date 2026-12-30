@@ -5,7 +5,9 @@ module Document = Id_resolver.Did.Document
 
 type answer =
   | Accepted of string  (** the body, which is empty unless it's json *)
-  | Rejected of string  (** there's no point in trying that again *)
+  | Rejected of {reason: string; error: string option}
+      (** there's no point in sending the same again now. [error] is the name of what's
+          wrong. if there's none, this can be from whatever is in front of the server *)
   | Unavailable of string  (** it could work later *)
 
 (* in seconds *)
@@ -39,6 +41,18 @@ let host_of_endpoint endpoint =
   Uri.of_string endpoint |> Uri.host
   |> Option.fold ~none:"" ~some:String.lowercase_ascii
 
+(* the name of the error that an xrpc method answered with *)
+let error_of_body body =
+  match Json_input.of_existing_string body with
+  | `Assoc fields -> (
+    match List.assoc_opt "error" fields with
+    | Some (`String error) when error <> "" ->
+        Some error
+    | _ ->
+        None )
+  | _ | (exception _) ->
+      None
+
 (* [token] is for service auth *)
 let call ?token ~endpoint ~nsid (input : Yojson.Safe.t) : answer Lwt.t =
   match method_uri ~nsid endpoint with
@@ -63,13 +77,20 @@ let call ?token ~endpoint ~nsid (input : Yojson.Safe.t) : answer Lwt.t =
           Lwt.return (Unavailable (Printexc.to_string exn))
       | response, body ->
           let status = Http.Response.status response in
+          let body = if Util.Http.is_json response then body else "" in
           Lwt.return
             ( if Cohttp.Code.is_success (Http.Status.to_int status) then
-                Accepted (if Util.Http.is_json response then body else "")
+                Accepted body
               else
                 let reason = "got http " ^ Http.Status.to_string status in
                 if is_temporary status then Unavailable reason
-                else Rejected reason ) )
+                else
+                  let error = error_of_body body in
+                  let reason =
+                    Option.fold error ~none:reason ~some:(fun error ->
+                        Printf.sprintf "%s (%s)" reason (Log.short error) )
+                  in
+                  Rejected {reason; error} ) )
 
 (* [call] for notices. how long that takes decides how many others can be sent there *)
 let tell ?token ~endpoint ~nsid input : answer Lwt.t =

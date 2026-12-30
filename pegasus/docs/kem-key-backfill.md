@@ -21,9 +21,19 @@ Use these in order. With Docker, put `docker compose exec pds` in front of them.
 
 Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If the directory had trouble with any account, it says so at the end and exits with 1. An account whose history can't be read is only left out.
 
-`--limit` and `--all` leave out accounts that the directory refused before, and accounts whose document had a key before that has been removed since. Their owners may have done that on purpose. Publishing such an account by itself tries it again or puts the key back.
+`--limit` and `--all` leave out these accounts, and name them. Publishing one by itself goes ahead with it:
+
+- The directory refused it before. This tries it again.
+- Its document had a key before that has been removed since. The owner may have done that on purpose. This puts the key back.
+- Its document has a KEM key that this server doesn't have (see [below](#after-restoring-an-older-pegasusdb)). This replaces it.
 
 The owners of `did:web` accounts have to add the key to their document themselves. `/account/identity` shows them what to add, and `pegasus kem-keys check` shows the key too.
+
+### After restoring an older `pegasus.db`
+
+Accounts whose keys were made or published after the backup have another key in their document than the server has now, or the server has none for them. Apps can't verify what such an account has in spaces until that's fixed, so always run `pegasus kem-keys check` after restoring `pegasus.db`. It says that the document has a KEM key that this server doesn't have.
+
+If there's a newer copy of the database that can still be read, use that one instead. Otherwise, run `pegasus kem-keys generate`, back up the database, and publish each of these accounts by itself. The server also logs a warning with the command when such an account uses a space.
 
 ## What can go wrong
 
@@ -35,6 +45,7 @@ Each update is a signed operation in a public, append-only log, against the iden
 | A stale read overwrites a concurrent change | A handle, rotation key or PDS change is undone | The operation is made from the latest one, names it as `prev`, and is submitted with `If-Match`. Nothing is submitted to a directory that doesn't support that |
 | A key comes back after its owner removed it | We overrule an account's owner | The directory's log shows that the document had the key before. That also counts if it was another key, since ours can be new after a backup was restored. Only an admin can put it back, for one account at a time, and it's submitted once |
 | Another field changes by accident | The account could lose its handle, repo or recovery key | Every field is copied, and the result is compared with the original before it's submitted |
+| Another server's key is replaced | That server's space data can't be verified | The document has to name our signing key, rotation key and address, so the key can only be an older one of ours, or a mistake. Only an admin can replace it, for one account at a time, and it's submitted once |
 | We update an account that has moved away | We interfere with another host's account | The document has to name our signing key, rotation key and address |
 | An account's owner is changing or moving their identity | The operation they were given is refused | The account is left alone while they have a code for an operation, and for an hour after they got one |
 | Two updates, or a restart, race | Duplicate operations, or two different keys | A key is only saved where there was none. One update per account at a time, and one published key at a time |
@@ -58,7 +69,7 @@ For each account, the server:
 
 1. Reads the latest operation that wasn't nullified, and its CID, from the PLC directory, never from the DID document cache. The operation is refused if its CID doesn't match its contents, or if it has anything in it that we don't know, since that would be lost.
 2. Stops unless the key can be added, going by the table below.
-3. Copies the operation, adds our key to `verificationMethods`, sets `prev`, and signs it with the PDS rotation key. Nothing else may differ.
+3. Copies the operation, puts our key in `verificationMethods`, sets `prev`, and signs it with the PDS rotation key. Nothing else may differ.
 4. Asks the directory for the latest operation again. If that has changed, it starts over. If the directory doesn't show that it supports `If-Match`, it stops.
 5. Records on disk that it's about to submit something, and submits the operation with the CID of the latest one in `If-Match`.
 6. Reads the directory again to confirm that it lists our key.
@@ -69,9 +80,9 @@ For each account, the server:
 | --- | --- | --- |
 | Published | The document lists our key | Go to step 7 if an earlier attempt may have submitted it without getting that far, otherwise to step 8 |
 | Ready | `did:plc`, names our signing key and address, includes our rotation key, no KEM key | Continue |
-| Foreign key | The document lists a KEM key that isn't ours | Skip. It's never replaced |
 | Moved | The document names another signing key or server | Skip |
 | No rotation key | Our rotation key isn't listed | Skip. The owner has to publish the key |
+| Foreign key | The document lists a KEM key that isn't ours | Skip, unless an admin publishes this account by itself |
 | Removed | An earlier operation has our key, or any KEM key since the account came to this server, but the latest one has none | Skip, unless an admin publishes this account by itself |
 | Tombstoned | The latest operation is a tombstone | Skip |
 | Unregistered | The directory doesn't know the DID | Skip |

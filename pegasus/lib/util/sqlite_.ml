@@ -335,6 +335,24 @@ let copy db_uri ~file : string option Lwt.t =
               find_damage target )
             () ) )
 
+(* whether a database is a backup that nothing was done about yet. sqlite has a number in
+   every database that's only for whoever uses it, so this works with all of them, also with
+   those that aren't up to date. see space/restored.ml *)
+
+let is_from_backup (module Db : Rapper_helper.CONNECTION) =
+  let open Caqti_request.Infix in
+  let open Caqti_type in
+  Db.find ((unit ->! int) ~oneshot:true "PRAGMA user_version") ()
+  |> Lwt_result.map (( <> ) 0)
+
+let set_from_backup (module Db : Rapper_helper.CONNECTION) value =
+  let open Caqti_request.Infix in
+  let open Caqti_type in
+  Db.exec
+    ((unit ->. unit) ~oneshot:true
+       (Printf.sprintf "PRAGMA user_version = %d" (Bool.to_int value)) )
+    ()
+
 let next_priority = ref 1e15
 
 let use_pool ?(timeout = 60.0) ?on_unusable (pool : pool)

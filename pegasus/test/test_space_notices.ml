@@ -391,6 +391,35 @@ let test_repo_retries db _ =
     (List.map (fun {body; _} -> body) (get_received notify_repo_update)) ;
   check_outbox db "arrived" []
 
+(* a server that didn't run for a long time has to try more than once *)
+let test_late_retries db origin =
+  answer_status notify_repo_update 503 ;
+  let%lwt _ = put db lobby path in
+  set_up_app () ;
+  answer_status notify_space_update 503 ;
+  let%lwt space = create_public db in
+  let%lwt _ = register db space origin in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  let count name = count_received name () in
+  let rec retry n =
+    if n = 0 then Lwt.return_unit
+    else
+      let%lwt () = run db in
+      let%lwt () = advance (12 * hour) in
+      retry (n - 1)
+  in
+  let%lwt () = advance (60 * day) in
+  let%lwt () = retry 7 in
+  let%lwt () =
+    check_outbox db "not given up"
+      [("repo", lobby, ""); ("deleted", space, "secret")]
+  in
+  let%lwt () = retry 1 in
+  let%lwt () = check_outbox db "given up" [] in
+  check int "the authority was asked" 8 (count notify_repo_update) ;
+  check int "the app was asked" 8 (count notify_space_update) ;
+  Lwt.return_unit
+
 let test_delays _ _ =
   let app : Store.registration = {endpoint= "https://a.example"; token= "t"} in
   let delays kind =
@@ -448,44 +477,124 @@ let test_jitter db origin =
     (List.map (fun (until, _) -> until - !time) !sleepers) ;
   Lwt.return_unit
 
+(* that an xrpc method answers with *)
+let answer_error ?content_type name status error =
+  answer_with name
+    (respond ?content_type
+       ~status:(Dream.int_to_status status)
+       (Json.to_string (`Assoc [("error", `String error)])) )
+
 (* which answers are final *)
 let test_answers db origin =
-  let expect what ~is_final =
+  let expect_after attempts what ~is_final =
     let%lwt _ = put db lobby path ~value:(record what) in
     let%lwt () = run db in
+    let rec go = function
+      | 1 ->
+          Lwt.return_unit
+      | n ->
+          let%lwt () =
+            check_outbox db (what ^ ", at first") [("repo", lobby, "")]
+          in
+          let%lwt () = advance hour in
+          let%lwt () = run db in
+          go (n - 1)
+    in
+    let%lwt () = go attempts in
     let%lwt () =
       check_outbox db what (if is_final then [] else [("repo", lobby, "")])
     in
     execute db "DELETE FROM space_notice"
   in
+  let expect = expect_after 1 in
   let%lwt () =
     Lwt_list.iter_s
-      (fun (status, is_final) ->
+      (fun status ->
         answer_status notify_repo_update status ;
-        expect (string_of_int status) ~is_final )
-      [ (200, true)
-      ; (204, true)
-      ; (301, false)
-      ; (302, false)
-      ; (307, false)
-      ; (400, true)
-      ; (401, true)
-      ; (403, true)
-      ; (404, true)
-      ; (405, true)
-      ; (408, false)
-      ; (410, true)
-      ; (413, true)
-      ; (425, false)
-      ; (429, false)
-      ; (500, false)
-      ; (501, true)
-      ; (502, false)
-      ; (503, false)
-      ; (504, false)
-      ; (522, false)
-      ; (524, false) ]
+        expect (string_of_int status) ~is_final:true )
+      [200; 204]
   in
+  (* these can be from anything between the servers *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun status ->
+        answer_status notify_repo_update status ;
+        expect_after 3 (string_of_int status) ~is_final:false )
+      [ 301
+      ; 302
+      ; 307
+      ; 400
+      ; 401
+      ; 403
+      ; 404
+      ; 405
+      ; 408
+      ; 410
+      ; 413
+      ; 425
+      ; 429
+      ; 500
+      ; 501
+      ; 502
+      ; 503
+      ; 504
+      ; 522
+      ; 524 ]
+  in
+  (* the server says no. but the first time, that could be the wrong one *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (status, error) ->
+        answer_error notify_repo_update status error ;
+        expect_after 2 error ~is_final:true )
+      [ (400, "SpaceNotFound")
+      ; (404, "SpaceNotFound")
+      ; (400, "SpaceDeleted")
+      ; (403, "Forbidden") ]
+  in
+  (* what the server says can be different soon *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (status, error) ->
+        answer_error notify_repo_update status error ;
+        expect_after 3 error ~is_final:false )
+      [ (400, "FutureRev")
+      ; (401, "InvalidToken")
+      ; (401, "ExpiredToken")
+      ; (401, "AuthenticationRequired")
+      ; (400, "InvalidRequest")
+      ; (501, "MethodNotImplemented")
+      ; (429, "Forbidden")
+      ; (503, "SpaceNotFound")
+      ; (400, "spacenotfound")
+      ; (400, "") ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, body, content_type) ->
+        answer_with notify_repo_update
+          (respond ~status:`Not_Found ?content_type body) ;
+        expect_after 3 what ~is_final:false )
+      [ ("a page", {|{"error":"SpaceNotFound"}|}, Some "text/html")
+      ; ("broken", {|{"error":"SpaceNotFound"|}, None)
+      ; ("a string", {|"SpaceNotFound"|}, None)
+      ; ("a list", {|[{"error":"SpaceNotFound"}]|}, None)
+      ; ("not a string", {|{"error":["SpaceNotFound"]}|}, None)
+      ; ("only a message", {|{"message":"SpaceNotFound"}|}, None)
+      ; ("nested", String.make 100_000 '[', None) ]
+  in
+  (* a wrong answer for a moment doesn't matter *)
+  answer_error notify_repo_update 400 "SpaceNotFound" ;
+  let%lwt _ = put db lobby path ~value:(record "for a moment") in
+  let%lwt () = run db in
+  answer_status notify_repo_update 200 ;
+  forget_received () ;
+  let%lwt () = advance minute in
+  let%lwt () = run db in
+  let%lwt expected = latest_update lobby in
+  check (list json) "arrives a minute later" [expected]
+    (List.map (fun {body; _} -> body) (get_received notify_repo_update)) ;
+  let%lwt () = check_outbox db "arrived" [] in
   (* a redirect isn't followed, since the token isn't for anyone else *)
   forget_received () ;
   answer_status "elsewhere" 200 ;
@@ -498,6 +607,11 @@ let test_answers db origin =
   let%lwt () = expect "broken json" ~is_final:true in
   answer_with notify_repo_update (fun _ -> respond (String.make 100_000 'a') ()) ;
   let%lwt () = expect "a large one" ~is_final:false in
+  answer_with notify_repo_update
+    (respond ~status:`Bad_Request
+       (Printf.sprintf {|{"error":"Forbidden","message":%S}|}
+          (String.make 100_000 'a') ) ) ;
+  let%lwt () = expect_after 2 "a large refusal" ~is_final:false in
   (* one that takes too long *)
   let timeout = !Remote.timeout in
   Remote.timeout := 0.05 ;
@@ -696,13 +810,80 @@ let test_accounts_that_leave db _ =
   let%lwt _ = Data_store.delete_actor did db in
   check_outbox db "gone with it" []
 
+(* apps can't find out anything about the spaces of an account that's deactivated, however
+   long that is. so they're told as soon as it's back *)
+let test_accounts_that_come_back db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let%lwt expired = create_public db ~skey:"expired" in
+  let%lwt _ = register db space origin in
+  let%lwt _ = register db expired origin in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  let%lwt () =
+    Outbox.put_expirations (parsed expired) ~space_rev:(Tid.now ())
+      [{endpoint= origin; token= "secret"}]
+      db
+  in
+  let waiting =
+    [("deleted", space, "secret"); ("expired", expired, "secret")]
+  in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let rec wait n =
+    if n = 0 then Lwt.return_unit
+    else
+      let%lwt () = run db in
+      let%lwt () = advance day in
+      wait (n - 1)
+  in
+  let%lwt () = wait 40 in
+  let%lwt () = check_outbox db "still there" waiting in
+  (Clock.sleep := fun _ -> Lwt.return_unit) ;
+  let%lwt () = Space.Retention.clean_all db in
+  Clock.sleep := sleep ;
+  check int "nobody was told" 0 (count_received notify_space_update ()) ;
+  let deleted_at () =
+    let%lwt store = User_store.connect did in
+    let%lwt found =
+      Store.read store (fun conn -> Store.get_space conn (parsed space))
+    in
+    match found with
+    | Some (Deleted {deleted_at}) ->
+        Lwt.return deleted_at
+    | _ ->
+        fail "it isn't deleted"
+  in
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    execute store.db "UPDATE space SET deleted_at = 5 WHERE deleted_at > 0"
+  in
+  let real_time = Util.Time.now_ms () in
+  let%lwt () =
+    User_store.with_account_lock did (fun () ->
+        let%lwt announce = Space.Changes.announce_account ~did in
+        Util.Sqlite.use_pool db announce )
+  in
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt rows = get_outbox db in
+  check
+    (list (triple int int int))
+    "as if it was new"
+    [(0, !time, !time + (3 * day)); (0, !time, !time + (3 * day))]
+    (List.map
+       (fun row -> (row.attempts, row.next_attempt_at, row.expires_at))
+       rows ) ;
+  let%lwt deleted_at = deleted_at () in
+  check bool "as if it was deleted now" true (deleted_at >= real_time) ;
+  let%lwt () = run db in
+  check int "told" 2 (count_received notify_space_update ()) ;
+  check_outbox db "done" []
+
 (* the authority's account can move to another server *)
 let test_moved_authority db origin =
   let other_origin =
     Str.global_replace (Str.regexp "127.0.0.1") "localhost" origin
   in
   let hosts = ref [] in
-  let note_host () =
+  let note_host answer =
     Hashtbl.replace answers (method_path notify_repo_update) (fun req ->
         let host = Option.get (Dream.header req "Host") in
         hosts := host :: !hosts ;
@@ -711,17 +892,33 @@ let test_moved_authority db origin =
           (* that's what the did's document says by now *)
           publish forum ~endpoint:other_origin ;
           make_known forum ;
-          Dream.empty `Bad_Request ) )
+          answer () ) )
   in
-  note_host () ;
-  let%lwt _ = put db lobby path in
-  let%lwt () = run db in
-  check int "asked both" 2 (List.length !hosts) ;
-  let%lwt () = check_outbox db "arrived" [] in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, answer) ->
+        hosts := [] ;
+        publish forum ~endpoint:origin ;
+        make_known forum ;
+        note_host answer ;
+        let%lwt _ = put db lobby path ~value:(record name) in
+        let%lwt () = run db in
+        check int (name ^ ", asked both") 2 (List.length !hosts) ;
+        check_outbox db (name ^ ", arrived") [] )
+      [ ( "no space"
+        , fun () ->
+            respond ~status:`Bad_Request {|{"error":"SpaceNotFound"}|} () )
+      ; ("no name", fun () -> Dream.empty `Bad_Request)
+      ; ("no answer", fun () -> Dream.empty `Bad_Gateway) ]
+  in
   (* one that's supposed to be here, but isn't *)
   publish forum ~endpoint:(Env.host_endpoint ^ "/") ;
   make_known forum ;
   let%lwt _ = put db lobby path ~value:(record "b") in
+  let%lwt () = run db in
+  (* what's known about where it is could be from before it moved *)
+  let%lwt () = check_outbox db "not found" [("repo", lobby, "")] in
+  let%lwt () = advance minute in
   let%lwt () = run db in
   let%lwt () = check_outbox db "nobody to tell" [] in
   (* that could be out of date too *)
@@ -739,12 +936,15 @@ let test_moved_authority db origin =
   (* it says no, and is still the one to ask *)
   publish forum ~endpoint:origin ;
   make_known forum ;
-  answer_status notify_repo_update 400 ;
+  answer_error notify_repo_update 403 "Forbidden" ;
   forget_received () ;
   let%lwt _ = put db lobby path ~value:(record "d") in
   let%lwt () = run db in
-  let%lwt () = check_outbox db "refused" [] in
   check int "asked once" 1 (count_received notify_repo_update ()) ;
+  let%lwt () = advance minute in
+  let%lwt () = run db in
+  let%lwt () = check_outbox db "refused" [] in
+  check int "asked again" 2 (count_received notify_repo_update ()) ;
   check bool "that's an answer too" true
     (Room.is_proven (Remote.host_of_endpoint origin)) ;
   let host = Env.hostname in
@@ -1811,7 +2011,26 @@ let test_same_server db _ =
   let%lwt space = create_public db in
   let%lwt rev = write space in
   let%lwt () = check_writers "known" space [(other_did, Some rev)] in
-  let%lwt {hash; _} = get_latest ~repo:other_did space in
+  (* the clock was ahead. that's the rev that they have now, so it's right *)
+  let later = rev_at (!time + day) in
+  let%lwt store = User_store.connect other_did in
+  let%lwt () =
+    execute store.db
+      (Printf.sprintf "UPDATE space_repo SET rev = '%s' WHERE space = '%s'"
+         later space )
+  in
+  let%lwt () = Outbox.put_repo_notices ~did:other_did [parsed space] db in
+  let%lwt () = run db in
+  let%lwt () = check_writers "ahead" space [(other_did, Some later)] in
+  let%lwt () =
+    refuse_notice db
+      (notice space ~rev:(rev_at (!time + day)))
+      (400, "FutureRev")
+  in
+  let%lwt () = write space >|= ignore in
+  let%lwt {hash; rev} = get_latest ~repo:other_did space in
+  let%lwt () = check_writers "goes on" space [(other_did, Some rev)] in
+  check bool "later" true (rev > later) ;
   let%lwt () =
     get_writers space
     >|= function
@@ -3139,9 +3358,19 @@ let test_expiry_retries db origin =
   check int "tried" 1 (count ()) ;
   let%lwt () = check_attempts db ~count ~start app_schedule in
   let%lwt () = check_registrations "dropped" space [] in
-  (* an app that doesn't want to renew it says no *)
+  (* something in front of an app can have a problem *)
   let%lwt _ = expire_one () in
-  answer_status notify_space_update 400 ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun status ->
+        answer_status notify_space_update status ;
+        let%lwt () = run db in
+        let%lwt () = advance hour in
+        check_outbox db (string_of_int status) [("expired", space, "secret")] )
+      [404; 403]
+  in
+  (* an app that doesn't want to renew it says no *)
+  answer_error notify_space_update 400 "InvalidToken" ;
   let%lwt () = run db in
   let%lwt () = check_outbox db "refused" [] in
   let%lwt () = check_registrations "dropped at once" space [] in
@@ -3154,7 +3383,7 @@ let test_expiry_retries db origin =
           (Printf.sprintf "UPDATE space_registration SET expires_at = %d"
              (!time + hour) )
       in
-      Dream.empty `Bad_Request ) ;
+      respond ~status:`Bad_Request {|{"error":"InvalidToken"}|} () ) ;
   let%lwt () = run db in
   let%lwt () = check_outbox db "refused" [] in
   check_registrations "kept" space ["secret"]
@@ -3733,6 +3962,341 @@ let test_random_changes db origin =
   Lwt.return_unit
 
 (* neither secrets nor which spaces there are *)
+(* databases that were replaced with older copies *)
+
+let copy_of ?(is_ours = true) did =
+  let file = Filename.temp_file "pegasus-restored-test" ".db" in
+  let%lwt damage = Util.Sqlite.copy (User_store.db_location did) ~file in
+  check (option string) "copied" None damage ;
+  let%lwt () =
+    if is_ours then User_store.prepare_backup file else Lwt.return_unit
+  in
+  Lwt.return file
+
+(* the server isn't running while that's done *)
+let stop did =
+  match Hashtbl.find_opt User_store.pool_cache did with
+  | Some {db; _} ->
+      let%lwt () = Util.Sqlite.close db in
+      Lwt.return (Hashtbl.remove User_store.pool_cache did)
+  | None ->
+      Lwt.return_unit
+
+let restore did file =
+  let%lwt () = stop did in
+  remove_store did ;
+  Sys.rename file (Util.Constants.user_db_filepath did) ;
+  Lwt.return_unit
+
+let is_marked did =
+  let%lwt marked = User_store.peek did Util.Sqlite.is_from_backup in
+  Lwt.return (Result.get_ok marked)
+
+let is_main_marked db = Util.Sqlite.use_pool db Util.Sqlite.is_from_backup
+
+let mark_main db =
+  Util.Sqlite.use_pool db (fun conn -> Util.Sqlite.set_from_backup conn true)
+
+let check_marks db what expected =
+  let%lwt marks = Lwt_list.map_s is_marked [did; other_did] in
+  let%lwt main = is_main_marked db in
+  Lwt.return (check (list bool) (what ^ ", marks") expected (main :: marks))
+
+let lose_notices db = execute db "DELETE FROM space_notice"
+
+let write_there db ~repo space text = write_as ~repo db space ~text
+
+(* the list of a space has exactly the repo that [repo] has now *)
+let check_listed ?(repo = other_did) what space =
+  let%lwt {rev; hash} = get_latest ~repo space in
+  get_writers space
+  >|= fun writers ->
+  match List.find_opt (fun ({did; _} : Store.writer) -> did = repo) writers with
+  | Some {state= Written {rev= listed; data}; _} ->
+      check string (what ^ ", rev") rev listed ;
+      check bool (what ^ ", data") true (data = Lthash.digest hash)
+  | _ ->
+      failf "%s: isn't listed" what
+
+let test_restored_authority db origin =
+  set_up_app () ;
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt gone = create_public db ~skey:"gone" in
+  let%lwt _ = register db space origin in
+  let%lwt _ = put db space path in
+  let%lwt _ = put db lobby path in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String gone)] in
+  (* one with only people from elsewhere, who don't say anything new *)
+  let%lwt quiet = create_public db ~skey:"quiet" in
+  let%lwt _ = register db quiet origin ~token:"quiet" in
+  let%lwt () = tell db (notice quiet) in
+  let%lwt () = lose_notices db in
+  let%lwt () = settle () in
+  let%lwt copy = copy_of did in
+  let%lwt () = is_marked did >|= check bool "not the original" false in
+  (* someone here writes for the first time, and someone elsewhere *)
+  let%lwt () = write_there db ~repo:other_did space "hi" in
+  let%lwt () = run db in
+  let%lwt () = tell db (notice space) in
+  let%lwt () = tell db (notice quiet ~rev:(rev_at (!time + 1))) in
+  let%lwt () = settle () in
+  let get_last space =
+    get_writers space
+    >|= fun writers -> (Option.get (Mist.Util.last writers)).space_rev
+  in
+  let%lwt latest = get_last space and latest_in_quiet = get_last quiet in
+  let%lwt old = get_latest lobby in
+  let%lwt () = restore did copy in
+  let%lwt () = check_marks db "restored" [false; true; false] in
+  forget_received () ;
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = settle () in
+  let%lwt () = run db in
+  let%lwt () = settle () in
+  let%lwt () = check_listed "someone here" space in
+  let%lwt () = check_listed ~repo:did "the account itself" space in
+  let%lwt writers = get_writers space in
+  check int "elsewhere, only with the next write" 2 (List.length writers) ;
+  check bool "apps ask for all of them" true
+    (List.for_all
+       (fun ({space_rev; _} : Store.writer) -> space_rev > latest)
+       writers ) ;
+  let%lwt rev = get_last quiet in
+  check bool "also if nobody has written" true (rev > latest_in_quiet) ;
+  ( match get_updates ~token:"quiet" () with
+  | [update] ->
+      check string "that's told" rev (text "spaceRev" update) ;
+      check bool "so that they see what they've missed" true
+        (member "prevSpaceRev" update <> `String latest_in_quiet)
+  | updates ->
+      failf "%d updates" (List.length updates) ) ;
+  check bool "they notice" true
+    (List.exists
+       (fun update -> member "prevSpaceRev" update <> `Null)
+       (get_updates ()) ) ;
+  let%lwt expected = latest_update lobby in
+  let%lwt now = get_latest lobby in
+  check bool "a new rev" true (now.rev > old.rev) ;
+  check (list json) "other authorities are told" [expected]
+    (List.map (fun {body; _} -> body) (get_received notify_repo_update)) ;
+  let%lwt () = check_outbox db "nothing left" [] in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  (* a deleted space stays deleted *)
+  let%lwt () =
+    refuse_authorization db (authorization gone []) (400, "SpaceDeleted")
+  in
+  (* only once *)
+  forget_received () ;
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = settle () in
+  let%lwt () = check_outbox db "nothing new" [] in
+  let%lwt later = get_latest lobby in
+  check string "same rev" now.rev later.rev ;
+  Lwt.return (check int "silent" 0 (count_received notify_space_update ()))
+
+let test_restored_writer db _ =
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt () = write_there db ~repo:other_did space "a" in
+  let%lwt () = write_there db ~repo:other_did lobby "a" in
+  let%lwt copy = copy_of other_did in
+  let%lwt () = write_there db ~repo:other_did space "b" in
+  let%lwt () = write_there db ~repo:other_did lobby "b" in
+  let%lwt () = run db in
+  let%lwt latest = get_latest ~repo:other_did space in
+  let%lwt () = restore other_did copy in
+  let%lwt restored = get_latest ~repo:other_did space in
+  check bool "older" true (restored.rev < latest.rev) ;
+  forget_received () ;
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = check_listed "what they have now" space in
+  let%lwt now = get_latest ~repo:other_did space in
+  check bool "newer than what's known" true (now.rev > latest.rev) ;
+  check bool "the same records as in the copy" true (now.hash = restored.hash) ;
+  let%lwt expected = latest_update ~repo:other_did lobby in
+  check (list json) "elsewhere" [expected]
+    (List.map (fun {body; _} -> body) (get_received notify_repo_update)) ;
+  (* apps can't ask for only what's new, since what they have isn't what it was then *)
+  let%lwt store = User_store.connect other_did in
+  let%lwt ops =
+    Util.Sqlite.use_pool store.db (fun (module C : Caqti_lwt.CONNECTION) ->
+        C.find
+          (Caqti_request.Infix.(Caqti_type.(unit ->! int))
+             ~oneshot:true "SELECT count(*) FROM space_op" )
+          () )
+  in
+  check int "no log" 0 ops ;
+  check_marks db "done" [false; false; false]
+
+(* backups are made of one account after another, and everything can be from another time *)
+let test_restored_server db _ =
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt mine = copy_of did in
+  let%lwt () = write_there db ~repo:other_did space "a" in
+  let%lwt () = run db in
+  let%lwt theirs = copy_of other_did in
+  let%lwt () = restore did mine in
+  let%lwt () = restore other_did theirs in
+  let%lwt () = mark_main db in
+  let%lwt () = check_writers "missing" space [] in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = check_listed "listed" space in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  (* only the main one, which had what's still to be told *)
+  let%lwt () = write_there db ~repo:other_did space "b" in
+  let%lwt () = lose_notices db in
+  let%lwt () = mark_main db in
+  let%lwt before = get_latest ~repo:other_did space in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = check_listed "told again" space in
+  let%lwt after = get_latest ~repo:other_did space in
+  check string "nothing else changes" before.rev after.rev ;
+  check_marks db "done" [false; false; false]
+
+(* everything is done again until all of it has worked *)
+let test_restoring_interrupted db _ =
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt copy = copy_of did in
+  let%lwt () = write_there db ~repo:other_did space "a" in
+  let%lwt () = write_there db ~repo:other_did lobby "a" in
+  let%lwt () = run db in
+  let%lwt () = restore did copy in
+  let rename from upto =
+    execute db (Printf.sprintf "ALTER TABLE %s RENAME TO %s" from upto)
+  in
+  let%lwt () = rename "space_notice" "elsewhere" in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = rename "elsewhere" "space_notice" in
+  let%lwt () = check_marks db "not done" [false; true; false] in
+  let%lwt () = check_writers "missing" space [] in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = check_listed "the next time" space in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  (* only one account's spaces can't be changed now *)
+  let%lwt _ = Space.Restored.mark_all () in
+  let rename from upto =
+    let%lwt store = User_store.connect did in
+    execute store.db (Printf.sprintf "ALTER TABLE %s RENAME TO %s" from upto)
+  in
+  let%lwt () = rename "space_writer" "elsewhere" in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = rename "elsewhere" "space_writer" in
+  let%lwt () = check_marks db "only that one is left" [false; true; false] in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  Lwt.return_unit
+
+let write_file did contents =
+  Out_channel.with_open_bin (Util.Constants.user_db_filepath did) (fun file ->
+      Out_channel.output_string file contents )
+
+(* an account whose database is damaged or missing doesn't keep the others from this *)
+let test_restoring_with_trouble db _ =
+  let%lwt space = create_public db in
+  let%lwt _ = put db space path in
+  let%lwt () = run db in
+  let%lwt before = get_latest space in
+  let try_with ?(can_be_marked = false) what break =
+    let%lwt () = Lwt_list.iter_s stop [did; other_did] in
+    let%lwt () = break () in
+    let%lwt count, failed = Space.Restored.mark_all () in
+    check int (what ^ ", marked") (if can_be_marked then 2 else 1) count ;
+    check (list string) (what ^ ", not marked")
+      (if can_be_marked then [] else [other_did])
+      (List.map fst failed) ;
+    check bool (what ^ ", with a reason") true
+      (List.for_all (fun (_, reason) -> String.length reason > 5) failed) ;
+    let%lwt () =
+      is_main_marked db >|= check bool (what ^ ", the main one") true
+    in
+    let%lwt () = Space.Restored.run db in
+    let%lwt () = is_marked did >|= check bool (what ^ ", done") false in
+    let%lwt () = is_main_marked db >|= check bool (what ^ ", all done") false in
+    let%lwt after = get_latest space in
+    Lwt.return (check bool (what ^ ", renewed") true (after.rev > before.rev))
+  in
+  let%lwt () =
+    try_with "damaged" (fun () ->
+        remove_store other_did ;
+        Lwt.return (write_file other_did (String.make 10_000 'a')) )
+  in
+  let%lwt () =
+    (* that's a database without any tables *)
+    try_with "empty" ~can_be_marked:true (fun () ->
+        Lwt.return (write_file other_did "") )
+  in
+  try_with "missing" (fun () -> Lwt.return (remove_store other_did))
+
+(* copies that the server didn't make have to be marked by an admin *)
+let test_marking db _ =
+  let mark did = Space.Restored.mark_account did in
+  let expect_mark what did expected =
+    mark did >|= fun result -> check bool what expected (Result.is_ok result)
+  in
+  let%lwt () = expect_mark "unknown" "did:plc:nobody" false in
+  check bool "nothing is created" false (User_store.has_file "did:plc:nobody") ;
+  let%lwt () = expect_mark "not a did" "../../pegasus" false in
+  let%lwt () = expect_mark "one" other_did true in
+  let%lwt () = check_marks db "only that one" [false; false; true] in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  let%lwt count, failed = Space.Restored.mark_all () in
+  check (pair int int) "all" (2, 0) (count, List.length failed) ;
+  let%lwt () = check_marks db "all of them" [true; true; true] in
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = check_marks db "done" [false; false; false] in
+  (* one from before there were spaces *)
+  let%lwt () = stop other_did in
+  remove_store other_did ;
+  let path = Util.Constants.user_db_filepath other_did in
+  let%lwt () =
+    Util.Sqlite.with_connection
+      (Uri.add_query_param' (Util.Sqlite.uri_of_file path) ("create", "true"))
+      (fun (module C : Caqti_lwt.CONNECTION) ->
+        C.exec
+          (Caqti_request.Infix.(Caqti_type.(unit ->. unit))
+             ~oneshot:true "CREATE TABLE a (b)" )
+          () )
+  in
+  let%lwt () = User_store.prepare_backup path in
+  is_marked other_did >|= check bool "an old one" true
+
+(* nobody else is told while the account is deactivated *)
+let test_restored_while_deactivated db origin =
+  set_up_app () ;
+  answer_status notify_repo_update 200 ;
+  let%lwt space = create_public db in
+  let%lwt _ = register db space origin in
+  let%lwt _ = put db space path in
+  let%lwt _ = put db lobby path in
+  let%lwt () = run db in
+  let%lwt () = settle () in
+  let%lwt before = get_latest lobby in
+  let%lwt copy = copy_of did in
+  let%lwt () = restore did copy in
+  let%lwt () = Data_store.deactivate_actor did db in
+  forget_received () ;
+  let%lwt () = Space.Restored.run db in
+  let%lwt () = run db in
+  let%lwt () = settle () in
+  check int "authorities" 0 (count_received notify_repo_update ()) ;
+  check int "apps" 0 (count_received notify_space_update ()) ;
+  let%lwt () = check_marks db "done" [false; false; false] in
+  let%lwt after = get_latest lobby in
+  check bool "a new rev" true (after.rev > before.rev) ;
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt () = advance hour in
+  let%lwt () = run db in
+  Lwt.return
+    (check int "once it's back" 1 (count_received notify_repo_update ()))
+
 let test_logs db origin =
   let logged = Buffer.create 1000 in
   let report src _level ~over k msgf =
@@ -3780,6 +4344,14 @@ let test_logs db origin =
           [500; 400]
       in
       let%lwt () =
+        (* a name that somebody made up mustn't break the log *)
+        answer_error notify_repo_update 400 ("Odd\nname" ^ String.make 5000 'x') ;
+        let%lwt () = run db in
+        answer_error notify_repo_update 400 "SpaceNotFound" ;
+        let%lwt () = advance hour in
+        run db
+      in
+      let%lwt () =
         refuse_notice db
           (notice space ~rev:(rev_at (!time + hour)))
           (400, "FutureRev")
@@ -3799,7 +4371,13 @@ let test_logs db origin =
         ; "127.0.0.1 didn't confirm" ] ;
       List.iter
         (fun text -> check bool text false (has text))
-        ["secret"; "at:space"; "com.example"; "eyJ"; "challenge"] ;
+        [ "secret"
+        ; "at:space"
+        ; "com.example"
+        ; "eyJ"
+        ; "challenge"
+        ; "Odd\nname"
+        ; String.make 1000 'x' ] ;
       Lwt.return_unit )
     (fun () ->
       Logs.set_reporter reporter ;
@@ -3813,6 +4391,7 @@ let () =
     [ ( "to authorities"
       , [ test "after every change" test_repo_notice
         ; test "tried again" test_repo_retries
+        ; test "tried again after a long time" test_late_retries
         ; test "delays" test_delays
         ; test "jitter" test_jitter
         ; test "answers" test_answers
@@ -3821,6 +4400,7 @@ let () =
         ; test "changes that are being saved" test_change_being_saved
         ; test "a clock that's set back" test_clock_changes
         ; test "accounts that leave" test_accounts_that_leave
+        ; test "accounts that come back" test_accounts_that_come_back
         ; test "authorities that move" test_moved_authority
         ; test "slow servers" test_fairness
         ; test "silent servers" test_silent_servers
@@ -3862,5 +4442,13 @@ let () =
     ; ( "revoked credentials"
       , [ test "rejected" test_revoking
         ; test "registrations" test_revoking_registrations ] )
+    ; ( "restored backups"
+      , [ test "of a space's authority" test_restored_authority
+        ; test "of a writer" test_restored_writer
+        ; test "of the whole server" test_restored_server
+        ; test "interrupted" test_restoring_interrupted
+        ; test "damaged databases" test_restoring_with_trouble
+        ; test "marked by an admin" test_marking
+        ; test "while deactivated" test_restored_while_deactivated ] )
     ; ( "everything"
       , [test "logs" test_logs; test "random changes" test_random_changes] ) ]

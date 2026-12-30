@@ -9,7 +9,8 @@ type actor =
   ; email: string
   ; email_confirmed: bool
   ; created_at: string
-  ; deactivated: bool }
+  ; deactivated: bool
+  ; spaces: int [@default 0] (* the ones that end when it's deleted *) }
 [@@deriving json]
 
 type props =
@@ -669,6 +670,21 @@ let[@react.component] make
                                ^ actor.handle
                                ^ "? This action cannot be undone." ) )
                           </p>
+                          ( if actor.spaces = 0 then null
+                            else
+                              <p className="text-mist-100">
+                                (string
+                                   ( ( if actor.deactivated then
+                                         "Unless it has moved to another \
+                                          server, this also deletes its "
+                                       else "This also deletes its " )
+                                   ^
+                                   if actor.spaces = 1 then
+                                     "space, for everyone in it."
+                                   else
+                                     string_of_int actor.spaces
+                                     ^ " spaces, for everyone in them." ) )
+                              </p> )
                           <div className="flex gap-3 mt-2">
                             <Button
                               kind=`Danger formMethod="post" type_="submit">

@@ -7,13 +7,16 @@ let format_date timestamp_ms =
     dt
 
 let actor_to_view (actor : Data_store.Types.actor) :
-    Frontend.AdminUsersPage.actor =
-  { did= actor.did
-  ; handle= actor.handle
-  ; email= actor.email
-  ; email_confirmed= actor.email_confirmed_at <> None
-  ; created_at= format_date actor.created_at
-  ; deactivated= actor.deactivated_at <> None }
+    Frontend.AdminUsersPage.actor Lwt.t =
+  let%lwt spaces = Space.Store.count_own_spaces actor.did in
+  Lwt.return
+    { Frontend.AdminUsersPage.did= actor.did
+    ; handle= actor.handle
+    ; email= actor.email
+    ; email_confirmed= actor.email_confirmed_at <> None
+    ; created_at= format_date actor.created_at
+    ; deactivated= actor.deactivated_at <> None
+    ; spaces }
 
 let get_handler =
   Xrpc.handler (fun ctx ->
@@ -46,7 +49,7 @@ let get_handler =
                   None
             else None
           in
-          let actors = List.map actor_to_view actors in
+          let%lwt actors = Lwt_list.map_s actor_to_view actors in
           let csrf_token = Dream.csrf_token ctx.req in
           let hostname = Env.hostname in
           Util.Html.render_page ~title:"Admin / Users"
@@ -86,7 +89,7 @@ let post_handler =
               if has_more then List.filteri (fun i _ -> i < limit) actors
               else actors
             in
-            let actors = List.map actor_to_view actors in
+            let%lwt actors = Lwt_list.map_s actor_to_view actors in
             let next_cursor =
               if has_more then
                 match List.rev actors with

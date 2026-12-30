@@ -1616,12 +1616,13 @@ let rec check_file ?(attempts = 3) t cid :
     | Error e ->
         failed e )
 
-(* before a copy of a database is used as a backup *)
+(* before a copy of a database is used as a backup. this is also for the main one *)
 let prepare_backup file : unit Lwt.t =
   Util.Sqlite.with_connection (Util.Sqlite.uri_of_file file) (fun conn ->
       let module C = (val conn : Caqti_lwt.CONNECTION) in
       let open Caqti_request.Infix in
       let open Lwt_result.Syntax in
+      let* () = Util.Sqlite.set_from_backup conn true in
       (* databases that weren't opened by this version don't have the table, but
          they also don't have files that could be moved or deleted later *)
       let* can_be_marked =
@@ -1632,18 +1633,18 @@ let prepare_backup file : unit Lwt.t =
               'backup_mark')" )
           ()
       in
-      if not can_be_marked then Lwt.return_ok ()
-      else
-        let* () = Queries.mark_backup conn in
-        (* the -wal file isn't part of the backup *)
-        let* is_busy, _, _ =
-          C.find
-            (Caqti_type.(unit ->! t3 bool int int)
-               ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
-            ()
-        in
-        if is_busy then Lwt.fail_with "couldn't finish the copy"
-        else Lwt.return_ok () )
+      let* () =
+        if can_be_marked then Queries.mark_backup conn else Lwt.return_ok ()
+      in
+      (* the -wal file isn't part of the backup *)
+      let* is_busy, _, _ =
+        C.find
+          (Caqti_type.(unit ->! t3 bool int int)
+             ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
+          ()
+      in
+      if is_busy then Lwt.fail_with "couldn't finish the copy"
+      else Lwt.return_ok () )
 
 (* whether files in s3 have to stay as they are, see 007_private_blobs.sql *)
 let is_backup t : bool Lwt.t =

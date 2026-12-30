@@ -77,7 +77,7 @@ then run the update helper:
 ./tools/update
 ```
 
-Accounts can use [spaces](#spaces) after an update from a version that didn't have them, unless you turn them off. If you don't, read [what that does to older accounts](#accounts-from-before-spaces) first.
+Accounts can use [spaces](#spaces) after an update from a version that didn't have them, or that had them turned off by default, unless you turn them off. If you don't, read [what that does to older accounts](#accounts-from-before-spaces) first.
 
 If there's a CDN or another proxy with a public address in front of the server, add its ranges to `PDS_TRUSTED_PROXIES`, which is described in [`.env.example`](.env.example). Otherwise everyone who comes through it shares the same rate limits. `docker-compose.yaml` only opens port 8008 on the machine itself, so change that if your proxy is on another machine.
 
@@ -128,13 +128,20 @@ To restore a backup:
 4. For each account, download its latest `backups/store/{account}-{time}-{random}.db` from before the problem to `{PDS_DATA_DIR}/store/{account}.db`. `{account}` is a DID with `_` instead of `:`.
 5. If an account has a `did:web` with a port, put the colon before the port back, like in `store/did_web_example.com:8080.db`.
 6. If any blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`), and run it again if it reports errors. It finds blobs that were moved after the backup was made, and deletes files that were waiting to be deleted. Until you do this, the PDS doesn't move or delete anything in S3. Don't go back to the databases from step 2 afterwards. Files that were uploaded after the backup was made stay in the bucket.
-7. Start the PDS.
+7. Start the PDS. It recognizes the backups that it made itself, and tells apps and other servers what your accounts have in [spaces](#spaces) now. If you've restored any other copy, [say so](#other-copies) before this step.
+8. Run `pegasus kem-keys check` (with Docker, `docker compose exec pds pegasus kem-keys check`). It finds accounts whose second key was added after the backup was made. Apps can't read what these have in spaces until you've [replaced it](pegasus/docs/kem-key-backfill.md#after-restoring-an-older-pegasusdb).
 
-If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one.
+If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one. Then it's one of the [other copies](#other-copies).
 
-To try out a backup while the PDS is still running, use a different `PDS_DATA_DIR`, and leave out all of the `PDS_S3_*` settings, even if blobs are stored in S3. Those blobs won't load then. **Two servers must never use the same bucket**, because each of them deletes and backs up files without knowing about the other.
+To try out a backup while the PDS is still running, use a different `PDS_DATA_DIR`, set `PDS_SPACES_ENABLED=false`, and leave out all of the `PDS_S3_*` settings, even if blobs are stored in S3. Those blobs won't load then. With spaces turned on, it would tell other servers that what your accounts have in spaces has changed. **Two servers must never use the same bucket**, because each of them deletes and backs up files without knowing about the other.
 
 To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else. If any of its blobs are stored in S3, run `pegasus migrate-blobs {did}` before you start it again.
+
+#### <a id="other-copies"></a>Other copies
+
+The PDS can't tell that a database is older than it should be if it didn't make that copy itself, for example if you've copied `PDS_DATA_DIR`, gone back to a snapshot of the disk, or recovered a damaged database. Apps and other servers ignore some of what's in [spaces](#spaces) then, because they've already seen something newer. So after you've put the copies in their place, and before you start the PDS, run `pegasus mark-restored` (with Docker, `docker compose run --rm pds mark-restored`), or `pegasus mark-restored {did}` if you've only replaced the database of one account. There's no harm in doing it when it wasn't needed.
+
+Only copy databases while the PDS is stopped, and copy the files that end in `-wal` along with them.
 
 ### Spaces
 
@@ -146,14 +153,22 @@ To only restore one account, stop the PDS, and replace the account's `.db` file 
 A few things to know:
 
 - Spaces are private, but not encrypted. Anyone who can read `PDS_DATA_DIR` or its backups can read what's in them.
-- Records in spaces are in the account's database, so they're part of its backups. After you restore one, everything about a space is like it was when the backup was made, including who is allowed to read it.
+- Records in spaces are in the account's database, so they're part of its backups. After you restore one, everything about a space is like it was when the backup was made, including who is allowed to read it. Apps may not find what people from other servers have written in it since then, until these people write in it again.
+- Admins can see every file that an account has at `/admin/blobs`, also the ones that are only in spaces. The page says which ones these are, and only shows them when you open them.
 - After a space is deleted, the PDS remembers its address for 30 days, so that it can tell apps that the space is gone.
 - The PDS tells apps and other servers when something changes in a space. It only sends that to `https://` addresses that are public.
 - A proxy in front of the PDS has to leave the headers `Authorization`, `Signature-Input`, `Signature`, `Accept-Signature` and `Atproto-Space-Audience` in requests. Most do that by default.
 
 #### Accounts from before spaces
 
-Each account needs a second key in its DID document, which apps use to check what it has in spaces. New accounts have it from the start. For older ones, the PDS adds it when they use a space for the first time. That's an operation in the PLC directory, which is public, has a date, and can't be deleted, so anyone can see when that was. To avoid this, [add the key to all accounts](pegasus/docs/kem-key-backfill.md) beforehand.
+Each account needs a second key in its DID document, which apps use to check what it has in spaces. New accounts have it from the start. For older ones, the PDS adds it when they use a space for the first time. That's an operation in the PLC directory, which is public, has a date, and can't be deleted, so anyone can see when that was. To avoid this, add the key to all accounts before anyone can use spaces:
+
+1. Set `PDS_SPACES_ENABLED=false` before you update.
+2. Update, and start the PDS.
+3. Follow [these steps](pegasus/docs/kem-key-backfill.md#running-it) to add the keys.
+4. Remove the setting, and restart the PDS.
+
+If you use your own `docker-compose.yaml`, make sure that it passes `PDS_SPACES_ENABLED` and `PDS_SPACES_LOG_DAYS` on to the container like [the one here](docker-compose.yaml) does. Otherwise they have no effect. The PDS logs whether spaces are on when it starts.
 
 The PDS can't do this for `did:web` accounts. Their owners have to add the key themselves, and find it at `/account/identity`. For older accounts, it's there once they've used a space, or after you've run `pegasus kem-keys generate`.
 
@@ -165,7 +180,7 @@ The old PDS keeps its copy until the account is deleted there. If it's the refer
 
 #### Turning spaces off
 
-With `PDS_SPACES_ENABLED=false`, nobody can use or read spaces on this PDS, and the page at `/account/migrate` doesn't move them. Nothing is deleted, and it's all back when you turn them on again. Other servers don't repeat what they wanted to tell this one in the meantime, so if someone with an account elsewhere wrote in a space of an account here, apps only find out when that person writes in it again.
+With `PDS_SPACES_ENABLED=false`, nobody can use or read spaces on this PDS, and the page at `/account/migrate` doesn't move them. Nothing is deleted, and it's all back when you turn them on again. Other servers only try for a while to tell this one about changes, which is a day for pegasus, and once for the reference PDS (as of version 0.7.3). So if someone with an account elsewhere wrote in a space of an account here in the meantime, apps may only find out when that person writes in it again.
 
 ## libraries
 

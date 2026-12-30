@@ -10,7 +10,9 @@ type blob =
   ; cid: string
   ; mimetype: string
   ; storage: string
-  ; size: string }
+  ; size: string
+  ; is_public: bool
+  ; is_in_space: bool }
 [@@deriving json]
 
 type props =
@@ -22,9 +24,16 @@ type props =
   ; success: string option [@default None] }
 [@@deriving json]
 
-let is_image mimetype = String.starts_with ~prefix:"image/" mimetype
+(* only what everyone can see anyway is shown without being asked for *)
+let has_preview (blob : blob) =
+  blob.is_public && String.starts_with ~prefix:"image/" blob.mimetype
 
-let is_video mimetype = String.starts_with ~prefix:"video/" mimetype
+let describe (blob : blob) =
+  if not blob.is_public then
+    if blob.is_in_space then "In a space" else "Not in use"
+  else if String.starts_with ~prefix:"video/" blob.mimetype then "Video"
+  else if blob.mimetype = "*/*" then "Unknown"
+  else blob.mimetype
 
 let[@react.component] make
     ~props:({blobs; csrf_token; cursor; next_cursor; error; success} : props) ()
@@ -72,8 +81,6 @@ let[@react.component] make
                   let view_url =
                     "/admin/blobs/view?did=" ^ blob.did ^ "&cid=" ^ blob.cid
                   in
-                  let is_img = is_image blob.mimetype in
-                  let is_vid = is_video blob.mimetype in
                   <a
                     href=view_url
                     target="_blank"
@@ -86,19 +93,11 @@ let[@react.component] make
                     <div
                       className="block aspect-[4/3] bg-mist-60/20 relative \
                                  overflow-hidden">
-                      ( if is_img then
+                      ( if has_preview blob then
                           <img
                             src=view_url
                             alt="blob preview"
                             className="w-full h-full object-cover" />
-                        else if is_vid then
-                          <div
-                            className="w-full h-full flex flex-col \
-                                       items-center justify-center \
-                                       text-mist-80">
-                            <UploadIcon className="w-8 h-8 mb-1" />
-                            <span className="text-xs">(string "Video")</span>
-                          </div>
                         else
                           <div
                             className="flex flex-col items-center \
@@ -107,9 +106,7 @@ let[@react.component] make
                             <span
                               className="text-xs text-center break-all \
                                          line-clamp-2">
-                              (string
-                                 ( if blob.mimetype = "*/*" then "Unknown"
-                                   else blob.mimetype ) )
+                              (string (describe blob))
                             </span>
                           </div> )
                       <div
@@ -184,7 +181,6 @@ let[@react.component] make
                           "/admin/blobs/view?did=" ^ blob.did ^ "&cid="
                           ^ blob.cid
                         in
-                        let is_img = is_image blob.mimetype in
                         <form className="flex flex-col gap-y-2">
                           <Aria.Heading
                             slot="title"
@@ -199,7 +195,7 @@ let[@react.component] make
                           />
                           <input type_="hidden" name="did" value=blob.did />
                           <input type_="hidden" name="cid" value=blob.cid />
-                          ( if is_img then
+                          ( if has_preview blob then
                               <div
                                 className="mb-2 rounded overflow-hidden border \
                                            border-mist-60/50">

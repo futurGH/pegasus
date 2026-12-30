@@ -377,6 +377,7 @@ let serve () =
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
   if Env.spaces_enabled then (
+    Space.Restored.start db ;
     Space.Notifier.start_worker db ;
     Space.Retention.start db ) ;
   Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
@@ -434,6 +435,40 @@ let rebuild_mst ~did () =
       print_endline ("error rebuilding MST: " ^ Printexc.to_string exn) ;
       exit 1
 
+let mark_restored ?did () =
+  let%lwt marked, failed =
+    match did with
+    | Some did -> (
+      match%lwt Space.Restored.mark_account did with
+      | Ok () ->
+          Lwt.return ("the database of " ^ did, [])
+      | Error reason ->
+          Lwt.return ("nothing", [(did, reason)]) )
+    | None ->
+        let path = Util.Constants.pegasus_db_filepath in
+        if not (Sys.file_exists path) then (
+          print_endline
+            ("there's no database at " ^ path ^ ". is PDS_DATA_DIR correct?") ;
+          exit 1 )
+        else
+          let%lwt count, failed = Space.Restored.mark_all () in
+          Lwt.return
+            ( Printf.sprintf "%s and the databases of %d of %d accounts" path
+                count
+                (count + List.length failed)
+            , failed )
+  in
+  print_endline ("marked " ^ marked ^ " as restored") ;
+  if List.is_empty failed then (
+    print_endline
+      "when the PDS is started, it tells others what's in spaces now" ;
+    Lwt.return_unit )
+  else (
+    List.iter
+      (fun (did, reason) -> print_endline ("failed for " ^ did ^ ": " ^ reason))
+      (List.rev failed) ;
+    exit 1 )
+
 let print_usage () =
   print_endline
   @@ String.trim
@@ -446,6 +481,9 @@ commands:
   migrate-blobs            migrate all local blobs to S3, and find the ones in S3 that have
                            moved since the restored backup was made
   migrate-blobs <did>      migrate blobs for a specific user to S3
+  mark-restored            say that all databases were replaced with copies that the PDS
+                           didn't make itself, before it's started again
+  mark-restored <did>      the same for only one account
   rebuild-mst <did>        rebuild MST from records table (recovery tool)
   kem-keys                 add the key that spaces need to existing accounts;
                            see kem-keys --help
@@ -469,6 +507,10 @@ let () =
       Lwt_main.run (migrate_blobs ~did ())
   | ["rebuild-mst"; did] ->
       Lwt_main.run (rebuild_mst ~did ())
+  | ["mark-restored"] ->
+      Lwt_main.run (mark_restored ())
+  | ["mark-restored"; did] ->
+      Lwt_main.run (mark_restored ~did ())
   | "kem-keys" :: args ->
       Kem_keys.run args
   | ["help"] | ["--help"] | ["-h"] ->

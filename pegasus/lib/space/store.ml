@@ -91,6 +91,20 @@ module Queries = struct
         |sql}]
       ~uri
 
+  let list_own_spaces =
+    [%rapper
+      get_many
+        {sql| SELECT @string{uri} FROM space WHERE deleted_at IS NULL |sql}]
+      ()
+
+  let count_spaces =
+    [%rapper
+      get_one
+        {sql| SELECT count(*) AS @int{count} FROM space
+              WHERE deleted_at IS NULL
+        |sql}]
+      ()
+
   let put_space =
     [%rapper
       execute
@@ -111,6 +125,13 @@ module Queries = struct
       execute
         {sql| UPDATE space SET policy = NULL, deleted_at = %int{deleted_at}
               WHERE uri = %string{uri}
+        |sql}]
+
+  let renew_deletions =
+    [%rapper
+      execute
+        {sql| UPDATE space SET deleted_at = %int{deleted_at}
+              WHERE deleted_at IS NOT NULL
         |sql}]
 
   let get_member =
@@ -1158,6 +1179,11 @@ let list_spaces_of_others (store : User_store.t) conn :
     |> List.filter (fun (space : Space_uri.space) ->
         space.authority <> store.did ) )
 
+(* the ones that the account is the authority for *)
+let list_own_spaces conn : Space_uri.space list Lwt.t =
+  let$! spaces = Queries.list_own_spaces conn in
+  Lwt.return (List.filter_map Space_uri.parse_space spaces)
+
 let list_blobs ?(cursor = "") conn space ~limit : Cid.t list Lwt.t =
   let$! cids =
     Queries.list_blobs
@@ -1218,6 +1244,24 @@ let list_spaces ?authority ?space_type ?(cursor = "") conn ~limit :
          in
          {uri; repo; space_rev} )
        rows )
+
+(* how many spaces end for everyone in them if this account is deleted. that has to work
+   without knowing it too, so it's 0 if the account's database can't be read *)
+let count_own_spaces did : int Lwt.t =
+  let count conn =
+    let open Lwt_result.Syntax in
+    let* tables = User_store.Queries.count_tables ~name:"space" conn in
+    if tables = 0 then Lwt.return_ok 0 else Queries.count_spaces conn
+  in
+  match%lwt User_store.peek did count with
+  | Ok count ->
+      Lwt.return count
+  | Error _ ->
+      Lwt.return 0
+  | exception (Lwt.Canceled as exn) ->
+      Lwt.reraise exn
+  | exception _ ->
+      Lwt.return 0
 
 let assert_authority tx (space : Space_uri.space) =
   if not (Space_uri.is_space space && space.authority = tx.store.did) then
@@ -1322,6 +1366,12 @@ let delete_space tx space : bool Lwt.t =
           tx.conn
       in
       Lwt.return_true
+
+(* spaces that were deleted are remembered as if that was now. for an account that was
+   deactivated, because nobody could find out about it until then *)
+let renew_deletions conn : unit Lwt.t =
+  let$! () = Queries.renew_deletions ~deleted_at:(Util.Time.now_ms ()) conn in
+  Lwt.return_unit
 
 (* deletes everything about the account's own repo in someone else's space, for when it's
    gone on the server that it's moving from *)
@@ -2111,6 +2161,30 @@ let renew_writers tx space ~latest : unit Lwt.t =
   | Some rev ->
       renew ~cursor:"" ~upto:rev (max latest (Some rev))
 
+(* tells the apps that are registered for a space which had the rev [before] about the last
+   one of its changes since. that shows them if they've missed others, and they ask for all
+   of them *)
+let add_last_update tx space ~before : unit Lwt.t =
+  let$! latest =
+    Queries.list_latest_writers
+      ~space:(Space_uri.space_to_string space)
+      ~limit:2 tx.conn
+  in
+  let is_new ({space_rev; _} : writer) = Some space_rev > before in
+  ( match List.map writer_of_row latest with
+  | writer :: rest when is_new writer ->
+      let previous =
+        match rest with
+        | [other] when is_new other ->
+            Some other.space_rev
+        | _ ->
+            before
+      in
+      add_update tx space writer ~previous
+  | _ ->
+      () ) ;
+  Lwt.return_unit
+
 (* makes [writers], which are sorted by their dids, the only ones of a space. [latest] is
    the last rev that the space had on the other server.
 
@@ -2224,22 +2298,7 @@ let import_writers ?(keep_after = "") tx (space : Space_uri.space) ~latest
   if Option.is_some duplicate then
     Errors.invalid_request ~name:"InvalidSpaceMeta"
       "two writers have the same spaceRev" ;
-  let$! latest = Queries.list_latest_writers ~space:uri ~limit:2 conn in
-  (* apps that are registered here only need to hear of the last change. it shows them if
-     they've missed others, and they ask for all of them *)
-  let is_new ({space_rev; _} : writer) = Some space_rev > before in
-  ( match List.map writer_of_row latest with
-  | writer :: rest when is_new writer ->
-      let previous =
-        match rest with
-        | [other] when is_new other ->
-            Some other.space_rev
-        | _ ->
-            before
-      in
-      add_update tx space writer ~previous
-  | _ ->
-      () ) ;
+  let%lwt () = add_last_update tx space ~before in
   match own_repo with
   | None ->
       Lwt.return_unit
@@ -2318,7 +2377,8 @@ let forget_removed_writers ?(cursor = "") tx space ~removed_by ~limit :
       else Mist.Util.last dids )
 
 (* forgets that there was a space, if it was deleted by [deleted_by]. returns false if it
-   wasn't, or if it exists again *)
+   wasn't, or if it exists again. if its rev is from later than that, it's still needed,
+   because the space would start with an earlier one if it was made again *)
 let forget_deleted_space tx space ~deleted_by : bool Lwt.t =
   assert_authority tx space ;
   let$! deleted =

@@ -96,14 +96,14 @@ let unanswered = ref 0
 
 (* the directory can have trouble for a moment, or with only one account. gives up
    once it has it with several *)
-let rec inspect ?(delay = 2) ?restore actor db =
-  match%lwt Kem_backfill.inspect ?restore actor db with
+let rec inspect ?(delay = 2) ?permission actor db =
+  match%lwt Kem_backfill.inspect ?permission actor db with
   | Error (Unavailable reason | Outdated reason) when delay <= 8 ->
       say "The PLC directory isn't answering for %s: %s. Trying again in %s."
         (name actor) reason
         (in_a_while (delay * 1000)) ;
       let%lwt () = Lwt_unix.sleep (float_of_int delay) in
-      inspect ~delay:(delay * 2) ?restore actor db
+      inspect ~delay:(delay * 2) ?permission actor db
   | Error (Unavailable reason | Outdated reason) ->
       incr unanswered ;
       if !unanswered >= 3 then
@@ -164,6 +164,8 @@ let no_accounts =
 
 let to_put_back = ". To put it back, publish it by itself"
 
+let to_replace = ". To replace it, publish it by itself"
+
 let to_try_again = ". To try it again, publish it by itself"
 
 let show_operation operation =
@@ -213,6 +215,8 @@ let check_account ~operations counts (actor : actor) db =
             ". The key is " ^ Plc.did_key_of_multikey key
         | Removed, _ ->
             to_put_back
+        | Foreign_key, _ ->
+            to_replace
         | _ ->
             ""
       in
@@ -332,35 +336,50 @@ let without_key actor =
 let blocked actor reason =
   stop "%s can't get a key right now: %s." (name actor) reason
 
-(* none if it has a published key already. the other half is whether that puts back
-   one that was removed *)
+(* none if it has a published key already. the other half is what publishing it needs the
+   admin's permission for *)
 let find_account_to_publish id db =
   let%lwt actor = find_account id db in
-  let rec find ~restore =
-    match%lwt inspect ~restore actor db with
+  let rec find permission =
+    match%lwt inspect ~permission actor db with
     | Error {reason; _} ->
         blocked actor reason
     | Ok Listed ->
         say "%s has a published key already." (name actor) ;
-        Lwt.return ([], false)
-    | Ok (Blocked Removed) when not restore ->
-        find ~restore:true
+        Lwt.return ([], permission)
+    | Ok (Blocked Removed) when permission = Only_add ->
+        find Restore
+    | Ok (Blocked Foreign_key) when permission = Only_add ->
+        find Replace
     | Ok (Blocked obstacle) ->
         blocked actor (Kem_backfill.obstacle_to_string obstacle)
     | Ok (Addable {operation= None; _}) ->
         without_key actor
     | Ok (Addable {latest; operation= Some _}) ->
         let%lwt () = refuse_if_unsafe latest actor in
-        if restore then
-          say
-            "\n\
-             The DID document of %s had a KEM key before, which has been \
-             removed. The account's owner may have done that on purpose, so \
-             ask them before you put it back."
-            (name actor) ;
-        Lwt.return ([actor], restore)
+        ( match permission with
+        | Only_add ->
+            ()
+        | Restore ->
+            say
+              "\n\
+               The DID document of %s had a KEM key before, which has been \
+               removed. The account's owner may have done that on purpose, so \
+               ask them before you put it back."
+              (name actor)
+        | Replace ->
+            say
+              "\n\
+               The DID document of %s has a KEM key that this server doesn't \
+               have. That's what happens after %s was replaced with a copy \
+               from before the key was published, or if another server made \
+               it. If you have a newer copy of the database, it can still have \
+               that key. Otherwise, replace it, because apps can't read what \
+               the account has in spaces until then."
+              (name actor) Util.Constants.pegasus_db_filepath ) ;
+        Lwt.return ([actor], permission)
   in
-  find ~restore:false
+  find Only_add
 
 let find_accounts_to_publish ~limit db =
   say "Looking for accounts to publish keys for." ;
@@ -392,6 +411,11 @@ let find_accounts_to_publish ~limit db =
               (Kem_backfill.obstacle_to_string Removed)
               to_put_back ;
             unchanged
+        | Ok (Blocked Foreign_key), _ ->
+            leave_out actor
+              (Kem_backfill.obstacle_to_string Foreign_key)
+              to_replace ;
+            unchanged
         | Error {reason; passing}, _ ->
             if passing then incr trouble ;
             leave_out actor reason "" ;
@@ -412,12 +436,13 @@ let find_accounts_to_publish ~limit db =
   if count >= limit then trouble := 0 ;
   Lwt.return (List.rev ready, !trouble)
 
-let confirm ~yes count =
+let confirm ~yes ~permission count =
   say
     "\n\
-     This adds a key to the DID %s of %s in the public PLC directory. It can \
-     be replaced later, but the directory's history is permanent. If you \
-     haven't backed up %s since the keys were made, do that first."
+     This %s the DID %s of %s in the public PLC directory. It can be replaced \
+     later, but the directory's history is permanent. If you haven't backed up \
+     %s since the keys were made, do that first."
+    (if permission = Replace then "replaces the KEM key in" else "adds a key to")
     (if count = 1 then "document" else "documents")
     (accounts count) Util.Constants.pegasus_db_filepath ;
   if yes then ()
@@ -499,10 +524,10 @@ let wait ~impatient ~did db =
 let interrupted, interrupt = Lwt.wait ()
 
 (* none if we were told to stop *)
-let publish_one ~impatient ~restore (actor : actor) db =
+let publish_one ~impatient ~permission (actor : actor) db =
   let did = actor.did in
   let%lwt earlier = Kem_backfill.get ~did db in
-  let%lwt () = Kem_backfill.request_now ~restore ~did db in
+  let%lwt () = Kem_backfill.request_now ~permission ~did db in
   (* true if the server isn't going to do it by itself later *)
   let give_up () =
     match earlier with
@@ -547,15 +572,15 @@ let publish ~yes target =
   let%lwt db = connect () in
   let impatient = match target with Account _ -> false | _ -> true in
   (* [left_out] is how many there was trouble with *)
-  let%lwt ready, left_out, restore =
+  let%lwt ready, left_out, permission =
     match target with
     | Account id ->
-        let%lwt ready, restore = find_account_to_publish id db in
-        Lwt.return (ready, 0, restore)
+        let%lwt ready, permission = find_account_to_publish id db in
+        Lwt.return (ready, 0, permission)
     | Limit _ | All ->
         let limit = match target with Limit limit -> limit | _ -> max_int in
         let%lwt ready, left_out = find_accounts_to_publish ~limit db in
-        Lwt.return (ready, left_out, false)
+        Lwt.return (ready, left_out, Only_add)
   in
   let total = List.length ready in
   if total = 0 then Lwt.return_unit
@@ -563,7 +588,7 @@ let publish ~yes target =
     if total <= 20 then (
       print_newline () ;
       List.iter (fun actor -> say "%s" (name actor)) ready ) ;
-    confirm ~yes total ;
+    confirm ~yes ~permission total ;
     print_newline () ;
     let stop_for signal =
       Lwt_unix.on_signal signal (fun _ ->
@@ -589,7 +614,7 @@ let publish ~yes target =
           let show result =
             say "[%d/%d] %s: %s" index total (name actor) result
           in
-          match%lwt publish_one ~impatient ~restore actor db with
+          match%lwt publish_one ~impatient ~permission actor db with
           | exception Stop reason ->
               finish_early reason
           | exception exn when Util.Sqlite.explain_error exn <> None ->
@@ -604,12 +629,15 @@ let publish ~yes target =
               show "published" ;
               go (index + 1) 0 rest
           | Some (Skipped reason)
-            when restore
-                 && reason = Kem_backfill.(obstacle_to_string Types.Removed) ->
+            when permission <> Only_add
+                 && List.mem reason
+                      Kem_backfill.
+                        [ obstacle_to_string Removed
+                        ; obstacle_to_string Foreign_key ] ->
               stop
                 "The key was sent to the PLC directory, but it isn't in the \
-                 DID document of %s now. Either that didn't work, or it was \
-                 removed again. To try once more, run this again."
+                 DID document of %s now. Either that didn't work, or somebody \
+                 has changed it back. To try once more, run this again."
                 (name actor)
           | Some (Skipped reason) when not impatient ->
               blocked actor reason

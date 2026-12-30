@@ -190,6 +190,12 @@ let test_recent_changes =
               check
                 (list (pair string (list string)))
                 name (contents file) (contents restored) ;
+              let is_marked file =
+                sqlite file (fun db -> get db "PRAGMA user_version") <> [["0"]]
+              in
+              check (pair bool bool) "only the backup says that it is one"
+                (true, false)
+                (is_marked restored, is_marked file) ;
               Lwt.return_unit )
         in
         let%lwt () =

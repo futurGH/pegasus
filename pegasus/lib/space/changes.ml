@@ -89,14 +89,20 @@ let import (actor : Data_store.Types.actor) db (f : Store.tx -> 'a Lwt.t) :
 
 (* for an account that's about to be active here, maybe for the first time. the authority
    of every space that it has written to is told about its repo, since it can be on another
-   server than before. this has to be done in the same transaction as activating it.
-   [Outbox.wake] sends what that added *)
-let announce_repos ~did : (Caqti_lwt.connection -> _ Lwt_result.t) Lwt.t =
+   server than before, and apps are told what had to wait until now. this has to be done in
+   the same transaction as activating it, with the lock of the account. [Outbox.wake] sends
+   what that added *)
+let announce_account ~did : (Caqti_lwt.connection -> _ Lwt_result.t) Lwt.t =
   let%lwt store = User_store.connect did in
   let%lwt spaces =
-    Store.read store (fun conn -> Store.list_spaces_of_others store conn)
+    Util.Sqlite.transaction ~immediate:true store.db (fun conn ->
+        let%lwt () = Store.renew_deletions conn in
+        Store.list_spaces_of_others store conn )
   in
-  Lwt.return (Outbox.add_repo_notices ~did spaces)
+  Lwt.return (fun conn ->
+      let open Lwt_result.Syntax in
+      let* () = Outbox.renew_app_notices ~did conn in
+      Outbox.add_repo_notices ~did spaces conn )
 
 (* the apps that are registered for a space are told if it's deleted, also the ones whose
    registration has expired *)
@@ -121,10 +127,16 @@ let delete_registrations (space : Space_uri.space)
 (* for when the server that has [repo], which can be this one, says that there's something
    new in it. raises SpaceNotFound if the repo isn't allowed to be in the space, too, since
    it's nobody else's business that there is one. [limit_new_writers] is called before
-   one is added that the space's authority has never heard of *)
-let receive ?(limit_new_writers = ignore) (space : Space_uri.space) ~repo ~rev
-    ~data db : unit Lwt.t =
-  if Clock.is_in_future rev then
+   one is added that the space's authority has never heard of. [is_here] is whether the
+   repo is on this server too. its rev is right then, also if it's from when the clock was
+   ahead
+
+   a writer that was removed is only back with a newer rev than before. but after a few
+   days, nobody knows that rev anymore, see retention.ml. so then the last thing that they
+   wrote is enough, if they may write at all *)
+let receive ?(limit_new_writers = ignore) ?(is_here = false)
+    (space : Space_uri.space) ~repo ~rev ~data db : unit Lwt.t =
+  if (not is_here) && Clock.is_in_future rev then
     Errors.invalid_request ~name:"FutureRev" "repoRev is in the future" ;
   let%lwt signing_key, is_active =
     match%lwt Data_store.get_actor_by_identifier space.authority db with

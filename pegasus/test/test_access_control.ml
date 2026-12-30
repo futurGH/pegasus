@@ -211,6 +211,7 @@ let test_protected_methods db =
     [ "com.atproto.server.deactivateAccount"
     ; "com.atproto.server.updateEmail"
     ; "com.atproto.identity.signPlcOperation"
+    ; "com.atproto.managedspace.checkAccess"
     ; "com.atproto.space.notifyRepoUpdate"
     ; "com.atproto.space.notifyCredentialsRevoked"
     ; "com.atproto.space.NOTIFYREPOUPDATE" ]

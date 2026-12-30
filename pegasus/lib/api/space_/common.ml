@@ -245,6 +245,18 @@ let with_repo ?not_found (ctx : Xrpc.context) space ~repo
   | None ->
       read ()
 
+(* [assert_can_read] for a request that's still being answered, which can be a while after
+   it was accepted. the space's authority can have revoked the credential since, or the
+   account's owner signed out the app *)
+let assert_can_still_read (ctx : Xrpc.context) space ~repo : unit Lwt.t =
+  match%lwt
+    Auth.Verifiers.space_read_again {req= ctx.req; db= ctx.db} ctx.auth
+  with
+  | Ok auth ->
+      assert_can_read {ctx with auth} space ~repo
+  | Error e ->
+      Lwt.fail e
+
 (* for Record_response. [find] says which record each key is for, like in
    [Store.read_records], and [view] what's sent for what was found *)
 
@@ -265,27 +277,8 @@ let read_records (ctx : Xrpc.context) space ~repo ~find ~view :
         on_start () ;
         read_records_with conn space ~find ~view ~always ~max_size keys )
   in
-  match%lwt
-    Auth.Verifiers.space_read_again {req= ctx.req; db= ctx.db} ctx.auth
-  with
-  | Ok auth ->
-      let%lwt () = assert_can_read {ctx with auth} space ~repo in
-      Lwt.return entries
-  | Error e ->
-      Lwt.fail e
-
-(* for reads that take a while. raises an exception if they have to end, because the
-   account was deleted, or deactivated and someone else is reading *)
-let check_account (ctx : Xrpc.context) ~did : unit Lwt.t =
-  match ctx.auth with
-  | SpaceCredential _ ->
-      Repository.assert_active ~did ctx.db
-  | _ -> (
-    match%lwt Data_store.get_actor_by_identifier did ctx.db with
-    | Some _ ->
-        Lwt.return_unit
-    | None ->
-        repo_not_found did )
+  let%lwt () = assert_can_still_read ctx space ~repo in
+  Lwt.return entries
 
 (* writing *)
 

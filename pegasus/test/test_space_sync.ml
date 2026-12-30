@@ -1756,13 +1756,15 @@ let test_page_limits db =
   Lwt.return_unit
 
 (* starts a download but only reads the beginning. that's the account's own, or that of
-   someone at [address] *)
-let start_download ?address ?(space = lobby) () =
+   someone at [address], or of whoever sends [headers] *)
+let start_download ?address ?headers ?(space = lobby) () =
   let%lwt headers =
-    match address with
-    | None ->
+    match (headers, address) with
+    | Some headers, _ ->
+        Lwt.return headers
+    | None, None ->
         Lwt.return (my_headers ())
-    | Some address ->
+    | None, Some address ->
         let%lwt mac, _ = ask_for_mac (Option.get !Data_store.pool) Commit () in
         Lwt.return
           (("X-Forwarded-For", address) :: mac :: sign (get_credential space))
@@ -2042,7 +2044,7 @@ let test_equally_slow _ =
     let%lwt () = Lwt_unix.sleep 0.01 in
     Lwt.return
       (Archive.add_reader ~did ~address:(Some address)
-         ~check_account:(fun () -> Lwt.return_unit)
+         ~check_access:(fun () -> Lwt.return_unit)
          (parsed lobby) )
   in
   let addresses = ["192.0.2.1"; "192.0.2.1"; "192.0.2.1"] in
@@ -2515,8 +2517,8 @@ let test_changes_while_sending db =
   no_turns_left () ;
   Lwt.return_unit
 
-(* a page ends together with the access that it was requested with, but it goes on if only
-   its token isn't the current one anymore *)
+(* a page or a download ends together with the access that it was requested with, but it
+   goes on if only its token isn't the current one anymore *)
 let test_access_ends db =
   let wait_until time = Lwt_unix.sleep (time -. Unix.gettimeofday ()) in
   let jti token =
@@ -2643,10 +2645,15 @@ let test_access_ends db =
   in
   let%lwt () = put_big db big >|= ignore in
   let%lwt () =
+    fill (writes ~collection:"com.example.like" large ~size:900_000)
+  in
+  with_ref Archive.check_interval 0.
+  @@ fun () ->
+  let%lwt () =
     Lwt_list.iter_s
       (fun (name, goes_on, prepare) ->
         let%lwt headers, change = prepare () in
-        let start (method_, fields) =
+        let headers_for method_ =
           let%lwt mac =
             match profile_of method_ with
             | Some profile ->
@@ -2656,7 +2663,10 @@ let test_access_ends db =
             | None ->
                 Lwt.return []
           in
-          let headers = mac @ headers ("/xrpc/com.atproto.space." ^ method_) in
+          Lwt.return (mac @ headers ("/xrpc/com.atproto.space." ^ method_))
+        in
+        let start (method_, fields) =
+          let%lwt headers = headers_for method_ in
           let%lwt response =
             request ~auth:(Headers headers) ~query:(query_of fields) db method_
           in
@@ -2687,11 +2697,16 @@ let test_access_ends db =
         no_turns_left () ;
         let%lwt () = Lwt_list.iter_s (finish true) responses in
         let%lwt responses = Lwt_list.map_s start methods in
+        let%lwt headers = headers_for "getRepo" in
+        let%lwt download = start_download ~headers () in
         let%lwt () = Lwt_unix.sleep 0.15 in
         no_turns_left () ;
         let%lwt () = change () in
         let%lwt () = Lwt_list.iter_s (finish goes_on) responses in
-        no_turns_left () ; Lwt.return_unit )
+        no_turns_left () ;
+        let what = name ^ ": getRepo" in
+        if goes_on then check_complete what (large + 1) download
+        else check_cut_off what download )
       [ ("app's token expired", true, app_token_expired)
       ; ("app refreshed", true, app_refreshed)
       ; ("other app signed out", true, other_app_signed_out)

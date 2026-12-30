@@ -37,6 +37,7 @@ let get_handler =
               let%lwt delete_pending =
                 Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
               in
+              let%lwt spaces = Space.Store.count_own_spaces did in
               Util.Html.render_page ~title:"Account"
                 (module Frontend.AccountPage)
                 ~props:
@@ -52,6 +53,7 @@ let get_handler =
                   ; email_change_pending
                   ; pending_email
                   ; delete_pending
+                  ; spaces
                   ; error= Session.get_page_error ctx.req
                   ; success= None } ) )
 
@@ -121,6 +123,7 @@ let post_handler =
                 let%lwt delete_pending =
                   Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
                 in
+                let%lwt spaces = Space.Store.count_own_spaces did in
                 (* the handle can have been changed just now *)
                 let update_user (user : Session.actor) =
                   if user.did = did then {user with handle= actor.handle}
@@ -141,6 +144,7 @@ let post_handler =
                     ; email_change_pending
                     ; pending_email
                     ; delete_pending
+                    ; spaces
                     ; error
                     ; success }
               in
