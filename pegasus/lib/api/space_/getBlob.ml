@@ -24,11 +24,11 @@ let handler =
       | Some store -> (
         (* always from here. a cdn would show it to everyone *)
         match%lwt
-          User_store.get_blob store cid
+          User_store.open_blob store cid
         with
-        | Some {mimetype; data; _} ->
-            Dream.respond
+        | Some {mimetype; contents; _} ->
+            Util.Http.send_contents contents
+              ~what:(User_store.describe_blob store cid)
               ~headers:(Sync.GetBlob.headers_for ~cid ~mimetype)
-              (Bytes.to_string data)
         | None ->
             not_found () ) )

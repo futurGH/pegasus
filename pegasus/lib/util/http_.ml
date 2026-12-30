@@ -317,6 +317,40 @@ let stream ?status ?headers handler =
        Stream.no_writer ) ;
   Lwt.return res
 
+(* in seconds, how long a client may take to make room for the next part of a file. a
+   video can be paused before all of it has arrived, for example. a slow client can also
+   seem to do nothing for a long time, because linux only says that there's room again once
+   it's 1 MB or more *)
+let max_unread = ref 3600.
+
+(* a response with something that can be too large for the memory. closes it at the end.
+   [what] it is goes into the log *)
+let send_contents ~what ~headers (contents : Contents.t) =
+  let headers = ("Content-Length", string_of_int contents.size) :: headers in
+  stream ~headers (fun stream ->
+      let send f =
+        try%lwt Lwt_unix.with_timeout !max_unread f
+        with Lwt_unix.Timeout -> Lwt.fail Incomplete_response
+      in
+      let send_part part = send (fun () -> Dream.write stream part) in
+      try%lwt
+        let%lwt () =
+          Lwt.finalize
+            (fun () -> Contents.iter send_part contents)
+            contents.close
+        in
+        (* a flush only waits for what was sent before the last one *)
+        let%lwt () = send (fun () -> Dream.flush stream) in
+        let%lwt () = send (fun () -> Dream.flush stream) in
+        Dream.close stream
+      with
+      | (Client_gone | Incomplete_response) as exn ->
+          Lwt.reraise exn
+      | exn ->
+          Logs.err (fun log ->
+              log "failed to send all of %s: %s" what (Printexc.to_string exn) ) ;
+          Lwt.fail Incomplete_response )
+
 (* sends a response from another service as it arrives. raises an exception if it isn't
    complete, or the client doesn't keep up *)
 let pass_on ?status ?headers ({body; close; _} : exchange) =

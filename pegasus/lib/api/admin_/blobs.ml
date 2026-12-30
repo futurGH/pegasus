@@ -16,11 +16,32 @@ let format_date timestamp_ms =
     dt
 
 let get_blob_size ~did ~cid ~storage : int Lwt.t =
-  match%lwt Blob_store.get ~did ~cid ~storage with
-  | Some data ->
-      Lwt.return (Bytes.length data)
-  | None ->
+  match%lwt Blob_store.size ~did ~cid ~storage with
+  | Ok size ->
+      Lwt.return (Option.value size ~default:0)
+  | Error e ->
+      Log.err (fun log ->
+          log "failed to get the size of blob %s of %s: %s" (Cid.to_string cid)
+            did
+            (Blob_store.error_to_string e) ) ;
       Lwt.return 0
+
+(* s3 has to be asked for each size *)
+let size_pool = Lwt_pool.create 10 (fun () -> Lwt.return_unit)
+
+let blob_to_view (did, handle, created_at, cid, mimetype, storage) :
+    Frontend.AdminBlobsPage.blob Lwt.t =
+  let%lwt size =
+    Lwt_pool.use size_pool (fun () -> get_blob_size ~did ~cid ~storage)
+  in
+  Lwt.return
+    { Frontend.AdminBlobsPage.did
+    ; handle
+    ; user_created_at= format_date created_at
+    ; cid= Cid.to_string cid
+    ; mimetype
+    ; storage= Blob_store.storage_to_string storage
+    ; size= format_size size }
 
 let list_all_blobs ~limit ~cursor db =
   let%lwt actors = Data_store.list_actors ~limit:1000 db in
@@ -36,9 +57,6 @@ let list_all_blobs ~limit ~cursor db =
                 let%lwt blob_opt = User_store.get_blob_metadata user_db cid in
                 match blob_opt with
                 | Some blob ->
-                    let%lwt size =
-                      get_blob_size ~did:actor.did ~cid ~storage:blob.storage
-                    in
                     Lwt.return
                       (Some
                          ( actor.did
@@ -46,8 +64,7 @@ let list_all_blobs ~limit ~cursor db =
                          , actor.created_at
                          , cid
                          , blob.mimetype
-                         , blob.storage
-                         , size ) )
+                         , blob.storage ) )
                 | None ->
                     Lwt.return None )
               blobs
@@ -63,7 +80,7 @@ let list_all_blobs ~limit ~cursor db =
   in
   let sorted_blobs =
     List.sort
-      (fun (did1, _, _, cid1, _, _, _) (did2, _, _, cid2, _, _, _) ->
+      (fun (did1, _, _, cid1, _, _) (did2, _, _, cid2, _, _) ->
         let did_cmp = String.compare did1 did2 in
         if did_cmp <> 0 then did_cmp else Cid.compare cid1 cid2 )
       all_blobs
@@ -72,7 +89,7 @@ let list_all_blobs ~limit ~cursor db =
     if cursor = "" then sorted_blobs
     else
       List.filter
-        (fun (did, _, _, cid, _, _, _) ->
+        (fun (did, _, _, cid, _, _) ->
           let key = did ^ ":" ^ Cid.to_string cid in
           key > cursor )
         sorted_blobs
@@ -87,23 +104,14 @@ let list_all_blobs ~limit ~cursor db =
   let next_cursor =
     if has_more then
       match List.rev page with
-      | (did, _, _, cid, _, _, _) :: _ ->
+      | (did, _, _, cid, _, _) :: _ ->
           Some (did ^ ":" ^ Cid.to_string cid)
       | [] ->
           None
     else None
   in
-  Lwt.return (page, next_cursor)
-
-let blob_to_view (did, handle, created_at, cid, mimetype, storage, size) :
-    Frontend.AdminBlobsPage.blob =
-  { did
-  ; handle
-  ; user_created_at= format_date created_at
-  ; cid= Cid.to_string cid
-  ; mimetype
-  ; storage= Blob_store.storage_to_string storage
-  ; size= format_size size }
+  let%lwt blobs = Lwt_list.map_p blob_to_view page in
+  Lwt.return (blobs, next_cursor)
 
 let get_handler =
   Xrpc.handler (fun ctx ->
@@ -116,7 +124,6 @@ let get_handler =
           in
           let limit = 50 in
           let%lwt blobs, next_cursor = list_all_blobs ~limit ~cursor ctx.db in
-          let blobs = List.map blob_to_view blobs in
           let csrf_token = Dream.csrf_token ctx.req in
           Util.Html.render_page ~title:"Admin / Blobs"
             (module Frontend.AdminBlobsPage)
@@ -141,14 +148,15 @@ let view_handler =
           | Ok cid -> (
             try%lwt
               let%lwt user_db = User_store.connect did in
-              match%lwt User_store.get_blob user_db cid with
+              match%lwt User_store.open_blob user_db cid with
               | Some blob ->
                   let content_disposition =
                     if download then
                       "attachment; filename=\"" ^ Cid.to_string cid ^ "\""
                     else "inline"
                   in
-                  Dream.respond
+                  Util.Http.send_contents blob.contents
+                    ~what:(User_store.describe_blob user_db cid)
                     ~headers:
                       [ ("Content-Type", Blob_store.content_type blob.mimetype)
                       ; ("Content-Disposition", content_disposition)
@@ -160,7 +168,6 @@ let view_handler =
                            'self'; style-src 'unsafe-inline'; sandbox \
                            allow-same-origin" )
                       ; ("Cache-Control", "private, max-age=31536000") ]
-                    (Bytes.to_string blob.data)
               | None ->
                   Dream.respond ~status:`Not_Found "Blob not found"
             with e ->
@@ -182,7 +189,6 @@ let post_handler =
             in
             let limit = 50 in
             let%lwt blobs, next_cursor = list_all_blobs ~limit ~cursor ctx.db in
-            let blobs = List.map blob_to_view blobs in
             Util.Html.render_page ~title:"Admin / Blobs"
               (module Frontend.AdminBlobsPage)
               ~props:{blobs; csrf_token; cursor; next_cursor; error; success}

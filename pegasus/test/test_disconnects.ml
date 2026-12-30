@@ -1,6 +1,7 @@
 (* clients that leave at any point must not keep anything open on the server *)
 
 open Pegasus
+open Lwt.Infix
 
 let () = Sys.(set_signal sigpipe Signal_ignore)
 
@@ -58,6 +59,49 @@ let failing exn _ =
       let%lwt () = Dream.flush stream in
       Lwt.fail exn )
 
+let file =
+  let path = Filename.temp_file "pegasus-disconnects-test" ".file" in
+  at_exit (fun () -> Sys.remove path) ;
+  path
+
+let write_file data =
+  Out_channel.with_open_bin file (fun oc -> Out_channel.output_string oc data)
+
+let send_file _ =
+  let%lwt contents = Util.Contents.of_path file in
+  Util.Http.send_contents contents ~what:"a file" ~headers:[("Some-Name", "a/b")]
+
+(* how many parts of the next one have been read *)
+let parts = ref 0
+
+let send_endless_file _ =
+  incr running ;
+  Util.Http.send_contents ~what:"an endless file" ~headers:[]
+    { size= max_int
+    ; read= (fun () -> incr parts ; Lwt.return_some chunk)
+    ; close= (fun () -> decr running ; Lwt.return_unit) }
+
+(* more than what the systems of both sides keep *)
+let large_size = 40_000_000
+
+(* a file that only has one part *)
+let single_part ?(close = fun () -> Lwt.return_unit) data : Util.Contents.t =
+  let left = ref [data] in
+  { size= String.length data
+  ; read=
+      (fun () ->
+        let part = List.nth_opt !left 0 in
+        left := [] ;
+        Lwt.return part )
+  ; close }
+
+(* the last part isn't something that a client has to read any faster *)
+let send_single_part _ =
+  incr running ;
+  let close () = decr running ; Lwt.return_unit in
+  Util.Http.send_contents ~what:"a single part" ~headers:[]
+    (single_part (String.make large_size 'x') ~close)
+
 let routes =
   Dream.router
     [ Dream.get "/small" (fun _ -> Dream.respond "ok")
@@ -68,6 +112,9 @@ let routes =
     ; Dream.get "/endless-pausing" (stream chunk ~pause:Lwt.pause)
     ; Dream.get "/endless-slow"
         (stream chunk ~pause:(fun () -> Lwt_unix.sleep 0.001))
+    ; Dream.get "/file" send_file
+    ; Dream.get "/endless-file" send_endless_file
+    ; Dream.get "/single-part" send_single_part
     ; Dream.get "/json" (fun _ ->
           Util.Http.stream
             ~headers:[("Content-Type", Dream.application_json)]
@@ -102,8 +149,10 @@ let port =
   in
   Unix.close socket ; port
 
-let connect () =
+(* [has_small_buffer] is for a client whose system doesn't keep much for it *)
+let connect ?(has_small_buffer = false) () =
   let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  if has_small_buffer then Lwt_unix.setsockopt_int socket SO_RCVBUF 10_000 ;
   let%lwt () =
     Lwt_unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port))
   in
@@ -178,8 +227,10 @@ let rec eventually ?(tries = 100) what f =
       eventually ~tries:(tries - 1) what f
   else Lwt.return_unit
 
-(* sends [data], waits for a response if [read], and then leaves in both ways *)
-let leaves ?(read = true) ?(stays_unaware = false) ?expect_told data () =
+(* sends [data], waits for a response if [read], and then leaves in both ways, [after]
+   that many seconds *)
+let leaves ?(read = true) ?(after = 0.) ?(stays_unaware = false) ?expect_told
+    data () =
   let%lwt files = Lwt.return (open_files ()) in
   let handlers = !running in
   told := 0 ;
@@ -192,6 +243,7 @@ let leaves ?(read = true) ?(stays_unaware = false) ?expect_told data () =
           if read then Lwt_unix.read socket (Bytes.create 1000) 0 1000
           else Lwt.return 0
         in
+        let%lwt () = Lwt_unix.sleep after in
         how socket )
       (List.init clients Fun.id)
   in
@@ -325,6 +377,383 @@ let test_shut_down () =
     ; [Unix.SHUTDOWN_RECEIVE]
     ; [Unix.SHUTDOWN_SEND]
     ; [Unix.SHUTDOWN_SEND; SHUTDOWN_RECEIVE] ]
+
+let test_file () =
+  let open_files_before = open_files () in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun size ->
+        let data = String.init size (fun i -> Char.chr (i * i / 7 mod 256)) in
+        write_file data ;
+        let%lwt socket = connect () in
+        (* the connection can still be used after it *)
+        let%lwt () =
+          write socket
+            ( request "/file" ^ request "/file"
+            ^ request "/small" ~headers:["Connection: close"] )
+        in
+        let%lwt response = read_until_closed socket in
+        let start =
+          Printf.sprintf
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nSome-Name: a/b\r\n\r\n"
+            size
+        in
+        let expected = start ^ data ^ start ^ data ^ "HTTP/1.1 200 OK\r\n" in
+        Alcotest.(check bool)
+          (Printf.sprintf "%d bytes" size)
+          true
+          (String.starts_with response ~prefix:expected) ;
+        close socket )
+      [0; 1; 65_535; 65_536; 65_537; 5_000_000]
+  in
+  (* something from an earlier test can still be closed meanwhile *)
+  eventually
+    (fun () -> Printf.sprintf "%d files open" (open_files ()))
+    (fun () -> open_files () <= open_files_before)
+
+(* sends a request for a large file, and does [f] before reading any of it. returns what
+   arrives *)
+let read_after ?(path = "/file") f =
+  write_file (String.make large_size 'x') ;
+  let%lwt socket = connect ~has_small_buffer:true () in
+  let%lwt () = write socket (request path) in
+  let%lwt () = Lwt_unix.sleep 0.1 in
+  let%lwt () = f () in
+  let%lwt response =
+    try%lwt Lwt_unix.with_timeout 10. (fun () -> read_until_closed socket)
+    with Unix.Unix_error (ECONNRESET, _, _) -> Lwt.return ""
+  in
+  write_file big ;
+  let%lwt () = close socket in
+  Lwt.return response
+
+(* the client can tell that something is missing *)
+let test_short_file () =
+  let%lwt response =
+    read_after (fun () ->
+        Unix.truncate file (large_size - 100_000) ;
+        Lwt.return_unit )
+  in
+  Alcotest.(check bool)
+    "says how long it was" true
+    (Util.str_contains response ~affix:"Content-Length: 40000000\r\n") ;
+  Alcotest.(check bool)
+    (Printf.sprintf "%d bytes" (String.length response))
+    true
+    (String.length response < large_size) ;
+  Lwt.return_unit
+
+let with_max_unread seconds f =
+  let before = !Util.Http.max_unread in
+  Util.Http.max_unread := seconds ;
+  Lwt.finalize f (fun () ->
+      Util.Http.max_unread := before ;
+      Lwt.return_unit )
+
+(* someone who doesn't read for a long time doesn't get the rest *)
+let test_never_read () =
+  let open_files_before = open_files () in
+  let check path =
+    let%lwt response =
+      read_after ~path (fun () ->
+          (* only the client's side is still open *)
+          eventually
+            (fun () -> Printf.sprintf "%d files open" (open_files ()))
+            (fun () -> open_files () <= open_files_before + 1) )
+    in
+    Alcotest.(check bool)
+      (Printf.sprintf "%s: %d bytes" path (String.length response))
+      true
+      (String.length response < large_size) ;
+    Lwt.return_unit
+  in
+  with_max_unread 0.3 (fun () ->
+      Lwt_list.iter_s check ["/file"; "/single-part"] )
+
+(* also if that's only a few bytes, which the system usually has room for *)
+let test_end_not_read () =
+  let open Dream_pure in
+  with_max_unread 0.05 (fun () ->
+      let%lwt response =
+        Util.Http.send_contents ~what:"a small file" ~headers:[]
+          (single_part "abc")
+      in
+      let received = Buffer.create 3 in
+      (* like dream, but nothing that's flushed gets sent *)
+      let rec read () =
+        Stream.read
+          (Message.client_stream response)
+          ~data:(fun data offset length _ _ ->
+            Buffer.add_string received
+              (Bigstringaf.substring data ~off:offset ~len:length) ;
+            read () )
+          ~flush:ignore
+          ~ping:(fun _ _ _ -> ())
+          ~pong:(fun _ _ _ -> ())
+          ~close:ignore ~exn:ignore
+      in
+      read () ;
+      let failed =
+        Option.get (Dream.field response Util.Http.response_failed)
+      in
+      let%lwt () = Lwt_unix.with_timeout 5. (fun () -> failed) in
+      Alcotest.(check string) "received" "abc" (Buffer.contents received) ;
+      Lwt.return_unit )
+
+(* but it can take as long as it wants in total *)
+let test_read_slowly () =
+  write_file (String.make large_size 'x') ;
+  with_max_unread 0.5 (fun () ->
+      let%lwt socket = connect () in
+      let%lwt () =
+        write socket (request "/file" ~headers:["Connection: close"])
+      in
+      let buffer = Bytes.create 1_000_000 in
+      let started_at = Unix.gettimeofday () in
+      let rec read total ~since_break =
+        if since_break > 2_000_000 then
+          let%lwt () = Lwt_unix.sleep 0.05 in
+          read total ~since_break:0
+        else
+          match%lwt Lwt_unix.read socket buffer 0 1_000_000 with
+          | 0 ->
+              Lwt.return total
+          | length ->
+              read (total + length) ~since_break:(since_break + length)
+      in
+      let%lwt total = read 0 ~since_break:0 in
+      Alcotest.(check bool)
+        "takes longer than a break may" true
+        (Unix.gettimeofday () -. started_at > 0.6) ;
+      Alcotest.(check bool)
+        (Printf.sprintf "%d bytes" total)
+        true (total > large_size) ;
+      write_file big ;
+      close socket )
+
+(* a file is only read as fast as its client reads it *)
+let test_unread_file () =
+  parts := 0 ;
+  let%lwt sockets =
+    Lwt_list.map_p
+      (fun _ ->
+        let%lwt socket = connect () in
+        let%lwt () = write socket (request "/endless-file") in
+        Lwt.return socket )
+      (List.init clients Fun.id)
+  in
+  let%lwt () = Lwt_unix.sleep 0.5 in
+  let first = !parts in
+  let%lwt () = Lwt_unix.sleep 0.5 in
+  Alcotest.(check int) "read since" first !parts ;
+  Alcotest.(check bool)
+    (Printf.sprintf "%d parts" first)
+    true
+    (first < clients * 150) ;
+  let%lwt () = Lwt_list.iter_p close sockets in
+  eventually
+    (fun () -> Printf.sprintf "%d files not closed" !running)
+    (fun () -> !running = 0)
+
+(* the system could give a closed file's number to another one, so nothing may still be
+   happening to it *)
+let test_close_while_in_use () =
+  write_file "abc" ;
+  let%lwt fd = Lwt_unix.openfile file [O_RDONLY] 0 in
+  let open_file = Util.Contents.Open_file.of_fd fd in
+  let is_done = ref false in
+  let slow =
+    Util.Contents.Open_file.use open_file (fun _ ->
+        let%lwt () = Lwt_unix.sleep 0.1 in
+        is_done := true ;
+        Lwt.return_unit )
+  in
+  Lwt.cancel slow ;
+  let%lwt () = Util.Contents.Open_file.close open_file in
+  Alcotest.(check bool) "was finished" true !is_done ;
+  Alcotest.(check bool) "closed" true (Lwt_unix.state fd = Closed) ;
+  (* again *)
+  let%lwt () = Util.Contents.Open_file.close open_file in
+  match%lwt
+    Util.Contents.Open_file.use open_file (fun fd ->
+        Lwt_unix.read fd (Bytes.create 1) 0 1 )
+  with
+  | _ ->
+      Alcotest.fail "read from a closed file"
+  | exception Unix.Unix_error (EBADF, _, _) ->
+      write_file big ; Lwt.return_unit
+
+(* it's clear whether a file can be read before the client gets an answer *)
+let test_start_reading () =
+  let is_closed = ref false in
+  let start ?(size = 6) parts =
+    is_closed := false ;
+    let left = ref parts in
+    let read () =
+      match !left with
+      | part :: rest ->
+          left := rest ;
+          part ()
+      | [] ->
+          Lwt.return_none
+    in
+    let close () =
+      is_closed := true ;
+      Lwt.return_unit
+    in
+    Lwt_result.catch (fun () ->
+        Util.Contents.start_reading {size; read; close} )
+  in
+  let part data () = Lwt.return_some data in
+  let check_whole name expected contents =
+    let%lwt actual = Util.Contents.to_bytes (Result.get_ok contents) in
+    Alcotest.(check string) name expected (Bytes.to_string actual) ;
+    Alcotest.(check bool) (name ^ ": still open") false !is_closed ;
+    (Result.get_ok contents).close ()
+  in
+  let check_failed name expected result =
+    Alcotest.(check bool) name true (Result.get_error result = expected) ;
+    Alcotest.(check bool) (name ^ ": closed") true !is_closed ;
+    Lwt.return_unit
+  in
+  let%lwt () =
+    start [part "abc"; part "def"] >>= check_whole "parts" "abcdef"
+  in
+  let%lwt () = start ~size:0 [] >>= check_whole "empty" "" in
+  let%lwt () =
+    start [] >>= check_failed "nothing there" Util.Contents.Wrong_size
+  in
+  start [(fun () -> Lwt.fail Not_found); part "abcdef"]
+  >>= check_failed "can't be read" Not_found
+
+(* the last part can take a while to be sent, but the file isn't needed for that *)
+let test_close_at_end () =
+  let before = open_files () in
+  write_file "abc" ;
+  let%lwt contents = Util.Contents.of_path file in
+  Alcotest.(check int) "open" (before + 1) (open_files ()) ;
+  let%lwt part = contents.read () in
+  Alcotest.(check (option string)) "all of it" (Some "abc") part ;
+  Alcotest.(check int) "closed" before (open_files ()) ;
+  let%lwt part = contents.read () in
+  Alcotest.(check (option string)) "nothing more" None part ;
+  let%lwt () = contents.close () in
+  write_file big ; Lwt.return_unit
+
+let with_unread_timeout seconds f =
+  let before = !Util.Contents.unread_timeout in
+  Util.Contents.unread_timeout := seconds ;
+  Lwt.finalize f (fun () ->
+      Util.Contents.unread_timeout := before ;
+      Lwt.return_unit )
+
+(* it isn't kept open for someone who takes a break, but they still get the rest of it, if
+   it's still the same *)
+let test_break () =
+  let before = open_files () in
+  let data = String.init 300_000 (fun i -> Char.chr (i * i / 7 mod 256)) in
+  let write ?(changed_at = 1000.) path data =
+    Out_channel.with_open_bin path (fun oc ->
+        Out_channel.output_string oc data ) ;
+    Unix.utimes path changed_at changed_at
+  in
+  let start () =
+    let path = Filename.temp_file "pegasus-disconnects-test" ".file" in
+    write path data ;
+    let%lwt contents = Util.Contents.of_path path in
+    let%lwt part = contents.read () in
+    Lwt.return (path, contents, Option.get part)
+  in
+  let take_a_break () =
+    eventually
+      (fun () -> Printf.sprintf "%d files open" (open_files ()))
+      (fun () -> open_files () = before)
+  in
+  let check_failed name reading =
+    let%lwt result = Lwt_result.catch (fun () -> reading) in
+    Alcotest.(check bool) name true (Result.is_error result) ;
+    Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
+    Lwt.return_unit
+  in
+  let check_change (name, change) (path, (contents : Util.Contents.t), _) =
+    change path ;
+    let%lwt () = check_failed name (contents.read ()) in
+    contents.close ()
+  in
+  let changes =
+    [ ("longer", fun path -> write path (data ^ "a"))
+    ; ( "other contents"
+      , fun path ->
+          write path ~changed_at:2000. (String.make (String.length data) 'x') )
+    ; ("deleted", Sys.remove) ]
+  in
+  with_unread_timeout 1 (fun () ->
+      let%lwt ((_, contents, first) as unchanged) = start () in
+      let%lwt changed = Lwt_list.map_s (fun _ -> start ()) changes in
+      let%lwt ((_, closed, _) as closed_file) = start () in
+      let%lwt ((_, cancelled, _) as cancelled_file) = start () in
+      let files = [unchanged; closed_file; cancelled_file] @ changed in
+      (* this one isn't read at all *)
+      let%lwt _ =
+        Util.Contents.of_path (match unchanged with path, _, _ -> path)
+      in
+      let%lwt () = take_a_break () in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (change, file) -> check_change change file)
+          (List.combine changes changed)
+      in
+      (* closed while they're opened again *)
+      let reading = closed.read () in
+      let%lwt () = closed.close () in
+      let%lwt () = check_failed "closed meanwhile" reading in
+      let%lwt () = check_failed "closed before" (closed.read ()) in
+      let reading = cancelled.read () in
+      Lwt.cancel reading ;
+      let%lwt () = cancelled.close () in
+      let%lwt () = take_a_break () in
+      let%lwt () = check_failed "cancelled" reading in
+      let%lwt second = contents.read () >|= Option.get in
+      let%lwt () = take_a_break () in
+      let read = first ^ second in
+      let%lwt rest =
+        Util.Contents.to_bytes
+          {contents with size= contents.size - String.length read}
+      in
+      Alcotest.(check bool)
+        "the same file" true
+        (read ^ Bytes.to_string rest = data) ;
+      Alcotest.(check int) "closed at the end" before (open_files ()) ;
+      List.iter
+        (fun (path, _, _) -> if Sys.file_exists path then Sys.remove path)
+        files ;
+      Lwt.return_unit )
+
+(* even if there's nothing to wait for, others get their turn after each part *)
+let test_file_takes_turns () =
+  let turns = ref 0 and is_done = ref false in
+  let rec take_turns () =
+    if !is_done then Lwt.return_unit
+    else (
+      incr turns ;
+      let%lwt () = Lwt.pause () in
+      take_turns () )
+  in
+  Lwt.async take_turns ;
+  let left = ref 100 in
+  let%lwt () =
+    Util.Contents.iter
+      (fun _ -> Lwt.return_unit)
+      { size= 100
+      ; read=
+          (fun () ->
+            if !left = 0 then Lwt.return_none
+            else (decr left ; Lwt.return_some "a") )
+      ; close= Lwt.return }
+  in
+  is_done := true ;
+  Alcotest.(check bool) (Printf.sprintf "%d turns" !turns) true (!turns >= 100) ;
+  Lwt.return_unit
 
 let test_close_frame () =
   told := 0 ;
@@ -596,7 +1025,9 @@ let test_import =
         Alcotest.(check bool) "same repo" true (String.equal repo now) ;
         Lwt.return_unit
       in
-      let%lwt () = leaves ~read:false upload () in
+      (* macos can lose a reset if there's still data on the way before it. the server
+         wouldn't know that the client is gone then *)
+      let%lwt () = leaves ~read:false ~after:1. upload () in
       let%lwt () = nothing_left () in
       let start () =
         let%lwt socket = connect () in
@@ -862,6 +1293,7 @@ let () =
     test path (leaves ?read ?expect_told (request path))
   in
   let all = 2 * clients in
+  write_file big ;
   Alcotest.run "disconnects"
     [ ( "clients that leave"
       , [ test "without a request" (leaves ~read:false "")
@@ -874,6 +1306,11 @@ let () =
         ; get "/endless-small" ~expect_told:all
         ; get "/endless-pausing" ~expect_told:all
         ; get "/endless-slow" ~expect_told:all
+        ; get "/file"
+        ; get "/file" ~read:false
+        ; get "/endless-file"
+        ; get "/single-part"
+        ; get "/single-part" ~read:false
         ; test "nothing more after closing" (test_nothing_more close)
         ; test "nothing more after a reset" (test_nothing_more reset)
         ; test "repo" test_repo
@@ -890,8 +1327,21 @@ let () =
         ; test "whole stream" (test_whole "/stream" 6_000_000)
         ; test "old http versions" test_old_http
         ; test "ending both sides" test_shut_down
+        ; test "whole file" (test_whole "/file" 5_000_000)
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
+    ; ( "files"
+      , [ test "sizes" test_file
+        ; test "shorter than expected" test_short_file
+        ; test "not read" test_unread_file
+        ; test "never read" test_never_read
+        ; test "end is never read" test_end_not_read
+        ; test "read slowly" test_read_slowly
+        ; test "started" test_start_reading
+        ; test "closed at the end" test_close_at_end
+        ; test "opened again" test_break
+        ; test "closed while it's used" test_close_while_in_use
+        ; test "take turns" test_file_takes_turns ] )
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
         ; test "waiting clients" test_waiting
