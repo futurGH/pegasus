@@ -217,6 +217,82 @@ let test_leaves_leftover_empty_node_out_of_proof () =
   let%lwt () = check "on the right" (fun c -> {l= None; e= [entry (Some c)]}) in
   Lwt.return_ok ()
 
+(* what nodes link to, one at a time and without a store *)
+let test_read_links () =
+  let keys =
+    List.init 2000 (fun i ->
+        Printf.sprintf "com.example.%s/%d"
+          (if i mod 3 = 0 then "record" else "other")
+          (i * i) )
+    |> List.sort String.compare
+  in
+  let leaves =
+    List.map (fun key -> (key, Cid.create Dcbor (Bytes.of_string key))) keys
+  in
+  let store = Storage.Memory_blockstore.create () in
+  let%lwt mst = Mem_mst.of_assoc store leaves in
+  let%lwt nodes, _, _ = Mem_mst.collect_nodes_and_leaves mst in
+  let read = ref 0 in
+  let rec walk ~previous cid =
+    incr read ;
+    let _, node = List.find (fun (other, _) -> Cid.equal cid other) nodes in
+    Mst.read_links ~previous node
+    |> List.concat_map (function
+      | Mst.Subtree {cid; previous} ->
+          walk ~previous cid
+      | Record {key; cid} ->
+          [(key, cid)] )
+  in
+  let found = walk ~previous:"" mst.root in
+  Alcotest.(check (list (pair string string)))
+    "every record, in order"
+    (List.map (fun (key, cid) -> (key, Cid.to_string cid)) leaves)
+    (List.map (fun (key, cid) -> (key, Cid.to_string cid)) found) ;
+  Alcotest.(check int) "every node once" (List.length nodes) !read ;
+  let map properties : Dag_cbor.value = `Map (String_map.of_list properties) in
+  let record = Cid.create Dcbor (Bytes.of_string "record") in
+  let entry ?(shared = 0) key =
+    map
+      [ ("p", `Integer (Int64.of_int shared))
+      ; ("k", `Bytes (Bytes.of_string key))
+      ; ("v", `Link record)
+      ; ("t", `Null) ]
+  in
+  let node entries =
+    Dag_cbor.encode (map [("l", `Null); ("e", `Array (Array.of_list entries))])
+  in
+  let keys ~previous entries =
+    Mst.read_links ~previous (node entries)
+    |> List.map (function
+      | Mst.Record {key; _} ->
+          key
+      | Subtree _ ->
+          "subtree" )
+  in
+  Alcotest.(check (list string))
+    "keys that continue others" ["a/ab"; "a/ac"; "b/c"]
+    (keys ~previous:"a/a"
+       [entry ~shared:3 "b"; entry ~shared:3 "c"; entry "b/c"] ) ;
+  let refuses name node =
+    match Mst.read_links ~previous:"" node with
+    | exception Invalid_argument _ ->
+        ()
+    | _ ->
+        Alcotest.fail (name ^ " was accepted")
+  in
+  refuses "nothing" Bytes.empty ;
+  refuses "something else" (Dag_cbor.encode (`String "a")) ;
+  refuses "a map without entries" (Dag_cbor.encode (map [])) ;
+  refuses "an entry without anything" (node [map []]) ;
+  refuses "an invalid key" (node [entry "a"]) ;
+  refuses "a negative length" (node [entry "a/b"; entry ~shared:(-1) "a/b"]) ;
+  (* each one would be short on its own *)
+  refuses "a key that grows"
+    (node
+       ( entry "a/"
+       :: List.init 200 (fun i -> entry ~shared:(2 + (i * 10)) "0123456789") ) ) ;
+  Lwt.return_ok ()
+
 (* losing track of a block mustn't turn into losing the records below it *)
 let test_missing_node_is_an_error () =
   let cid1 =
@@ -1193,6 +1269,8 @@ let () =
               run_test test_adds_above_leftover_empty_node )
         ; test_case "leaves a leftover empty node out of proofs" `Quick
             (fun () -> run_test test_leaves_leftover_empty_node_out_of_proof )
+        ; test_case "links of a node" `Quick (fun () ->
+              run_test test_read_links )
         ; test_case "finds keys and what proves them" `Quick (fun () ->
               run_test test_find_with_path )
         ; test_case "streams what's there if nodes are missing" `Quick
