@@ -459,7 +459,7 @@ module Queries = struct
         |sql}]
 end
 
-type t = Util.Sqlite.caqti_pool
+type t = Util.Sqlite.pool
 
 let pool : t option ref = ref None
 

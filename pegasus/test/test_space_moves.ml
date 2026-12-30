@@ -2176,6 +2176,22 @@ let test_slow_readers db =
     with_ref Archive.max_stall 0.3 (fun () ->
         let%lwt socket = start () in
         let%lwt () = nothing_left ~files:(files + 2) () in
+        (* the response ends in the middle, so the reader can tell *)
+        let received = Buffer.create 1_000_000 in
+        let chunk = Bytes.create 65_536 in
+        let rec read () =
+          match%lwt Lwt_unix.read socket chunk 0 65_536 with
+          | 0 ->
+              Lwt.return_unit
+          | exception Unix.Unix_error (ECONNRESET, _, _) ->
+              Lwt.return_unit
+          | n ->
+              Buffer.add_subbytes received chunk 0 n ;
+              read ()
+        in
+        let%lwt () = Lwt_unix.with_timeout 5. read in
+        check bool "looks complete" false
+          (String.ends_with (Buffer.contents received) ~suffix:"0\r\n\r\n") ;
         Lwt_unix.close socket )
   in
   let%lwt archive = export_meta db own in

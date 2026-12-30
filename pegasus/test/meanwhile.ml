@@ -4,19 +4,22 @@ open Pegasus
 
 (* calls [before_use] every time someone wants to use the database, which gets them a new
    connection *)
-let connect path ~before_use =
+let connect path ~before_use : Util.Sqlite.pool =
+  let uri = Uri.of_string ("sqlite3://" ^ path) in
   let pool_config =
     Caqti_pool_config.create ~max_size:1 ~max_use_count:(Some 1) ()
   in
   match
-    Caqti_lwt_unix.connect_pool ~pool_config
-      ~post_connect:(fun conn ->
+    Caqti_lwt_unix.connect_pool uri ~pool_config ~post_connect:(fun conn ->
         let%lwt () = before_use () in
         Util.Sqlite._init_connection conn )
-      (Uri.of_string ("sqlite3://" ^ path))
   with
-  | Ok pool ->
-      pool
+  | Ok connections ->
+      let close () = Caqti_lwt_unix.Pool.drain connections in
+      { uri
+      ; connections
+      ; closable= Util.Closable.create Util.Sqlite.always_open ~close
+      ; on_unusable= Fun.id }
   | Error e ->
       raise (Caqti_error.Exn e)
 

@@ -168,6 +168,18 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
 
+  (* in bytes. they're saved as text, so without the cast, it'd count characters, and
+     only up to the first one that's zero *)
+  let list_record_sizes paths =
+    [%rapper
+      get_many
+        {sql| SELECT @CID{cid}, @int{LENGTH(CAST(data AS BLOB))} FROM records
+              WHERE path IN (SELECT value FROM json_each(%string{paths}))
+        |sql}]
+      ~paths:
+        (Yojson.Safe.to_string
+           (`List (List.map (fun path -> `String path) paths)) )
+
   let list_records =
     [%rapper
       get_many
@@ -870,7 +882,7 @@ module Bulk = struct
       process_chunks chunks
 end
 
-type t = {did: string; db: Util.Sqlite.caqti_pool}
+type t = {did: string; db: Util.Sqlite.pool}
 
 let pool_cache : (string, t) Hashtbl.t = Hashtbl.create 64
 
@@ -1734,6 +1746,87 @@ let db_location did =
   if is_supported_did did then Util.Constants.user_db_location did
   else Errors.invalid_request "invalid did"
 
+(* an open database takes about three files. so these take a third of what the process
+   can have open, which is often 1,024, but only 256 on macos *)
+let max_open_databases =
+  let max_files =
+    match Core_unix.RLimit.(get num_file_descriptors).cur with
+    | Limit files ->
+        Int64.to_int (Int64.min files 1000L)
+    | Infinity ->
+        1000
+  in
+  Int.max 10 (max_files / 10)
+
+let open_databases =
+  Util.Closable.create_group ~max_open:max_open_databases ~max_idle:60. ()
+
+(* waits for everyone who's using the database. if that takes longer, it's closed later *)
+let close_soon ?because db : unit Lwt.t =
+  Lwt.choose [Util.Sqlite.close ?because db; Lwt_unix.sleep 5.]
+
+let repo_not_found =
+  Errors.InvalidRequestError
+    ("RepoNotFound", "your princess is in another castle")
+
+(* logs what's wrong with an account's database, and returns what whoever needs it gets
+   instead *)
+let unusable did exn : exn =
+  match exn with
+  (* that's from here *)
+  | Errors.InternalServerError _ | Lwt.Canceled ->
+      exn
+  | _ ->
+      let reason =
+        match exn with Failure reason -> reason | _ -> Printexc.to_string exn
+      in
+      Log.err (fun log -> log "the database of %s can't be used: %s" did reason) ;
+      Errors.InternalServerError
+        ("InternalServerError", "the account's database can't be used")
+
+(* raises RepoNotFound if there's no database, unless the account is active, which
+   means that something happened to it. see [unusable] *)
+let connect_exn ~is_migration did : t Lwt.t =
+  let location = db_location did in
+  let file = Util.Constants.user_db_filepath did in
+  let%lwt () =
+    if Sys.file_exists file then Lwt.return_unit
+    else
+      let%lwt ds = Data_store.connect () in
+      match%lwt Data_store.get_actor_by_identifier did ds with
+      | Some {deactivated_at= None; _} ->
+          raise (unusable did (Failure (file ^ " is missing")))
+      | _ ->
+          raise repo_not_found
+  in
+  let%lwt db =
+    Util.Sqlite.connect ~group:open_databases ~on_unusable:(unusable did)
+      ~write:true location
+  in
+  let t = {did; db} in
+  match%lwt
+    Util.Sqlite.keep_open db (fun () ->
+        let%lwt () = Migrations.run_migrations User_store db in
+        let%lwt backfilled = backfill_blob_refs db in
+        let%lwt is_backup = is_backup t in
+        Lwt.return (backfilled, is_backup) )
+  with
+  | backfilled, is_backup ->
+      Hashtbl.replace pool_cache did t ;
+      tidy_blobs ~all:true t ;
+      if is_backup && Blob_store.has_s3 () && not is_migration then
+        Log.warn (fun log ->
+            log
+              "the database of %s is from a backup. its files in S3 won't be \
+               moved or deleted until you run migrate-blobs"
+              did ) ;
+      if not backfilled then
+        Lwt.async (fun () -> retry_backfill ~delay:!backfill_retry_delay t) ;
+      Lwt.return t
+  | exception exn ->
+      let%lwt () = close_soon db in
+      raise (unusable did exn)
+
 (* [is_migration] is for migrate-blobs, which doesn't have to say that it has to be
    used *)
 let connect ?create ?(is_migration = false) did : t Lwt.t =
@@ -1747,37 +1840,16 @@ let connect ?create ?(is_migration = false) did : t Lwt.t =
           | Some cached ->
               Lwt.return cached
           | None ->
-              let location = db_location did in
+              let file = Util.Constants.user_db_filepath did in
               (* the pool itself can't create it. otherwise something that still
                  uses the pool after the account was deleted would bring it back *)
-              let file = Util.Constants.user_db_filepath did in
               if create = Some true then Util.mkfile_p file ~perm:0o644 ;
-              let%lwt db = Util.Sqlite.connect ~write:true location in
-              let%lwt () = Migrations.run_migrations User_store db in
-              let%lwt backfilled = backfill_blob_refs db in
-              let t = {did; db} in
-              Hashtbl.replace pool_cache did t ;
-              tidy_blobs ~all:true t ;
-              let%lwt is_backup = is_backup t in
-              if is_backup && Blob_store.has_s3 () && not is_migration then
-                Log.warn (fun log ->
-                    log
-                      "the database of %s is from a backup. its files in S3 \
-                       won't be moved or deleted until you run migrate-blobs"
-                      did ) ;
-              if not backfilled then
-                Lwt.async (fun () ->
-                    retry_backfill ~delay:!backfill_retry_delay t ) ;
-              Lwt.return t )
+              connect_exn ~is_migration did )
 
 (* runs [f], which can delete the account's database. a pool that stayed open would
    go on using the deleted file, and lose what's written to it if the account ever
    comes back *)
 let with_closed did f =
-  let close {db; _} =
-    try%lwt Caqti_lwt_unix.Pool.drain db
-    with e -> Log.log_exn e ; Lwt.return_unit
-  in
   with_connect_lock did (fun () ->
       match Hashtbl.find_opt pool_cache did with
       | None ->
@@ -1785,14 +1857,8 @@ let with_closed did f =
       | Some t ->
           Hashtbl.remove pool_cache did ;
           stop_tidying t ;
-          (* this waits for everyone who's using the database or waiting for it. if
-             that takes longer, it's closed later *)
-          let%lwt () = Lwt.choose [close t; Lwt_unix.sleep 5.] in
-          (* whoever still has it can open it again until [f] is done *)
-          (f ())
-            [%lwt.finally
-              Lwt.async (fun () -> close t) ;
-              Lwt.return_unit] )
+          let%lwt () = close_soon ~because:repo_not_found t.db in
+          f () )
 
 let delete_files did =
   let db_file = Util.Constants.user_db_filepath did in
@@ -1802,9 +1868,20 @@ let delete_files did =
 
 let connect_readonly ?create did =
   (* runs the migrations, which can't be done without writing *)
-  let%lwt _ = connect ?create did in
-  let%lwt db = Util.Sqlite.connect ~write:false (db_location did) in
-  Lwt.return {did; db}
+  let%lwt t = connect ?create did in
+  let%lwt db =
+    Util.Sqlite.connect ~on_unusable:(unusable did) ~write:false
+      (db_location did)
+  in
+  try%lwt
+    let%lwt () =
+      (* macos can only open it like this while it's open for writing too *)
+      Util.Sqlite.(keep_open t.db (fun () -> keep_open db Lwt.return))
+    in
+    Lwt.return {did; db}
+  with exn ->
+    let%lwt () = close_soon db in
+    Lwt.reraise exn
 
 type reader = {store: t; reads_from: t; mutable users: int}
 
@@ -1828,10 +1905,8 @@ let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
               Hashtbl.remove readers did
           | _ ->
               () ) ;
-          (* a query that someone gave up on can still be running. it's closed
-             later then *)
-          Lwt.choose
-            [Caqti_lwt_unix.Pool.drain reader.store.db; Lwt_unix.sleep 5.] ) )
+          (* a query that someone gave up on can still be running *)
+          close_soon reader.store.db ) )
   in
   with_lock (fun () ->
       let%lwt current = connect did in
@@ -1849,7 +1924,12 @@ let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
 (* a connection that keeps seeing the database as it is now, and what closes it. while
    it's open, sqlite can't start its wal over, which grows with every write *)
 let open_snapshot t : (Caqti_lwt.connection * (unit -> unit Lwt.t)) Lwt.t =
-  let%lwt conn, close = Util.Sqlite.open_connection (db_location t.did) in
+  let%lwt conn, close =
+    (* like in connect_readonly *)
+    Util.Sqlite.keep_open t.db (fun () ->
+        try%lwt Util.Sqlite.open_connection (db_location t.did)
+        with exn -> raise (unusable t.did exn) )
+  in
   let module C = (val conn : Caqti_lwt.CONNECTION) in
   match%lwt C.start () with
   | Ok () ->
@@ -1955,8 +2035,8 @@ let find_file_problem did : string option =
   in
   List.find_map check [file; file ^ "-wal"; file ^ "-shm"]
 
-(* the latest commit, for looking at many accounts. [connect] keeps a database open,
-   and there can be more accounts than files that can be open at once.
+(* the latest commit, for looking at many accounts. with [connect], databases that are
+   being used would be closed to make room for the others.
 
    none if there's no repo, or if it can't be read until someone repairs it. it fails
    if there's another problem, which might be gone the next time *)
@@ -1965,16 +2045,18 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     is_supported_did did
     && Sys.file_exists (Util.Constants.user_db_filepath did)
   in
+  let get_commit conn =
+    let open Lwt_result.Syntax in
+    (* the server might have stopped before it was set up *)
+    let* tables = Queries.count_tables ~name:"repo_commit" conn in
+    if tables = 0 then Lwt.return_ok None else Queries.get_commit conn
+  in
   let read_file () =
     let uri =
       Uri.add_query_params' (db_location did)
         [("create", "false"); ("write", "true")]
     in
-    Util.Sqlite.with_connection uri (fun conn ->
-        let open Lwt_result.Syntax in
-        (* the server might have stopped before it was set up *)
-        let* tables = Queries.count_tables ~name:"repo_commit" conn in
-        if tables = 0 then Lwt.return_ok None else Queries.get_commit conn )
+    Util.Sqlite.with_connection uri get_commit
   in
   let read () =
     try%lwt
@@ -1983,17 +2065,22 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
            closing deletes the -wal file, which would be the one of the new
            database *)
         with_connect_lock did (fun () ->
-            match (Hashtbl.find_opt pool_cache did, find_file_problem did) with
-            | Some t, _ ->
-                Lwt.return_ok (`Open t)
-            | None, Some problem ->
+            match (find_file_problem did, Hashtbl.find_opt pool_cache did) with
+            | Some problem, _ ->
                 Lwt.return_error problem
-            | None, None ->
+            | None, Some t when Util.Sqlite.is_open t.db ->
+                (* others can use it for a while first, and nobody has to wait for the
+                   lock until then *)
+                Lwt.return_ok
+                  (`Reading
+                     (Util.Sqlite.use_pool ~on_unusable:Fun.id t.db get_commit)
+                  )
+            | None, _ ->
                 let%lwt commit = read_file () in
                 Lwt.return_ok (`Read commit) )
       with
-      | Ok (`Open t) ->
-          Util.Sqlite.use_pool t.db Queries.get_commit |> Lwt.map Result.ok
+      | Ok (`Reading commit) ->
+          Lwt.map Result.ok commit
       | Ok (`Read commit) ->
           Lwt.return_ok commit
       | Error problem ->
@@ -2351,6 +2438,24 @@ type record_change =
   | Put of {cid: Cid.t; data: bytes; since: Tid.t; blobs: Cid.t list}
   | Remove
 
+(* for everyone who's reading the repo as it was before its records at [paths] are
+   replaced. has to be done before that's committed, or they wouldn't find them *)
+let keep_replaced_records t paths conn : unit Lwt.t =
+  let$! records = Queries.list_record_sizes paths conn in
+  (* there's no limit on how much can be deleted at once. this doesn't read more than
+     what can be kept *)
+  let _, cids =
+    List.fold_left
+      (fun (size, cids) (cid, length) ->
+        if size + length > !Replaced_records.max_repo_size then (size, cids)
+        else (size + length, cid :: cids) )
+      (0, []) records
+  in
+  let$! records = Queries.get_records_by_cids cids conn in
+  Replaced_records.add t.did
+    (List.map (fun ({cid; data} : block) -> (cid, data)) records) ;
+  Lwt.return_unit
+
 (* moves the repo from the commit [expected] to [commit], along with everything
    that has to agree with it, or changes nothing at all. needs the write lock.
    returns false if the repo isn't at [expected], which only happens when another
@@ -2362,6 +2467,8 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
   let committed = ref false in
   let changed_blobs = ref [] in
   let%lwt () =
+    Replaced_records.while_writing t.did
+    @@ fun ~keep ->
     Util.Sqlite.use_pool ~timeout:600. t.db (fun conn ->
         Util.Sqlite.transact ~immediate:true conn (fun () ->
             let$! current = Queries.get_commit conn in
@@ -2372,6 +2479,10 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                 if replace_mst then Queries.clear_mst conn else Lwt.return_ok ()
               in
               let$! () = Bulk.put_blocks blocks conn in
+              let%lwt () =
+                if keep then keep_replaced_records t (List.map fst records) conn
+                else Lwt.return_unit
+              in
               let%lwt unused =
                 Lwt_list.fold_left_s
                   (fun unused (path, change) ->

@@ -117,7 +117,7 @@ let remove_db_file path =
     [""; "-wal"; "-shm"]
 
 let remove_db (path, db) =
-  let%lwt () = Caqti_lwt_unix.Pool.drain db in
+  let%lwt () = Util.Sqlite.close db in
   remove_db_file path ; Lwt.return_unit
 
 let blobs_dir = Util.Constants.user_blobs_location did
@@ -204,7 +204,7 @@ let with_store f () =
            (local_files ()) ;
          Data_store.pool := None ;
          Hashtbl.remove User_store.pool_cache did ;
-         let%lwt () = Lwt_list.iter_s Caqti_lwt_unix.Pool.drain !restarted in
+         let%lwt () = Lwt_list.iter_s Util.Sqlite.close !restarted in
          List.iter remove_db_file !backups ;
          let%lwt () = remove_db data_store in
          remove_db user_store ) )
@@ -1118,11 +1118,18 @@ let test_deleted_account =
             let%lwt result = Lwt_result.catch (fun () -> upload store "x") in
             refused result ;
             check int "nor is a later one" 0 (Hashtbl.length objects) ;
-            (* if it can't be deleted, the answer is still the same *)
+            Lwt.return_unit )
+          () ;
+        (* if it can't be deleted, the answer is still the same *)
+        with_store
+          (fun db store _ ->
+            use_s3 ~cdn () ;
             (problem :=
                fun name _ ->
                  if name = "delete" then Some (Fails Before) else None ) ;
-            let%lwt result = Lwt_result.catch (fun () -> upload store "y") in
+            let%lwt result =
+              delete_during "put" db (fun () -> upload store "new")
+            in
             refused result ;
             check int "if deleting it fails" 1 (Hashtbl.length objects) ;
             Lwt.return_unit )
@@ -1718,7 +1725,7 @@ let test_migrate_every_account =
             (fun did ->
               let%lwt {db; _} = User_store.connect did in
               Hashtbl.remove User_store.pool_cache did ;
-              let%lwt () = Caqti_lwt_unix.Pool.drain db in
+              let%lwt () = Util.Sqlite.close db in
               remove_db_file (Util.Constants.user_db_filepath did) ;
               let blobs = Util.Constants.user_blobs_location did in
               if Sys.file_exists blobs then (

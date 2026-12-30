@@ -12,7 +12,7 @@ let temp_db store =
   in
   let%lwt () = Migrations.run_migrations store db in
   let cleanup () =
-    let%lwt () = Caqti_lwt_unix.Pool.drain db in
+    let%lwt () = Util.Sqlite.close db in
     List.iter
       (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
       [""; "-wal"; "-shm"] ;
@@ -56,7 +56,12 @@ let with_repo f () =
              Hashtbl.length User_store.write_locks = 0
              && Hashtbl.length User_store.blob_locks = 0 ) )
        (fun () ->
-         let%lwt cids = User_store.list_blobs store ~limit:1000 ~cursor:"" in
+         let%lwt cids =
+           try%lwt User_store.list_blobs store ~limit:1000 ~cursor:""
+           with Errors.InvalidRequestError _ ->
+             (* the test has deleted the account *)
+             Lwt.return []
+         in
          List.iter
            (fun cid ->
              try
@@ -756,7 +761,7 @@ let test_leftover_events =
           let%lwt () = Repository.announce_all_pending db in
           let%lwt again = commit_events db in
           check int "only once" (List.length after) (List.length again) ;
-          let%lwt () = Caqti_lwt_unix.Pool.drain reopened.db in
+          let%lwt () = Util.Sqlite.close reopened.db in
           Hashtbl.replace User_store.pool_cache did store ;
           (* the original still has it *)
           let%lwt () = execute db (failing_trigger "firehose" "INSERT") in

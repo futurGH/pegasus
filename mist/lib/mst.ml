@@ -86,6 +86,16 @@ let decode_block_raw b : node_raw =
 (* items yielded by ordered stream; either an mst node block or a record cid *)
 type ordered_item = Node of Cid.t * bytes | Leaf of Cid.t
 
+(* a node that's part of the tree isn't in the blockstore *)
+exception Missing_node of Cid.t
+
+let () =
+  Printexc.register_printer (function
+    | Missing_node cid ->
+        Some ("missing mst node block: " ^ Cid.to_string cid)
+    | _ ->
+        None )
+
 type node =
   { layer: int
   ; mutable left: node option Lwt.t Lazy.t
@@ -192,11 +202,13 @@ module type Intf = sig
 
   val to_blocks_stream : t -> (Cid.t * bytes) Lwt_seq.t
 
-  val to_ordered_stream : t -> ordered_item Lwt_seq.t
+  val to_ordered_stream :
+    ?on_missing:(Cid.t -> unit Lwt.t) -> t -> ordered_item Lwt_seq.t
 
   val serialize : t -> node -> (Cid.t * bytes, exn) Lwt_result.t
 
-  val proof_for_key : t -> Cid.t -> string -> Block_map.t Lwt.t
+  val find_with_path :
+    t -> string -> (Cid.t option * (Cid.t * bytes) list) Lwt.t
 
   val proof_for_keys : t -> Cid.t -> string list -> Block_map.t Lwt.t
 
@@ -478,7 +490,9 @@ struct
 
   (* depth-first pre-order as per sync 1.1, yields cid references in place of leaf nodes
      for each node: node block, left subtree, then for each entry: record, right subtree *)
-  let to_ordered_stream t : ordered_item Lwt_seq.t =
+  (* leaves out nodes that aren't in the blockstore, once [on_missing] has returned *)
+  let to_ordered_stream ?(on_missing = fun _ -> Lwt.return_unit) t :
+      ordered_item Lwt_seq.t =
     (* queue items: `Node cid to visit, `Leaf cid to yield *)
     let prefetch queue cache missing =
       let rec collect acc seen remaining = function
@@ -500,6 +514,7 @@ struct
       if List.is_empty cids then Lwt.return (cache, missing)
       else
         let%lwt bm = Store.get_blocks t.blockstore cids in
+        let%lwt () = Lwt_list.iter_s on_missing bm.missing in
         let cache' =
           List.fold_left
             (fun acc (cid, bytes) -> Block_map.set cid bytes acc)
@@ -651,105 +666,35 @@ struct
     in
     aux 0 entries
 
-  (* returns all mst nodes needed to prove the value of a given key *)
-  let rec proof_for_key t cid key : Block_map.t Lwt.t =
-    match%lwt Store.get_bytes t.blockstore cid with
-    | None ->
-        Lwt.return Block_map.empty
-    | Some bytes ->
-        let raw = decode_block_raw bytes in
-        let keys = node_entry_keys raw in
-        let seq = interleave_raw raw keys in
-        let index = find_gte_leaf_index key seq in
-        let%lwt blocks =
-          match List.nth_opt seq index with
-          | Some (Leaf (k, _, _)) when k = key ->
-              Lwt.return Block_map.empty
-          | Some (Leaf (_k, v_right, _)) -> (
-              let prev =
-                if index - 1 >= 0 then List.nth_opt seq (index - 1) else None
-              in
-              match prev with
-              | Some (Tree c) ->
-                  proof_for_key t c key
-              | _ ->
-                  (* include bounding neighbor leaf blocks to prove nonexistence *)
-                  let left_leaf =
-                    match prev with
-                    | Some (Leaf (_, v_left, _)) ->
-                        Some v_left
-                    | _ ->
-                        None
-                  in
-                  let%lwt bm =
-                    match left_leaf with
-                    | Some cid_left -> (
-                      match%lwt Store.get_bytes t.blockstore cid_left with
-                      | Some b ->
-                          Lwt.return (Block_map.set cid_left b Block_map.empty)
-                      | None ->
-                          Lwt.return Block_map.empty )
-                    | None ->
-                        Lwt.return Block_map.empty
-                  in
-                  let%lwt bm =
-                    match%lwt Store.get_bytes t.blockstore v_right with
-                    | Some b ->
-                        Lwt.return (Block_map.set v_right b bm)
-                    | None ->
-                        Lwt.return bm
-                  in
-                  Lwt.return bm )
-          | Some (Tree c) ->
-              proof_for_key t c key
-          | None -> (
-              let prev =
-                if index - 1 >= 0 then List.nth_opt seq (index - 1) else None
-              in
-              match prev with
-              | Some (Tree c) ->
-                  proof_for_key t c key
-              | _ ->
-                  (* include bounding neighbor leaf blocks (if any) to prove nonexistence *)
-                  let left_leaf =
-                    match prev with
-                    | Some (Leaf (_, v_left, _)) ->
-                        Some v_left
-                    | _ ->
-                        None
-                  in
-                  let right_leaf =
-                    match List.nth_opt seq index with
-                    | Some (Leaf (_, v_right, _)) ->
-                        Some v_right
-                    | _ ->
-                        None
-                  in
-                  let%lwt bm =
-                    match left_leaf with
-                    | Some cid_left -> (
-                      match%lwt Store.get_bytes t.blockstore cid_left with
-                      | Some b ->
-                          Lwt.return (Block_map.set cid_left b Block_map.empty)
-                      | None ->
-                          Lwt.return Block_map.empty )
-                    | None ->
-                        Lwt.return Block_map.empty
-                  in
-                  let%lwt bm =
-                    match right_leaf with
-                    | Some cid_right -> (
-                      match%lwt Store.get_bytes t.blockstore cid_right with
-                      | Some b ->
-                          Lwt.return (Block_map.set cid_right b bm)
-                      | None ->
-                          Lwt.return bm )
-                    | None ->
-                        Lwt.return bm
-                  in
-                  Lwt.return bm )
-        in
-        Lwt.return (Block_map.set cid bytes blocks)
+  (* the value of a key, and the nodes on the way to it from the root down. they
+     prove that the tree has this value, or that it doesn't have the key *)
+  let find_with_path t key : (Cid.t option * (Cid.t * bytes) list) Lwt.t =
+    let rec go cid path =
+      match%lwt Store.get_bytes t.blockstore cid with
+      | None ->
+          Lwt.fail (Missing_node cid)
+      | Some bytes -> (
+          let node = decode_block_raw bytes in
+          let path = (cid, bytes) :: path in
+          (* [subtree] is the one before the next entry *)
+          let rec find subtree entries keys =
+            match (entries, keys) with
+            | entry :: _, entry_key :: _ when entry_key = key ->
+                `Value entry.v
+            | entry :: entries, entry_key :: keys when entry_key < key ->
+                find entry.t entries keys
+            | _ ->
+                `In subtree
+          in
+          match find node.l node.e (node_entry_keys node) with
+          | `Value value ->
+              Lwt.return (Some value, List.rev path)
+          | `In (Some subtree) ->
+              go subtree path
+          | `In None ->
+              Lwt.return (None, List.rev path) )
+    in
+    go t.root []
 
   (* returns all mst nodes needed to invert operations on the given keys, given the resulting mst
      besides the path to each key, this includes the nodes bordering it on either side; inverting

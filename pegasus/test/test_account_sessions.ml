@@ -40,7 +40,7 @@ let with_db f () =
          f db )
        (fun () ->
          Data_store.pool := None ;
-         let%lwt () = Caqti_lwt_unix.Pool.drain db in
+         let%lwt () = Util.Sqlite.close db in
          List.iter
            (fun suffix ->
              try Sys.remove (path ^ suffix) with Sys_error _ -> () )
@@ -1758,7 +1758,7 @@ let test_migration () =
        |> List.sort compare ) ;
      let%lwt result = Data_store.get_session_starts [] db in
      check int "no accounts" 0 (List.length result) ;
-     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     let%lwt () = Util.Sqlite.close db in
      List.iter
        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
        [""; "-wal"; "-shm"] ;
@@ -1822,7 +1822,7 @@ let test_migration_of_sign_outs undo () =
      check bool "until the next time" true (sessions_since < later) ;
      let%lwt result = get_counts db other_did in
      check counts "still not from others" [1; 1; 1; 1] result ;
-     let%lwt () = Caqti_lwt_unix.Pool.drain db in
+     let%lwt () = Util.Sqlite.close db in
      List.iter
        (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
        [""; "-wal"; "-shm"] ;

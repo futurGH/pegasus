@@ -105,7 +105,7 @@ let temp_db store =
   in
   let%lwt () = Migrations.run_migrations store db in
   let cleanup () =
-    let%lwt () = Caqti_lwt_unix.Pool.drain db in
+    let%lwt () = Util.Sqlite.close db in
     List.iter
       (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
       [""; "-wal"; "-shm"] ;

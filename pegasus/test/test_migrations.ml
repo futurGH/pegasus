@@ -24,7 +24,7 @@ let test_simultaneous typ () =
              Migrations.Queries.get_applied_migrations
          in
          check bool "applied" true (List.length applied > 1) ;
-         let%lwt () = Lwt_list.iter_s Caqti_lwt_unix.Pool.drain pools in
+         let%lwt () = Lwt_list.iter_s Util.Sqlite.close pools in
          List.iter
            (fun suffix ->
              try Sys.remove (path ^ suffix) with Sys_error _ -> () )

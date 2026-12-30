@@ -10,7 +10,7 @@ let temp_db store =
   in
   let%lwt () = Migrations.run_migrations store db in
   let cleanup () =
-    let%lwt () = Caqti_lwt_unix.Pool.drain db in
+    let%lwt () = Util.Sqlite.close db in
     List.iter
       (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
       [""; "-wal"; "-shm"] ;
@@ -711,7 +711,7 @@ let test_read_only_after_update =
         execute store
           "DELETE FROM schema_migrations WHERE name = 'pending_events'"
       in
-      let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+      let%lwt () = Util.Sqlite.close store.db in
       Hashtbl.remove User_store.pool_cache did ;
       let%lwt store = User_store.connect_readonly did in
       let%lwt events = User_store.list_pending_events store in
@@ -723,7 +723,7 @@ let test_read_only_after_update =
         | exception Caqti_error.Exn _ ->
             Lwt.return_unit
       in
-      Caqti_lwt_unix.Pool.drain store.db )
+      Util.Sqlite.close store.db )
 
 (* each download has its own connection, which it shouldn't leave open *)
 let test_getrepo_closes_its_connection =
@@ -753,7 +753,7 @@ let test_getrepo_closes_its_connection =
           let%lwt () =
             execute {store with db= copy} "SELECT count(*) FROM records"
           in
-          let%lwt () = Caqti_lwt_unix.Pool.drain copy in
+          let%lwt () = Util.Sqlite.close copy in
           let%lwt status, first = get_repo () in
           check int "status" 200 status ;
           let before = open_files () in
@@ -795,7 +795,7 @@ let test_backfill_waits_for_lock =
       let%lwt () = locked in
       let%lwt () = backfill store in
       let%lwt () = hold_lock in
-      let%lwt () = Caqti_lwt_unix.Pool.drain other in
+      let%lwt () = Util.Sqlite.close other in
       let%lwt refs = User_store.list_missing_blobs store in
       check int "has the ref" 1 (List.length refs) ;
       Lwt.return_unit )
@@ -949,7 +949,7 @@ let test_backfill_holds_up_one_account =
       let old = Cid.create Raw (Bytes.of_string "old") in
       let%lwt () = put_raw store "app.test.old/a" (typed old) in
       Hashtbl.remove User_store.pool_cache large ;
-      let%lwt () = Caqti_lwt_unix.Pool.drain store.db in
+      let%lwt () = Util.Sqlite.close store.db in
       let locked, set_locked = Lwt.wait () in
       let release, set_release = Lwt.wait () in
       let%lwt other =
@@ -972,7 +972,7 @@ let test_backfill_holds_up_one_account =
       check bool "second is still waiting" true (Lwt.is_sleeping second) ;
       Lwt.wakeup_later set_release () ;
       let%lwt () = hold_lock in
-      let%lwt () = Caqti_lwt_unix.Pool.drain other in
+      let%lwt () = Util.Sqlite.close other in
       let%lwt first = first in
       let%lwt second = second in
       let%lwt third = User_store.connect large in
