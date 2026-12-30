@@ -134,11 +134,11 @@ let with_repo f () =
       let%lwt () =
         match store with
         | Some {db; _} ->
-            Caqti_lwt_unix.Pool.drain db
+            Util.Sqlite.close db
         | None ->
             Lwt.return_unit
       in
-      let%lwt () = Caqti_lwt_unix.Pool.drain db in
+      let%lwt () = Util.Sqlite.close db in
       Hashtbl.reset commits ; remove () ; forget_kept () )
 
 let text_of data =
