@@ -66,8 +66,9 @@ module Queries = struct
 
   let delete_pending_2fa =
     [%rapper
-      execute
+      get_opt
         {sql| DELETE FROM pending_2fa WHERE session_token = %string{session_token}
+              RETURNING @string{did}
         |sql}]
 
   let get_email_2fa_enabled did =
@@ -166,8 +167,11 @@ let get_pending_session_for_did ~did db =
   let now = Util.Time.now_ms () in
   Util.Sqlite.use_pool db @@ Queries.get_pending_2fa_for_did did now
 
+(* returns whether it was still there. it isn't if everyone was signed out of the account
+   since the password was verified *)
 let delete_pending_session ~session_token db =
   Util.Sqlite.use_pool db @@ Queries.delete_pending_2fa ~session_token
+  |> Lwt.map Option.is_some
 
 let send_email_code ~session_token ~actor db =
   let code = Util.make_code () in

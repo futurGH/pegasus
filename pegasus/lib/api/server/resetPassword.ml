@@ -25,6 +25,7 @@ let handler =
           ; calc_points= None } ]
     (fun {req; db; _} ->
       let%lwt {token; password} = Xrpc.parse_body req input_of_yojson in
+      if password = "" then Errors.invalid_request "password can't be empty" ;
       match%lwt reset_password ~token ~password db with
       | Ok _ ->
           Dream.empty `OK

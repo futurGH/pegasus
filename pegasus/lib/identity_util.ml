@@ -123,7 +123,11 @@ type update_handle_error =
   | TooShort of string
   | TooLong of string
   | CannotSign  (** the directory wouldn't accept an update from this PDS *)
-  | InternalServerError of string
+  | MovedAway  (** the handle it had here stays as it is *)
+  | Refused of string  (** by the directory, which says why *)
+  | Unavailable of string  (** it may work later *)
+  | HalfChanged of string
+      (** here, but not in the directory. it has to be tried again *)
 
 let update_handle_error_to_string = function
   | InvalidFormat m | TooShort m | TooLong m ->
@@ -132,12 +136,40 @@ let update_handle_error_to_string = function
       "handle already taken"
   | CannotSign ->
       Plc.cannot_sign_next
-  | InternalServerError msg ->
-      msg
+  | MovedAway ->
+      "the identity points to another PDS, which is where its handle can be \
+       changed"
+  | Refused reason ->
+      "the PLC directory refused the new handle: " ^ reason
+  | Unavailable reason ->
+      "the handle wasn't changed: " ^ reason
+  | HalfChanged reason ->
+      "the handle was changed here, but not in the PLC directory: " ^ reason
 
 (* for people, on the account and admin pages *)
-let cannot_change_handle =
-  "The handle can't be changed here: " ^ Plc.cannot_sign_next ^ "."
+let describe_update_handle_error = function
+  | InvalidFormat m | TooShort m | TooLong m ->
+      "Handle " ^ m ^ "."
+  | HandleTaken ->
+      "Handle already taken."
+  | CannotSign ->
+      "The handle can't be changed here: " ^ Plc.cannot_sign_next ^ "."
+  | MovedAway ->
+      "Nothing was changed, because this account's identity points to another \
+       server. The handle can be changed there."
+  | Refused reason ->
+      Printf.sprintf
+        "The handle wasn't changed, because the PLC directory refused it: %s."
+        reason
+  | Unavailable reason ->
+      Printf.sprintf
+        "The handle wasn't changed: %s. Please try again in a few minutes."
+        reason
+  | HalfChanged reason ->
+      Printf.sprintf
+        "The handle was changed here, but not in the PLC directory, so apps \
+         don't know it yet: %s. Please save it again in a few minutes."
+        reason
 
 (* [handle] is what validate_handle returned *)
 let change_handle ?plc_endpoint ~did ~handle db =
@@ -171,24 +203,42 @@ let change_handle ?plc_endpoint ~did ~handle db =
                 && String.ends_with ~suffix:own_suffix name ) )
          also_known_as
   in
-  (* [renamed] is whether the handle was changed here already *)
-  let rec update_plc ?(tries = 3) ?(renamed = false) ~prev_handle () =
-    match%lwt Plc.get_latest_operation ?endpoint:plc_endpoint did with
-    | Error e ->
-        Lwt.return_error (InternalServerError ("failed to fetch did doc: " ^ e))
-    | Ok {operation; _}
-      when (renamed || prev_handle = handle)
-           && operation.also_known_as
-              = rename ~prev_handle operation.also_known_as ->
-        Lwt.return_ok ()
+  let is_renamed ~prev_handle ({also_known_as; _} : Plc.audit_log_operation) =
+    also_known_as = rename ~prev_handle also_known_as
+  in
+  let is_elsewhere ({services; _} : Plc.audit_log_operation) =
+    match List.assoc_opt "atproto_pds" services with
+    | Some {endpoint; _} ->
+        not (is_this_pds endpoint)
+    | None ->
+        false
+  in
+  let find_latest () = Plc.get_latest_operation ?endpoint:plc_endpoint did in
+  (* the handle is changed here first, so that nobody else can take it while the
+     directory answers. if that one doesn't change it, it can't stay here either *)
+  let change_back ~prev_handle ~reason error =
+    match%lwt Data_store.update_actor_handle ~did ~handle:prev_handle db with
+    | () ->
+        Lwt.return_error error
+    | exception exn ->
+        (* someone else can have taken the old one by now *)
+        Log.err (fun log ->
+            log "failed to change the handle of %s back to %s: %s" did
+              prev_handle (Printexc.to_string exn) ) ;
+        Lwt.return_error (HalfChanged reason)
+  in
+  let rec update_plc ?(tries = 3) ~prev_handle () =
+    match%lwt find_latest () with
+    | Error reason ->
+        change_back ~prev_handle ~reason (Unavailable reason)
+    | Ok {operation; _} when is_renamed ~prev_handle operation ->
+        update_actor ()
+    (* it can have another handle there, which nobody asked to replace *)
+    | Ok {operation; _} when prev_handle = handle && is_elsewhere operation ->
+        Lwt.return_error MovedAway
     | Ok {operation= {rotation_keys; _}; _}
       when not (Plc.can_sign_next ~rotation_keys) ->
-        let%lwt () =
-          if renamed then
-            Data_store.update_actor_handle ~did ~handle:prev_handle db
-          else Lwt.return_unit
-        in
-        Lwt.return_error CannotSign
+        change_back ~prev_handle ~reason:Plc.cannot_sign_next CannotSign
     | Ok {cid; operation; _} -> (
       match%lwt update_actor () with
       | Error e ->
@@ -204,20 +254,28 @@ let change_handle ?plc_endpoint ~did ~handle db =
                  ; verification_methods= operation.verification_methods
                  ; services= operation.services } )
           in
-          match%lwt
-            Plc.submit_operation ?endpoint:plc_endpoint ~if_latest:cid did
-              signed
-          with
-          | Ok _ ->
+          match%lwt Plc.submit_after ?endpoint:plc_endpoint ~cid did signed with
+          | Ok () ->
               Lwt.return_ok ()
           (* there's another operation by now, which this one has to follow *)
-          | Error ((409 | 412), _) when tries > 1 ->
-              update_plc ~tries:(tries - 1) ~renamed:true ~prev_handle ()
-          | Error (status, msg) ->
-              Lwt.return_error
-                (InternalServerError
-                   (Printf.sprintf "failed to submit plc operation: %d %s"
-                      status msg ) ) ) )
+          | Error (Outdated _) when tries > 1 ->
+              update_plc ~tries:(tries - 1) ~prev_handle ()
+          | Error error -> (
+            (* it can have saved the operation anyway *)
+            match%lwt
+              find_latest ()
+            with
+            | Ok {operation; _} when is_renamed ~prev_handle operation ->
+                Lwt.return_ok ()
+            | _ -> (
+              match error with
+              | Refused reason ->
+                  change_back ~prev_handle ~reason (Refused reason)
+              | Outdated reason | Unavailable reason ->
+                  let reason =
+                    "the PLC directory couldn't be updated: " ^ reason
+                  in
+                  change_back ~prev_handle ~reason (Unavailable reason) ) ) ) )
   in
   Plc.with_update_lock did
   @@ fun () ->
@@ -231,11 +289,15 @@ let change_handle ?plc_endpoint ~did ~handle db =
         update_plc ~prev_handle ()
       else update_actor ()
     in
+    (* also after an error, which doesn't always mean that nothing has changed *)
+    let () = Id_resolver.Did.forget did in
     match plc_result with
     | Error e ->
+        Log.warn (fun log ->
+            log "failed to change the handle of %s to %s: %s" did handle
+              (update_handle_error_to_string e) ) ;
         Lwt.return_error e
     | Ok () ->
-        let () = Id_resolver.Did.forget did in
         let%lwt _ = Sequencer.sequence_identity db ~did ~handle () in
         Lwt.return_ok ()
 
