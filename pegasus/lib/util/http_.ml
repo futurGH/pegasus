@@ -487,6 +487,26 @@ let websocket req
   Option.iter (fun (_, ws) -> read ws) (Message.get_websocket res) ;
   Lwt.return res
 
+(* http/1.0 has no chunks. a response whose length isn't known ends with the connection
+   there, but then nobody can tell if the end is missing. that doesn't matter for json, and
+   for anything else it's better to send chunks anyway, as dream does: proxies that use
+   http/1.0 can read them. this does what dream does otherwise *)
+let send_without_chunks reqd res =
+  let open Dream_pure in
+  Message.drop_content_length_headers res ;
+  Dream.set_header res "Connection" "close" ;
+  let status = Httpun.Status.of_code (Dream.status_to_int (Dream.status res)) in
+  Httpun.Response.create status
+    ~headers:(Httpun.Headers.of_list (Dream.all_headers res))
+  |> Httpun.Reqd.respond_with_streaming reqd
+  |> Dream__http.Adapt.forward_body res
+
+let can_be_without_chunks res =
+  (* decides if there will be chunks *)
+  Dream_pure.Message.set_content_length_headers res ;
+  Dream.header res "Transfer-Encoding" = Some "chunked"
+  && Dream.header res "Content-Type" = Some Dream.application_json
+
 (* what [Dream.serve] does with a connection, for http without tls *)
 let handle_connection handler =
   let open Dream__http in
@@ -494,18 +514,27 @@ let handle_connection handler =
   let handler = Http.built_in_middleware error_handler handler in
   fun client socket ->
     let closed, close = Lwt.wait () in
-    let handler req =
+    let handler reqd req =
       Dream.set_field req connection_closed closed ;
-      handler req
+      let%lwt res = handler req in
+      let {Httpun.Request.version; _} = Httpun.Reqd.request reqd in
+      if version.major = 1 && version.minor = 0 && can_be_without_chunks res
+      then (
+        send_without_chunks reqd res ;
+        (* there's nothing left for dream to do *)
+        fst (Lwt.wait ()) )
+      else Lwt.return res
+    in
+    let request_handler client ({Gluten.Reqd.reqd; _} as upgradable) =
+      Http.wrap_handler false error_handler (handler reqd) socket client
+        upgradable
     in
     let%lwt () =
       try%lwt
         (* some systems refuse this if the client has already gone *)
         ( try Lwt_unix.setsockopt socket TCP_NODELAY true
           with Unix.Unix_error _ -> () ) ;
-        Connection.handle
-          ~request_handler:
-            (Http.wrap_handler false error_handler handler socket)
+        Connection.handle ~request_handler
           ~error_handler:(Error_handler.httpaf error_handler)
           client socket
       with exn ->

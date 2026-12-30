@@ -885,11 +885,10 @@ let get_record_cids conn space paths : Cid.t String_map.t Lwt.t =
 
 (* the records for the first of [wanted], which are their paths, and their cids if it has to
    be a certain version: as many as fit into [max_size] bytes together, and the first
-   [always] of them even if they don't. it's none for those that aren't there, or that
-   aren't wanted *)
+   [always] of them even if they don't *)
 let read_records ?(always = 0) conn space
     (wanted : (string * Cid.t option) option list) ~max_size :
-    User_store.Types.block option list Lwt.t =
+    User_store.Types.stored_record list Lwt.t =
   let wanted =
     List.map
       (function

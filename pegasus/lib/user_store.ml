@@ -53,6 +53,12 @@ module Types = struct
 
   type block = {cid: Cid.t; data: Blob.t}
 
+  (* what there is where a record was looked for *)
+  type stored_record =
+    | Stored of block
+    | Too_large  (** it's there, but it can't be read *)
+    | Not_found
+
   type record = {path: string; cid: Cid.t; value: Lex.repo_record; since: Tid.t}
 
   type blob = {cid: Cid.t; mimetype: string; storage: Blob_store.storage}
@@ -2112,42 +2118,44 @@ let max_record_size = 10 * 1024 * 1024
 
 (* the first of the records that [query] is for: as many as fit into [max_size] bytes
    together, and the first [always] of them even if they don't, though never one with
-   more than [max_record_size] bytes. those that aren't there anymore are none *)
+   more than [max_record_size] bytes *)
 let read_until_full conn query parameters ~always ~max_size :
-    (block option list, Caqti_error.t) Lwt_result.t =
+    (stored_record list, Caqti_error.t) Lwt_result.t =
   let rows = ref 0 and size = ref 0 in
   let fits : Cid.t option * bytes option -> bool = function
-    | None, _ ->
-        incr rows ; true
-    | Some _, None ->
+    | Some _, None when !rows >= always ->
         false
-    | Some _, Some data ->
+    | _, data ->
         incr rows ;
-        size := !size + Bytes.length data ;
+        size := !size + Option.fold data ~none:0 ~some:Bytes.length ;
         !rows <= always || !size <= max_size
   in
   Util.Sqlite.take_while conn query
     ((always, max_record_size, max_size), parameters)
     ~f:fits
   |> Lwt_result.map
-       (List.map (fun (cid, data) ->
-            Option.map (fun cid : block -> {cid; data= Option.get data}) cid )
-       )
+       (List.map (function
+         | Some cid, Some data ->
+             Stored {cid; data}
+         | Some _, None ->
+             Too_large
+         | None, _ ->
+             Not_found ))
 
 (* the first of the records at [paths], as they're stored *)
 let read_records ?(always = 0) ~max_size paths conn :
-    (block option list, Caqti_error.t) Lwt_result.t =
+    (stored_record list, Caqti_error.t) Lwt_result.t =
   List.map (fun path -> `String path) paths
   |> (fun paths -> Yojson.Safe.to_string (`List paths))
   |> read_until_full conn Queries.read_records ~always ~max_size
 
 (* a record as it's stored. none if it's more than [max_size] bytes, or isn't there *)
 let get_small_record t path ~max_size : bytes option Lwt.t =
-  let%lwt records = Util.Sqlite.use_pool t.db (read_records [path] ~max_size) in
-  Lwt.return
-    (Option.map
-       (fun ({data; _} : block) -> data)
-       (Option.join (List.nth_opt records 0)) )
+  match%lwt Util.Sqlite.use_pool t.db (read_records [path] ~max_size) with
+  | [Stored {data; _}] ->
+      Lwt.return_some data
+  | _ ->
+      Lwt.return_none
 
 let count_records t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_records ()

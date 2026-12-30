@@ -328,6 +328,28 @@ open struct
 
   let check condition error = if condition then Ok () else Error error
 
+  (* the space credential in a request *)
+  let parse_credential ~headers =
+    let* token =
+      match List.map (String.split_on_char ' ') (headers "Authorization") with
+      | [[given; token]]
+        when String.lowercase_ascii given = String.lowercase_ascii scheme ->
+          Ok token
+      | _ ->
+          Error (Malformed "missing or malformed space credential")
+    in
+    let* claims, _, _ = parse Credential token in
+    Ok (token, claims)
+
+  let check_not_revoked ~is_revoked claims =
+    match%lwt is_revoked claims.jti with
+    | true ->
+        Lwt.return_error Revoked
+    | false ->
+        (* it may have expired since, and an expired one might not be on record as
+           revoked anymore *)
+        Lwt.return (check_times Credential claims)
+
   let is_for_authority_of space claims =
     match authority_of_space space with
     | Some authority ->
@@ -349,15 +371,7 @@ let verify_credential
     ~(is_revoked : string -> bool Lwt.t) ~(headers : string -> string list)
     ~space ~audience : (unit, error) Lwt_result.t =
   let checked =
-    let* token =
-      match List.map (String.split_on_char ' ') (headers "Authorization") with
-      | [[given; token]]
-        when String.lowercase_ascii given = String.lowercase_ascii scheme ->
-          Ok token
-      | _ ->
-          Error (Malformed "missing or malformed space credential")
-    in
-    let* claims, _, _ = parse Credential token in
+    let* token, claims = parse_credential ~headers in
     let* () = check (claims.sub = space) Wrong_subject in
     let* () = check (Some claims.iss = authority_of_space space) Wrong_issuer in
     Ok (token, claims)
@@ -374,13 +388,16 @@ let verify_credential
     |> Result.map_error (fun e -> Bad_request_signature e)
     |> Lwt.return
   in
-  match%lwt is_revoked claims.jti with
-  | true ->
-      Lwt.return_error Revoked
-  | false ->
-      (* it may have expired since, and an expired one might not be on record as
-         revoked anymore *)
-      Lwt.return (check_times Credential claims)
+  check_not_revoked ~is_revoked claims
+
+(* checks if a request that [verify_credential] has accepted would still be. everything
+   else about it stays the same *)
+let check_credential_again ~is_revoked ~headers : (unit, error) Lwt_result.t =
+  match parse_credential ~headers with
+  | Ok (_, claims) ->
+      check_not_revoked ~is_revoked claims
+  | Error e ->
+      Lwt.return_error e
 
 (* checks a delegation token for [space], and returns the did of the account that
    it speaks for. the caller has to be the space's authority.

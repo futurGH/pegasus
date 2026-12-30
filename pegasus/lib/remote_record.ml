@@ -52,6 +52,29 @@ let read_start ({body; _} : Util.Http.exchange) : (string * bool) Lwt.t =
   in
   read ()
 
+(* the rest of a response that started with [first]. reading it fails if all of it together
+   isn't a record. parsing something of this size would take a while, but it could be
+   anything that starts like one *)
+let check_rest ({body; _} as exchange : Util.Http.exchange) ~first :
+    Util.Http.exchange =
+  let scanner =
+    Json_scanner.create
+      [ {name= "uri"; is_required= true; starts_with= "\""}
+      ; {name= "cid"; is_required= false; starts_with= "\"n"}
+      ; {name= "value"; is_required= true; starts_with= ""} ]
+  in
+  Json_scanner.scan scanner first ;
+  let chunks = Cohttp_lwt.Body.to_stream body in
+  let next () =
+    let%lwt chunk = Lwt_stream.get chunks in
+    Option.fold chunk
+      ~none:(fun () -> Json_scanner.finish scanner)
+      ~some:(fun chunk () -> Json_scanner.scan scanner chunk)
+      () ;
+    Lwt.return chunk
+  in
+  {exchange with body= Cohttp_lwt.Body.of_stream (Lwt_stream.from next)}
+
 (* answers with what another server has. fails if it doesn't have the record *)
 let respond ~pds ~did ~collection ~rkey : Dream.response Lwt.t =
   let max_size = Util.Http.max_record_size in
@@ -87,10 +110,9 @@ let respond ~pds ~did ~collection ~rkey : Dream.response Lwt.t =
       | Error e ->
           failwith e )
     | first, false ->
-        if not (String.starts_with ~prefix:"{" (String.trim first)) then
-          failwith "expected an object" ;
-        (* parsing something of this size takes a while. the client has to do that anyway *)
-        Util.Http.pass_on exchange ~first
+        Util.Http.pass_on
+          (check_rest exchange ~first)
+          ~first
           ~headers:
             ( ("Content-Type", Dream.application_json)
             :: ("X-Content-Type-Options", "nosniff")

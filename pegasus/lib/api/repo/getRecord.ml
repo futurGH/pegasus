@@ -14,15 +14,16 @@ let handler =
           in
           let%lwt repo = Repository.load ~ensure_active:true input_did in
           let path = input.collection ^ "/" ^ input.rkey in
-          let view _ (record : User_store.Types.block option) =
-            match record with
-            | Some {cid; _}
+          let view _ : User_store.Types.stored_record -> _ = function
+            | Stored ({cid; _} as record)
               when input.cid = None || input.cid = Some (Cid.to_string cid) ->
                 output_to_yojson
                   {uri; cid= Some (Cid.to_string cid); value= `Null}
-                |> Record_response.entry_of_json ?record
+                |> Record_response.entry_of_json ~record
                 |> Option.some
-            | _ ->
+            | Too_large ->
+                Record_response.too_large ()
+            | Stored _ | Not_found ->
                 None
           in
           let%lwt entries =
@@ -31,7 +32,7 @@ let handler =
                   ~max_size:Record_response.max_small )
           in
           Record_response.create ctx [path] ~entries
-            ~read:(Record_response.read_repo repo.db view)
+            ~read:(Record_response.read_repo ctx repo.db view)
           |> Record_response.respond ~not_found:(fun () ->
               Errors.invalid_request ~name:"RecordNotFound"
                 ("could not find record " ^ uri) )

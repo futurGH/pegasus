@@ -16,7 +16,8 @@
    their json *)
 let max_small = 128 * 1024
 
-(* how much is read together for a larger one. a single record can be more *)
+(* how much is read together for a larger one. a single record can be more. it starts with
+   [max_small], and then it's twice as much each time for clients that keep up *)
 let max_batch = 1024 * 1024
 
 (* how much json is made at once *)
@@ -27,8 +28,15 @@ let max_piece = 64 * 1024
 (* how long records are kept for a client that doesn't ask for more *)
 let max_idle = ref 0.1
 
-(* and for one that does, while others are waiting *)
-let max_turn = ref 1.
+(* the same while others are waiting, for each MB that would have to be read again. it's
+   never less than for one *)
+let max_idle_if_wanted = ref 0.01
+
+(* how long a client that does ask for more can go on while others are waiting *)
+let max_turn = ref 0.25
+
+(* and how long that can be spent waiting for the database *)
+let max_wait = ref 1.
 
 let turns = Util.Turns.create ~max:8
 
@@ -66,6 +74,7 @@ type 'key t =
   ; mutable started: (Cid.t * Cbor_json.t) option
         (** the record of the first one, if a part of it was written *)
   ; mutable is_done: bool
+  ; mutable batch_size: int  (** how much is read next *)
   ; mutable turn_ends_at: float
   ; mutable idle: unit Lwt.t }
 
@@ -139,22 +148,25 @@ let rec write t out ~max_length =
 
 let converting = Lwt_mutex.create ()
 
-let paused_at = ref 0.
+(* how long everyone together has done that since the last pause *)
+let time_spent = ref 0.
 
 (* only one piece is made at a time, and everything else on the server gets its turn every
    few milliseconds, however many responses there are *)
 let write_in_turn t out ~max_length : unit Lwt.t =
   Lwt_mutex.with_lock converting (fun () ->
       let%lwt () =
-        (* the clock can also be set back *)
-        if Float.abs (Unix.gettimeofday () -. !paused_at) < 0.005 then
-          Lwt.return_unit
-        else
-          let%lwt () = Lwt.pause () in
-          paused_at := Unix.gettimeofday () ;
-          Lwt.return_unit
+        if !time_spent < 0.005 then Lwt.return_unit
+        else (
+          time_spent := 0. ;
+          Lwt.pause () )
       in
-      Lwt.return (write t out ~max_length) )
+      let started_at = Unix.gettimeofday () in
+      write t out ~max_length ;
+      (* the clock can also be set back *)
+      let time = Float.abs (Unix.gettimeofday () -. started_at) in
+      time_spent := !time_spent +. time ;
+      Lwt.return_unit )
 
 (* until there's more to do *)
 let let_go t =
@@ -165,10 +177,13 @@ let let_go t =
 exception Gave_up
 
 let start_turn t : unit Lwt.t =
-  if t.turn.is_running then Lwt.return_unit
+  if t.turn.is_running then (
+    t.batch_size <- Int.min max_batch (2 * t.batch_size) ;
+    Lwt.return_unit )
   else
     let%lwt () = Util.Turns.start t.turn in
     t.turn_ends_at <- Unix.gettimeofday () +. !max_turn ;
+    t.batch_size <- max_small ;
     Lwt.return_unit
 
 let rec read_more t : unit Lwt.t =
@@ -177,11 +192,11 @@ let rec read_more t : unit Lwt.t =
   if t.is_gone () then raise Util.Http.Client_gone ;
   let is_reading = ref false and gave_up = ref false in
   let on_start () = if !gave_up then raise Gave_up else is_reading := true in
-  let entries = t.read ~on_start ~always:1 ~max_size:max_batch t.keys in
+  let entries = t.read ~on_start ~always:1 ~max_size:t.batch_size t.keys in
   let is_over =
     try%lwt Lwt.map ignore (Lwt.protected entries) with _ -> Lwt.return_unit
   in
-  let%lwt () = Lwt.pick [is_over; Lwt_unix.sleep !max_turn] in
+  let%lwt () = Lwt.pick [is_over; Lwt_unix.sleep !max_wait] in
   (* something else is using the database for a while. nobody else should have to wait for
      that *)
   if Lwt.is_sleeping entries && not !is_reading then (
@@ -189,7 +204,7 @@ let rec read_more t : unit Lwt.t =
     Util.Turns.stop t.turn ) ;
   match%lwt entries with
   | [] ->
-      failwith "a record is too large to be sent"
+      failwith "none of the records were read"
   | entries -> (
       t.entries <- entries ;
       match (t.started, entries) with
@@ -203,11 +218,34 @@ let rec read_more t : unit Lwt.t =
   | exception Gave_up ->
       read_more t
 
+(* for clients that don't ask for more in time *)
+let let_go_when_idle t : unit Lwt.t =
+  let size =
+    List.fold_left
+      (fun size -> function
+        | Some {record= Some {data; _}; _} ->
+            size + Bytes.length data
+        | _ ->
+            size )
+      0 t.entries
+  in
+  let megabytes = Float.max 1. (Float.of_int size /. 1024. /. 1024.) in
+  let wanted =
+    let%lwt () = Lwt_unix.sleep (!max_idle_if_wanted *. megabytes) in
+    Util.Turns.until_wanted t.turn
+  in
+  let%lwt () = Lwt.pick [wanted; Lwt_unix.sleep !max_idle] in
+  Lwt.return (let_go t)
+
 (* the next piece of the json, which has at least [max_length] bytes, but hardly more,
    unless it's the last one *)
 let next t ~max_length : string Lwt.t =
   Lwt.cancel t.idle ;
-  if t.turn.is_running && Unix.gettimeofday () > t.turn_ends_at then let_go t ;
+  if
+    t.turn.is_running
+    && Unix.gettimeofday () > t.turn_ends_at
+    && Util.Turns.is_wanted t.turn
+  then let_go t ;
   let out = Buffer.create 4096 in
   let rec fill () =
     let%lwt () = write_in_turn t out ~max_length in
@@ -219,10 +257,7 @@ let next t ~max_length : string Lwt.t =
   match%lwt fill () with
   | () ->
       if t.is_done then let_go t
-      else if t.turn.is_running then
-        t.idle <-
-          (let%lwt () = Lwt_unix.sleep !max_idle in
-           Lwt.return (let_go t) ) ;
+      else if t.turn.is_running then t.idle <- let_go_when_idle t ;
       Lwt.return (Buffer.contents out)
   | exception exn ->
       let_go t ; Lwt.reraise exn
@@ -245,7 +280,11 @@ let create ?around (ctx : Xrpc.context) ~(read : 'key read) ~entries
   in
   let closed = Dream.field ctx.req Util.Http.connection_closed in
   { read
-  ; turn= {turns; owner= Util.request_network ctx.req; is_running= false}
+  ; turn=
+      (* networks next to each other usually belong together, so they share their turns *)
+      Util.Turns.create_turn turns
+        ~owner:(Util.request_network ctx.req)
+        ~group:(Util.request_network ctx.req ~bits:48)
   ; is_gone=
       (fun () ->
         Option.fold closed ~none:false ~some:(fun closed ->
@@ -257,6 +296,7 @@ let create ?around (ctx : Xrpc.context) ~(read : 'key read) ~entries
   ; entries
   ; started= None
   ; is_done= false
+  ; batch_size= max_small
   ; turn_ends_at= 0.
   ; idle= Lwt.return_unit }
 
@@ -296,11 +336,19 @@ let respond ?(headers = []) ?(not_found = fun () -> failwith "nothing to send")
       (* nobody gets this *)
       Dream.empty `No_Content
 
-(* the entries for the first of [keys], whose records were read. [view] is what's sent for
-   each of them. none if it's not the one that was asked for *)
-let view_all (view : 'key -> User_store.Types.block option -> entry option) keys
-    records =
+(* the entries for the first of [keys]. [view] is what's sent for what was found for each of
+   them, or none if that's not what was asked for *)
+let view_all (view : 'key -> User_store.Types.stored_record -> entry option)
+    keys records =
   List.map2 view (List.take (List.length records) keys) records
+
+(* for a single record, there's nothing else to send *)
+let too_large () = Errors.internal_error ~msg:"the record is too large" ()
+
+(* pages have to go on without it, or nobody could get to the next one *)
+let log_too_large ~did path =
+  Log.warn (fun log ->
+      log "%s of %s was left out of a page, because it's too large" path did )
 
 (* for the records in an account's repo, by their paths *)
 
@@ -308,8 +356,14 @@ let read_repo_with conn view ~always ~max_size paths =
   User_store.read_records paths conn ~always ~max_size
   |> Lwt_result.map (view_all view paths)
 
-let read_repo (store : User_store.t) view : string read =
+let read_repo (ctx : Xrpc.context) (store : User_store.t) view : string read =
  fun ~on_start ~always ~max_size paths ->
-  Util.Sqlite.use_pool store.db (fun conn ->
-      on_start () ;
-      read_repo_with conn view ~always ~max_size paths )
+  let%lwt entries =
+    Util.Sqlite.use_pool store.db (fun conn ->
+        on_start () ;
+        read_repo_with conn view ~always ~max_size paths )
+  in
+  (* this can be a while after the response has started. checking it after they were read
+     means that none of them is from later than that *)
+  let%lwt () = Repository.assert_active ~did:store.did ctx.db in
+  Lwt.return entries

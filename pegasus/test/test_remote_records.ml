@@ -207,6 +207,147 @@ let test_other_server pds () =
     (String.length body < 5 * 1024 * 1024 && body.[String.length body - 1] = 'x') ;
   Lwt.return_unit
 
+(* a server that sends [responses] as they are, by the name of the record, and then waits
+   for the other side to close the connection. counts those that are still open *)
+let serve_raw responses =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen socket 10 ;
+  let is_open = ref 0 in
+  let handle client =
+    incr is_open ;
+    let buffer = Bytes.create 10_000 in
+    (* all of the request, because it's so short *)
+    let%lwt length = Lwt_unix.read client buffer 0 10_000 in
+    let request = Bytes.sub_string buffer 0 length in
+    let _, response =
+      List.find
+        (fun (rkey, _) ->
+          Util.str_contains request ~affix:(Printf.sprintf "rkey=%s " rkey) )
+        responses
+    in
+    let rec write from =
+      if from < String.length response then
+        let%lwt n =
+          Lwt_unix.write_string client response from
+            (String.length response - from)
+        in
+        write (from + n)
+      else Lwt.return_unit
+    in
+    let%lwt () = try%lwt write 0 with Unix.Unix_error _ -> Lwt.return_unit in
+    let%lwt _ =
+      try%lwt Lwt_unix.read client buffer 0 1
+      with Unix.Unix_error _ -> Lwt.return 0
+    in
+    decr is_open ; Lwt_unix.close client
+  in
+  let rec accept () =
+    let%lwt client, _ = Lwt_unix.accept socket in
+    Lwt.async (fun () -> handle client) ;
+    accept ()
+  in
+  Lwt.async accept ;
+  match Lwt_unix.getsockname socket with
+  | ADDR_INET (_, port) ->
+      Lwt.return (Printf.sprintf "http://127.0.0.1:%d" port, is_open)
+  | _ ->
+      fail "no port"
+
+(* large responses are passed on without parsing them, but only if they're records *)
+let test_not_records _ () =
+  let text = String.make 500_000 'x' in
+  let record =
+    Printf.sprintf {|{"uri":"at://a","cid":null,"value":{"a":"%s"}}|}
+  in
+  let whole = record text in
+  let answer ?(status = "200 OK") ?length body =
+    Printf.sprintf
+      "HTTP/1.1 %s\r\n\
+       Content-Type: application/json\r\n\
+       Content-Length: %d\r\n\
+       \r\n\
+       %s"
+      status
+      (Option.value length ~default:(String.length body))
+      body
+  in
+  let chunked body =
+    Printf.sprintf
+      "HTTP/1.1 200 OK\r\n\
+       Transfer-Encoding: chunked\r\n\
+       \r\n\
+       %x\r\n\
+       %s\r\n\
+       0\r\n\
+       \r\n"
+      (String.length body) body
+  in
+  let good = [("good", answer whole); ("good-chunked", chunked whole)] in
+  (* these are noticed before anything is sent *)
+  let bad =
+    [ ("status", answer whole ~status:"400 Bad Request")
+    ; ("too-large", answer whole ~length:6_000_000)
+    ; ("html", answer ("<p>" ^ text))
+    ; ("object-html", answer ("{<p>" ^ text))
+    ; ("array", answer (Printf.sprintf {|["%s"]|} text))
+    ; ("depth", answer (record "" ^ nested 100_000))
+    ; ("nested", answer ({|{"uri":"a","value":|} ^ nested 100_000 ^ "}"))
+    ; ("number", answer (Printf.sprintf {|{"uri":1,"value":"%s"}|} text)) ]
+  in
+  (* and these while they are *)
+  let ends_badly =
+    [ ("half", answer (String.sub whole 0 300_000))
+    ; ("half-chunked", chunked (String.sub whole 0 300_000))
+    ; ("no-uri", answer (Printf.sprintf {|{"value":"%s"}|} text))
+    ; ("no-value", answer (Printf.sprintf {|{"uri":"%s"}|} text))
+    ; ("after-text", answer (whole ^ "text"))
+    ; ("after-zero", chunked (whole ^ "\000"))
+    ; ("after-another", answer (whole ^ "{}"))
+    ; ("line-break", answer (record (text ^ "\n"))) ]
+  in
+  let%lwt pds, is_open = serve_raw (good @ bad @ ends_badly) in
+  cache_did did pds ;
+  let%lwt db = open_db () in
+  let all_closed rkey =
+    let rec wait left =
+      if !is_open = 0 then Lwt.return_unit
+      else if left = 0 then failf "%s: the connection is still open" rkey
+      else
+        let%lwt () = Lwt_unix.sleep 0.01 in
+        wait (left - 1)
+    in
+    wait 200
+  in
+  let check_record (rkey, _) f =
+    let%lwt status, _, body = get_record db rkey in
+    f status body ; all_closed rkey
+  in
+  let is_json body =
+    match Yojson.Safe.from_string body with _ -> true | exception _ -> false
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((rkey, _) as record) ->
+        check_record record (fun status body ->
+            check int (rkey ^ ": status") 200 status ;
+            check bool (rkey ^ ": body") true (body = whole) ) )
+      good
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((rkey, _) as record) ->
+        check_record record (fun status body ->
+            check int (rkey ^ ": status") 500 status ;
+            check bool (rkey ^ ": body") true (is_json body) ) )
+      bad
+  in
+  Lwt_list.iter_s
+    (fun ((rkey, _) as record) ->
+      check_record record (fun _ body ->
+          check bool (rkey ^ " isn't whole") false (is_json body) ) )
+    ends_badly
+
 let create_account db ~did ~name =
   let signing_key, _ = Kleidos.K256.generate_keypair () in
   let%lwt () =
@@ -348,4 +489,5 @@ let () =
     [ ( "limits"
       , [ test "another server" test_other_server
         ; test "an account on this one" test_own_account ] )
+    ; ("answers", [test "not records" test_not_records])
     ; ("apps", [test "login hint" test_login_hint]) ]

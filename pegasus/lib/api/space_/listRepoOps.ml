@@ -32,7 +32,7 @@ let handler =
       let after = Common.parse_cursor parse_cursor cursor in
       let mac = Macs.parse_request ctx Commit in
       let with_values = exclude_values <> Some true in
-      let view ({rev; path; cid; prev; _} : Space.Store.op) record =
+      let view_op ({rev; path; cid; prev; _} : Space.Store.op) record =
         let collection, rkey = Option.get (Space.Store.split_path path) in
         op_entry_to_yojson
           { rev
@@ -43,6 +43,15 @@ let handler =
           ; value= None }
         |> Record_response.entry_of_json ?record
         |> Option.some
+      in
+      let view op : User_store.Types.stored_record -> _ = function
+        | Stored record ->
+            view_op op (Some record)
+        | Too_large ->
+            Record_response.log_too_large op.path ~did:repo ;
+            view_op op None
+        | Not_found ->
+            view_op op None
       in
       (* only if it hasn't changed since *)
       let find ({path; cid; _} : Space.Store.op) =
@@ -67,7 +76,8 @@ let handler =
                         if with_values then
                           Common.read_records_with conn space ~find ~view ops
                             ~always:0 ~max_size:Record_response.max_small
-                        else Lwt.return (List.map (fun op -> view op None) ops)
+                        else
+                          Lwt.return (List.map (fun op -> view_op op None) ops)
                       in
                       Lwt.return_some (state, ops, is_last, entries) )
             in

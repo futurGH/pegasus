@@ -13,13 +13,17 @@ let handler =
       in
       let%lwt input_did = Xrpc.resolve_repo_did ctx input.repo in
       let%lwt {db; _} = Repository.load ~ensure_active:true input_did in
-      let view path record =
-        Option.map
-          (fun ({cid; _} : User_store.Types.block) ->
+      let view path : User_store.Types.stored_record -> _ = function
+        | Stored ({cid; _} as record) ->
             let uri = "at://" ^ input_did ^ "/" ^ path in
             record_to_yojson {uri; cid= Cid.to_string cid; value= `Null}
-            |> Record_response.entry_of_json ?record )
-          record
+            |> Record_response.entry_of_json ~record
+            |> Option.some
+        | Too_large ->
+            Record_response.log_too_large path ~did:input_did ;
+            None
+        | Not_found ->
+            None
       in
       (* all of the records are read here, unless they're large *)
       let%lwt page, entries =
@@ -44,5 +48,5 @@ let handler =
       in
       Record_response.create ctx (List.map fst page) ~entries
         ~around:(output_to_yojson {cursor; records= []}, "records")
-        ~read:(Record_response.read_repo db view)
+        ~read:(Record_response.read_repo ctx db view)
       |> Record_response.respond )

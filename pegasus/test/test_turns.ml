@@ -66,6 +66,86 @@ let test_many_from_one () =
   in
   nothing_left turns ; Lwt.return_unit
 
+(* the owners in a group share its place *)
+let test_groups () =
+  let turns = Turns.create ~max:2 in
+  let started = ref [] in
+  (* each has something to do for a while, and then more *)
+  let start (owner, group) ~times =
+    let turn = Turns.create_turn turns ~owner ~group in
+    let rec go i =
+      let%lwt () = Turns.start turn in
+      started := owner :: !started ;
+      let%lwt () = Lwt.pause () in
+      Turns.stop turn ;
+      if i = times then Lwt.return_unit else go (i + 1)
+    in
+    go 1
+  in
+  let many =
+    List.init 20 (fun i -> start (Printf.sprintf "a%d" i, "a") ~times:3)
+  in
+  let single = start ("b", "b") ~times:3 in
+  let pair = List.map (fun owner -> start (owner, "c") ~times:2) ["c1"; "c2"] in
+  let%lwt () = Lwt.join ((single :: many) @ pair) in
+  let started = List.rev !started in
+  let places owner =
+    List.mapi (fun i other -> (i, other)) started
+    |> List.filter (fun (_, other) -> other = owner)
+    |> List.map fst
+  in
+  List.iter
+    (fun (owner, last) ->
+      let place = Option.get (Mist.Util.last (places owner)) in
+      if place > last then
+        failf "%s was done after %d others, not %d: %s" owner place last
+          (String.concat " " started) )
+    [("b", 12); ("c1", 15); ("c2", 15)] ;
+  (* the ones in the large group are in turns as well *)
+  let first =
+    List.filter (String.starts_with ~prefix:"a") started |> List.take 20
+  in
+  check int "each of them once, and then again" 20
+    (List.length (List.sort_uniq compare first)) ;
+  nothing_left turns ;
+  Lwt.return_unit
+
+(* whoever keeps a turn without needing it learns that others do *)
+let test_wanted () =
+  let turns = Turns.create ~max:2 in
+  let create owner = Turns.create_turn turns ~owner in
+  let a = create "a" and b = create "b" in
+  let%lwt () = Turns.start a in
+  let wanted = Turns.until_wanted a in
+  let%lwt () = Turns.start b in
+  let%lwt () = settle () in
+  check bool "there's room" true (Lwt.is_sleeping wanted) ;
+  (* this one has to wait for b, whatever a does *)
+  let b2 = create "b" in
+  let waiting = Turns.start b2 in
+  let%lwt () = settle () in
+  check bool "not by b" true (Lwt.is_sleeping wanted) ;
+  check bool "b is, though" true (Turns.is_wanted b) ;
+  let c = create "c" in
+  let last = Turns.start c in
+  let%lwt () = settle () in
+  check bool "by c" false (Lwt.is_sleeping wanted) ;
+  let%lwt () = wanted in
+  Turns.stop a ;
+  let%lwt () = last in
+  check bool "c isn't" false (Turns.is_wanted c) ;
+  Turns.stop b ;
+  let%lwt () = waiting in
+  check bool "nobody waits now" false (Turns.is_wanted b2) ;
+  (* it's fine to stop waiting for that *)
+  let waiting = Turns.until_wanted c in
+  Lwt.cancel waiting ;
+  Turns.stop b2 ;
+  Turns.stop c ;
+  Turns.stop c ;
+  nothing_left turns ;
+  Lwt.return_unit
+
 let test_errors () =
   let turns = Turns.create ~max:1 in
   let fail_with f =
@@ -152,6 +232,8 @@ let () =
     [ ( "turns"
       , [ test "order" test_order
         ; test "many from one owner" test_many_from_one
+        ; test "groups" test_groups
+        ; test "wanted" test_wanted
         ; test "errors" test_errors
         ; test "waiting" test_waiting
         ; test "many" test_many ] ) ]

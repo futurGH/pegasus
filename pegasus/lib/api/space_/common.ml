@@ -202,16 +202,14 @@ let reader_address (ctx : Xrpc.context) =
   | _ ->
       None
 
-(* calls [f] with the store that has [repo], to read from it. that's for the account
-   itself, and for those who the space's authority gave a credential. to anyone else,
-   it's as if the account had no repo in the space. [not_found] is raised if the account
-   isn't here. [takes_turn] is false for a request that has had one already, and only
-   goes on *)
-let with_repo ?(not_found = repo_not_found) ?(takes_turn = true)
-    (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
+(* raises an exception if [repo] can't be read. it can be by the account itself, and by
+   those who the space's authority gave a credential. to anyone else, it's as if the
+   account had no repo in the space. [not_found] is raised if the account isn't here *)
+let assert_can_read ?(not_found = repo_not_found) (ctx : Xrpc.context) space
+    ~repo : unit Lwt.t =
   check_did repo ;
   match ctx.auth with
-  | SpaceCredential credential ->
+  | SpaceCredential credential -> (
       (* the verifier has already checked this, but with its own look at the query *)
       if
         credential.space <> Space_uri.space_to_string space
@@ -219,38 +217,63 @@ let with_repo ?(not_found = repo_not_found) ?(takes_turn = true)
       then
         Errors.invalid_request ~name:"InvalidCredential"
           "the space credential is for something else" ;
-      let read () =
-        match%lwt Data_store.get_actor_by_identifier repo ctx.db with
-        | Some {deactivated_at= None; _} ->
-            Lwt.bind (User_store.connect repo) f
-        | Some _ ->
-            Errors.invalid_request ~name:"RepoDeactivated"
-              ("repository " ^ repo ^ " is deactivated")
-        | None ->
-            not_found repo
-      in
-      let address = Util.request_network ctx.req in
-      if takes_turn then Space.Turns.with_turn ~did:repo ~address read
-      else read ()
+      match%lwt Data_store.get_actor_by_identifier repo ctx.db with
+      | Some {deactivated_at= None; _} ->
+          Lwt.return_unit
+      | Some _ ->
+          Errors.invalid_request ~name:"RepoDeactivated"
+            ("repository " ^ repo ^ " is deactivated")
+      | None ->
+          not_found repo )
   | _ ->
       let did = Auth.get_authed_did_exn ctx.auth in
       if repo <> did then repo_not_found repo ;
       assert_scope ctx space ReadOwnRepo ;
-      Lwt.bind (User_store.connect did) f
+      Lwt.return_unit
+
+(* calls [f] with the store that has [repo], to read from it *)
+let with_repo ?not_found (ctx : Xrpc.context) space ~repo
+    (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
+  let read () =
+    let%lwt () = assert_can_read ?not_found ctx space ~repo in
+    Lwt.bind (User_store.connect repo) f
+  in
+  match reader_address ctx with
+  | Some address ->
+      check_did repo ;
+      Space.Turns.with_turn ~did:repo ~address read
+  | None ->
+      read ()
 
 (* for Record_response. [find] says which record each key is for, like in
-   [Store.read_records], and [view] what's sent for it *)
+   [Store.read_records], and [view] what's sent for what was found *)
 
 let read_records_with conn space ~find ~view ~always ~max_size keys =
   Store.read_records conn space (List.map find keys) ~always ~max_size
   |> Lwt.map (Record_response.view_all view keys)
 
-let read_records ctx space ~repo ~find ~view : 'key Record_response.read =
+(* this is for a request that has had its turn, and only goes on. that can be a while after
+   it was accepted, so it's checked again. it's after the records were read, so that they're
+   never newer than the check *)
+let read_records (ctx : Xrpc.context) space ~repo ~find ~view :
+    'key Record_response.read =
  fun ~on_start ~always ~max_size keys ->
-  with_repo ctx space ~repo ~takes_turn:false (fun store ->
-      Store.read store (fun conn ->
-          on_start () ;
-          read_records_with conn space ~find ~view ~always ~max_size keys ) )
+  let%lwt () = assert_can_read ctx space ~repo in
+  let%lwt store = User_store.connect repo in
+  let%lwt entries =
+    Store.read store (fun conn ->
+        on_start () ;
+        read_records_with conn space ~find ~view ~always ~max_size keys )
+  in
+  match%lwt
+    Auth.Verifiers.space_read_again ~allow_deactivated:true
+      {req= ctx.req; db= ctx.db} ctx.auth
+  with
+  | Ok auth ->
+      let%lwt () = assert_can_read {ctx with auth} space ~repo in
+      Lwt.return entries
+  | Error e ->
+      Lwt.fail e
 
 (* for reads that take a while. raises an exception if they have to end, because the
    account was deleted, or deactivated and someone else is reading *)

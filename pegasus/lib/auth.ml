@@ -453,8 +453,54 @@ module Verifiers = struct
     | _ ->
         Lwt.return_error (Errors.DpopResourceError "invalid_token")
 
+  (* [proof] is the one that the token came with *)
+  let oauth_token ~allow_deactivated ({db; _} as ctx) token
+      (proof : Oauth.Dpop.proof) : (credentials, exn) Lwt_result.t =
+    match Jwt.verify_jwt token ~pubkey:Env.jwt_pubkey with
+    | Error e ->
+        Log.debug (fun log -> log "invalid jwt: %s" e) ;
+        Lwt.return_error @@ Errors.auth_required e
+    | Ok (_header, claims) -> (
+        let open Yojson.Safe.Util in
+        try
+          let did = claims |> member "sub" |> to_string in
+          let iat = claims |> member "iat" |> to_int in
+          let exp = claims |> member "exp" |> to_int in
+          let jkt_claim = claims |> member "cnf" |> member "jkt" |> to_string in
+          let now = int_of_float (Unix.gettimeofday ()) in
+          if jkt_claim <> proof.jkt then
+            Lwt.return_error @@ Errors.invalid_request "dpop key mismatch"
+          else if exp <= now then
+            Lwt.return_error
+            @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
+          else if Oauth.Dpop.is_token_revoked ~did ~iat then
+            Lwt.return_error @@ Errors.dpop_resource "invalid_token"
+          else
+            let%lwt scope = oauth_scope db claims ~did ~jkt:proof.jkt ~now in
+            match scope with
+            | Error e ->
+                Lwt.return_error e
+            | Ok scope -> (
+                let scopes = Oauth.Scopes.of_string scope in
+                if not (Oauth.Scopes.has_atproto scopes) then
+                  Lwt.return_error
+                  @@ Errors.invalid_request ~name:"InvalidToken"
+                       "oauth token missing 'atproto' scope"
+                else
+                  let iat =
+                    if member "sid" claims = `Null then Some iat else None
+                  in
+                  match%lwt find_account ~did ?iat db with
+                  | Some actor ->
+                      check_deactivated ~allow_deactivated ctx actor
+                        (OAuth {did; proof; scopes})
+                  | None ->
+                      Lwt.return_error @@ Errors.dpop_resource "invalid_token" )
+        with _ ->
+          Lwt.return_error @@ Errors.auth_required "malformed JWT claims" )
+
   let oauth ~allow_deactivated : verifier =
-   fun ({req; db} as ctx) ->
+   fun ({req; _} as ctx) ->
     match parse_dpop req with
     | Error e ->
         Log.debug (fun log -> log "dpop error: %s" e) ;
@@ -471,55 +517,8 @@ module Verifiers = struct
       | Error e ->
           Log.debug (fun log -> log "dpop error: %s" e) ;
           Lwt.return_error @@ Errors.invalid_request ("dpop error: " ^ e)
-      | Ok proof -> (
-        match Jwt.verify_jwt token ~pubkey:Env.jwt_pubkey with
-        | Error e ->
-            Log.debug (fun log -> log "invalid jwt: %s" e) ;
-            Lwt.return_error @@ Errors.auth_required e
-        | Ok (_header, claims) -> (
-            let open Yojson.Safe.Util in
-            try
-              let did = claims |> member "sub" |> to_string in
-              let iat = claims |> member "iat" |> to_int in
-              let exp = claims |> member "exp" |> to_int in
-              let jkt_claim =
-                claims |> member "cnf" |> member "jkt" |> to_string
-              in
-              let now = int_of_float (Unix.gettimeofday ()) in
-              if jkt_claim <> proof.jkt then
-                Lwt.return_error @@ Errors.invalid_request "dpop key mismatch"
-              else if exp <= now then
-                Lwt.return_error
-                @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
-              else if Oauth.Dpop.is_token_revoked ~did ~iat then
-                Lwt.return_error @@ Errors.dpop_resource "invalid_token"
-              else
-                let%lwt scope =
-                  oauth_scope db claims ~did ~jkt:proof.jkt ~now
-                in
-                match scope with
-                | Error e ->
-                    Lwt.return_error e
-                | Ok scope -> (
-                    let scopes = Oauth.Scopes.of_string scope in
-                    if not (Oauth.Scopes.has_atproto scopes) then
-                      Lwt.return_error
-                      @@ Errors.invalid_request ~name:"InvalidToken"
-                           "oauth token missing 'atproto' scope"
-                    else
-                      let iat =
-                        if member "sid" claims = `Null then Some iat else None
-                      in
-                      match%lwt find_account ~did ?iat db with
-                      | Some actor ->
-                          check_deactivated ~allow_deactivated ctx actor
-                            (OAuth {did; proof; scopes})
-                      | None ->
-                          Lwt.return_error
-                          @@ Errors.dpop_resource "invalid_token" )
-            with _ ->
-              Lwt.return_error @@ Errors.auth_required "malformed JWT claims" )
-        ) )
+      | Ok proof ->
+          oauth_token ~allow_deactivated ctx token proof )
 
   let session : verifier =
    fun {req; db} ->
@@ -731,6 +730,27 @@ module Verifiers = struct
       when String.lowercase_ascii scheme
            = String.lowercase_ascii Space.Token.scheme ->
         space_credential ctx
+    | _ ->
+        authorization ~allow_deactivated ctx
+
+  (* what [credentials] are now, for a request that [space_read] has accepted. for
+     responses that can take a while *)
+  let space_read_again ~allow_deactivated ({req; db} as ctx)
+      (credentials : credentials) : (credentials, exn) Lwt_result.t =
+    match (credentials, parse_dpop req) with
+    | SpaceCredential {space; _}, _ -> (
+      match%lwt
+        Space.Token.check_credential_again ~headers:(Dream.headers req)
+          ~is_revoked:(fun jti ->
+            Data_store.is_space_credential_revoked ~space ~jti db )
+      with
+      | Ok () ->
+          Lwt.return_ok credentials
+      | Error e ->
+          Lwt.return_error @@ refuse_space_credential e )
+    | OAuth {proof; _}, Ok token ->
+        (* the proof itself can only be used once *)
+        oauth_token ~allow_deactivated ctx token proof
     | _ ->
         authorization ~allow_deactivated ctx
 

@@ -168,7 +168,8 @@ let test_without_records db () =
 (* starts to read a page that doesn't fit into the memory of a small response *)
 let start_large ?address ?closed ?before ?(size = 300_000) ?(count = 3) db =
   let keys = List.init count (Printf.sprintf "k%d") in
-  let records = table (List.map (fun key -> (key, record size)) keys) in
+  let data = record size in
+  let records = table (List.map (fun key -> (key, data)) keys) in
   let t =
     Response.create
       (context ?address ?closed db)
@@ -179,16 +180,31 @@ let start_large ?address ?closed ?before ?(size = 300_000) ?(count = 3) db =
 
 let next t = Response.next t ~max_length:Response.max_piece
 
+(* how long it took *)
+let time f =
+  let started = Unix.gettimeofday () in
+  let%lwt _ = f () in
+  Lwt.return (Unix.gettimeofday () -. started)
+
 (* only a few have their records in the memory, and a client that doesn't ask for more
    doesn't keep others waiting *)
 let test_turns db () =
-  let start i = fst (start_large db ~address:(Printf.sprintf "10.0.0.%d" i)) in
-  let clients = List.init (Response.turns.max + 2) start in
-  let started = Unix.gettimeofday () in
-  let%lwt _ = Lwt_list.map_p next clients in
-  let elapsed = Unix.gettimeofday () -. started in
-  check bool "the last two had to wait" true (elapsed > 0.08) ;
-  check bool "but not for long" true (elapsed < 1.) ;
+  let start i =
+    start_large db ~size:100_000 ~address:(Printf.sprintf "10.0.0.%d" i) |> fst
+  in
+  let first = List.init Response.turns.max start in
+  let last = List.map start [100; 101] in
+  let clients = first @ last in
+  let has_turn (t : string Response.t) = t.turn.is_running in
+  let%lwt () = Lwt_unix.sleep 0.001 in
+  let%lwt _ = Lwt_list.map_p next first in
+  check bool "nobody else needs their turns" true (List.for_all has_turn first) ;
+  let%lwt times = Lwt_list.map_p (fun t -> time (fun () -> next t)) last in
+  check bool "the last two don't have to wait for long" true
+    (List.for_all (fun time -> time < 0.09) times) ;
+  check bool "they have a turn" true (List.for_all has_turn last) ;
+  check int "but only two others lost theirs" (Response.turns.max - 2)
+    (List.length (List.filter has_turn first)) ;
   let%lwt () = Lwt_unix.sleep 0.2 in
   nothing_left () ;
   List.iter
@@ -216,32 +232,109 @@ let test_turns db () =
   let%lwt () = Lwt_unix.sleep 0.2 in
   nothing_left () ; Lwt.return_unit
 
-let test_long_turns db () =
-  (* one that always asks for more also has to let others go on *)
-  let greedy, _ = start_large db ~size:3_000_000 ~count:20 in
+(* addresses in the same /48 take turns as a group *)
+let test_many_addresses db () =
   let is_over = ref false in
-  let reading =
+  let slow i =
+    let address = Printf.sprintf "2001:db8:1:%x::1" i in
+    let t, _ = start_large db ~address ~size:900_000 ~count:20 in
     let rec read () =
       if !is_over then Lwt.return_unit
       else
-        let%lwt _ = next greedy in
-        let%lwt () = Lwt_unix.sleep 0.01 in
+        let%lwt _ = next t in
+        let%lwt () = Lwt_unix.sleep 0.05 in
         read ()
     in
     read ()
   in
-  let%lwt () = Lwt_unix.sleep 0.05 in
-  check int "is reading" 1 (List.length Response.turns.running) ;
-  let other, _ = start_large db in
-  let started = Unix.gettimeofday () in
-  let%lwt _ = next other in
-  let elapsed = Unix.gettimeofday () -. started in
-  check bool "had to wait" true (elapsed > 0.3) ;
-  check bool "for a turn" true (elapsed < 1.5) ;
+  let slow = List.init 300 slow in
+  let%lwt () = Lwt_unix.sleep 0.3 in
+  check int "all turns are taken" Response.turns.max
+    (List.length Response.turns.running) ;
+  check int "they're one group" 1 (List.length Response.turns.waiting) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun address ->
+        let t, _ = start_large db ~address in
+        let%lwt elapsed =
+          time (fun () -> read_all t ~max_length:Response.max_piece)
+        in
+        if elapsed > 0.3 then failf "%s had to wait for %.2f s" address elapsed ;
+        Lwt.return_unit )
+      ["10.0.0.1"; "2001:db8:2::1"; "10.0.0.1"]
+  in
   is_over := true ;
-  let%lwt () = reading in
+  let%lwt () = Lwt.join slow in
   let%lwt () = Lwt_unix.sleep 0.2 in
   nothing_left () ; Lwt.return_unit
+
+(* a turn ends after a while when others are waiting *)
+let test_long_turns db () =
+  let is_over = ref false in
+  let quick =
+    List.init Response.turns.max (fun i ->
+        start_large db ~size:3_000_000 ~count:40
+          ~address:(Printf.sprintf "10.0.0.%d" i)
+        |> fst )
+  in
+  let rec read (t : string Response.t) =
+    if !is_over || t.is_done then Lwt.return_unit
+    else
+      let%lwt _ = next t in
+      let%lwt () = Lwt_unix.sleep 0.001 in
+      read t
+  in
+  let%lwt () = Lwt_unix.sleep 0.001 in
+  let reading = List.map read quick in
+  let%lwt () = Lwt_unix.sleep 0.03 in
+  check int "all turns are taken" Response.turns.max
+    (List.length Response.turns.running) ;
+  let other, _ = start_large db in
+  let%lwt elapsed = time (fun () -> next other) in
+  if elapsed < 0.1 || elapsed > 0.6 then failf "had to wait for %.3f s" elapsed ;
+  is_over := true ;
+  let%lwt () = Lwt.join reading in
+  let%lwt () = Lwt_unix.sleep 0.2 in
+  nothing_left () ;
+  (* without others, there's no reason to read anything again *)
+  let reads = ref 0 in
+  let before () = incr reads ; Lwt.return_unit in
+  let t, _ = start_large db ~before ~size:3_000_000 ~count:1 in
+  let%lwt _ =
+    read_all t ~max_length:200_000 ~between:(fun () -> Lwt_unix.sleep 0.03)
+  in
+  check int "one read" 1 !reads ;
+  nothing_left () ;
+  Lwt.return_unit
+
+(* everything else goes on while a large record is turned into json *)
+let test_pauses db () =
+  let data = Dag_cbor.encode (`Array (Array.make 5_000_000 (`Integer 0L))) in
+  let t =
+    Response.create (context db) ["a"]
+      ~entries:[Some (entry ~key:"a" (Some data))]
+      ~read:(fun ~on_start:_ -> fail "nothing to read")
+  in
+  let others = ref 0 and is_over = ref false in
+  let rec other () =
+    if !is_over then Lwt.return_unit
+    else
+      let%lwt () = Lwt.pause () in
+      incr others ; other ()
+  in
+  let other = other () in
+  let rec read () =
+    let%lwt _ = next t in
+    if t.is_done then Lwt.return_unit else read ()
+  in
+  let%lwt elapsed = time read in
+  is_over := true ;
+  let%lwt () = other in
+  let expected = Float.to_int (elapsed /. 0.02) in
+  if !others < expected then
+    failf "others only went on %d times in %.3f s" !others elapsed ;
+  nothing_left () ;
+  Lwt.return_unit
 
 (* a database that's in use for longer doesn't take turns away from others *)
 let test_busy_database db () =
@@ -381,9 +474,7 @@ let test_many_waiting db () =
   check int "a small one" 200 (Dream.status_to_int (Dream.status response)) ;
   Lwt.wakeup set_free () ;
   (* nobody reads these, so each has to let go first *)
-  Response.max_idle := 0.001 ;
   let%lwt responses = Lwt.all waiting in
-  Response.max_idle := 0.1 ;
   List.iter
     (fun response ->
       check int "ok" 200 (Dream.status_to_int (Dream.status response)) )
@@ -618,15 +709,81 @@ let test_damaged db store () =
   let%lwt _ = list_records db ~status:500 in
   let%lwt _ = get_record db (rkey 99) ~status:500 in
   let%lwt _ = get_record db (rkey 0) in
-  (* and one that's too large for the memory *)
-  let%lwt () = put store (rkey 99) (text (User_store.max_record_size - 100)) in
-  let%lwt _ = get_record db (rkey 99) in
-  let%lwt () = put store (rkey 99) (text User_store.max_record_size) in
-  let%lwt _ = list_records db ~status:500 in
-  let%lwt _ = get_record db (rkey 99) ~status:500 in
   let%lwt () = put store (rkey 99) (text 3) in
   let%lwt _ = list_records db in
   nothing_left () ; Lwt.return_unit
+
+let records_of page = Yojson.Safe.Util.(member "records" page |> to_list)
+
+(* the ones around a record that's too large are still sent *)
+let test_too_large db store () =
+  let%lwt () = put store (rkey 99) (text (User_store.max_record_size - 100)) in
+  let%lwt _ = get_record db (rkey 99) in
+  let%lwt () = put store (rkey 99) (text User_store.max_record_size) in
+  let%lwt error = get_record db (rkey 99) ~status:500 in
+  check string "why" "the record is too large"
+    Yojson.Safe.Util.(member "message" error |> to_string) ;
+  let%lwt () = put store (rkey 98) (text 200_000) in
+  let%lwt last = expected store (rkey 98) in
+  let%lwt page = list_records db ~fields:[("limit", "2")] in
+  check bool "the other one" true
+    (List.equal Yojson.Safe.equal
+       (List.map Yojson.Safe.sort (records_of page))
+       [Yojson.Safe.sort last] ) ;
+  let%lwt page = list_records db ~fields:[("limit", "1")] in
+  check int "nothing else on this page" 0 (List.length (records_of page)) ;
+  check string "the next one starts after it"
+    (rkey 99 ^ path (rkey 99))
+    Yojson.Safe.Util.(member "cursor" page |> to_string) ;
+  let%lwt () = put store (rkey 99) (text 3) in
+  let%lwt () = put store (rkey 98) (text 3) in
+  nothing_left () ; Lwt.return_unit
+
+(* a page ends when its account is deactivated *)
+let test_deactivated db store () =
+  let%lwt () = put store (rkey 98) (text 900_000) in
+  let targets =
+    [ ( Api.Repo.ListRecords.handler
+      , Printf.sprintf
+          "/xrpc/com.atproto.repo.listRecords?repo=%s&collection=%s" did
+          collection )
+    ; ( Api.Repo.GetRecord.handler
+      , Printf.sprintf
+          "/xrpc/com.atproto.repo.getRecord?repo=%s&collection=%s&rkey=%s" did
+          collection (rkey 98) ) ]
+  in
+  let is_whole response =
+    let%lwt body = Dream.body response in
+    Lwt.return
+      ( match Yojson.Safe.from_string body with
+      | _ ->
+          true
+      | exception _ ->
+          false )
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (handler, target) ->
+        let start () =
+          let%lwt response =
+            handler ({req= Dream.request ~target ""; db} : Xrpc.init)
+          in
+          check int "started" 200 (Dream.status_to_int (Dream.status response)) ;
+          let%lwt () = Lwt_unix.sleep 0.15 in
+          nothing_left () ; Lwt.return response
+        in
+        let%lwt response = start () in
+        let%lwt whole = is_whole response in
+        check bool "can wait" true whole ;
+        let%lwt response = start () in
+        let%lwt () = Data_store.deactivate_actor did db in
+        let%lwt whole = is_whole response in
+        check bool "ends" false whole ;
+        let%lwt () = Data_store.activate_actor did db in
+        nothing_left () ; Lwt.return_unit )
+      targets
+  in
+  put store (rkey 98) (text 3)
 
 (* a page of large records *)
 let test_memory db store () =
@@ -684,7 +841,9 @@ let () =
       , [ test "pieces" test_pieces
         ; test "without records" test_without_records
         ; test "turns" test_turns
+        ; test "many addresses" test_many_addresses
         ; test "long turns" test_long_turns
+        ; test "pauses" test_pauses
         ; test "busy database" test_busy_database
         ; test "changes in between" test_changes
         ; test "errors" test_errors
@@ -694,4 +853,6 @@ let () =
       , [ test "list and get" (fun db -> test_list_records db store)
         ; test "bytes" (fun db -> test_bytes db store)
         ; test "damaged records" (fun db -> test_damaged db store)
+        ; test "too large" (fun db -> test_too_large db store)
+        ; test "deactivated account" (fun db -> test_deactivated db store)
         ; test "memory" (fun db -> test_memory db store) ] ) ]

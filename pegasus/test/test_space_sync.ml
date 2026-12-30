@@ -2295,10 +2295,9 @@ let whole_or_none body = try Some (Json.from_string body) with _ -> None
 (* others take all the turns there are for large responses, until they're told to stop *)
 let hold_turns () =
   let turns =
-    List.init Record_response.turns.max (fun i : Util.Turns.turn ->
-        { turns= Record_response.turns
-        ; owner= Printf.sprintf "someone %d" i
-        ; is_running= false } )
+    List.init Record_response.turns.max (fun i ->
+        Util.Turns.create_turn Record_response.turns
+          ~owner:(Printf.sprintf "someone %d" i) )
   in
   let%lwt () = Lwt_list.iter_s Util.Turns.start turns in
   Lwt.return (fun () -> List.iter Util.Turns.stop turns)
@@ -2423,7 +2422,9 @@ let test_replaced_versions db =
   in
   check (list bool) "only one of them"
     [false; false; false; false; false; true]
-    (List.map Option.is_some found) ;
+    (List.map
+       (function User_store.Types.Stored _ -> true | _ -> false)
+       found ) ;
   no_turns_left () ;
   Lwt.return_unit
 
@@ -2497,6 +2498,163 @@ let test_changes_while_sending db =
   let_go () ;
   let%lwt found = Lwt.bind reading error_of in
   check result "deleted" (400, "RecordNotFound") found ;
+  no_turns_left () ;
+  Lwt.return_unit
+
+(* a page ends together with the access that it was requested with *)
+let test_access_ends db =
+  let jti token =
+    let _, payload = Result.get_ok (Jwt.decode_jwt token) in
+    text "jti" payload
+  in
+  let token headers =
+    List.assoc "Authorization" headers
+    |> String.split_on_char ' ' |> Mist.Util.last |> Option.get
+  in
+  let revoked =
+    let reader = get_credential lobby in
+    let revoke () =
+      Data_store.revoke_space_credentials ~space:lobby
+        ~until:(Util.Time.now_s () + 3600)
+        [jti reader.credential]
+        db
+    in
+    (Fun.const (sign reader), revoke)
+  in
+  let expired () =
+    let now = Util.Time.now_s () and key = new_key () in
+    let credential =
+      Jwt.sign_jwt
+        ~typ:Token.(typ Credential)
+        ~kid:"#atproto" ~signing_key:(k256 forum_key)
+        (`Assoc
+           [ ("iss", `String forum)
+           ; ("sub", `String lobby)
+           ; ("cnf", `Assoc [("kid", `String (did_key key))])
+           ; ("iat", `Int (now - 60)) (* clocks can be 5 s apart *)
+           ; ("exp", `Int (now - 3))
+           ; ("jti", `String "expires soon") ] )
+    in
+    ( Fun.const (sign {credential; key})
+    , fun () -> Lwt_unix.sleep (Float.of_int (now + 2) -. Unix.gettimeofday ())
+    )
+  in
+  let signed_out =
+    let headers = my_headers () in
+    ( Fun.const headers
+    , fun () -> Data_store.revoke_token db ~did ~jti:(jti (token headers)) )
+  in
+  let app_signed_out =
+    ( (fun target ->
+        auth_headers
+          (App
+             (Printf.sprintf "space:%s?authority=*&action=read_self" space_type)
+          )
+          ~method_:`GET ~target )
+    , fun () ->
+        (* tokens only have whole seconds *)
+        let%lwt () = Lwt_unix.sleep 1.1 in
+        Oauth.Dpop.revoke_tokens_for_did did ;
+        Lwt.return_unit )
+  in
+  let%lwt () = put_big db big >|= ignore in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, (headers, end_access)) ->
+        let start (method_, fields) =
+          let%lwt mac =
+            match profile_of method_ with
+            | Some profile ->
+                Lwt.map
+                  (fun (header, _) -> [header])
+                  (ask_for_mac db profile ())
+            | None ->
+                Lwt.return []
+          in
+          let headers = mac @ headers ("/xrpc/com.atproto.space." ^ method_) in
+          let%lwt response =
+            request ~auth:(Headers headers) ~query:(query_of fields) db method_
+          in
+          check int
+            (name ^ ": " ^ method_)
+            200
+            (Dream.status_to_int (Dream.status response)) ;
+          Lwt.return (method_, response)
+        in
+        let methods =
+          [ ("getRecord", at lobby big [])
+          ; ("listRecords", in_repo lobby [])
+          ; ("listRepoOps", in_repo lobby []) ]
+        in
+        let finish expected (method_, response) =
+          let%lwt body = Dream.body response in
+          check bool
+            (Printf.sprintf "%s: all of %s" name method_)
+            expected
+            (Option.is_some (whole_or_none body)) ;
+          Lwt.return_unit
+        in
+        let%lwt responses = Lwt_list.map_s start methods in
+        let%lwt () = Lwt_unix.sleep 0.15 in
+        no_turns_left () ;
+        let%lwt () = Lwt_list.iter_s (finish true) responses in
+        let%lwt responses = Lwt_list.map_s start methods in
+        let%lwt () = Lwt_unix.sleep 0.15 in
+        no_turns_left () ;
+        let%lwt () = end_access () in
+        let%lwt () = Lwt_list.iter_s (finish false) responses in
+        no_turns_left () ; Lwt.return_unit )
+      [ ("revoked", revoked)
+      ; ("expired", expired ())
+      ; ("signed out", signed_out)
+      ; ("app", app_signed_out) ]
+  in
+  Hashtbl.remove Oauth.Dpop.revocation_cache did ;
+  Lwt.return_unit
+
+(* a record that can't be read doesn't keep anyone from the other ones *)
+let test_too_large db =
+  let paths = List.map (( ^ ) "com.example.post/") ["a"; "b"; "c"] in
+  let%lwt () =
+    Lwt_list.iter_s (fun path -> put db lobby path >|= ignore) paths
+  in
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    Util.Sqlite.use_pool store.db (fun conn ->
+        let module C = (val conn : Caqti_lwt.CONNECTION) in
+        C.exec
+          Caqti_request.Infix.(
+            Caqti_type.(int ->. unit)
+              ~oneshot:true
+              "UPDATE space_record SET data = zeroblob(?) WHERE path LIKE '%/b'" )
+          (User_store.max_record_size + 1) )
+  in
+  (* what has a value on all of the pages *)
+  let rec read_all ?(cursor = []) name kind =
+    let%lwt page = succeed db name (in_repo lobby cursor) in
+    let items =
+      List.map
+        (fun item -> (text "rkey" item, member "value" item <> `Null))
+        Json.Util.(to_list (member kind page))
+    in
+    match member "cursor" page with
+    | `Null ->
+        Lwt.return items
+    | cursor ->
+        read_all ~cursor:[("cursor", cursor)] name kind
+        |> Lwt.map (List.append items)
+  in
+  let expect = check (list (pair string bool)) in
+  let%lwt found = read_all "listRecords" "records" in
+  expect "listRecords" [("c", true); ("a", true)] found ;
+  let%lwt found = read_all "listRepoOps" "ops" in
+  expect "listRepoOps" [("a", true); ("b", false); ("c", true)] found ;
+  let%lwt response =
+    request ~auth:me db "getRecord"
+      ~query:(query_of (at lobby "com.example.post/b" []))
+  in
+  let%lwt found = error_of response in
+  check result "getRecord" (500, "InternalServerError") found ;
   no_turns_left () ;
   Lwt.return_unit
 
@@ -2581,4 +2739,6 @@ let () =
     ; ( "large records"
       , [ test "pages" test_large_records
         ; test "replaced versions" test_replaced_versions
-        ; test "changes meanwhile" test_changes_while_sending ] ) ]
+        ; test "changes meanwhile" test_changes_while_sending
+        ; test "access that ends" test_access_ends
+        ; test "too large" test_too_large ] ) ]

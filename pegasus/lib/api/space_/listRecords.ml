@@ -20,12 +20,16 @@ let handler =
         let collection, rkey = Option.get (Space.Store.split_path path) in
         {collection; rkey; cid= Cid.to_string cid; value= None}
       in
-      let view path (record : User_store.Types.block option) =
-        Option.map
-          (fun ({cid; _} : User_store.Types.block) ->
-            Record_response.entry_of_json ?record
-              (record_to_yojson (view_cid path cid)) )
-          record
+      let view path : User_store.Types.stored_record -> _ = function
+        | Stored ({cid; _} as record) ->
+            record_to_yojson (view_cid path cid)
+            |> Record_response.entry_of_json ~record
+            |> Option.some
+        | Too_large ->
+            Record_response.log_too_large path ~did:repo ;
+            None
+        | Not_found ->
+            None
       in
       let find path = Some (path, None) in
       let%lwt page, is_last, entries =

@@ -11,10 +11,15 @@ let handler =
       let mac = Macs.parse_request ctx Record in
       let path = collection ^ "/" ^ rkey in
       let uri = Writes.record_uri space ~did:repo ~collection ~rkey in
-      let view cid =
-        Option.map (fun record ->
+      let view cid : User_store.Types.stored_record -> _ = function
+        | Stored record ->
             output_to_yojson {uri; cid= Cid.to_string cid; value= `Null}
-            |> Record_response.entry_of_json ~record )
+            |> Record_response.entry_of_json ~record
+            |> Option.some
+        | Too_large ->
+            Record_response.too_large ()
+        | Not_found ->
+            None
       in
       let find cid = Some (path, Some cid) in
       let rec respond ~attempts =
