@@ -1123,6 +1123,14 @@ let test_finished_meanwhile db state client =
   let%lwt () =
     expect_not_unfinished (fun () -> Spaces.accept_problems state db)
   in
+  (* that isn't taken for something that's wrong with an archive *)
+  (instead := fun _ _ -> None) ;
+  let%lwt () =
+    expect_not_unfinished (fun () ->
+        Remote_spaces.fetch_archive client ~nsid:"com.atproto.space.getRepo"
+          ~params:[("space", lobby); ("repo", did)]
+          (fun _ -> Lwt.fail Remote_spaces.Not_unfinished) )
+  in
   (* a move that's over isn't started over, or the person isn't told what's missing *)
   let%lwt () = execute "UPDATE moving_space SET problem = 'x'" in
   let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
