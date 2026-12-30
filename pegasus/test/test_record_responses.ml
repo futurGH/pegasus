@@ -78,7 +78,7 @@ let whole entries =
   Printf.sprintf {|{"cursor":"c","records":[%s]}|} (String.concat "," entries)
 
 let nothing_left () =
-  check (list string) "nobody has a turn" [] Response.turns.running ;
+  check int "nobody has a turn" 0 (List.length Response.turns.running) ;
   check int "nobody waits" 0 (List.length Response.turns.waiting)
 
 (* for clients that go on reading next to a test, until it's over or has failed *)

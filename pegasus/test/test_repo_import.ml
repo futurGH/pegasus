@@ -222,7 +222,7 @@ let test_any_order repo =
   let%lwt expected = saved repo in
   check int "records" 1506 (List.length expected.records) ;
   check int "blobs" 29 (List.length expected.blobs) ;
-  let%lwt stream = Repository.export_car repo in
+  let stream = Repository.export_car repo in
   let%lwt roots, blocks = Car.read_car_stream stream in
   let%lwt blocks = Lwt_seq.to_list blocks in
   let root = List.hd roots in
