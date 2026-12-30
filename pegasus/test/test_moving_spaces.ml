@@ -791,6 +791,27 @@ let test_list _db _state client =
        ; "b ?+ -"
        ; "x - -" ] )
 
+(* accounts on other servers that aren't there *)
+let describe_owner = Printf.sprintf "an account we couldn't verify (%s)"
+
+(* like the last step does it *)
+let sum_up state client db =
+  let%lwt () = Spaces.expect_end state in
+  Spaces.summarize state client db
+
+(* what the person is told when they come back to the page after the move *)
+let check_left ?(is_complete = false) db why expected =
+  let%lwt (left : Spaces.left) = Spaces.describe_left ~did db in
+  check
+    (pair bool (list string))
+    (why ^ ": for whoever comes back")
+    (is_complete, expected)
+    (left.is_complete, left.notices) ;
+  Lwt.return_unit
+
+let refuse_list ?status error name _ =
+  if name = "listSpaces" then Some (xrpc_error ?status error) else None
+
 (* it isn't known what there is, so it's the person who has to say how to go on *)
 let test_unlisted db state client =
   put_there own (mine ()) ;
@@ -803,12 +824,12 @@ let test_unlisted db state client =
     state.spaces.unlisted ;
   let%lwt problems = Spaces.describe_problems state db in
   check (option string) "on the page" state.spaces.unlisted problems.unlisted ;
-  let%lwt accepted = Spaces.accept_problems state db >|= Option.get in
+  let%lwt accepted = Spaces.accept_problems state db >|= Result.get_ok in
   check bool "is written down" true accepted.unlisted_accepted ;
   let%lwt after =
     copy db {state with spaces= accepted} client "all copied" ~is_last:true
   in
-  let%lwt {is_complete; notices; _} = Spaces.summarize after client db in
+  let%lwt {is_complete; notices; _} = sum_up after client db in
   check bool "something can be missing" false is_complete ;
   check (list string) "notices"
     [ "We couldn't find out if your account has spaces on your old PDS. If it \
@@ -820,6 +841,92 @@ let test_unlisted db state client =
   check bool "known now" false state.spaces.unlisted_accepted ;
   check_records own (posts 3)
 
+(* the ones that failed before the move was started again aren't here, even if nothing says
+   that they've failed *)
+let test_unlisted_again db state client =
+  let half = uri "half" in
+  put_there own (mine ()) ;
+  put_there half (mine ()) ;
+  put_there diary (mine ()) ;
+  put_there lobby (theirs ()) ;
+  let refuse name space =
+    if space = diary || space = lobby || (space = half && name = "getRepo") then
+      Some (xrpc_error ~status:`Bad_Gateway "Oops")
+    else None
+  in
+  let lounges =
+    ["com.example.forum/diary"; "com.example.forum/half"]
+    @ ["com.example.forum/lobby, which belongs to " ^ describe_owner forum]
+  in
+  let start_over ~retries (state : State.t) =
+    instead := refuse ;
+    let%lwt state =
+      copy db {state with spaces= State.no_spaces} client "some failed"
+    in
+    check (pair int int) "before" (1, 4)
+      (state.spaces.copied, state.spaces.total) ;
+    let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
+    instead := refuse_list "Oops" ;
+    let%lwt state =
+      copy db {state with spaces= State.no_spaces} client "not listed"
+    in
+    check (pair int int) "after" (1, 4) (state.spaces.copied, state.spaces.total) ;
+    let%lwt problems = Spaces.describe_problems state db in
+    check (pair int int) "on the page" (3, 4) (problems.failed, problems.total) ;
+    check
+      (list (pair string (list string)))
+      "which ones"
+      [("Not copied yet.", lounges)]
+      (List.map
+         (fun ({reason; names; _} : Page.space_group) -> (reason, names))
+         problems.groups ) ;
+    if retries then copy db (retry state) client "not listed"
+    else Lwt.return state
+  in
+  let%lwt state = start_over state ~retries:false in
+  let%lwt state = start_over state ~retries:true in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
+  let%lwt state =
+    copy db {state with spaces} client "all copied" ~is_last:true
+  in
+  let%lwt {is_complete; notices; last_changes; _} = sum_up state client db in
+  check bool "isn't complete" false is_complete ;
+  check bool "is known already" true (last_changes = Up_to_date) ;
+  let left =
+    "3 spaces couldn't be copied completely from your old PDS: "
+    ^ String.concat "; " lounges ^ "."
+  in
+  let unlisted =
+    "We couldn't find out if your old PDS has something new in your spaces \
+     that isn't here."
+  in
+  check (list string) "notices"
+    ["Your space has moved here too."; left; unlisted]
+    notices ;
+  let%lwt () = Spaces.forget_finished ~did in
+  let%lwt () = check_left db "which ones" [left] in
+  let%lwt known = list_known state in
+  check int "only those" 3 (List.length known) ;
+  (* they're only taken for copied once they are *)
+  let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
+  (instead := fun _ _ -> None) ;
+  let%lwt state =
+    copy db {state with spaces= State.no_spaces} client "all copied"
+  in
+  let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
+  instead := refuse_list "Oops" ;
+  let%lwt state =
+    copy db {state with spaces= State.no_spaces} client "not listed"
+  in
+  let%lwt problems = Spaces.describe_problems state db in
+  check (pair int int) "all are here" (0, 4) (problems.failed, problems.total) ;
+  (* until another tool brings something else here *)
+  let%lwt () = import_here db lobby ~records:(posts 1) in
+  let%lwt state = copy db (retry state) client "not listed" in
+  let%lwt problems = Spaces.describe_problems state db in
+  check int "not that one" 1 problems.failed ;
+  Lwt.return_unit
+
 (* a server that says it doesn't have spaces, after it had some *)
 let test_not_there_anymore db state client =
   put_there own (mine ()) ;
@@ -830,9 +937,6 @@ let test_not_there_anymore db state client =
     (Some "Your current PDS says now that it doesn't have spaces.")
     state.spaces.unlisted ;
   check_records own (posts 3)
-
-(* accounts on other servers that aren't there *)
-let describe_owner = Printf.sprintf "an account we couldn't verify (%s)"
 
 (* going on without some *)
 
@@ -866,8 +970,13 @@ let test_accept db state client =
   put_there lounge (theirs ~at:3 ()) ;
   let%lwt other = copy db (retry state) client "some failed" in
   let%lwt accepted = Spaces.accept_problems state db in
-  check bool "has to look again" true (accepted = None) ;
-  let%lwt accepted = Spaces.accept_problems other db >|= Option.get in
+  let again = Result.get_error accepted in
+  check (pair int int) "has to look again" (1, 3) (again.copied, again.total) ;
+  check bool "stops there" true (again.step = Blocked) ;
+  check bool "the same as there" true (again.copied = other.spaces.copied) ;
+  let%lwt accepted =
+    Spaces.accept_problems {state with spaces= again} db >|= Result.get_ok
+  in
   let state = {state with spaces= accepted} in
   check bool "goes on" true (accepted.step = Copied) ;
   (* it's still tried once more in the end *)
@@ -878,7 +987,7 @@ let test_accept db state client =
     [("exportSpaceMeta", own); ("getRepo", lobby); ("getRepo", lounge)] ;
   let%lwt () = check_problem state lobby (Some reason) in
   let%lwt () = check_problem state lounge None in
-  let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+  let%lwt {is_complete; notices; _} = sum_up state client db in
   check bool "isn't complete" false is_complete ;
   let left =
     "1 space couldn't be copied completely from your old PDS: \
@@ -891,14 +1000,12 @@ let test_accept db state client =
     notices ;
   (* for whoever comes back to the page later *)
   let%lwt () = Spaces.forget_finished ~did in
-  let%lwt described = Spaces.describe_left ~did db in
-  check (option string) "still known" (Some left) described ;
+  let%lwt () = check_left db "still known" [left] in
   let%lwt known = list_known state in
   check int "only that one" 1 (List.length known) ;
   (* another move starts from the beginning *)
   let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
-  let%lwt described = Spaces.describe_left ~did db in
-  check (option string) "forgotten" None described ;
+  let%lwt () = check_left db "forgotten" [] ~is_complete:true in
   let%lwt _ =
     copy db {state with spaces= State.no_spaces} client "some failed"
   in
@@ -933,7 +1040,7 @@ let test_too_many_requests db state client =
   let%lwt () = check_problem state lobby (Some Spaces.too_many_requests) in
   check int "doesn't wait anymore" 0 state.spaces.wait_until ;
   (* once the person has gone on without it, nobody waits for it *)
-  let%lwt spaces = Spaces.accept_problems state db >|= Option.get in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
   let%lwt _ = copy db {state with spaces} client "all copied" ~is_last:true in
   Lwt.return_unit
 
@@ -963,7 +1070,7 @@ let test_no_patience db state client =
   let refuse_all _ = Dream.empty `Too_Many_Requests in
   (instead := fun name _ -> if name = "getRepo" then Some refuse_all else None) ;
   let%lwt state = copy db state client "unfinished" in
-  let%lwt spaces = Spaces.accept_problems state db >|= Option.get in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
   let state = {state with spaces} in
   let%lwt () = check_problem state lobby (Some Spaces.too_many_requests) in
   let%lwt () = check_problem state own (Some Spaces.too_many_requests) in
@@ -1110,7 +1217,7 @@ let test_finished_meanwhile db state client =
                    answer req ) ) ;
         let%lwt () = expect_not_unfinished (run state ~is_last:true) in
         let%lwt left = Spaces.describe_left ~did db in
-        check (option string) "no problems" None left ;
+        check (list string) "no problems" [] left.notices ;
         Data_store.Queries.deactivate_actor ~did
           ~deactivated_at:(Option.get state.deactivated_at)
         |> Util.Sqlite.use_pool db )
@@ -1135,7 +1242,7 @@ let test_finished_meanwhile db state client =
   let%lwt () = execute "UPDATE moving_space SET problem = 'x'" in
   let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
   let%lwt left = Spaces.describe_left ~did db in
-  check bool "is still told" true (Option.is_some left) ;
+  check int "is still told" 1 (List.length left.notices) ;
   Lwt.return_unit
 
 (* the account is only known to be deactivated since another time when somebody else than
@@ -1344,7 +1451,7 @@ let test_when_to_ask db state client =
   let%lwt () = check_records lobby (posts 10) in
   (* and those can't be left out *)
   let%lwt accepted = Spaces.accept_problems state db in
-  check bool "has to choose" true (accepted = None) ;
+  check bool "has to choose" true (Result.is_error accepted) ;
   let%lwt described = Spaces.describe_older_copies state db >|= Option.get in
   check (pair int int) "on the page"
     (min 10 (List.length expected), max 0 (List.length expected - 10))
@@ -1422,7 +1529,7 @@ let test_choose db state client =
   let%lwt is_done = choose [] in
   check bool "still none" true is_done ;
   (* as long as they aren't here, that's a problem, whatever happens now *)
-  let%lwt () = check_problem state diary (Some "It hasn't been copied yet.") in
+  let%lwt () = check_problem state diary (Some "Not copied yet.") in
   let%lwt () = check_problem state own None in
   let%lwt () = check_records diary (posts 10) in
   requests := [] ;
@@ -1494,7 +1601,7 @@ let test_choose db state client =
   deleted := [own] ;
   let%lwt state = copy db state client "all copied" ~is_last:true in
   let%lwt () = check_all "deleted there" in
-  let%lwt {notices; _} = Spaces.summarize state client db in
+  let%lwt {notices; _} = sum_up state client db in
   check (list string) "notices"
     [ "Your 2 spaces have moved here too, and so has what you wrote in 1 space \
        that belongs to someone else." ]
@@ -1535,7 +1642,7 @@ let test_question_gone db state client =
   put_there lobby (theirs ~records:(posts 10) ~at:5 ()) ;
   let%lwt state = copy db (retry state) client "some failed" in
   let%lwt () = check_undecided "none" state [] in
-  let%lwt spaces = Spaces.accept_problems state db >|= Option.get in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
   let%lwt state =
     copy db {state with spaces} client "all copied" ~is_last:true
   in
@@ -1679,11 +1786,11 @@ let test_chosen_but_missing db state client =
        else if space <> lobby then Some (xrpc_error "InvalidRequest")
        else None ) ;
   let%lwt state = copy db (retry state) client "unfinished" in
-  let%lwt spaces = Spaces.accept_problems state db >|= Option.get in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
   let%lwt state =
     copy db {state with spaces} client "all copied" ~is_last:true
   in
-  let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+  let%lwt {is_complete; notices; _} = sum_up state client db in
   check bool "isn't complete" false is_complete ;
   check bool "says so" true
     (List.exists (String.starts_with ~prefix:"3 spaces couldn't") notices) ;
@@ -1740,67 +1847,219 @@ let test_kept db state client =
   let%lwt () = check_records ~why:"deleted there" diary (posts 10) in
   let%lwt () = check_space ~why:"never was there" own true in
   let%lwt () = check_records lobby (posts 10) in
-  let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+  let%lwt {is_complete; notices; _} = sum_up state client db in
   check bool "complete" true is_complete ;
-  let names =
-    ["com.example.forum/diary"; "com.example.forum/own"]
-    @ ["com.example.forum/lobby, which belongs to " ^ describe_owner forum]
+  let start =
+    "2 spaces from when this account was here before weren't on your old PDS, \
+     and are still here: "
+  and rest =
+    ". If you deleted some of them there, please delete them here too."
   in
-  ( match notices with
-  | [notice] ->
-      let start =
-        "3 spaces from when this account was here before weren't on your old \
-         PDS, and are still here: "
-      and rest =
-        ". If you deleted some of them there, please delete them here too."
-      in
-      check bool "how many" true (String.starts_with ~prefix:start notice) ;
-      check bool "what to do" true (String.ends_with ~suffix:rest notice) ;
-      let length = String.length start in
-      String.sub notice length
-        (String.length notice - length - String.length rest)
-      |> Str.split (Str.regexp_string "; ")
-      |> List.sort compare
-      |> check (list string) "which ones" (List.sort compare names)
-  | notices ->
-      check int "notices" 1 (List.length notices) ) ;
-  Lwt.return_unit
+  let diary = "com.example.forum/diary" and own = "com.example.forum/own" in
+  check bool "own ones" true
+    (List.mem (List.hd notices)
+       [start ^ diary ^ "; " ^ own ^ rest; start ^ own ^ "; " ^ diary ^ rest] ) ;
+  (* only its owner can delete that one *)
+  check (list string) "someone else's"
+    [ "What you wrote in 1 space that belongs to someone else when this \
+       account was here before wasn't on your old PDS, and is still here: \
+       com.example.forum/lobby, which belongs to " ^ describe_owner forum
+      ^ ". If you deleted it there, please delete it here too, in the app that \
+         you wrote it with." ]
+    (List.tl notices) ;
+  (* that doesn't matter anymore once it's gone *)
+  let%lwt () = Spaces.forget_finished ~did in
+  check_left db "nothing" [] ~is_complete:true
 
 (* the end *)
 
+let show_changes : Spaces.last_changes -> string = function
+  | Up_to_date ->
+      "up to date"
+  | Behind ->
+      "behind"
+  | Unknown {has_spaces} ->
+      if has_spaces then "unknown" else "unknown, and there are none"
+
 let test_changed_too_late db state client =
+  let check_end why state (is_complete, expected_notices, changes) =
+    let%lwt (found : Spaces.summary) = sum_up state client db in
+    check
+      (triple bool (list string) string)
+      why
+      (is_complete, expected_notices, changes)
+      (found.is_complete, found.notices, show_changes found.last_changes) ;
+    Lwt.return_unit
+  in
+  (* the first one can also be from the last moments *)
+  let%lwt none = copy db state client "all copied" in
+  let%lwt () = check_end "none" none (true, [], "up to date") in
+  instead := refuse_list "Oops" ;
+  let%lwt () =
+    check_end "none before" none (false, [], "unknown, and there are none")
+  in
+  (instead := fun _ _ -> Some (fun _ -> Dream.empty `Not_Found)) ;
+  let%lwt () = check_end "not even spaces" none (true, [], "up to date") in
+  (instead := fun _ _ -> None) ;
   put_there own (mine ()) ;
+  let%lwt () = check_end "a new one" none (false, [], "behind") in
   put_there lobby (theirs ()) ;
   let%lwt state = copy db state client "all copied" in
-  let summarize () =
-    let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
-    Lwt.return (is_complete, notices)
-  in
-  let check why expected found =
-    check (pair bool (list string)) why expected found
-  in
   let moved =
     "Your space has moved here too, and so has what you wrote in 1 space that \
      belongs to someone else."
   in
-  let%lwt found = summarize () in
-  check "complete" (true, [moved]) found ;
-  let too_late =
-    "Something changed in your spaces on your old PDS in the last moments of \
-     the move, and it isn't here."
-  in
+  let%lwt () = check_end "complete" state (true, [moved], "up to date") in
   put_there own (mine ~at:8 ()) ;
-  let%lwt found = summarize () in
-  check "not anymore" (false, [moved; too_late]) found ;
+  let%lwt () = check_end "not anymore" state (false, [moved], "behind") in
   put_there own (mine ()) ;
   put_there lobby (theirs ~at:8 ()) ;
-  let%lwt found = summarize () in
-  check "in someone else's" (false, [moved; too_late]) found ;
-  (* it does if this server can't tell *)
+  let%lwt () = check_end "in someone else's" state (false, [moved], "behind") in
+  (* without the list, nobody knows *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (why, answer) ->
+        (instead :=
+           fun name _ -> if name = "listSpaces" then Some answer else None ) ;
+        check_end why state (false, [moved], "unknown") )
+      [ ("an error", xrpc_error "Oops")
+      ; ("busy", xrpc_error ~status:`Bad_Gateway "Oops")
+      ; ("too many requests", fun _ -> Dream.empty `Too_Many_Requests)
+      ; ("not signed in", xrpc_error ~status:`Unauthorized "AuthMissing")
+      ; ("no spaces anymore", fun _ -> Dream.empty `Not_Found)
+      ; ("nonsense", respond_json (`Assoc [("spaces", `String "x")])) ]
+  in
+  (* it's asked again if that can help *)
+  let is_first = ref true in
+  (instead :=
+     fun name _ ->
+       if name = "listSpaces" && !is_first then (
+         is_first := false ;
+         Some (xrpc_error ~status:`Bad_Gateway "Oops") )
+       else None ) ;
+  let%lwt () = check_end "once" state (false, [moved], "behind") in
+  (* the person has gone on without knowing it before *)
+  instead := refuse_list "Oops" ;
+  let%lwt unlisted = copy db (retry state) client "not listed" in
+  let%lwt spaces = Spaces.accept_problems unlisted db >|= Result.get_ok in
+  let%lwt () =
+    check_end "known already" {unlisted with spaces}
+      ( false
+      , [ moved
+        ; "We couldn't find out if your old PDS has something new in your \
+           spaces that isn't here." ]
+      , "up to date" )
+  in
+  (* the old account stays active if this server can't tell *)
   let%lwt () = execute "DROP TABLE moving_space" in
-  let%lwt is_complete, notices = summarize () in
-  Alcotest.(check bool) "the old account stays active" false is_complete ;
-  Alcotest.(check int) "says so" 1 (List.length notices) ;
+  let%lwt {is_complete; notices; copied; _} =
+    Spaces.summarize state client db
+  in
+  check bool "can't tell" false is_complete ;
+  let unknown =
+    ["We couldn't find out if everything in your spaces is here."]
+  in
+  check (list string) "says so" unknown notices ;
+  check int "none" 0 (List.length copied) ;
+  check_left db "can't tell" unknown
+
+(* what the page says about that, together with the public repo *)
+let test_last_changes () =
+  let check why repo spaces expected =
+    check (list string) why expected (Migrate.describe_last_changes repo spaces)
+  in
+  let known = Spaces.Unknown {has_spaces= true}
+  and none = Spaces.Unknown {has_spaces= false} in
+  let posted =
+    "Something changed on your old PDS in the last moments of the move, for \
+     example because you posted, and it isn't here."
+  and repo_unknown =
+    "We couldn't check if something changed on your old PDS in the last \
+     moments of the move, for example because you posted."
+  and both_unknown =
+    "We couldn't check if something changed on your old PDS in the last \
+     moments of the move, for example because you posted, or because an app \
+     saved something in one of your spaces."
+  and written =
+    "Something changed in your spaces on your old PDS in the last moments of \
+     the move, and it isn't here."
+  and spaces_unknown =
+    "We couldn't check if something changed in your spaces on your old PDS in \
+     the last moments of the move."
+  and none_known =
+    "We couldn't check if an app made a space for you on your old PDS in the \
+     last moments of the move. Spaces are where some apps keep what you share \
+     with certain people instead of everyone."
+  in
+  check "nothing" `Up_to_date Up_to_date [] ;
+  check "posted" `Behind Up_to_date [posted] ;
+  check "written" `Up_to_date Behind [written] ;
+  check "both" `Behind Behind [posted; written] ;
+  check "repo" `Unknown Up_to_date [repo_unknown] ;
+  check "repo, and written" `Unknown Behind [repo_unknown; written] ;
+  check "spaces" `Up_to_date known [spaces_unknown] ;
+  check "spaces, and posted" `Behind known [posted; spaces_unknown] ;
+  check "none" `Up_to_date none [none_known] ;
+  check "none, and posted" `Behind none [posted; none_known] ;
+  (* the server just doesn't answer *)
+  check "neither" `Unknown known [both_unknown] ;
+  check "neither, and none" `Unknown none [repo_unknown]
+
+(* something can have been posted in the last moments too *)
+let test_repo_changed _ _ client =
+  let asked = ref 0 in
+  let look ?max_duration ?(head = Some "a") answer =
+    asked := 0 ;
+    Hashtbl.replace answers "/xrpc/com.atproto.sync.getLatestCommit" (fun req ->
+        incr asked ; answer req ) ;
+    Migrate.Remote.look_for_changes ?max_duration ~did ~head client
+    >|= function
+    | `Up_to_date ->
+        ("up to date", !asked)
+    | `Behind ->
+        ("behind", !asked)
+    | `Unknown ->
+        ("unknown", !asked)
+  in
+  let answer =
+    respond_json (`Assoc [("cid", `String "a"); ("rev", `String (rev 1))])
+  in
+  let check why expected found =
+    let%lwt found = found in
+    check (pair string int) why expected found ;
+    Lwt.return_unit
+  in
+  let%lwt () = check "the same" ("up to date", 1) (look answer) in
+  let%lwt () =
+    check "another one" ("behind", 1) (look answer ~head:(Some "b"))
+  in
+  let%lwt () = check "none here" ("behind", 1) (look answer ~head:None) in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (why, answer) -> check why ("unknown", 3) (look answer))
+      [ ("an error", xrpc_error ~status:`Internal_Server_Error "Oops")
+      ; ("refused", xrpc_error "InvalidRequest")
+      ; ("nonsense", respond "x") ]
+  in
+  let%lwt () =
+    check "only once" ("up to date", 2)
+      (look (fun req ->
+           if !asked = 1 then xrpc_error ~status:`Bad_Gateway "Oops" req
+           else answer req ) )
+  in
+  (* someone who deactivated their account before the move can't have posted since *)
+  let%lwt () =
+    check "not active" ("up to date", 1) (look (xrpc_error "RepoDeactivated"))
+  in
+  let started = Unix.gettimeofday () in
+  let%lwt () =
+    check "no answer" ("unknown", 1)
+      (look ~max_duration:0.3 (fun req ->
+           let%lwt () = Lwt_unix.sleep 5. in
+           answer req ) )
+  in
+  Alcotest.check bool "doesn't wait for it" true
+    (Unix.gettimeofday () -. started < 3.) ;
   Lwt.return_unit
 
 (* somebody who was removed in the last moments could still get in here *)
@@ -1828,36 +2087,71 @@ let test_rules_changed db state client =
      copied, and that change isn't here: com.example.forum/own. Please make it \
      here too, or somebody who was removed can still get in."
   and unknown =
-    "We couldn't check if access to 2 of your spaces was changed on your old \
-     PDS after they were copied: com.example.forum/other; \
-     com.example.forum/own. If you removed somebody there, please check that \
-     they're removed here too."
+    "We couldn't check if access to 2 of your spaces is the same here as on \
+     your old PDS: com.example.forum/other; com.example.forum/own. If you \
+     removed somebody there, please check that they're removed here too, or \
+     they can still get in."
+  and gone =
+    "One of your spaces was deleted on your old PDS after it was copied, but \
+     it's still here, and everyone who had access can still use it: \
+     com.example.forum/own. If you deleted it yourself, please delete it here \
+     too."
   in
-  let left = "1 space couldn't be copied completely from your old PDS: " in
-  let check_summary why expected =
-    let%lwt {is_complete; notices; copied} = Spaces.summarize state client db in
+  (* until it's clear, also for whoever comes back because this server was stopped
+     meanwhile, or because they've loaded the page again *)
+  let%lwt () = check_left db "before the end" [] ~is_complete:true in
+  let%lwt () = Spaces.expect_end state in
+  let%lwt () = check_left db "at the end" [unknown] in
+  (* that wasn't the end if the identity couldn't be updated then *)
+  let%lwt () = execute "UPDATE moving_space SET access = 'changed'" in
+  let%lwt () = Spaces.expect_end state in
+  let%lwt () = check_left db "at the end again" [unknown] in
+  let%lwt () = Spaces.forget_finished ~did in
+  let%lwt () = check_left db "nothing forgets it" [unknown] in
+  let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
+  let%lwt () = check_left db "but another move does" [] ~is_complete:true in
+  let%lwt state =
+    copy db {state with spaces= State.no_spaces} client "some failed"
+  in
+  (* nobody can be asked about that one at the end *)
+  let%lwt () = Spaces.expect_end state in
+  let left =
+    "1 space couldn't be copied completely from your old PDS: \
+     com.example.forum/kept."
+  in
+  let%lwt () =
+    check_left db "undecided"
+      [ left
+      ; "We couldn't check if access to 3 of your spaces is the same here as \
+         on your old PDS: com.example.forum/kept; com.example.forum/other; \
+         com.example.forum/own. If you removed somebody there, please check \
+         that they're removed here too, or they can still get in." ]
+  in
+  let%lwt state = copy db (retry state) client "some failed" in
+  let%lwt _ = Spaces.choose_copies state client db [(kept, `Here)] in
+  let%lwt state = copy db (retry state) client "all copied" in
+  let reset_all () =
+    let%lwt () = execute "UPDATE moving_space SET access = NULL" in
+    reset () ; Lwt.return_unit
+  in
+  let check_summary ?(is_complete = false) why expected =
+    let%lwt (found : Spaces.summary) = sum_up state client db in
     check
       (pair bool (list string))
       why
-      (List.is_empty expected, moved :: expected)
-      (is_complete, notices) ;
-    check int (why ^ ": copied") 2 (List.length copied) ;
-    let%lwt later = Spaces.describe_left ~did db in
-    check bool
-      (why ^ ": for whoever comes back")
-      (expected <> []) (Option.is_some later) ;
-    if expected = [changed] then
-      check (option string) why (Some (left ^ "com.example.forum/own.")) later ;
-    let%lwt () = execute "UPDATE moving_space SET problem = NULL" in
-    reset () ; Lwt.return_unit
+      (is_complete, moved :: expected)
+      (found.is_complete, found.notices) ;
+    check int (why ^ ": copied") 2 (List.length found.copied) ;
+    let%lwt () = check_left db why expected ~is_complete in
+    reset_all ()
   in
   requests := [] ;
-  let%lwt () = check_summary "the same" [] in
+  let%lwt () = check_summary "the same" [] ~is_complete:true in
   check_asked "only what was copied from there"
     [("exportSpaceMeta", other); ("exportSpaceMeta", own)] ;
   (* others can write whenever they want *)
   put_there own {before with writers= [(other_did, rev 6, rev 7)]} ;
-  let%lwt () = check_summary "a writer" [] in
+  let%lwt () = check_summary "a writer" [] ~is_complete:true in
   let%lwt () =
     Lwt_list.iter_s
       (fun (why, content) ->
@@ -1879,8 +2173,22 @@ let test_rules_changed db state client =
       ; ("another policy", {before with policy= Some public_policy; members= []})
       ]
   in
+  (* the person can have done that on purpose, and nothing is lost *)
   Hashtbl.remove there own ;
-  let%lwt () = check_summary "deleted" [changed] in
+  let%lwt () = check_summary "deleted" [gone] ~is_complete:true in
+  let not_found name space =
+    if name = "exportSpaceMeta" && space = own then
+      Some (xrpc_error "SpaceNotFound")
+    else None
+  in
+  instead := not_found ;
+  let%lwt () =
+    check_summary "only says that it's gone"
+      [ "We couldn't check if access to one of your spaces is the same here as \
+         on your old PDS: com.example.forum/own. If you removed somebody \
+         there, please check that they're removed here too, or they can still \
+         get in." ]
+  in
   (* it doesn't say, or not in time *)
   let refuse answer name _ =
     if name = "exportSpaceMeta" then Some answer else None
@@ -1922,13 +2230,155 @@ let test_rules_changed db state client =
   let%lwt known = find_known state own >|= Option.get in
   instead := refuse (fun _ -> Dream.empty `Too_Many_Requests) ;
   requests := [] ;
-  let%lwt changed, unknown =
+  let%lwt found =
     Spaces.compare_rules client (List.init 50 (Fun.const known))
   in
-  check (pair int int) "knows nothing" (0, 50)
-    (List.length changed, List.length unknown) ;
+  check int "knows nothing" 50
+    (List.length
+       (List.filter (fun (_, access) -> access = Some Moving.Unchecked) found) ) ;
   check bool "stops" true (List.length !requests <= 8) ;
   Lwt.return_unit
+
+(* a space that couldn't be copied completely can still be used here *)
+let test_rules_of_failed db state client =
+  let reused = uri "reused" and missing = uri "missing" in
+  let before = mine ~members:some_members () in
+  let%lwt () =
+    import_here db reused ~policy:list_policy ~members:some_members
+      ~records:(posts 3)
+  in
+  List.iter (fun uri -> put_there uri before) [own; diary; reused; missing] ;
+  let refuse name space =
+    if (space = own && name = "getRepo") || space = reused || space = missing
+    then Some (xrpc_error "InvalidRequest")
+    else None
+  in
+  instead := refuse ;
+  let%lwt state = copy db state client "some failed" in
+  (* its rules were copied, but can't be compared anymore *)
+  put_there diary (mine ~members:some_members ~at:5 ()) ;
+  (instead :=
+     fun name space ->
+       if space = diary then Some (xrpc_error "InvalidRequest")
+       else refuse name space ) ;
+  let%lwt state = copy db (retry state) client "some failed" in
+  let%lwt spaces = Spaces.accept_problems state db >|= Result.get_ok in
+  let%lwt state =
+    copy db {state with spaces} client "all copied" ~is_last:true
+  in
+  put_there own {before with members= List.tl some_members} ;
+  let left =
+    "4 spaces couldn't be copied completely from your old PDS: \
+     com.example.forum/diary; com.example.forum/missing; \
+     com.example.forum/own; com.example.forum/reused."
+  in
+  let unknown count names =
+    Printf.sprintf
+      "We couldn't check if access to %d of your spaces is the same here as on \
+       your old PDS: %s. If you removed somebody there, please check that \
+       they're removed here too, or they can still get in."
+      count names
+  in
+  (* nobody can use the one that isn't here at all *)
+  let%lwt () = Spaces.expect_end state in
+  let%lwt () =
+    check_left db "at the end"
+      [ left
+      ; unknown 3
+          "com.example.forum/diary; com.example.forum/own; \
+           com.example.forum/reused" ]
+  in
+  let%lwt {is_complete; notices; copied; _} =
+    Spaces.summarize state client db
+  in
+  check bool "isn't complete" false is_complete ;
+  let expected =
+    [ left
+    ; "Access to one of your spaces was changed on your old PDS after it was \
+       copied, and that change isn't here: com.example.forum/own. Please make \
+       it here too, or somebody who was removed can still get in."
+    ; unknown 2 "com.example.forum/diary; com.example.forum/reused" ]
+  in
+  check (list string) "notices" expected notices ;
+  check int "none is complete" 0 (List.length copied) ;
+  let%lwt () = Spaces.forget_finished ~did in
+  check_left db "the same" expected
+
+(* the answer to the last request doesn't always arrive. whoever comes back meanwhile, or
+   after this server was stopped, still hears about everything *)
+let test_last_page db state client =
+  put_there own (mine ~members:some_members ()) ;
+  let%lwt state = copy db state client "all copied" in
+  let load answer =
+    Dream.memory_sessions
+      (fun req -> answer {Xrpc.req; db; auth= Auth.Unauthenticated})
+      (Dream.request "")
+    >>= Dream.body
+  in
+  let go_on () =
+    load (fun ctx ->
+        Migrate.unless_finished ctx state (fun _ -> Dream.html "unfinished") )
+  in
+  let%lwt page = go_on () in
+  check string "not yet" "unfinished" page ;
+  let%lwt page =
+    Util.Keyed_lock.with_lock Migrate.finishing did
+    @@ fun () ->
+    let%lwt () = Spaces.expect_end state in
+    let page = go_on () in
+    let%lwt () = Lwt_unix.sleep 0.1 in
+    check bool "waits for what there is to say" true (Lwt.state page = Lwt.Sleep) ;
+    (* like what happens at the end, but without a lookup of the identity *)
+    let%lwt () = Data_store.deactivate_actor did db in
+    Lwt.return [page]
+  in
+  let%lwt page = List.hd page in
+  check bool "only looks after that" false (page = "unfinished") ;
+  let%lwt actor = Data_store.get_actor_by_identifier did db >|= Option.get in
+  let check_page why ~is_theirs expected =
+    let%lwt page =
+      load (fun ctx -> Migrate.show_finished ctx ~is_theirs actor)
+    in
+    List.iter
+      (fun text ->
+        check bool
+          (Printf.sprintf "%s: %s" why text)
+          (List.mem text expected)
+          (Util.str_contains ~affix:text page) )
+      [ "Migration complete!"
+      ; "has moved here too"
+      ; "has been deactivated automatically"
+      ; "is still active, so that you can get"
+      ; "is the same here as on your old PDS" ] ;
+    Lwt.return_unit
+  in
+  let ending : Migrate.ending =
+    { blobs_failed= 0
+    ; old_account_deactivated= true
+    ; old_account_deactivation_error= None
+    ; old_account_kept= false
+    ; notices= ["Your space has moved here too."] }
+  in
+  let endings = Migrate.endings in
+  Ttl_cache.String_cache.set endings did ending ;
+  let%lwt () =
+    check_page "the same as before" ~is_theirs:true
+      [ "Migration complete!"
+      ; "has moved here too"
+      ; "has been deactivated automatically" ]
+  in
+  let%lwt () =
+    check_page "someone else" ~is_theirs:false ["Migration complete!"]
+  in
+  (* the server was stopped before it could find that out *)
+  Ttl_cache.String_cache.remove endings did ;
+  let%lwt () =
+    check_page "stopped" ~is_theirs:true
+      [ "Migration complete!"
+      ; "is still active, so that you can get"
+      ; "is the same here as on your old PDS" ]
+  in
+  check_page "stopped, someone else" ~is_theirs:false ["Migration complete!"]
 
 (* what the old PDS was told about writers in the last moments *)
 let test_catch_up db state client =
@@ -1937,7 +2387,7 @@ let test_catch_up db state client =
   let%lwt () = activate db in
   put_there own
     (mine ~policy:public_policy ~writers:[(other_did, rev 6, rev 7)] ~at:7 ()) ;
-  let%lwt {copied; _} = Spaces.summarize state client db in
+  let%lwt {copied; _} = sum_up state client db in
   let%lwt () = Spaces.catch_up state client db ~own:copied in
   let%lwt writers =
     read_store (fun conn -> Store.list_writers conn (parsed own) ~limit:10)
@@ -2064,6 +2514,7 @@ let () =
     ; ( "the list"
       , [ test "answers" test_list
         ; test "going on without it" test_unlisted
+        ; test "not all were copied before" test_unlisted_again
         ; test "no spaces anymore" test_not_there_anymore ] )
     ; ( "other browsers"
       , [ test "at once" test_at_once
@@ -2080,6 +2531,10 @@ let () =
         ; test "only here" test_kept ] )
     ; ( "the end"
       , [ test "changed too late" test_changed_too_late
+        ; test "posted too late" test_repo_changed
+        ; test_case "what's said about that" `Quick test_last_changes
         ; test "who can use them" test_rules_changed
+        ; test "who can use the ones that failed" test_rules_of_failed
+        ; test "the last page" test_last_page
         ; test "writers in the last moments" test_catch_up
         ; test_case "wording" `Quick test_wording ] ) ]

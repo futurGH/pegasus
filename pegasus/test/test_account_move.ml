@@ -127,6 +127,31 @@ type old_pds =
   ; mutable during_download: unit -> unit Lwt.t
   ; mutable downloads: int }
 
+let with_server callback f =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen socket 5 ;
+  let port =
+    match Lwt_unix.getsockname socket with
+    | ADDR_INET (_, port) ->
+        port
+    | ADDR_UNIX _ ->
+        fail "expected an inet socket"
+  in
+  let stop, stopper = Lwt.wait () in
+  let server =
+    Cohttp_lwt_unix.Server.create ~stop
+      ~mode:(`TCP (`Socket socket))
+      (Cohttp_lwt_unix.Server.make ~callback ())
+  in
+  Lwt.finalize
+    (fun () ->
+      f
+        (Hermes.make_client
+           ~service:(Printf.sprintf "http://127.0.0.1:%d" port)
+           () ) )
+    (fun () -> Lwt.wakeup stopper () ; server)
+
 (* stands in for the PDS that an account is moving from *)
 let with_old_pds old_pds f =
   let respond json =
@@ -190,29 +215,7 @@ let with_old_pds old_pds f =
     | _ ->
         Cohttp_lwt_unix.Server.respond_string ~status:`Not_found ~body:"" ()
   in
-  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
-  let%lwt () = Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) in
-  Lwt_unix.listen socket 5 ;
-  let port =
-    match Lwt_unix.getsockname socket with
-    | ADDR_INET (_, port) ->
-        port
-    | ADDR_UNIX _ ->
-        fail "expected an inet socket"
-  in
-  let stop, stopper = Lwt.wait () in
-  let server =
-    Cohttp_lwt_unix.Server.create ~stop
-      ~mode:(`TCP (`Socket socket))
-      (Cohttp_lwt_unix.Server.make ~callback ())
-  in
-  Lwt.finalize
-    (fun () ->
-      f
-        (Hermes.make_client
-           ~service:(Printf.sprintf "http://127.0.0.1:%d" port)
-           () ) )
-    (fun () -> Lwt.wakeup stopper () ; server)
+  with_server callback f
 
 (* the account left after [before], and [since] is what was written at its other
    PDS, which has its own signing key *)
@@ -1243,13 +1246,80 @@ let test_unknown_spaces db =
     in
     let%lwt outcome, state = copy state in
     check bool "has to be asked again" true
-      (outcome = Not_listed && state.spaces.step = Blocked) ;
-    let%lwt spaces = Spaces.accept_problems state db |> Lwt.map Option.get in
+      ( outcome = Some_failed
+      && state.spaces.step = Blocked
+      && state.spaces.unlisted = None ) ;
+    let%lwt spaces = Spaces.accept_problems state db |> Lwt.map Result.get_ok in
     let%lwt outcome, state = copy {state with spaces} ~is_last:true in
     check bool "went on" true (outcome = All_copied) ;
-    let%lwt {is_complete; _} = Spaces.summarize state client db in
-    check bool "isn't complete" false is_complete ;
+    let%lwt {is_complete; notices; _} = Spaces.summarize state client db in
+    check
+      (pair bool (list string))
+      "names it"
+      ( false
+      , [ "1 space couldn't be copied completely from your old PDS: \
+           com.example.forum/one." ] )
+      (is_complete, notices) ;
     Lwt.return_unit )
+
+(* so nobody waits for them either *)
+let test_no_wait_for_spaces db =
+  let module Spaces = Api.Account_.Migrate.Spaces in
+  if Env.spaces_enabled then Lwt.return_unit
+  else
+    let%lwt () = create_account db in
+    let%lwt () = Data_store.deactivate_actor did db in
+    let%lwt state = new_state db in
+    let limit = !Spaces.max_listing_duration_if_off in
+    Spaces.max_listing_duration_if_off := 0.3 ;
+    Lwt.finalize
+      (fun () ->
+        Lwt_list.iter_s
+          (fun (why, answer) ->
+            let asked = ref 0 in
+            with_server
+              (fun _conn _req _body -> incr asked ; answer ())
+              (fun client ->
+                let started = Unix.gettimeofday () in
+                let copy ?(is_last = false) why (state : State.t) =
+                  let%lwt {outcome; spaces; _} =
+                    Spaces.copy ~address:"" ~is_last state client db
+                  in
+                  check bool why true
+                    ( outcome = All_copied && spaces.step = Copied
+                    && spaces.wait_until = 0 ) ;
+                  Lwt.return {state with spaces}
+                in
+                let%lwt state = copy why state in
+                let%lwt state =
+                  copy (why ^ ", in the end") state ~is_last:true
+                in
+                let%lwt {is_complete; notices; _} =
+                  Spaces.summarize state client db
+                in
+                check bool "complete" true is_complete ;
+                check int "says so" 1 (List.length notices) ;
+                check int (why ^ ": only asked twice") 2 !asked ;
+                check bool "takes no time" true
+                  (Unix.gettimeofday () -. started < 3.) ;
+                Lwt.return_unit ) )
+          [ ( "too many requests"
+            , fun () ->
+                Cohttp_lwt_unix.Server.respond_string ~status:`Too_many_requests
+                  ~headers:(Cohttp.Header.init_with "retry-after" "3000")
+                  ~body:"" () )
+          ; ( "an error"
+            , fun () ->
+                Cohttp_lwt_unix.Server.respond_string ~status:`Bad_gateway
+                  ~body:"" () )
+          ; ( "no answer"
+            , fun () ->
+                let%lwt () = Lwt_unix.sleep 5. in
+                Cohttp_lwt_unix.Server.respond_string ~status:`OK ~body:"" () )
+          ] )
+      (fun () ->
+        Spaces.max_listing_duration_if_off := limit ;
+        Lwt.return_unit )
 
 (* tokens only know the second that they're from *)
 let test_end_sessions db =
@@ -1954,6 +2024,9 @@ let () =
           , `Quick
           , with_db test_activated_early_web )
         ; ("unknown spaces", `Quick, with_db test_unknown_spaces)
+        ; ( "doesn't wait for spaces that can't be here"
+          , `Quick
+          , with_db test_no_wait_for_spaces )
         ; ("signs everyone out", `Quick, with_db test_end_sessions) ] )
     ; ( "arriving"
       , [ ("without a repo", `Quick, with_db test_activate_empty)

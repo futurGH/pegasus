@@ -35,7 +35,9 @@ type spaces =
   ; unlisted: string option [@default None]
         (** why the old PDS didn't say which ones there are *)
   ; unlisted_accepted: bool [@default false]
-        (** the person chose to go on without knowing that *) }
+        (** the person chose to go on without knowing that *)
+  ; is_unknown_there: bool [@default false]
+        (** the old PDS doesn't have spaces for anyone *) }
 [@@deriving yojson]
 
 let no_spaces =
@@ -45,7 +47,8 @@ let no_spaces =
   ; wait_until= 0
   ; stalled= 0
   ; unlisted= None
-  ; unlisted_accepted= false }
+  ; unlisted_accepted= false
+  ; is_unknown_there= false }
 
 type t =
   { did: string

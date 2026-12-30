@@ -1,6 +1,6 @@
 -- the spaces that an account which is moving here has on the server that it's leaving, and
 -- which of them have been copied. they're only here until the account has moved, except for
--- the ones that couldn't be copied
+-- the ones that there's still something to say about
 CREATE TABLE IF NOT EXISTS moving_space (
   uri TEXT NOT NULL PRIMARY KEY,
   -- which move this is about, since an account can move away and back
@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS moving_space (
   copied_rules TEXT,
   -- the rev that the space got here by that
   local_space_rev TEXT,
-  -- when it was last known to be the same on both servers, or when copying it last failed
+  -- when it was last known to be the same on both servers, or when copying it last failed. zero
+  -- if neither is known
   checked_at INTEGER NOT NULL DEFAULT 0,
   -- why it couldn't be copied, as the person was told
   problem TEXT,
@@ -35,5 +36,8 @@ CREATE TABLE IF NOT EXISTS moving_space (
   choice TEXT,
   -- whether they were asked before the move was started again, and what's here is still from
   -- the earlier stay
-  must_ask INTEGER NOT NULL DEFAULT 0
+  must_ask INTEGER NOT NULL DEFAULT 0,
+  -- for the account's own spaces once it has moved, if it isn't known that the same people have
+  -- access on both servers: 'unchecked', 'changed', or 'gone' if it was deleted there
+  access TEXT
 ) WITHOUT ROWID;

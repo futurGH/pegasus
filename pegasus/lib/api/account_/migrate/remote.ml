@@ -238,6 +238,31 @@ let get_latest_commit ~did client =
   with exn ->
     Lwt.return_error (describe_failure "Failed to get latest commit" exn)
 
+(* whether the public repo has something new since [head]. asks again if that fails, but
+   not for long, because whoever has just moved is waiting *)
+let look_for_changes ?(max_duration = 15.) ~did ~head client :
+    [`Up_to_date | `Behind | `Unknown] Lwt.t =
+  let rec ask attempts =
+    match%lwt [%xrpc get "com.atproto.sync.getLatestCommit"] ~did client with
+    | {cid; _} ->
+        Lwt.return (if Some cid = head then `Up_to_date else `Behind)
+    (* nothing can be written there *)
+    | exception
+        Hermes.Xrpc_error
+          {error= "RepoDeactivated" | "RepoTakendown" | "RepoSuspended"; _} ->
+        Lwt.return `Up_to_date
+    | exception _ when attempts > 1 ->
+        let%lwt () = Lwt_unix.sleep 0.5 in
+        ask (attempts - 1)
+    | exception exn ->
+        Log.warn (fun log ->
+            log "migration %s: failed to look for changes in the repo: %s" did
+              (describe_failure "Failed to get latest commit" exn) ) ;
+        Lwt.return `Unknown
+  in
+  try%lwt Lwt_unix.with_timeout max_duration (fun () -> ask 3)
+  with Lwt_unix.Timeout -> Lwt.return `Unknown
+
 (* seconds *)
 let max_silence = ref 60.
 

@@ -517,9 +517,15 @@ module SpaceFailuresView = struct
           ( "We couldn't find out if your spaces have changed"
           , ( if failed > 0 then
                 [ reason
-                ; Printf.sprintf
-                    "%d of your %d spaces couldn't be copied before that."
-                    failed total ]
+                ; ( if total = 1 then "Your space hasn't been copied completely:"
+                    else if failed = total then
+                      Printf.sprintf
+                        "Your %d spaces haven't been copied completely:" total
+                    else
+                      Printf.sprintf
+                        "%d of your %d spaces %s been copied completely:" failed
+                        total
+                        (if failed = 1 then "hasn't" else "haven't") ) ]
               else
                 [ reason
                 ; ( if total = 1 then
@@ -569,12 +575,8 @@ module SpaceFailuresView = struct
                      p-4 mb-4">
           <h2 className="font-medium text-phoenix-100 mb-2">(string title)</h2>
           (List.mapi paragraph explanations |> Array.of_list |> array)
-          ( match unlisted with
-          | Some _ ->
-              null
-          | None ->
-              List.mapi (show_group ~with_reason:(not is_off)) groups
-              |> Array.of_list |> array )
+          ( List.mapi (show_group ~with_reason:(not is_off)) groups
+          |> Array.of_list |> array )
           <p className="text-sm text-mist-100">
             (string
                (Printf.sprintf
