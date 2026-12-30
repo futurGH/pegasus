@@ -108,7 +108,7 @@ let friendly_exception = function
         (Util.Sqlite.explain_error exn)
         ~default:"this PDS can't use its database"
   | exn ->
-      Printexc.to_string exn
+      Incoming_repo.explain_error exn
 
 let describe_commit ({commit; _} : Repository.t) =
   Option.map
@@ -204,7 +204,6 @@ module Turns = struct
         Lwt.return_unit )
 end
 
-(* a repo is kept in memory until all of it is there *)
 let repo_imports = Turns.create ()
 
 (* like State.check_unfinished, but also makes sure that the account has a database.
@@ -582,7 +581,7 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
       let* latest = find_actor () in
       let* () =
         if
-          latest.created_at = actor.created_at
+          latest.sessions_since = actor.sessions_since
           && latest.deactivated_at = actor.deactivated_at
         then Lwt.return_ok ()
         else

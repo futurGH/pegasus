@@ -239,6 +239,15 @@ let post_handler =
                     Errors.invalid_request "invalid par request"
                 | Ok req ->
                     if action = "allow" then
+                      let log_in () =
+                        Uri.make ~path:"/account/login"
+                          ~query:
+                            [ ("client_id", [req_record.client_id])
+                            ; ("request_uri", [request_uri]) ]
+                          ()
+                        |> Uri.to_string
+                        |> fun url -> consent_response ctx.req ~hop:url url
+                      in
                       let%lwt is_logged_in = Session.is_logged_in ctx.req did in
                       if is_logged_in then
                         let%lwt code_record =
@@ -287,15 +296,18 @@ let post_handler =
                                     Queries.activate_auth_code ctx.db code did
                                       ~ip ~user_agent
                                   in
-                                  redirect () )
-                      else
-                        Uri.make ~path:"/account/login"
-                          ~query:
-                            [ ("client_id", [req_record.client_id])
-                            ; ("request_uri", [request_uri]) ]
-                          ()
-                        |> Uri.to_string
-                        |> fun url -> consent_response ctx.req ~hop:url url
+                                  (* everyone can have been signed out since,
+                                     for example with a new password *)
+                                  let%lwt is_still_logged_in =
+                                    Session.is_logged_in ctx.req did
+                                  in
+                                  if is_still_logged_in then redirect ()
+                                  else
+                                    let%lwt () =
+                                      Queries.delete_auth_code ctx.db code
+                                    in
+                                    log_in () )
+                      else log_in ()
                     else
                       consent_response ctx.req
                         ~hop:

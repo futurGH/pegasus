@@ -49,42 +49,50 @@ let verify_bearer_jwt t token expected_scope =
             else Lwt.return_ok jwt
     with _ -> Lwt.return_error "invalid token format" )
 
-(* the account that a token was issued for, if it's still here. an account that was
-   deleted can come back with the same did, for example by moving here again, but
-   it's a new one then. [iat] is only needed for tokens without a session in the
-   database, which would've been deleted along with the account *)
+(* the account that a token was issued for, if it's still here and still signed in. an
+   account that was deleted can come back with the same did, for example by moving here
+   again, but it's a new one then. [iat] is only needed for tokens without a session in
+   the database, which would've been deleted *)
 let find_account ?iat ~did db : Data_store.Types.actor option Lwt.t =
   match%lwt Data_store.get_actor_by_identifier did db with
-  | Some {created_at; _} as account ->
+  | Some {sessions_since; _} as account ->
       (* tokens only have whole seconds *)
-      let created_at = created_at / 1000 in
+      let sessions_since = sessions_since / 1000 in
       (* if the clock was set back since, new tokens look older than the account. it can
          be slightly newer than now, see Data_store.end_sessions *)
-      let is_clock_right = created_at <= Util.Time.now_s () + 2 in
-      let is_earlier = Option.fold iat ~none:false ~some:(( > ) created_at) in
+      let is_clock_right =
+        sessions_since <= Util.Time.now_s () + Data_store.max_seconds_ahead
+      in
+      let is_earlier =
+        Option.fold iat ~none:false ~some:(( > ) sessions_since)
+      in
       if is_earlier && is_clock_right then Lwt.return_none
       else Lwt.return account
   | None ->
       Lwt.return_none
 
-(* the account that sent a request, when it was created, and the database it's in *)
-let sender : (string * int * Data_store.t) Dream.field = Dream.new_field ()
+(* false if everyone was signed out of the account since [actor] was looked up, for
+   example because of a new password. a token is only for someone whose password or
+   session was checked with [actor] if this is still true after it was made. if they're
+   signed out later than that, its [iat] is too old *)
+let is_up_to_date ({did; sessions_since; _} : Data_store.Types.actor) db =
+  Data_store.get_sessions_since ~did db |> Lwt.map (( = ) (Some sessions_since))
 
-let set_sender req db ({did; created_at; _} : Data_store.Types.actor) =
-  Dream.set_field req sender (did, created_at, db)
+(* the account that sent a request, and the database it's in *)
+let sender : (Data_store.Types.actor * Data_store.t) Dream.field =
+  Dream.new_field ()
 
-(* for after the request's body has arrived, which can take a long time. the account can
-   have been deleted by then, and even be back *)
+let set_sender req db actor = Dream.set_field req sender (actor, db)
+
+(* for after the request's body has arrived, which can take a long time. everyone can
+   have been signed out of the account by then, or it was deleted, and can even be back *)
 let assert_sender_unchanged req =
   match Dream.field req sender with
   | None ->
       Lwt.return_unit
-  | Some (did, created_at, db) -> (
-    match%lwt Data_store.get_creations [did] db with
-    | (_, (latest, _)) :: _ when latest = created_at ->
-        Lwt.return_unit
-    | _ ->
-        Errors.invalid_request ~name:"ExpiredToken" "token has been revoked" )
+  | Some (actor, db) ->
+      if%lwt is_up_to_date actor db then Lwt.return_unit
+      else Errors.invalid_request ~name:"ExpiredToken" "token has been revoked"
 
 let verify_auth ?(refresh = false) credentials did =
   match credentials with
@@ -486,13 +494,12 @@ module Verifiers = struct
                 claims |> member "cnf" |> member "jkt" |> to_string
               in
               let now = int_of_float (Unix.gettimeofday ()) in
-              if jkt_claim <> proof.jkt then
-                Lwt.return_error @@ Errors.invalid_request "dpop key mismatch"
-              else if exp <= now then
-                Lwt.return_error
-                @@ Errors.invalid_request ~name:"ExpiredToken" "token expired"
-              else if Oauth.Dpop.is_token_revoked ~did ~iat then
-                Lwt.return_error @@ Errors.dpop_resource "invalid_token"
+              if
+                jkt_claim <> proof.jkt || exp <= now
+                || Oauth.Dpop.is_token_revoked ~did ~iat
+              then
+                (* apps only get a new token if they're told this *)
+                Lwt.return_error (Errors.DpopResourceError "invalid_token")
               else
                 let%lwt scope =
                   oauth_scope db claims ~did ~jkt:proof.jkt ~now
@@ -733,6 +740,44 @@ module Verifiers = struct
         space_credential ctx
     | _ ->
         authorization ~allow_deactivated ctx
+
+  (* what [credentials] are now, for a request that [space_read] has accepted and that's
+     still being answered. it can go on if its token has expired since, or if there's a
+     newer one, but not if they were signed out of the account everywhere, or if the app
+     was *)
+  let space_read_again {req; db} (credentials : credentials) :
+      (credentials, exn) Lwt_result.t =
+    match credentials with
+    | SpaceCredential {space; _} -> (
+      match%lwt
+        Space.Token.check_credential_again ~headers:(Dream.headers req)
+          ~is_revoked:(fun jti ->
+            Data_store.is_space_credential_revoked ~space ~jti db )
+      with
+      | Ok () ->
+          Lwt.return_ok credentials
+      | Error e ->
+          Lwt.return_error @@ refuse_space_credential e )
+    | OAuth {did; proof; _} -> (
+        let open Yojson.Safe.Util in
+        (* signing out one app revokes the tokens of all, but the others can get new ones.
+           if there's a session, that says whether it was this one *)
+        let is_revoked claims =
+          member "sid" claims = `Null
+          && Oauth.Dpop.is_token_revoked ~did
+               ~iat:(claims |> member "iat" |> to_int)
+        in
+        let%lwt () = assert_sender_unchanged req in
+        match Result.bind (parse_dpop req) Jwt.decode_jwt with
+        | Ok (_, claims) when not (is_revoked claims) ->
+            oauth_scope db claims ~did ~jkt:proof.jkt ~now:(Util.Time.now_s ())
+            |> Lwt_result.map (fun scope ->
+                OAuth {did; proof; scopes= Oauth.Scopes.of_string scope} )
+        | _ ->
+            Lwt.return_error (Errors.DpopResourceError "invalid_token") )
+    | _ ->
+        let%lwt () = assert_sender_unchanged req in
+        Lwt.return_ok credentials
 
   (* a service token carries none of the scopes of the app that requested it, so
      only use this for methods other services need to call on a user's behalf *)

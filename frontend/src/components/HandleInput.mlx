@@ -6,8 +6,8 @@ type handle_status = Idle | Checking | Valid | Invalid of string
 
 let[@react.component] make ~name ?(label = "handle") ?(sr_only = false)
     ?(required = false) ?(showIndicator = true) ?(subdomainOnly = false)
-    ?placeholder ?hostname ?value ?onChange () =
-  let internalValue, setInternalValue = useState (fun () -> "") in
+    ?placeholder ?hostname ?value ?(initialValue = "") ?onChange () =
+  let internalValue, setInternalValue = useState (fun () -> initialValue) in
   let handleValue = Option.value value ~default:internalValue in
   let handleStatus, setHandleStatus = useState (fun () -> Idle) in
   let checkTimeoutRef = useRef None in

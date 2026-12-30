@@ -85,7 +85,7 @@ let commit () =
 
 let export () =
   let%lwt repo = Repository.load did in
-  let%lwt stream = Repository.export_car repo in
+  let stream = Repository.export_car repo in
   let%lwt car = Car.collect_stream stream in
   let%lwt head, {rev; _} = commit () in
   Lwt.return (car, Cid.to_string head, rev)
@@ -836,7 +836,9 @@ let test_same_password db =
     "keeps its password" ("new.invalid", None) (continued result) ;
   let%lwt after = actor db in
   check bool "is the same" true
-    (after = {before with created_at= after.created_at; handle= "new.invalid"}) ;
+    ( after
+    = {before with sessions_since= after.sessions_since; handle= "new.invalid"}
+    ) ;
   let%lwt () = check_password "still" db "test-only" true in
   let%lwt () = check_counts "still" db 1 logins in
   check_records "still" ["one"]
@@ -853,7 +855,7 @@ let test_lived_here db =
   check bool "is the same" true
     ( after
     = { before with
-        created_at= after.created_at
+        sessions_since= after.sessions_since
       ; deactivated_at= after.deactivated_at
       ; password_hash= after.password_hash
       ; email= "new@example.invalid"
@@ -1059,19 +1061,19 @@ let test_has_lived_here db =
 (* tokens only know the second that they're from *)
 let test_end_sessions db =
   let%lwt () = create_actor db in
-  let%lwt {created_at= before; _} = actor db in
+  let%lwt {sessions_since= before; _} = actor db in
   (* the ones that are made while it isn't over yet *)
   let tokens = ref [] in
   let is_done = ref false in
   let rec make_tokens () =
     if !is_done then Lwt.return_unit
     else
-      let%lwt {created_at; _} = actor db in
+      let%lwt {sessions_since; _} = actor db in
       let access, _ = Jwt.generate_jwt did in
       (* once that second has begun, new ones work *)
-      let is_early = Util.Time.now_s () < created_at / 1000 in
+      let is_early = Util.Time.now_s () < sessions_since / 1000 in
       let%lwt works = gets_in db access in
-      if created_at <> before && is_early then (
+      if sessions_since <> before && is_early then (
         check bool "doesn't work from the start" false works ;
         tokens := access :: !tokens ) ;
       let%lwt () = Lwt_unix.sleep 0.05 in
@@ -1084,10 +1086,10 @@ let test_end_sessions db =
   let took = Unix.gettimeofday () -. started in
   let%lwt () = making in
   check bool "takes long enough" true (took > 0.45) ;
-  let%lwt {created_at; _} = actor db in
+  let%lwt {sessions_since; _} = actor db in
   let access, refresh = Jwt.generate_jwt did in
   check bool "is over" true
-    (created_at / 1000 <= Util.Time.now_s () && refresh <> "") ;
+    (sessions_since / 1000 <= Util.Time.now_s () && refresh <> "") ;
   let%lwt works = gets_in db access in
   check bool "a new one works at once" true works ;
   check bool "made some" true (!tokens <> []) ;

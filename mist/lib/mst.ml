@@ -86,6 +86,22 @@ let decode_block_raw b : node_raw =
 (* items yielded by ordered stream; either an mst node block or a record cid *)
 type ordered_item = Node of Cid.t * bytes | Leaf of Cid.t
 
+(* what comes next in a node *)
+type node_position =
+  | At_start  (** the subtree before all entries *)
+  | At_record of Node_reader.offset  (** the record of this entry *)
+  | At_subtree of Node_reader.offset  (** the subtree after this entry *)
+
+(* how far an ordered stream has got: the nodes that it's in, the innermost one first *)
+type position = (Cid.t * node_position) list
+
+type stream_item =
+  { item: ordered_item
+  ; after: position
+  ; held: unit -> int
+        (** about how many bytes it takes to keep the rest of the stream in memory *)
+  }
+
 (* a node that's part of the tree isn't in the blockstore *)
 exception Missing_node of Cid.t
 
@@ -110,75 +126,36 @@ let ( >>? ) lazy_opt_lwt f =
   let%lwt result = Lazy.force lazy_opt_lwt in
   f result
 
-type block_walk_item =
-  | Walk_node of Cid.t * string
-  | Walk_leaf of string * Cid.t
+type link =
+  | Subtree of {cid: Cid.t; previous: string}
+  | Record of {key: string; cid: Cid.t}
 
-(* walk an in-memory CAR block map once, yielding canonical key order while also
-   collecting the MST blocks *)
-let blocks_and_leaves_from_blocks ?(strict = false) (blocks : Block_map.t)
-    (root : Cid.t) : (Cid.t * bytes) list * (string * Cid.t) list =
-  let leaves_rev = ref [] in
-  let nodes_rev = ref [] in
-  let visited = Hashtbl.create 128 in
-  let stack = Stack.create () in
-  Stack.push (Walk_node (root, "")) stack ;
-  while not (Stack.is_empty stack) do
-    match Stack.pop stack with
-    | Walk_leaf (key, cid) ->
-        leaves_rev := (key, cid) :: !leaves_rev
-    | Walk_node (cid, prefix) ->
-        if not (Hashtbl.mem visited cid) then (
-          Hashtbl.add visited cid () ;
-          match Block_map.get cid blocks with
-          | None ->
-              if strict then
-                failwith ("missing mst node block: " ^ Cid.to_string cid)
-          | Some bytes -> (
-            try
-              let node = decode_block_raw bytes in
-              nodes_rev := (cid, bytes) :: !nodes_rev ;
-              (* build the reverse of [leaf; right subtree; ...]
-                 pushing it in list order makes the stack visit entries
-                 in ascending order *)
-              let last_key = ref prefix in
-              let entry_tasks_rev = ref [] in
-              List.iter
-                (fun (entry : entry_raw) ->
-                  let key_prefix =
-                    if entry.p = 0 then ""
-                    else if entry.p <= String.length !last_key then
-                      String.sub !last_key 0 entry.p
-                    else !last_key
-                  in
-                  let full_key = key_prefix ^ Bytes.to_string entry.k in
-                  last_key := full_key ;
-                  entry_tasks_rev :=
-                    match entry.t with
-                    | Some right_cid ->
-                        Walk_node (right_cid, full_key)
-                        :: Walk_leaf (full_key, entry.v)
-                        :: !entry_tasks_rev
-                    | None ->
-                        Walk_leaf (full_key, entry.v) :: !entry_tasks_rev )
-                node.e ;
-              List.iter (fun item -> Stack.push item stack) !entry_tasks_rev ;
-              Option.iter
-                (fun left_cid -> Stack.push (Walk_node (left_cid, prefix)) stack)
-                node.l
-            with Invalid_argument _ when not strict -> () ) )
-  done ;
-  (List.rev !nodes_rev, List.rev !leaves_rev)
-
-(* extracts leaves from a block map in canonical key order *)
-let leaves_from_blocks (blocks : Block_map.t) (root : Cid.t) :
-    (string * Cid.t) list =
-  snd (blocks_and_leaves_from_blocks blocks root)
-
-(* extracts just mst node cids (non-leaf blocks) from a block map *)
-let mst_node_cids_from_blocks (blocks : Block_map.t) (root : Cid.t) : Cid.t list
-    =
-  blocks_and_leaves_from_blocks blocks root |> fst |> List.map fst
+(* everything that a node from somewhere else links to, in the order of the keys.
+   [previous] is the key that comes before them, or empty. raises invalid_arg if there's
+   something wrong with the node *)
+let read_links ~previous (node : bytes) : link list =
+  let {l; e} =
+    try decode_block_raw node
+    with Not_found -> invalid_arg "mst entry is incomplete"
+  in
+  let subtree ~previous = function
+    | Some cid ->
+        [Subtree {cid; previous}]
+    | None ->
+        []
+  in
+  let _, links =
+    List.fold_left
+      (fun (previous, links) {p; k; v; t} ->
+        let shared = String.sub previous 0 (min p (String.length previous)) in
+        let key = shared ^ Bytes.to_string k in
+        Util.ensure_valid_key key ;
+        ( key
+        , List.rev_append (subtree ~previous:key t)
+            (Record {key; cid= v} :: links) ) )
+      (previous, []) e
+  in
+  subtree ~previous l @ List.rev links
 
 module type Intf = sig
   module Store : Writable_blockstore
@@ -203,7 +180,11 @@ module type Intf = sig
   val to_blocks_stream : t -> (Cid.t * bytes) Lwt_seq.t
 
   val to_ordered_stream :
-    ?on_missing:(Cid.t -> unit Lwt.t) -> t -> ordered_item Lwt_seq.t
+       ?on_missing:(Cid.t -> unit Lwt.t)
+    -> ?get_blocks:(Cid.t list -> Block_map.with_missing Lwt.t)
+    -> ?after:position
+    -> t
+    -> stream_item Lwt_seq.t
 
   val serialize : t -> node -> (Cid.t * bytes, exn) Lwt_result.t
 
@@ -489,80 +470,161 @@ struct
     Lwt_seq.unfold_lwt step init_state
 
   (* depth-first pre-order as per sync 1.1, yields cid references in place of leaf nodes
-     for each node: node block, left subtree, then for each entry: record, right subtree *)
-  (* leaves out nodes that aren't in the blockstore, once [on_missing] has returned *)
-  let to_ordered_stream ?(on_missing = fun _ -> Lwt.return_unit) t :
-      ordered_item Lwt_seq.t =
-    (* queue items: `Node cid to visit, `Leaf cid to yield *)
-    let prefetch queue cache missing =
-      let rec collect acc seen remaining = function
-        | [] ->
-            (List.rev acc, seen)
-        | _ when remaining = 0 ->
-            (List.rev acc, seen)
-        | `Node cid :: rest ->
-            if
-              Cid.Set.mem cid missing || Block_map.has cid cache
-              || Cid.Set.mem cid seen
-            then collect acc seen remaining rest
-            else
-              collect (cid :: acc) (Cid.Set.add cid seen) (remaining - 1) rest
-        | _ :: rest ->
-            collect acc seen remaining rest
-      in
-      let cids, _seen = collect [] Cid.Set.empty batch_size queue in
-      if List.is_empty cids then Lwt.return (cache, missing)
-      else
-        let%lwt bm = Store.get_blocks t.blockstore cids in
-        let%lwt () = Lwt_list.iter_s on_missing bm.missing in
-        let cache' =
-          List.fold_left
-            (fun acc (cid, bytes) -> Block_map.set cid bytes acc)
-            cache
-            (Block_map.entries bm.blocks)
-        in
-        let missing' =
-          List.fold_left (fun acc cid -> Cid.Set.add cid acc) missing bm.missing
-        in
-        Lwt.return (cache', missing')
+     for each node: node block, left subtree, then for each entry: record, right subtree.
+     leaves out nodes that aren't in the blockstore, once [on_missing] has returned.
+
+     each item comes with the position after it, and a stream that starts [after] that
+     has the rest. so nothing else has to be kept to go on later, but the nodes that it's in
+     are read again then.
+
+     [get_blocks] can leave out some of the blocks without saying that they're missing,
+     but not the first one that it finds *)
+  let to_ordered_stream ?(on_missing = fun _ -> Lwt.return_unit) ?get_blocks
+      ?after t : stream_item Lwt_seq.t =
+    let get_blocks =
+      Option.value get_blocks ~default:(Store.get_blocks t.blockstore)
     in
-    let rec step (queue, cache, missing) =
-      match queue with
+    (* what comes next in a node, and the position after it, if that's not the end *)
+    let rec next_in node = function
+      | At_start -> (
+          let left, first = Node_reader.read_left node in
+          let after = Option.map (fun offset -> At_record offset) first in
+          match left with
+          | Some cid ->
+              Some (`Node cid, after)
+          | None ->
+              Option.bind after (next_in node) )
+      | At_record offset ->
+          let {v; t; next; _} : Node_reader.entry =
+            Node_reader.read_entry node offset
+          in
+          let after =
+            if Option.is_some t then Some (At_subtree offset)
+            else Option.map (fun offset -> At_record offset) next
+          in
+          Some (`Leaf v, after)
+      | At_subtree offset ->
+          let {t; next; _} : Node_reader.entry =
+            Node_reader.read_entry node offset
+          in
+          let after = Option.map (fun offset -> At_record offset) next in
+          Option.map (fun cid -> (`Node cid, after)) t
+    in
+    (* the stack has the nodes that it's in, each with its data, or none if that has to be
+       read again *)
+    let stream_item item stack cache : stream_item =
+      let held () =
+        List.fold_left
+          (fun sum (_, data, _) ->
+            sum + Option.fold data ~none:0 ~some:Bytes.length )
+          (Block_map.byte_size cache)
+          stack
+      in
+      let after = List.map (fun (cid, _, position) -> (cid, position)) stack in
+      {item; after; held}
+    in
+    (* the subtrees that come next in all of [stack], but not any that are behind many
+       records *)
+    let next_subtrees stack =
+      List.to_seq stack
+      |> Seq.concat_map (fun (_, data, position) ->
+          match data with
+          | Some data ->
+              Seq.unfold
+                (fun position -> Option.bind position (next_in data))
+                (Some position)
+          | None ->
+              Seq.empty )
+      |> Seq.take (10 * batch_size)
+      |> Seq.filter_map (function `Node cid -> Some cid | `Leaf _ -> None)
+    in
+    (* returns none if it's missing. also reads the ones that are needed next *)
+    let rec read cid stack cache missing =
+      match Block_map.get cid cache with
+      | Some data ->
+          Lwt.return (Some data, Block_map.remove cid cache, missing)
+      | None when Cid.Set.mem cid missing ->
+          Lwt.return (None, cache, missing)
+      | None ->
+          let is_needed next =
+            not
+              ( Cid.equal next cid || Cid.Set.mem next missing
+              || Block_map.has next cache )
+          in
+          let next =
+            next_subtrees stack |> Seq.filter is_needed
+            |> Seq.take (batch_size - 1)
+            |> List.of_seq
+          in
+          let%lwt bm = get_blocks (cid :: next) in
+          let%lwt () = Lwt_list.iter_s on_missing bm.missing in
+          let cache =
+            List.fold_left
+              (fun cache (cid, data) -> Block_map.set cid data cache)
+              cache
+              (Block_map.entries bm.blocks)
+          in
+          let missing =
+            List.fold_left
+              (fun missing cid -> Cid.Set.add cid missing)
+              missing bm.missing
+          in
+          read cid stack cache missing
+    in
+    let rec step (stack, cache, missing) =
+      match stack with
       | [] ->
           Lwt.return_none
-      | `Leaf cid :: rest ->
-          Lwt.return_some ((Leaf cid : ordered_item), (rest, cache, missing))
-      | `Node cid :: rest -> (
-          if Cid.Set.mem cid missing then step (rest, cache, missing)
-          else
-            match Block_map.get cid cache with
-            | None ->
-                let%lwt cache', missing' = prefetch queue cache missing in
-                if cache' == cache && Cid.Set.mem cid missing' then
-                  step (rest, cache', missing')
-                else step (queue, cache', missing')
-            | Some bytes ->
-                let node = decode_block_raw bytes in
-                (* queue items: left subtree, then for each entry: record then right subtree *)
-                let left_queue =
-                  match node.l with Some l -> [`Node l] | None -> []
-                in
-                let entries_queue =
-                  List.concat_map
-                    (fun (e : entry_raw) ->
-                      let right_queue =
-                        match e.t with Some r -> [`Node r] | None -> []
-                      in
-                      `Leaf e.v :: right_queue )
-                    node.e
-                in
-                let new_queue = left_queue @ entries_queue @ rest in
-                let cache' = Block_map.remove cid cache in
-                Lwt.return_some
-                  ( (Node (cid, bytes) : ordered_item)
-                  , (new_queue, cache', missing) ) )
+      | (cid, None, position) :: rest ->
+          let%lwt data, cache, missing = read cid rest cache missing in
+          let stack =
+            if Option.is_some data then (cid, data, position) :: rest else rest
+          in
+          step (stack, cache, missing)
+      | (cid, Some data, position) :: rest -> (
+          let push position = (cid, Some data, position) :: rest in
+          match next_in data position with
+          | None ->
+              step (rest, cache, missing)
+          | Some (item, after) -> (
+              let stack = Option.fold after ~none:rest ~some:push in
+              match item with
+              | `Leaf cid ->
+                  Lwt.return_some
+                    (stream_item (Leaf cid) stack cache, (stack, cache, missing))
+              | `Node cid ->
+                  enter cid (stack, cache, missing) ) )
+    and enter cid (stack, cache, missing) =
+      match%lwt read cid stack cache missing with
+      | None, cache, missing ->
+          step (stack, cache, missing)
+      | Some data, cache, missing ->
+          let position =
+            match Node_reader.read_left data with
+            | Some _, _ ->
+                Some At_start
+            | None, first ->
+                Option.map (fun offset -> At_record offset) first
+          in
+          let stack =
+            Option.fold position ~none:stack ~some:(fun position ->
+                (cid, Some data, position) :: stack )
+          in
+          Lwt.return_some
+            (stream_item (Node (cid, data)) stack cache, (stack, cache, missing))
     in
-    Lwt_seq.unfold_lwt step ([`Node t.root], Block_map.empty, Cid.Set.empty)
+    let start stack = (stack, Block_map.empty, Cid.Set.empty) in
+    match after with
+    | Some position ->
+        List.map (fun (cid, position) -> (cid, None, position)) position
+        |> start |> Lwt_seq.unfold_lwt step
+    | None -> (
+        fun () ->
+          match%lwt enter t.root (start []) with
+          | Some (item, state) ->
+              Lwt.return (Lwt_seq.Cons (item, Lwt_seq.unfold_lwt step state))
+          | None ->
+              Lwt.return Lwt_seq.Nil )
 
   (* produces a cid and cbor-encoded bytes for a given tree *)
   let serialize t node : (Cid.t * bytes, exn) Lwt_result.t =
@@ -674,19 +736,23 @@ struct
       | None ->
           Lwt.fail (Missing_node cid)
       | Some bytes -> (
-          let node = decode_block_raw bytes in
           let path = (cid, bytes) :: path in
-          (* [subtree] is the one before the next entry *)
-          let rec find subtree entries keys =
-            match (entries, keys) with
-            | entry :: _, entry_key :: _ when entry_key = key ->
-                `Value entry.v
-            | entry :: entries, entry_key :: keys when entry_key < key ->
-                find entry.t entries keys
-            | _ ->
+          (* [subtree] is the one before the next entry, and [previous] is the key of the
+             one before that *)
+          let rec find subtree previous next =
+            match Option.map (Node_reader.read_entry bytes) next with
+            | None ->
                 `In subtree
+            | Some {p; k; v; t; next} ->
+                let entry_key =
+                  String.sub previous 0 p ^ Bytes.unsafe_to_string k
+                in
+                if entry_key = key then `Value v
+                else if entry_key < key then find t entry_key next
+                else `In subtree
           in
-          match find node.l node.e (node_entry_keys node) with
+          let left, first = Node_reader.read_left bytes in
+          match find left "" first with
           | `Value value ->
               Lwt.return (Some value, List.rev path)
           | `In (Some subtree) ->

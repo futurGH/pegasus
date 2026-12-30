@@ -53,6 +53,12 @@ module Types = struct
 
   type block = {cid: Cid.t; data: Blob.t}
 
+  (* what there is where a record was looked for *)
+  type stored_record =
+    | Stored of block
+    | Too_large  (** it's there, but it can't be read *)
+    | Not_found
+
   type record = {path: string; cid: Cid.t; value: Lex.repo_record; since: Tid.t}
 
   type blob = {cid: Cid.t; mimetype: string; storage: Blob_store.storage}
@@ -76,6 +82,10 @@ open Types
 let claim_duration = 2 * Util.Time.hour
 
 module Queries = struct
+  let json_of_cids cids =
+    Yojson.Safe.to_string
+      (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids))
+
   (* mst block storage *)
   let get_block cid =
     [%rapper
@@ -91,6 +101,15 @@ module Queries = struct
         record_out]
       ~cids
 
+  (* the blocks that are there, with their places in a list of cids, and in that order.
+     sqlite follows the order of a CROSS JOIN *)
+  let get_blocks_in_order =
+    Caqti_request.Infix.(Caqti_type.(string ->* t2 int string))
+      {sql| SELECT wanted.key, mst.data
+            FROM json_each(?) AS wanted
+            CROSS JOIN mst ON mst.cid = wanted.value
+      |sql}
+
   let has_block cid =
     [%rapper
       get_opt {sql| SELECT @CID{cid} FROM mst WHERE cid = %CID{cid} |sql}]
@@ -101,6 +120,18 @@ module Queries = struct
       get_opt
         {sql| INSERT INTO mst (cid, data) VALUES (%CID{cid}, %Blob{block}) ON CONFLICT DO NOTHING RETURNING @CID{cid} |sql}]
       ~cid ~block
+
+  (* see Bulk.pack *)
+  let put_blocks =
+    [%rapper
+      execute
+        {sql| INSERT INTO mst (cid, data)
+              SELECT json_extract(value, '$[0]'),
+                CAST(substr(%Octets{data}, json_extract(value, '$[1]') + 1,
+                  json_extract(value, '$[2]')) AS TEXT)
+              FROM json_each(%string{blocks}) WHERE TRUE
+              ON CONFLICT DO NOTHING
+        |sql}]
 
   let delete_block cid =
     [%rapper execute {sql| DELETE FROM mst WHERE cid = %CID{cid} |sql}] ~cid
@@ -171,9 +202,27 @@ module Queries = struct
               )
         |sql}
         record_out]
-      ~cids:
-        (Yojson.Safe.to_string
-           (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
+      ~cids:(json_of_cids cids)
+
+  (* like [get_blocks_in_order] *)
+  let get_records_in_order =
+    Caqti_request.Infix.(Caqti_type.(string ->* t2 int string))
+      {sql| SELECT wanted.key, records.data
+            FROM json_each(?) AS wanted
+            CROSS JOIN records ON records.rowid = (
+              SELECT rowid FROM records WHERE cid = wanted.value LIMIT 1
+            )
+      |sql}
+
+  let list_missing_blocks cids =
+    [%rapper
+      get_many
+        {sql| SELECT wanted.value AS @CID{cid}
+              FROM json_each(%string{cids}) AS wanted
+              WHERE NOT EXISTS (SELECT 1 FROM mst WHERE cid = wanted.value)
+              AND NOT EXISTS (SELECT 1 FROM records WHERE cid = wanted.value)
+        |sql}]
+      ~cids:(json_of_cids cids)
 
   (* in bytes. they're saved as text, so without the cast, it'd count characters, and
      only up to the first one that's zero *)
@@ -187,10 +236,11 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun path -> `String path) paths)) )
 
+  (* what's on a page, without the records themselves. see read_records *)
   let list_records =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path < %string{cursor} OR %string{cursor} = '')
               ORDER BY since DESC, path DESC LIMIT %int{limit}
@@ -208,11 +258,26 @@ module Queries = struct
   let list_records_reverse =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path > %string{cursor} OR %string{cursor} = '')
               ORDER BY since ASC, path ASC LIMIT %int{limit}
         |sql}]
+
+  (* the records at the paths in a list, in the same order. if there's none at one of
+     them, its cid is null. the data is null if it's too large, which has another limit
+     for the first few. see [read_until_full] *)
+  let read_records =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    (t2 (t3 int int int) string ->* t2 (option CID.t) (option Blob.t))
+      {sql| SELECT record.cid,
+              CASE WHEN length(CAST(record.data AS BLOB))
+                  <= CASE WHEN wanted.key < ? THEN ? ELSE ? END
+                THEN record.data END
+            FROM json_each(?) AS wanted
+            LEFT JOIN records AS record ON record.path = wanted.value
+      |sql}
 
   let put_record =
     [%rapper
@@ -222,9 +287,24 @@ module Queries = struct
               ON CONFLICT (path) DO UPDATE SET cid = excluded.cid, data = excluded.data, since = excluded.since
         |sql}]
 
+  (* see Bulk.pack *)
+  let put_records =
+    [%rapper
+      execute
+        {sql| INSERT INTO records (path, cid, since, data)
+              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                json_extract(value, '$[2]'),
+                CAST(substr(%Octets{data}, json_extract(value, '$[3]') + 1,
+                  json_extract(value, '$[4]')) AS TEXT)
+              FROM json_each(%string{records}) WHERE TRUE
+              ON CONFLICT (path) DO UPDATE SET cid = excluded.cid, data = excluded.data, since = excluded.since
+        |sql}]
+
   let delete_record path =
     [%rapper execute {sql| DELETE FROM records WHERE path = %string{path} |sql}]
       ~path
+
+  let clear_records = [%rapper execute {sql| DELETE FROM records |sql}] ()
 
   let get_blob =
     [%rapper
@@ -298,20 +378,40 @@ module Queries = struct
   let list_records_with_blobs =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, CAST(data AS TEXT) AS @Blob{data} FROM records
-              WHERE path > %string{cursor}
-              AND (
-                instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
-                OR instr(CAST(data AS BLOB), CAST('bafkrei' AS BLOB)) > 0
-                OR instr(CAST(data AS BLOB), X'0001551220') > 0
-              )
-              ORDER BY path
-              LIMIT %int{limit}
+        {sql| SELECT @string{records.path},
+                CAST(records.data AS TEXT) AS @Blob{data}
+              FROM (
+                SELECT id,
+                  row_number() OVER (ORDER BY path) AS place,
+                  sum(size) OVER (ORDER BY path ROWS UNBOUNDED PRECEDING)
+                    AS total
+                FROM (
+                  SELECT rowid AS id, path, length(CAST(data AS BLOB)) AS size
+                  FROM records
+                  WHERE path > %string{cursor}
+                  AND (
+                    instr(CAST(data AS BLOB), CAST('mimeType' AS BLOB)) > 0
+                    OR instr(CAST(data AS BLOB), CAST('bafkrei' AS BLOB)) > 0
+                    OR instr(CAST(data AS BLOB), X'0001551220') > 0
+                  )
+                  ORDER BY path
+                  LIMIT %int{limit}
+                ) AS page
+              ) AS sizes
+              JOIN records ON records.rowid = sizes.id
+              WHERE place = 1 OR total <= %int{max_size}
+              ORDER BY records.path
         |sql}]
 
+  (* only ones that were uploaded. there can be many more refs than those *)
   let list_referenced_blobs =
     [%rapper
-      get_many {sql| SELECT DISTINCT @CID{blob_cid} FROM blobs_records |sql}]
+      get_many
+        {sql| SELECT @CID{cid} FROM blobs
+              WHERE EXISTS (
+                SELECT 1 FROM blobs_records WHERE blob_cid = blobs.cid
+              )
+        |sql}]
       ()
 
   (* neither by a record nor in a space *)
@@ -731,6 +831,26 @@ module Queries = struct
         |sql}]
       ~cid ~path
 
+  (* see Bulk.put_blob_refs *)
+  let put_blob_refs =
+    [%rapper
+      execute
+        {sql| INSERT INTO blobs_records (record_path, blob_cid)
+              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+              FROM json_each(%string{refs}) WHERE TRUE
+              ON CONFLICT DO NOTHING
+        |sql}]
+
+  let put_uploaded_blob_refs =
+    [%rapper
+      execute
+        {sql| INSERT INTO blobs_records (record_path, blob_cid)
+              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+              FROM json_each(%string{refs})
+              WHERE json_extract(value, '$[1]') IN (SELECT cid FROM blobs)
+              ON CONFLICT DO NOTHING
+        |sql}]
+
   let clear_blob_refs path cids =
     [%rapper
       execute
@@ -744,17 +864,6 @@ module Queries = struct
 end
 
 module Bulk = struct
-  open struct
-    let escape_sql_string s = Str.global_replace (Str.regexp "'") "''" s
-
-    let bytes_to_hex data =
-      let buf = Buffer.create (Bytes.length data * 2) in
-      Bytes.iter
-        (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c)))
-        data ;
-      Buffer.contents buf
-  end
-
   let chunk_list n lst =
     if n <= 0 then invalid_arg "negative n passed to chunk_list" ;
     let rec take_n acc remaining xs =
@@ -776,117 +885,83 @@ module Bulk = struct
     in
     go lst
 
-  let put_blocks (blocks : (Cid.t * bytes) list) conn =
-    if List.is_empty blocks then Lwt.return_ok ()
-    else
-      let module C = (val conn : Caqti_lwt.CONNECTION) in
-      let chunks = chunk_list 200 blocks in
-      let rec process_chunks = function
-        | [] ->
-            Lwt.return_ok ()
-        | chunk :: rest -> (
-            let values =
-              List.map
-                (fun (cid, data) ->
-                  let cid_str = escape_sql_string (Cid.to_string cid) in
-                  let hex_data = bytes_to_hex data in
-                  Printf.sprintf "('%s', CAST(X'%s' AS TEXT))" cid_str hex_data )
-                chunk
-              |> String.concat ", "
-            in
-            let sql =
-              Printf.sprintf
-                "INSERT INTO mst (cid, data) VALUES %s ON CONFLICT DO NOTHING"
-                values
-            in
-            let query =
-              Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
-            in
-            let%lwt result = C.exec query () in
-            match result with
-            | Ok () ->
-                process_chunks rest
-            | Error e ->
-                Lwt.return_error e )
-      in
-      process_chunks chunks
+  (* so many rows are saved at once, or so many bytes of them. what's saved goes into the
+     parameters, since every query is kept for as long as its connection is open *)
+  let max_rows = 500
 
+  let max_size = 1024 * 1024
+
+  let iter_chunks ~size rows (f : 'a list -> (unit, 'e) Lwt_result.t) :
+      (unit, 'e) Lwt_result.t =
+    let rec take chunk length total = function
+      | row :: rest when length < max_rows && total < max_size ->
+          take (row :: chunk) (length + 1) (total + size row) rest
+      | rest ->
+          (List.rev chunk, rest)
+    in
+    let rec go rows =
+      match take [] 0 0 rows with
+      | [], _ ->
+          Lwt.return_ok ()
+      | chunk, rest ->
+          Lwt_result.bind (f chunk) (fun () -> go rest)
+    in
+    go rows
+
+  (* the rows as json, and their data in one piece. each row has [columns], and then
+     where its data starts and how long that is *)
+  let pack (rows : (string list * bytes) list) : string * bytes =
+    let _, json =
+      List.fold_left_map
+        (fun start (columns, data) ->
+          let length = Bytes.length data in
+          let columns = List.map (fun column -> `String column) columns in
+          (start + length, `List (columns @ [`Int start; `Int length])) )
+        0 rows
+    in
+    ( Yojson.Safe.to_string (`List json)
+    , Bytes.concat Bytes.empty (List.map snd rows) )
+
+  let put_blocks (blocks : (Cid.t * bytes) list) conn =
+    iter_chunks blocks
+      ~size:(fun (_, data) -> Bytes.length data)
+      (fun blocks ->
+        let blocks, data =
+          pack
+            (List.map (fun (cid, data) -> ([Cid.to_string cid], data)) blocks)
+        in
+        Queries.put_blocks ~blocks ~data conn )
+
+  (* what's at the same path already is replaced *)
   let put_records (records : (string * Cid.t * bytes * string) list) conn =
-    if List.is_empty records then Lwt.return_ok ()
-    else
-      let module C = (val conn : Caqti_lwt.CONNECTION) in
-      let chunks = chunk_list 100 records in
-      let rec process_chunks = function
-        | [] ->
-            Lwt.return_ok ()
-        | chunk :: rest -> (
-            let values =
-              List.map
-                (fun (path, cid, data, since) ->
-                  let hex_data = bytes_to_hex data in
-                  Printf.sprintf "('%s', '%s', CAST(X'%s' AS TEXT), '%s')"
-                    (escape_sql_string path)
-                    (escape_sql_string (Cid.to_string cid))
-                    hex_data (escape_sql_string since) )
-                chunk
-              |> String.concat ", "
-            in
-            let sql =
-              Printf.sprintf
-                "INSERT INTO records (path, cid, data, since) VALUES %s ON \
-                 CONFLICT (path) DO UPDATE SET cid = excluded.cid, data = \
-                 excluded.data, since = excluded.since"
-                values
-            in
-            let query =
-              Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
-            in
-            let%lwt result = C.exec query () in
-            match result with
-            | Ok () ->
-                process_chunks rest
-            | Error e ->
-                Lwt.return_error e )
-      in
-      process_chunks chunks
+    iter_chunks records
+      ~size:(fun (_, _, data, _) -> Bytes.length data)
+      (fun records ->
+        let records, data =
+          pack
+            (List.map
+               (fun (path, cid, data, since) ->
+                 ([path; Cid.to_string cid; since], data) )
+               records )
+        in
+        Queries.put_records ~records ~data conn )
 
   let put_blob_refs ?(only_uploaded = false) (refs : (string * Cid.t) list) conn
       =
-    if List.is_empty refs then Lwt.return_ok ()
-    else
-      let module C = (val conn : Caqti_lwt.CONNECTION) in
-      let chunks = chunk_list 200 refs in
-      let rec process_chunks = function
-        | [] ->
-            Lwt.return_ok ()
-        | chunk :: rest -> (
-            let values =
-              List.map
-                (fun (path, cid) ->
-                  Printf.sprintf "('%s', '%s')" (escape_sql_string path)
-                    (escape_sql_string (Cid.to_string cid)) )
-                chunk
-              |> String.concat ", "
-            in
-            let sql =
-              Printf.sprintf
-                "INSERT INTO blobs_records (record_path, blob_cid) SELECT * \
-                 FROM (VALUES %s) WHERE %s ON CONFLICT DO NOTHING"
-                values
-                ( if only_uploaded then "column2 IN (SELECT cid FROM blobs)"
-                  else "true" )
-            in
-            let query =
-              Caqti_request.Infix.( ->. ) Caqti_type.unit Caqti_type.unit sql
-            in
-            let%lwt result = C.exec query () in
-            match result with
-            | Ok () ->
-                process_chunks rest
-            | Error e ->
-                Lwt.return_error e )
-      in
-      process_chunks chunks
+    let put =
+      if only_uploaded then Queries.put_uploaded_blob_refs
+      else Queries.put_blob_refs
+    in
+    iter_chunks refs
+      ~size:(fun (path, _) -> String.length path)
+      (fun refs ->
+        let refs =
+          List.map
+            (fun (path, cid) ->
+              `List [`String path; `String (Cid.to_string cid)] )
+            refs
+        in
+        put ~refs:(Yojson.Safe.to_string (`List refs)) conn )
 end
 
 type t = {did: string; db: Util.Sqlite.pool}
@@ -940,32 +1015,84 @@ let find_blob_cids data : Cid.t list =
   |> List.map (fun ({ref; _} : Mist.Blob_ref.t) -> ref)
   |> List.sort_uniq Cid.compare
 
+(* raw cids are either links or in a string. this is how they start, and how long they
+   are *)
+let raw_link = ("\x00\x01\x55\x12\x20", 37)
+
+let raw_text = ("bafkrei", 59)
+
+(* what [parse] makes of everything in [data] that starts with [prefix] *)
+let find_all (prefix, length) (parse : string -> 'a option) data : 'a list =
+  let data = Bytes.unsafe_to_string data in
+  let prefix = Str.regexp_string prefix in
+  let rec go acc pos =
+    match Str.search_forward prefix data pos with
+    | start when start + length <= String.length data ->
+        let found = parse (String.sub data start length) in
+        go (Option.fold found ~none:acc ~some:(fun x -> x :: acc)) (start + 1)
+    | _ | (exception Not_found) ->
+        acc
+  in
+  go [] 0
+
 (* every raw cid in [data], whether it's a link or in a string. blobs always have
    raw cids, so this finds the ones in records and blob refs that can't be read *)
 let find_raw_cids data : Cid.Set.t =
-  let data = Bytes.to_string data in
-  let find ~prefix ~length parse =
-    let prefix = Str.regexp_string prefix in
-    let rec go acc pos =
-      match Str.search_forward prefix data pos with
-      | exception Not_found ->
-          acc
-      | start ->
-          let acc =
-            match parse (String.sub data start length) with
-            | Ok cid ->
-                cid :: acc
-            | Error _ | (exception _) ->
-                acc
-          in
-          go acc (start + 1)
-    in
-    go [] 0
+  let parse f text =
+    match f text with Ok cid -> Some cid | Error _ | (exception _) -> None
   in
-  find ~prefix:"\x00\x01\x55\x12\x20" ~length:37 (fun link ->
-      Cid.of_bytes (Bytes.of_string link) )
-  @ find ~prefix:"bafkrei" ~length:59 Cid.of_string
+  find_all raw_link
+    (parse (fun link -> Cid.of_bytes (Bytes.of_string link)))
+    data
+  @ find_all raw_text (parse Cid.of_string) data
   |> Cid.Set.of_list
+
+(* finds the ones of [blobs] that find_raw_cids would. a record can have a lot of other
+   cids, and parsing all of them takes long *)
+let find_links_to (blobs : Cid.t list) : bytes -> Cid.t list =
+  let index key =
+    List.to_seq blobs |> Seq.map (fun cid -> (key cid, cid)) |> Hashtbl.of_seq
+  in
+  (* the last two bits of a cid's last character don't mean anything, but some have
+     them anyway *)
+  let without_last_bits text =
+    let digits = "abcdefghijklmnopqrstuvwxyz234567" in
+    let last = String.length text - 1 in
+    match String.index_opt digits text.[last] with
+    | Some digit ->
+        String.sub text 0 last ^ String.make 1 digits.[digit land lnot 3]
+    | None ->
+        text
+  in
+  let links = index (fun cid -> Bytes.to_string (Cid.to_bytes cid)) in
+  let texts = index (fun cid -> without_last_bits (Cid.to_string cid)) in
+  fun data ->
+    find_all raw_link (Hashtbl.find_opt links) data
+    @ find_all raw_text
+        (fun text -> Hashtbl.find_opt texts (without_last_bits text))
+        data
+    |> List.sort_uniq (fun (a : Cid.t) (b : Cid.t) ->
+        Bytes.compare a.bytes b.bytes )
+
+(* calls [f] with a few of the records that could contain a blob at a time, until it had
+   all of them *)
+let iter_records_with_blobs conn ~(f : (string * bytes) list -> unit Lwt.t) :
+    unit Lwt.t =
+  let max_limit = 200 in
+  let rec go ~limit cursor =
+    let$! records =
+      Queries.list_records_with_blobs ~cursor ~limit ~max_size:Bulk.max_size
+        conn
+    in
+    match Mist.Util.last records with
+    | None ->
+        Lwt.return_unit
+    | Some (last, _) ->
+        let%lwt () = f records in
+        (* the query goes through as many as [limit], also if they're too large *)
+        go ~limit:(Int.min max_limit (2 * List.length records)) last
+  in
+  go ~limit:max_limit ""
 
 (* repos imported before december 2025 have no refs for the records they came
    with, and records from before 2025-12-30 have none for blobs inside arrays.
@@ -973,7 +1100,6 @@ let find_raw_cids data : Cid.Set.t =
    ones, so none are private until this has run (see get_public_blob). returns
    whether it's done, now or earlier *)
 let backfill_blob_refs db : bool Lwt.t =
-  let page_size = 200 in
   (* a wrong ref only keeps a blob public, but without one, a blob that was fine
      before would be gone. so refs to anything that could be a blob are added too,
      as long as it's one that was uploaded *)
@@ -998,23 +1124,20 @@ let backfill_blob_refs db : bool Lwt.t =
       Migrations.run_code_migration db ~id:Migrations.first_code_migration
         ~name:"backfill_blob_refs" (fun conn ->
           started := true ;
-          let rec go cursor =
-            let$! records =
-              Queries.list_records_with_blobs ~cursor ~limit:page_size conn
-            in
-            let refs, possible_refs =
-              List.map refs_of_record records |> List.split
-            in
-            let$! () = Bulk.put_blob_refs (List.concat refs) conn in
-            let$! () =
-              Bulk.put_blob_refs ~only_uploaded:true
-                (List.concat possible_refs)
-                conn
-            in
-            if List.length records < page_size then Lwt.return_ok ()
-            else go (fst (List.nth records (page_size - 1)))
+          let%lwt () =
+            iter_records_with_blobs conn ~f:(fun records ->
+                let refs, possible_refs =
+                  List.map refs_of_record records |> List.split
+                in
+                let$! () = Bulk.put_blob_refs (List.concat refs) conn in
+                let$! () =
+                  Bulk.put_blob_refs ~only_uploaded:true
+                    (List.concat possible_refs)
+                    conn
+                in
+                Lwt.return_unit )
           in
-          go "" )
+          Lwt.return_ok () )
     in
     Lwt.return_true
   with exn ->
@@ -1897,11 +2020,11 @@ let delete_files did =
     (fun file -> try Sys.remove file with Sys_error _ -> ())
     [db_file; db_file ^ "-wal"; db_file ^ "-shm"]
 
-let connect_readonly ?create did =
+let connect_readonly ?group ?create did =
   (* runs the migrations, which can't be done without writing *)
   let%lwt t = connect ?create did in
   let%lwt db =
-    Util.Sqlite.connect ~on_unusable:(unusable did) ~write:false
+    Util.Sqlite.connect ?group ~on_unusable:(unusable did) ~write:false
       (db_location did)
   in
   try%lwt
@@ -1915,6 +2038,11 @@ let connect_readonly ?create did =
     Lwt.reraise exn
 
 type reader = {store: t; reads_from: t; mutable users: int}
+
+(* downloads can take as long as their clients want them to, so their connections are
+   closed while nobody needs them. a connection takes two files *)
+let open_readers =
+  Util.Closable.create_group ~max_open:(max_open_databases / 2) ~max_idle:10. ()
 
 let readers : (string, reader) Hashtbl.t = Hashtbl.create 64
 
@@ -1947,10 +2075,23 @@ let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
           reader.users <- reader.users + 1 ;
           Lwt.return (reader.store, close reader)
       | _ ->
-          let%lwt store = connect_readonly did in
+          let%lwt store = connect_readonly ~group:open_readers did in
           let reader = {store; reads_from= current; users= 1} in
           Hashtbl.replace readers did reader ;
           Lwt.return (store, close reader) )
+
+(* [f] can read from [store], also if that's from [open_reader] and its connection was
+   closed since. after the account was deleted, that isn't possible anymore, and it
+   raises RepoNotFound *)
+let with_open_reader store (f : unit -> 'a Lwt.t) : 'a Lwt.t =
+  let f () = Util.Sqlite.keep_open store.db f in
+  match Hashtbl.find_opt readers store.did with
+  | Some reader when reader.store == store && not (Util.Sqlite.is_open store.db)
+    ->
+      (* like in connect_readonly *)
+      Util.Sqlite.keep_open reader.reads_from.db f
+  | _ ->
+      f ()
 
 (* a connection that keeps seeing the database as it is now, and what closes it. while
    it's open, sqlite can't start its wal over, which grows with every write *)
@@ -2147,40 +2288,6 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     | exception _ when not (has_file ()) ->
         skip_empty ()
 
-(* like get_blocks, but also finds the current signed commit, which lives in
-   repo_commit rather than the mst block table; used to serve sync.getBlocks *)
-let get_repo_blocks t cids : Block_map.with_missing Lwt.t =
-  let%lwt ({blocks; missing} : Block_map.with_missing) =
-    match%lwt Util.Sqlite.use_pool t.db Queries.get_commit with
-    | Some (commit_cid, commit_data)
-      when List.exists (Cid.equal commit_cid) cids ->
-        let%lwt ({blocks; missing} : Block_map.with_missing) =
-          get_blocks t
-            (List.filter (fun cid -> not (Cid.equal cid commit_cid)) cids)
-        in
-        Lwt.return
-          ( {blocks= Block_map.set commit_cid commit_data blocks; missing}
-            : Block_map.with_missing )
-    | _ ->
-        get_blocks t cids
-  in
-  if List.is_empty missing then
-    Lwt.return ({blocks; missing} : Block_map.with_missing)
-  else
-    let%lwt records =
-      Util.Sqlite.use_pool t.db @@ Queries.get_records_by_cids missing
-    in
-    let blocks =
-      List.fold_left
-        (fun acc ({cid; data} : block) -> Block_map.set cid data acc)
-        blocks records
-    in
-    Lwt.return
-      ( { blocks
-        ; missing=
-            List.filter (fun cid -> not (Block_map.has cid blocks)) missing }
-        : Block_map.with_missing )
-
 (* records *)
 
 let get_record t path : record option Lwt.t =
@@ -2200,14 +2307,139 @@ let get_records_by_cids t cids : (Cid.t * Blob.t) list Lwt.t =
     Util.Sqlite.use_pool t.db @@ Queries.get_records_by_cids cids
     >|= List.map (fun ({cid; data} : block) -> (cid, data))
 
-let list_records t ?(limit = 100) ?(cursor = "") ?(reverse = false) collection :
-    record list Lwt.t =
-  let fn =
+exception Enough
+
+(* reads as many of the blocks of [cids], in their order, as fit into [max_size] bytes, but
+   always the first one that's there. ones that it didn't get to have no data, and ones that
+   aren't there are left out *)
+let get_that_fit query cids ~max_size conn :
+    (Blob.t option Cid.Map.t, Caqti_error.t) Lwt_result.t =
+  let size = ref 0 and next = ref 0 and found = ref [] in
+  (* called in another thread, for one row after the other *)
+  let add (place, data) () =
+    if place < !next then failwith "blocks aren't in order" ;
+    next := place ;
+    size := !size + String.length data ;
+    if !size > max_size && not (List.is_empty !found) then raise Enough ;
+    found := (place, data) :: !found ;
+    next := place + 1 ;
+    if !size >= max_size then raise Enough
+  in
+  let read () =
+    let module C = (val conn : Caqti_lwt.CONNECTION) in
+    match%lwt C.fold query add (Queries.json_of_cids cids) () with
+    | Ok () ->
+        next := max_int ;
+        Lwt.return_ok ()
+    | Error e ->
+        Lwt.return_error e
+    | exception Enough ->
+        Lwt.return_ok ()
+  in
+  if List.is_empty cids then Lwt.return_ok Cid.Map.empty
+  else
+    let$! () = read () in
+    let cids = Array.of_list cids in
+    let blocks =
+      List.fold_left
+        (fun blocks (place, data) ->
+          Cid.Map.add cids.(place) (Some (Bytes.unsafe_of_string data)) blocks )
+        Cid.Map.empty !found
+    in
+    let add_unread blocks place cid =
+      if place < !next || Cid.Map.mem cid blocks then blocks
+      else Cid.Map.add cid None blocks
+    in
+    Lwt.return_ok (Seq.fold_lefti add_unread blocks (Array.to_seq cids))
+
+let get_nodes_that_fit t cids ~max_size : Block_map.with_missing Lwt.t =
+  let%lwt found =
+    Util.Sqlite.use_pool t.db
+    @@ get_that_fit Queries.get_blocks_in_order cids ~max_size
+  in
+  let blocks =
+    Cid.Map.fold
+      (fun cid data blocks ->
+        match data with
+        | Some data ->
+            Block_map.set cid data blocks
+        | None ->
+            blocks )
+      found Block_map.empty
+  in
+  let missing = List.filter (fun cid -> not (Cid.Map.mem cid found)) cids in
+  Lwt.return ({blocks; missing} : Block_map.with_missing)
+
+(* records, and also nodes, with a limit of [max_size] for each of both *)
+let get_blocks_that_fit t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
+  (* both at once, so that it only has to wait once for the connection *)
+  Util.Sqlite.use_pool t.db (fun conn ->
+      let$! records =
+        get_that_fit Queries.get_records_in_order cids ~max_size conn
+      in
+      let$! nodes =
+        let cids =
+          List.filter (fun cid -> not (Cid.Map.mem cid records)) cids
+        in
+        get_that_fit Queries.get_blocks_in_order cids ~max_size conn
+      in
+      Lwt.return_ok (Cid.Map.union (fun _ data _ -> Some data) records nodes) )
+
+let list_missing_blocks t cids : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_missing_blocks cids
+
+(* the paths of the records on a page, and since when each has been there *)
+let list_records ?(limit = 100) ?(cursor = "") ?(reverse = false) collection
+    conn : ((string * Tid.t) list, Caqti_error.t) Lwt_result.t =
+  let list =
     if reverse then Queries.list_records_reverse else Queries.list_records
   in
-  Util.Sqlite.use_pool t.db @@ fn ~collection ~limit ~cursor
-  >|= List.map (fun (path, cid, data, since) ->
-      {path; cid; value= Lex.of_cbor data; since} )
+  list ~collection ~limit ~cursor conn
+
+(* in bytes. records can be up to 1 MB now, but could be larger in repos that were imported
+   from elsewhere *)
+let max_record_size = 10 * 1024 * 1024
+
+(* the first of the records that [query] is for: as many as fit into [max_size] bytes
+   together, and the first [always] of them even if they don't, though never one with
+   more than [max_record_size] bytes *)
+let read_until_full conn query parameters ~always ~max_size :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  let rows = ref 0 and size = ref 0 in
+  let fits : Cid.t option * bytes option -> bool = function
+    | Some _, None when !rows >= always ->
+        false
+    | _, data ->
+        incr rows ;
+        size := !size + Option.fold data ~none:0 ~some:Bytes.length ;
+        !rows <= always || !size <= max_size
+  in
+  Util.Sqlite.take_while conn query
+    ((always, max_record_size, max_size), parameters)
+    ~f:fits
+  |> Lwt_result.map
+       (List.map (function
+         | Some cid, Some data ->
+             Stored {cid; data}
+         | Some _, None ->
+             Too_large
+         | None, _ ->
+             Not_found ))
+
+(* the first of the records at [paths], as they're stored *)
+let read_records ?(always = 0) ~max_size paths conn :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  List.map (fun path -> `String path) paths
+  |> (fun paths -> Yojson.Safe.to_string (`List paths))
+  |> read_until_full conn Queries.read_records ~always ~max_size
+
+(* a record as it's stored. none if it's more than [max_size] bytes, or isn't there *)
+let get_small_record t path ~max_size : bytes option Lwt.t =
+  match%lwt Util.Sqlite.use_pool t.db (read_records [path] ~max_size) with
+  | [Stored {data; _}] ->
+      Lwt.return_some data
+  | _ ->
+      Lwt.return_none
 
 let count_records t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_records ()

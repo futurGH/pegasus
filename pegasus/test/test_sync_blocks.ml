@@ -52,48 +52,6 @@ let seed store =
   check bool "seeded" true committed ;
   Lwt.return (mst_cid, commit_cid)
 
-let test_commit_block_is_served =
-  with_store (fun store ->
-      let%lwt _, commit_cid = seed store in
-      let%lwt {blocks; missing} =
-        User_store.get_repo_blocks store [commit_cid]
-      in
-      check (list cid_testable) "nothing missing" [] missing ;
-      ( match Block_map.get commit_cid blocks with
-      | None ->
-          fail "commit block not returned"
-      | Some data ->
-          check cid_testable "commit block hashes to the commit cid" commit_cid
-            (Cid.create Dcbor data) ) ;
-      Lwt.return_unit )
-
-let test_commit_and_mst_blocks_together =
-  with_store (fun store ->
-      let%lwt mst_cid, commit_cid = seed store in
-      let%lwt {blocks; missing} =
-        User_store.get_repo_blocks store [mst_cid; commit_cid]
-      in
-      check (list cid_testable) "nothing missing" [] missing ;
-      check (list cid_testable) "both blocks returned"
-        (List.sort Cid.compare [mst_cid; commit_cid])
-        (Block_map.keys blocks |> List.sort Cid.compare) ;
-      Lwt.return_unit )
-
-let test_unknown_block_still_missing =
-  with_store (fun store ->
-      let%lwt _, commit_cid = seed store in
-      let unknown =
-        Cid.create Dcbor (Dag_cbor.encode_yojson (`String "not stored"))
-      in
-      let%lwt {blocks; missing} =
-        User_store.get_repo_blocks store [commit_cid; unknown]
-      in
-      check (list cid_testable) "unknown block reported missing" [unknown]
-        missing ;
-      check bool "commit block still returned" true
-        (Block_map.has commit_cid blocks) ;
-      Lwt.return_unit )
-
 let put_profile store =
   let record =
     Repository.Lex.repo_record_of_yojson
@@ -104,36 +62,50 @@ let put_profile store =
   in
   User_store.put_record store (`LexMap record) "app.bsky.actor.profile/self"
 
-let test_record_block_is_served =
+let find ?(max_size = 1_000_000) store cids =
+  let%lwt found = User_store.get_blocks_that_fit store cids ~max_size in
+  let%lwt missing = User_store.list_missing_blocks store cids in
+  Lwt.return (found, missing)
+
+(* they all fit, and are what they should be *)
+let check_found found cids =
+  check (list cid_testable) "found"
+    (List.sort Cid.compare cids)
+    (List.map fst (Cid.Map.bindings found)) ;
+  Cid.Map.iter
+    (fun cid data ->
+      check cid_testable "content" cid (Cid.create Dcbor (Option.get data)) )
+    found
+
+let test_nodes_and_records =
   with_store (fun store ->
-      let%lwt _ = seed store in
+      let%lwt mst_cid, _ = seed store in
       let%lwt record_cid, _ = put_profile store in
-      let%lwt {blocks; missing} =
-        User_store.get_repo_blocks store [record_cid]
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun cids ->
+            let%lwt found, missing = find store cids in
+            check_found found cids ;
+            check (list cid_testable) "nothing missing" [] missing ;
+            Lwt.return_unit )
+          [[]; [mst_cid]; [record_cid]; [mst_cid; record_cid]]
       in
-      check (list cid_testable) "nothing missing" [] missing ;
-      ( match Block_map.get record_cid blocks with
-      | None ->
-          fail "record block not returned"
-      | Some data ->
-          check cid_testable "record block hashes to the record cid" record_cid
-            (Cid.create Dcbor data) ) ;
+      let%lwt found, _ = find store [record_cid; mst_cid; record_cid] in
+      check_found found [mst_cid; record_cid] ;
       Lwt.return_unit )
 
-let test_commit_mst_and_record_blocks_together =
+let test_unknown =
   with_store (fun store ->
-      let%lwt mst_cid, commit_cid = seed store in
-      let%lwt record_cid, _ = put_profile store in
-      let%lwt {blocks; missing} =
-        User_store.get_repo_blocks store [commit_cid; mst_cid; record_cid]
+      let%lwt mst_cid, _ = seed store in
+      let unknown =
+        Cid.create Dcbor (Dag_cbor.encode_yojson (`String "not stored"))
       in
-      check (list cid_testable) "nothing missing" [] missing ;
-      check (list cid_testable) "all three blocks returned"
-        (List.sort Cid.compare [commit_cid; mst_cid; record_cid])
-        (Block_map.keys blocks |> List.sort Cid.compare) ;
+      let%lwt found, missing = find store [unknown; mst_cid] in
+      check_found found [mst_cid] ;
+      check (list cid_testable) "missing" [unknown] missing ;
       Lwt.return_unit )
 
-let test_deleted_record_not_served =
+let test_deleted_record =
   with_store (fun store ->
       let%lwt _ = seed store in
       let%lwt record_cid, _ = put_profile store in
@@ -141,22 +113,91 @@ let test_deleted_record_not_served =
         Util.Sqlite.use_pool store.db
         @@ User_store.Queries.delete_record "app.bsky.actor.profile/self"
       in
-      let%lwt {missing; _} = User_store.get_repo_blocks store [record_cid] in
-      check (list cid_testable) "deleted record reported missing" [record_cid]
-        missing ;
+      let%lwt found, missing = find store [record_cid] in
+      check_found found [] ;
+      check (list cid_testable) "missing" [record_cid] missing ;
+      Lwt.return_unit )
+
+(* the first ones that fit have their data, however long the characters in it are, and
+   it's known which ones it didn't get to *)
+let test_limit =
+  with_store (fun store ->
+      let block kind i =
+        let data =
+          Dag_cbor.encode_yojson
+            (`String (kind ^ string_of_int i ^ String.make 992 '\000'))
+        in
+        (Cid.create Dcbor data, data)
+      in
+      let nodes = List.init 10 (block "node") in
+      let records = List.init 10 (block "text") in
+      check int "size" 1000 (Bytes.length (snd (List.hd records))) ;
+      let%lwt () =
+        Util.Sqlite.use_pool store.db (User_store.Bulk.put_blocks nodes)
+      in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i (cid, data) ->
+            User_store.put_record_raw store
+              ~path:("app.test.text/" ^ string_of_int i)
+              ~cid ~data ~since:(Mist.Tid.now ()) )
+          records
+      in
+      let unknown i = fst (block "gone" i) in
+      let check_limit ~max_size cids ~read ~unread =
+        let%lwt found, _ = find store cids ~max_size in
+        let read_ones, unread_ones =
+          Cid.Map.bindings found
+          |> List.partition (fun (_, data) -> Option.is_some data)
+        in
+        let sort = List.sort Cid.compare in
+        check (list cid_testable) "read" (sort read) (List.map fst read_ones) ;
+        check (list cid_testable) "unread" (sort unread)
+          (List.map fst unread_ones) ;
+        Lwt.return_unit
+      in
+      let take n blocks = List.map fst (List.take n blocks) in
+      let drop n blocks = List.map fst (List.drop n blocks) in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun blocks ->
+            let cids = List.map fst blocks in
+            let check_limit max_size n =
+              check_limit cids ~max_size ~read:(take n blocks)
+                ~unread:(drop n blocks)
+            in
+            let%lwt () = check_limit 0 1 in
+            let%lwt () = check_limit 999 1 in
+            let%lwt () = check_limit 1000 1 in
+            let%lwt () = check_limit 1999 1 in
+            let%lwt () = check_limit 2000 2 in
+            let%lwt () = check_limit 9999 9 in
+            let%lwt () = check_limit 10_000 10 in
+            check_limit 1_000_000 10 )
+          [nodes; List.rev nodes; records; List.rev records]
+      in
+      (* ones that are missing before the last one that was read are known to be. later
+         ones could also be there *)
+      let node i = fst (List.nth nodes i) in
+      let record i = fst (List.nth records i) in
+      let%lwt () =
+        check_limit ~max_size:2_000
+          [unknown 0; record 1; unknown 2; record 3; unknown 4; node 5]
+          ~read:[record 1; record 3]
+          ~unread:[unknown 4; node 5]
+      in
+      let%lwt () =
+        check_limit ~max_size:1_500
+          [unknown 0; node 1; record 2; node 3; record 4; node 5]
+          ~read:[node 1; record 2]
+          ~unread:[node 3; record 4; node 5]
+      in
       Lwt.return_unit )
 
 let () =
   run "sync blocks"
-    [ ( "get_repo_blocks"
-      , [ test_case "serves the current commit block" `Quick
-            test_commit_block_is_served
-        ; test_case "serves commit and mst blocks together" `Quick
-            test_commit_and_mst_blocks_together
-        ; test_case "still reports unknown blocks missing" `Quick
-            test_unknown_block_still_missing
-        ; test_case "serves record blocks" `Quick test_record_block_is_served
-        ; test_case "serves commit, mst and record blocks together" `Quick
-            test_commit_mst_and_record_blocks_together
-        ; test_case "doesn't serve deleted records" `Quick
-            test_deleted_record_not_served ] ) ]
+    [ ( "blocks"
+      , [ test_case "nodes and records" `Quick test_nodes_and_records
+        ; test_case "unknown ones" `Quick test_unknown
+        ; test_case "deleted records" `Quick test_deleted_record
+        ; test_case "no more than what fits" `Quick test_limit ] ) ]

@@ -67,6 +67,12 @@ let activate_auth_code conn code did ~ip ~user_agent =
       |sql}]
        ~did ~authorized_at ~ip ~user_agent ~code
 
+let delete_auth_code conn code =
+  Util.Sqlite.use_pool conn
+  @@ [%rapper
+       execute {sql| DELETE FROM oauth_codes WHERE code = %string{code} |sql}]
+       ~code
+
 let consume_auth_code conn code =
   Util.Sqlite.use_pool conn
   @@ [%rapper
@@ -82,16 +88,36 @@ let consume_auth_code conn code =
          record_out]
        ~code
 
-let insert_oauth_token conn token =
-  Util.Sqlite.use_pool conn
-  @@ [%rapper
-       execute
-         {sql|
+let insert_token =
+  [%rapper
+    execute
+      {sql|
          INSERT INTO oauth_tokens (session_id, refresh_token, client_id, did, dpop_jkt, client_auth, scope, created_at, last_refreshed_at, session_expires_at, expires_at, last_ip, last_user_agent)
          VALUES (%string{session_id}, %string{refresh_token}, %string{client_id}, %string{did}, %string{dpop_jkt}, %string?{client_auth}, %string{scope}, %int{created_at}, %int{last_refreshed_at}, %int{session_expires_at}, %int{expires_at}, %string{last_ip}, %string?{last_user_agent})
       |sql}
-         record_in]
-       token
+      record_in]
+
+let insert_oauth_token conn token =
+  Util.Sqlite.use_pool conn @@ insert_token token
+
+(* for a consumed code, which is still there unless everyone was signed out of the
+   account since it was authorized. returns whether it is *)
+let insert_oauth_token_for_code conn ~code token =
+  let has_code =
+    [%rapper
+      get_one
+        {sql| SELECT EXISTS (
+                SELECT 1 FROM oauth_codes WHERE code = %string{code}
+              ) AS @bool{has_code}
+        |sql}]
+  in
+  Util.Sqlite.use_pool conn
+  @@ fun db ->
+  Util.Sqlite.transact ~immediate:true db (fun () ->
+      let open Lwt_result.Syntax in
+      let* has_code = has_code ~code db in
+      let* () = if has_code then insert_token token db else Lwt.return_ok () in
+      Lwt.return_ok has_code )
 
 let get_oauth_token_by_refresh conn refresh_token =
   Util.Sqlite.use_pool conn

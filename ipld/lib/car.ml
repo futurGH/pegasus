@@ -62,16 +62,19 @@ type block_stream = block Lwt_seq.t
 
 type stream = bytes Lwt_seq.t
 
-(* converts a series of blocks into a car stream *)
-let blocks_to_stream (root : Cid.t) (blocks : block_stream) : stream =
+(* what a car file starts with *)
+let header (root : Cid.t) : bytes =
   let header =
     Dag_cbor.encode
       (`Map
          (Dag_cbor.String_map.of_list
             [("version", `Integer 1L); ("roots", `Array [|`Link root|])] ) )
   in
-  let seq = Lwt_seq.of_list [Varint.encode (Bytes.length header); header] in
-  Lwt_seq.append seq
+  Bytes.cat (Varint.encode (Bytes.length header)) header
+
+(* converts a series of blocks into a car stream *)
+let blocks_to_stream (root : Cid.t) (blocks : block_stream) : stream =
+  Lwt_seq.cons (header root)
     (Lwt_seq.flat_map
        (fun ((cid, block) : Cid.t * bytes) ->
          Lwt_seq.of_list
@@ -90,11 +93,14 @@ let collect_stream (stream : stream) : bytes Lwt.t =
 let blocks_to_car (root : Cid.t) (blocks : block_stream) : bytes Lwt.t =
   blocks_to_stream root blocks |> collect_stream
 
-(* reads a car stream into a series of blocks
-   returns (roots, blocks) *)
-let read_car_stream (stream : stream) : (Cid.t list * block_stream) Lwt.t =
+(* it's decoded, which takes up a lot more memory *)
+let max_header_size = 64 * 1024
+
+(* reads a car stream into a series of blocks, each with its cid in up to
+   [max_section_size] bytes. returns (roots, blocks) *)
+let read_car_stream ?(max_section_size = 64 * 1024 * 1024) (stream : stream) :
+    (Cid.t list * block_stream) Lwt.t =
   let open Lwt.Infix in
-  let max_section_size = 64 * 1024 * 1024 in
   let reader = Byte_reader.of_stream stream in
   let read_exact n =
     if n < 0 || n > max_section_size then
@@ -143,6 +149,8 @@ let read_car_stream (stream : stream) : (Cid.t list * block_stream) Lwt.t =
     match header_size_opt with
     | None ->
         failwith "could not parse car header"
+    | Some n when n > max_header_size ->
+        failwith "CAR header is too large"
     | Some n ->
         n
   in

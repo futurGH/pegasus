@@ -473,14 +473,23 @@ module Queries = struct
               AND path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
 
-  let get_record =
-    [%rapper
-      get_opt
-        {sql| SELECT @string{path}, @CID{cid}, @Octets?{data}, @string{rev},
-                @int{indexed_at}
-              FROM space_record
-              WHERE space = %string{space} AND path = %string{path}
-        |sql}]
+  (* like the one for the account's public records in user_store.ml *)
+  let read_records =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    ( t2 (t3 int int int) (t2 string string)
+    ->* t2 (option CID.t) (option Octets.t) )
+      {sql| SELECT record.cid,
+              CASE WHEN length(record.data)
+                  <= CASE WHEN wanted.key < ? THEN ? ELSE ? END
+                THEN record.data END
+            FROM json_each(?) AS wanted
+            LEFT JOIN space_record AS record
+              ON record.space = ?
+              AND record.path = json_extract(wanted.value, '$[0]')
+              AND record.cid =
+                coalesce(json_extract(wanted.value, '$[1]'), record.cid)
+      |sql}
 
   let list_records =
     [%rapper
@@ -874,14 +883,27 @@ let get_record_cids conn space paths : Cid.t String_map.t Lwt.t =
   in
   Lwt.return (String_map.of_list rows)
 
-let get_record conn space ~collection ~rkey : record option Lwt.t =
-  let$! row =
-    Queries.get_record
-      ~space:(Space_uri.space_to_string space)
-      ~path:(collection ^ "/" ^ rkey)
-      conn
+(* the records for the first of [wanted], which are their paths, and their cids if it has to
+   be a certain version: as many as fit into [max_size] bytes together, and the first
+   [always] of them even if they don't *)
+let read_records ?(always = 0) conn space
+    (wanted : (string * Cid.t option) option list) ~max_size :
+    User_store.Types.stored_record list Lwt.t =
+  let wanted =
+    List.map
+      (function
+        | None ->
+            `Null
+        | Some (path, cid) ->
+            let cid = Option.map (fun cid -> `String (Cid.to_string cid)) cid in
+            `List (`String path :: Option.to_list cid) )
+      wanted
   in
-  Lwt.return (Option.map record_of_row row)
+  let$! records =
+    User_store.read_until_full conn Queries.read_records ~always ~max_size
+      (Yojson.Safe.to_string (`List wanted), Space_uri.space_to_string space)
+  in
+  Lwt.return records
 
 (* what the paths of the records on a page are between *)
 let page_range ?collection ?cursor ~reverse () =
@@ -930,24 +952,22 @@ let count_records_that_fit ?collection ?cursor ?(reverse = false) conn space
   Lwt.return (fitting, fitting = found)
 
 (* the same records as [list_records], but only as many as fit on a page, and whether
-   those are the last ones *)
-let list_records_that_fit ?collection ?cursor ?reverse ?(with_data = true) conn
-    space ~limit ~max_size : (record list * bool) Lwt.t =
-  if with_data then
-    let%lwt count, is_last =
-      count_records_that_fit ?collection ?cursor ?reverse conn space ~limit
-        ~max_size
-    in
-    let%lwt records =
-      list_records ?collection ?cursor ?reverse conn space ~limit:count
-    in
-    Lwt.return (records, is_last)
-  else
-    let%lwt records =
-      list_records ?collection ?cursor ?reverse ~with_data conn space
-        ~limit:(limit + 1)
-    in
-    Lwt.return (List.take limit records, List.length records <= limit)
+   those are the last ones. they can have [max_size] bytes together, if there is one,
+   also if it's without their data *)
+let list_records_that_fit ?collection ?cursor ?reverse ?with_data ?max_size conn
+    space ~limit : (record list * bool) Lwt.t =
+  let list = list_records ?collection ?cursor ?reverse ?with_data conn space in
+  match max_size with
+  | Some max_size ->
+      let%lwt count, is_last =
+        count_records_that_fit ?collection ?cursor ?reverse conn space ~limit
+          ~max_size
+      in
+      let%lwt records = list ~limit:count in
+      Lwt.return (records, is_last)
+  | None ->
+      let%lwt records = list ~limit:(limit + 1) in
+      Lwt.return (List.take limit records, List.length records <= limit)
 
 (* the rev of a space, which changes with every write that its authority hears of *)
 let get_space_rev conn space : Tid.t option Lwt.t =
@@ -988,24 +1008,24 @@ let list_ops ?since ?after ?(with_data = true) conn space ~limit : op list Lwt.t
          {rev; idx; path; cid; prev; data} )
        rows )
 
-(* the same operations as [list_ops], but only as many as fit on a page with their data,
-   and whether those are the last ones *)
-let list_ops_that_fit ?since ?after ?(with_data = true) conn space ~limit
-    ~max_size : (op list * bool) Lwt.t =
-  if with_data then
-    let rev, idx = ops_start ?since ?after () in
-    let$! found, fitting =
-      Queries.count_ops_that_fit
-        ~space:(Space_uri.space_to_string space)
-        ~rev ~idx ~limit ~max_size conn
-    in
-    let%lwt ops = list_ops ?since ?after conn space ~limit:fitting in
-    Lwt.return (ops, fitting = found)
-  else
-    let%lwt ops =
-      list_ops ?since ?after ~with_data conn space ~limit:(limit + 1)
-    in
-    Lwt.return (List.take limit ops, List.length ops <= limit)
+(* the same operations as [list_ops], but only as many as fit on a page, and whether those
+   are the last ones. [max_size] is for their data, like in [list_records_that_fit] *)
+let list_ops_that_fit ?since ?after ?with_data ?max_size conn space ~limit :
+    (op list * bool) Lwt.t =
+  let list = list_ops ?since ?after ?with_data conn space in
+  match max_size with
+  | Some max_size ->
+      let rev, idx = ops_start ?since ?after () in
+      let$! found, fitting =
+        Queries.count_ops_that_fit
+          ~space:(Space_uri.space_to_string space)
+          ~rev ~idx ~limit ~max_size conn
+      in
+      let%lwt ops = list ~limit:fitting in
+      Lwt.return (ops, fitting = found)
+  | None ->
+      let%lwt ops = list ~limit:(limit + 1) in
+      Lwt.return (List.take limit ops, List.length ops <= limit)
 
 (* the spaces of others that the account has a repo in *)
 let list_spaces_of_others (store : User_store.t) conn :
@@ -1771,22 +1791,6 @@ let clear_records ?(keep = []) tx space : repo option Lwt.t =
 
 (* imports of what an account had on another server *)
 
-(* [items] a few at a time: at most [max_length], or [max_size] bytes *)
-let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
-  let rec take batch length total items () =
-    if length >= max_length || total >= max_size then
-      Lwt.return (Lwt_seq.Cons (List.rev batch, take [] 0 0 items))
-    else
-      match%lwt items () with
-      | Lwt_seq.Cons (item, rest) ->
-          take (item :: batch) (length + 1) (total + size item) rest ()
-      | Nil when length = 0 ->
-          Lwt.return Lwt_seq.Nil
-      | Nil ->
-          Lwt.return (Lwt_seq.Cons (List.rev batch, Lwt_seq.empty))
-  in
-  take [] 0 0 items
-
 (* calls [save] with every batch of [items], which are sorted by [key], and with the
    range of keys that nothing else in it can have: they come after [after], and not after
    [upto]. the last range has no items *)
@@ -1802,7 +1806,7 @@ let iter_ranges ~key ~size items (save : after:string -> upto:string -> _) :
         go upto rest
   in
   go ""
-    (in_batches items ~max_length:!writes_per_batch ~max_size:(1024 * 1024)
+    (Util.in_batches items ~max_length:!writes_per_batch ~max_size:(1024 * 1024)
        ~size )
 
 (* saves [records] at once, whatever is at their paths *)
