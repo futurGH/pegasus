@@ -4286,6 +4286,8 @@ let test_restoring_later db _ =
   let%lwt _ = Space.Restored.mark_all () in
   let%lwt () = stop other_did in
   let in_the_way = Util.Constants.user_db_filepath other_did ^ "-wal" in
+  (* the sqlite of macos leaves an empty one there *)
+  (try Sys.remove in_the_way with Sys_error _ -> ()) ;
   Unix.symlink "/nowhere/a" in_the_way ;
   let%lwt () =
     match%lwt is_marked other_did with
