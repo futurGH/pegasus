@@ -376,7 +376,9 @@ let serve () =
   S3.Backup.start () ;
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
-  if Env.spaces_enabled then Space.Notifier.start_worker db ;
+  if Env.spaces_enabled then (
+    Space.Notifier.start_worker db ;
+    Space.Retention.start db ) ;
   Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger

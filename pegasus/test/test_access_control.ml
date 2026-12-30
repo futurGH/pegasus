@@ -1372,9 +1372,9 @@ let test_own_records () =
      let%lwt () = Data_store.deactivate_actor own_did db in
      fails "deactivated account" (fun () -> fetch "self") )
 
-(* spaces are off here. clients can tell, whoever they are and whatever they send,
-   but can still use another service's *)
-let test_spaces_off db =
+(* if spaces are off, clients can tell, whoever they are and whatever they send, but can
+   still use another service's *)
+let test_spaces db =
   let answer headers handle method_ =
     let%lwt response =
       Dream.request ~method_ ~target:"/xrpc/com.atproto.space.test" ~headers
@@ -1396,20 +1396,26 @@ let test_spaces_off db =
   Lwt_list.iter_s
     (fun (method_, (handler : Xrpc.init -> Dream.response Lwt.t)) ->
       let answer headers handle = answer headers handle method_ in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun headers ->
-            let%lwt found = answer headers (fun req -> handler {req; db}) in
-            check (pair int string) "off" (501, "MethodNotImplemented") found ;
-            Lwt.return_unit )
-          [[]; signed_in]
-      in
-      let headers = proxied :: signed_in in
-      let%lwt unknown = answer headers (Xrpc.service_proxy_handler db) in
-      let%lwt found = answer headers (fun req -> handler {req; db}) in
-      check (pair int string) "like a method that isn't here" unknown found ;
-      check bool "passed on" true (fst found <> 501) ;
-      Lwt.return_unit )
+      let handle req = handler {req; db} in
+      if Env.spaces_enabled then (
+        let%lwt status, _ = answer [] handle in
+        check bool "on" true (status < 500) ;
+        Lwt.return_unit )
+      else
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun headers ->
+              let%lwt found = answer headers handle in
+              check (pair int string) "off" (501, "MethodNotImplemented") found ;
+              Lwt.return_unit )
+            [[]; signed_in]
+        in
+        let headers = proxied :: signed_in in
+        let%lwt unknown = answer headers (Xrpc.service_proxy_handler db) in
+        let%lwt found = answer headers handle in
+        check (pair int string) "like a method that isn't here" unknown found ;
+        check bool "passed on" true (fst found <> 501) ;
+        Lwt.return_unit )
     Api.Space_.
       [ (`POST, CreateSpace.handler)
       ; (`POST, UpdateSpace.handler)
@@ -1429,7 +1435,17 @@ let test_spaces_off db =
       ; (`GET, ListRepoOps.handler)
       ; (`GET, GetRepo.handler)
       ; (`GET, GetDelegationToken.handler)
-      ; (`POST, AuthorizeSpaceSync.handler) ]
+      ; (`POST, AuthorizeSpaceSync.handler)
+      ; (`POST, ImportRepo.handler)
+      ; (`GET, ExportSpaceMeta.handler)
+      ; (`POST, ImportSpaceMeta.handler)
+      ; (`GET, ListWriters.handler)
+      ; (`POST, RemoveWriter.handler)
+      ; (`POST, NotifyRepoUpdate.handler)
+      ; (`POST, NotifyCredentialsRevoked.handler)
+      ; (`POST, Api.Memberspace.PutMembers.handler)
+      ; (`POST, Api.Memberspace.RemoveMembers.handler)
+      ; (`GET, Api.Memberspace.ListMembers.handler) ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;
@@ -1476,7 +1492,7 @@ let () =
     ; ( "dids from requests"
       , [ ("are checked", `Quick, test_did_file_names)
         ; ("have short keys", `Quick, test_key_length) ] )
-    ; ("spaces", [("can be off", `Quick, with_db test_spaces_off)])
+    ; ("spaces", [("can be off", `Quick, with_db test_spaces)])
     ; ( "proxy"
       , [ ("destinations", `Quick, with_db test_proxy_destinations)
         ; ("nothing is sent", `Quick, test_nothing_is_sent)

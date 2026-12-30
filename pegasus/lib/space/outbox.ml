@@ -114,6 +114,15 @@ module Queries = struct
                 next_attempt_at = %int{next_attempt_at}
               WHERE id = %int{id} AND version = %int{version}
         |sql}]
+
+  let get_deletion =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{id} FROM space_notice
+              WHERE did = %string{did} AND space = %string{space}
+              AND kind = 'deleted'
+              LIMIT 1
+        |sql}]
 end
 
 (* when to try again after this many failures, before it's shortened at random *)
@@ -283,3 +292,12 @@ let try_later {id; version; space; recipient; kind; attempts; _} db : unit Lwt.t
   Util.Sqlite.use_pool db
   @@ Queries.try_later ~id ~version ~recipient
        ~next_attempt_at:(!Clock.now () + delay)
+
+(* whether there's an app that still has to be told that a space was deleted *)
+let has_deletion (space : Space_uri.space) db : bool Lwt.t =
+  let%lwt id =
+    Util.Sqlite.use_pool db
+    @@ Queries.get_deletion ~did:space.authority
+         ~space:(Space_uri.space_to_string space)
+  in
+  Lwt.return (Option.is_some id)

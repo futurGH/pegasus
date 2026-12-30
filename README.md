@@ -9,6 +9,7 @@ is an [atproto PDS](https://atproto.com/guides/glossary#pds-personal-data-server
 - [Environment](#environment)
     - [SMTP](#smtp)
     - [S3](#s3)
+    - [Spaces](#spaces)
 - [Development](#development)
 - [Libraries](#libraries)
     - [ipld](#ipld) - IPLD implementation (CIDs, CAR, DAG-CBOR)
@@ -76,11 +77,13 @@ then run the update helper:
 ./tools/update
 ```
 
+Accounts can use [spaces](#spaces) after an update from a version that didn't have them, unless you turn them off. If you don't, read [what that does to older accounts](#accounts-from-before-spaces) first.
+
 If there's a CDN or another proxy with a public address in front of the server, add its ranges to `PDS_TRUSTED_PROXIES`, which is described in [`.env.example`](.env.example). Otherwise everyone who comes through it shares the same rate limits. `docker-compose.yaml` only opens port 8008 on the machine itself, so change that if your proxy is on another machine.
 
 ## environment
 
-Documentation for most environment variables can be found in [`.env.example`](.env.example). There are two optional categories of environment variables that add functionality:
+Documentation for most environment variables can be found in [`.env.example`](.env.example). These categories need some more explanation:
 
 ### SMTP
 
@@ -103,7 +106,7 @@ The PDS can be configured to back up server data to and/or store blobs in S3(-co
 Blobs in S3 are stored in two places:
 
 - `blobs/{did}/{cid}` has the ones that public records use. `PDS_S3_CDN_URL` only needs access to these.
-- `blobs/private/{did}/{cid}/` has the ones that no public record uses (yet), such as new uploads. They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave `blobs/private/` out if you can, and make sure that nobody else can list the contents of the bucket.
+- `blobs/private/{did}/{cid}/` has the ones that no public record uses (yet), such as new uploads and files in [spaces](#spaces). They have random names, and are only served by the PDS itself. If you make the bucket public or put a CDN in front of it, leave `blobs/private/` out if you can, and make sure that nobody else can list the contents of the bucket.
 
 With a CDN, a blob moves to the first folder when a public record starts to use it. Its file there is deleted once no public record uses it, so the S3 credentials need to be allowed to delete files. Without that, everything still works, but blobs that aren't public anymore can still be found through the CDN.
 
@@ -132,6 +135,37 @@ If a database is damaged, its backups have names that end in `-damaged.db`. Use 
 To try out a backup while the PDS is still running, use a different `PDS_DATA_DIR`, and leave out all of the `PDS_S3_*` settings, even if blobs are stored in S3. Those blobs won't load then. **Two servers must never use the same bucket**, because each of them deletes and backs up files without knowing about the other.
 
 To only restore one account, stop the PDS, and replace the account's `.db` file in `{PDS_DATA_DIR}/store/` after moving it and its `-wal` and `-shm` files somewhere else. If any of its blobs are stored in S3, run `pegasus migrate-blobs {did}` before you start it again.
+
+### Spaces
+
+[Spaces](https://github.com/bluesky-social/proposals/tree/main/0016-permissioned-data) are for records and files that only some people and apps are allowed to see, such as those of a private group. They're new in atproto. The PDS supports them without any setup.
+
+- `PDS_SPACES_ENABLED=true` — Whether accounts can use spaces.
+- `PDS_SPACES_LOG_DAYS=30` — How many days to keep the log of what changed in each space. Apps that were away for longer than that have to download everything again.
+
+A few things to know:
+
+- Spaces are private, but not encrypted. Anyone who can read `PDS_DATA_DIR` or its backups can read what's in them.
+- Records in spaces are in the account's database, so they're part of its backups. After you restore one, everything about a space is like it was when the backup was made, including who is allowed to read it.
+- After a space is deleted, the PDS remembers its address for 30 days, so that it can tell apps that the space is gone.
+- The PDS tells apps and other servers when something changes in a space. It only sends that to `https://` addresses that are public.
+- A proxy in front of the PDS has to leave the headers `Authorization`, `Signature-Input`, `Signature`, `Accept-Signature` and `Atproto-Space-Audience` in requests. Most do that by default.
+
+#### Accounts from before spaces
+
+Each account needs a second key in its DID document, which apps use to check what it has in spaces. New accounts have it from the start. For older ones, the PDS adds it when they use a space for the first time. That's an operation in the PLC directory, which is public, has a date, and can't be deleted, so anyone can see when that was. To avoid this, [add the key to all accounts](pegasus/docs/kem-key-backfill.md) beforehand.
+
+The PDS can't do this for `did:web` accounts. Their owners have to add the key themselves, and find it at `/account/identity`. For older accounts, it's there once they've used a space, or after you've run `pegasus kem-keys generate`.
+
+#### Moving accounts
+
+The page at `/account/migrate` also moves an account's spaces here from its old PDS. They stay behind if the account is moved with another tool that doesn't support them. `PDS_MAX_REPO_IMPORT_SIZE` also limits how large what an account has in one space can be, and there has to be enough free disk space for a copy of that.
+
+The old PDS keeps its copy until the account is deleted there. If it's the reference PDS (as of version 0.7.3), it also doesn't tell this PDS until then when its other accounts write in a space that was moved here.
+
+#### Turning spaces off
+
+With `PDS_SPACES_ENABLED=false`, nobody can use or read spaces on this PDS, and the page at `/account/migrate` doesn't move them. Nothing is deleted, and it's all back when you turn them on again. Other servers don't repeat what they wanted to tell this one in the meantime, so if someone with an account elsewhere wrote in a space of an account here, apps only find out when that person writes in it again.
 
 ## libraries
 

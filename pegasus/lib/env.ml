@@ -20,6 +20,30 @@ let size name ~default =
       failwith
         (Printf.sprintf "%s has to be a number of bytes, like %d" name default)
 
+let flag name ~default =
+  match
+    getenv_opt name ~default:(string_of_bool default)
+    |> String.trim |> String.lowercase_ascii
+  with
+  | "true" ->
+      true
+  | "false" ->
+      false
+  | _ ->
+      failwith (name ^ " has to be true or false")
+
+(* a number of days *)
+let days name ~default =
+  match
+    int_of_string_opt
+      (String.trim (getenv_opt name ~default:(string_of_int default)))
+  with
+  | Some days when days > 0 && days <= 36_500 ->
+      days
+  | _ ->
+      failwith
+        (Printf.sprintf "%s has to be a number of days, like %d" name default)
+
 let log_level =
   match getenv_opt "PDS_LOG_LEVEL" ~default:"info" with
   | "debug" ->
@@ -97,8 +121,10 @@ let trusted_proxies =
 let disable_ssrf_protection =
   getenv_opt "PDS_DISABLE_SSRF_PROTECTION" ~default:"false" = "true"
 
-(* off until everything that spaces need is there *)
-let spaces_enabled = getenv_opt "PDS_SPACES_ENABLED" ~default:"false" = "true"
+let spaces_enabled = flag "PDS_SPACES_ENABLED" ~default:true
+
+(* how long the log of what changed in a space is kept *)
+let space_log_days = days "PDS_SPACES_LOG_DAYS" ~default:30
 
 let invite_required =
   getenv_opt "PDS_INVITE_CODE_REQUIRED" ~default:"true" = "true"

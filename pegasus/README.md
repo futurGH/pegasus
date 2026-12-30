@@ -7,18 +7,21 @@ is the core library implementing the PDS functionality.
 ```
 pegasus/lib/
 ├── api/              # XRPC API endpoints
-│   ├── account_/     # Account management UI
+│   ├── account_/     # Account management UI, including migrations
 │   ├── admin/        # com.atproto.admin.* XRPC endpoints
 │   ├── admin_/       # Admin UI
 │   ├── identity/     # com.atproto.identity.* XRPC endpoints
+│   ├── memberspace/  # com.atproto.memberspace.* XRPC endpoints
 │   ├── oauth_/       # OAuth flows
 │   ├── repo/         # com.atproto.repo.* XRPC endpoints
 │   ├── server/       # com.atproto.server.* XRPC endpoints
+│   ├── space_/       # com.atproto.space.* XRPC endpoints
 │   └── sync/         # com.atproto.sync.* XRPC endpoints
 ├── oauth/            # OAuth implementation
 ├── lexicons/         # Generated atproto types
 ├── migrations/       # Database schema migrations
 ├── s3/               # S3 blob storage backend
+├── space/            # Storage, syncing and access rules of spaces
 ├── auth.ml           # Authentication logic
 ├── blob_store.ml     # Blob storage interface
 ├── data_store.ml     # Database interface

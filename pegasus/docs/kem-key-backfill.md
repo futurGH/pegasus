@@ -4,7 +4,7 @@
 
 Accounts created on this version of pegasus, or migrated to it, get the key automatically. Accounts from before that have `actors.kem_key = NULL`, or a key that isn't in their document yet, and keep working as they always have. This document is about bringing them up to date. The code is in [`kem_backfill.ml`](../lib/kem_backfill.ml), and the admin's commands are in [`kem_keys.ml`](../../bin/kem_keys.ml).
 
-Publishing a key never starts because of an upgrade. It happens for accounts that an admin asks for with `pegasus kem-keys publish`, and is meant to happen for an account that starts to use spaces (`Kem_backfill.request`; nothing calls that yet).
+An upgrade doesn't publish any keys. That happens for accounts that an admin asks for with `pegasus kem-keys publish`, and for each other account when it uses a space for the first time (`Kem_backfill.request`), unless spaces are [turned off](../../README.md#turning-spaces-off). The PLC directory shows everyone when a key was added, so if you don't want it to show when somebody started to use spaces, publish all of them before that.
 
 ## Running it
 
