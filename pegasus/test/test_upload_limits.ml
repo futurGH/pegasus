@@ -122,8 +122,21 @@ let test_files port =
       Lwt.return_unit )
     encodings
 
-(* the start of a car file with a header of 10 MB, which is never complete *)
-let car size = "\x80\xad\xe2\x04" ^ String.make (size - 4) '\x00'
+(* the start of a car file with a block of 2 MB, which is never complete *)
+let car size =
+  let header =
+    Dag_cbor.encode
+      (`Map
+         (Dag_cbor.String_map.of_list
+            [ ("version", `Integer 1L)
+            ; ("roots", `Array [|`Link (Cid.create Dcbor Bytes.empty)|]) ] ) )
+    |> Bytes.to_string
+  in
+  let start =
+    String.make 1 (Char.chr (String.length header))
+    ^ header ^ "\x80\x80\x80\x01"
+  in
+  start ^ String.make (size - String.length start) '\x00'
 
 let test_repos port =
   let import encoding size =

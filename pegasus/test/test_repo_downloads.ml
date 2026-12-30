@@ -162,13 +162,29 @@ let commit_of (root, blocks) =
   Block_map.get root blocks |> Option.get |> Dag_cbor.decode_to_yojson
   |> User_store.Types.signed_commit_of_yojson |> Result.get_ok
 
+(* the nodes and records of a tree, which has to be complete *)
+let nodes_and_leaves blocks root =
+  let nodes = ref [] in
+  let rec leaves ~previous cid =
+    match Block_map.get cid blocks with
+    | None ->
+        failwith ("missing mst node block: " ^ Cid.to_string cid)
+    | Some node ->
+        nodes := cid :: !nodes ;
+        Mist.Mst.read_links ~previous node
+        |> List.concat_map (function
+          | Mist.Mst.Record {key; cid} ->
+              [(key, cid)]
+          | Subtree {cid; previous} ->
+              leaves ~previous cid )
+  in
+  let leaves = leaves ~previous:"" root in
+  (!nodes, leaves)
+
 (* the records of a complete repo, and which commit it's from *)
 let read_repo car =
   let%lwt ((root, blocks) as contents) = read_blocks car in
-  let nodes, leaves =
-    Mist.Mst.blocks_and_leaves_from_blocks ~strict:true blocks
-      (commit_of contents).data
-  in
+  let nodes, leaves = nodes_and_leaves blocks (commit_of contents).data in
   let records =
     List.map
       (fun (path, cid) ->
@@ -596,10 +612,7 @@ let test_damaged =
       in
       let%lwt car = export () in
       let%lwt ((_, blocks) as contents) = read_blocks car in
-      let _, leaves =
-        Mist.Mst.blocks_and_leaves_from_blocks ~strict:true blocks
-          (commit_of contents).data
-      in
+      let _, leaves = nodes_and_leaves blocks (commit_of contents).data in
       Alcotest.(check (list string))
         "missing" damaged
         ( List.filter (fun (_, cid) -> not (Block_map.has cid blocks)) leaves

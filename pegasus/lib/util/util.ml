@@ -41,7 +41,38 @@ let find_blob_refs (record : Mist.Lex.repo_record) : Mist.Blob_ref.t list =
   Mist.Lex.String_map.fold (fun _ value acc -> visit acc value) record []
   |> List.sort_uniq (fun (r1 : Mist.Blob_ref.t) r2 -> Cid.compare r1.ref r2.ref)
 
-(* how many bytes can still be written to the disk that [path] is on *)
+(* for work that keeps the processor busy. has to be called after every small part of it,
+   and lets everything else go on if that hasn't happened for a few milliseconds *)
+let make_pauses () : unit -> unit Lwt.t =
+  let paused_at = ref (Unix.gettimeofday ()) in
+  fun () ->
+    (* the clock can also be set back *)
+    if Float.abs (Unix.gettimeofday () -. !paused_at) < 0.005 then
+      Lwt.return_unit
+    else
+      let%lwt () = Lwt.pause () in
+      paused_at := Unix.gettimeofday () ;
+      Lwt.return_unit
+
+(* splits [items] into lists of up to [max_length], which end once their sizes add up to
+   [max_size] *)
+let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
+  let rec take batch length total items () =
+    if length >= max_length || total >= max_size then
+      Lwt.return (Lwt_seq.Cons (List.rev batch, take [] 0 0 items))
+    else
+      match%lwt items () with
+      | Lwt_seq.Cons (item, rest) ->
+          take (item :: batch) (length + 1) (total + size item) rest ()
+      | Nil when length = 0 ->
+          Lwt.return Lwt_seq.Nil
+      | Nil ->
+          Lwt.return (Lwt_seq.Cons (List.rev batch, Lwt_seq.empty))
+  in
+  take [] 0 0 items
+
+(* how many bytes can still be written to the disk that [path] is on, or max_int if it
+   doesn't say *)
 external free_space : string -> int = "pegasus_free_space"
 
 (* doesn't touch a file that exists. closing a database that's in use would drop the

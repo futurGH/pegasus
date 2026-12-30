@@ -562,6 +562,139 @@ let test_decode_canonical () =
     ; ("text that isn't utf-8", "\x61\xff")
     ; ("a key that isn't utf-8", "\xa1\x61\xff\x01") ]
 
+let rec random_value random depth : Dag_cbor.value =
+  let int n = Random.State.int random n in
+  match int (if depth = 0 then 8 else 11) with
+  | 0 ->
+      `Null
+  | 1 ->
+      `Boolean (Random.State.bool random)
+  | 2 ->
+      `Integer (Random.State.int64 random 9007199254740991L)
+  | 3 ->
+      `Integer (Int64.of_int (int 600 - 300))
+  | 4 ->
+      `Float (Random.State.float random 5.)
+  | 5 ->
+      `Bytes (Bytes.make (int 300) 'b')
+  | 6 ->
+      `String (String.make (int 30) 't')
+  | 7 ->
+      `Link (Cid.create Dcbor (Bytes.make (int 5) 'l'))
+  | 8 | 9 ->
+      `Map
+        ( List.init (int 6) (fun _ ->
+              ( String.make (int 3) (Char.chr (97 + int 3))
+              , random_value random (depth - 1) ) )
+        |> String_map.of_list )
+  | _ ->
+      `Array (Array.init (int 6) (fun _ -> random_value random (depth - 1)))
+
+let names = ["a"; "bb"; ""]
+
+(* what skim has to say about a value, and about every map in it *)
+let skimmed (value : Dag_cbor.value) =
+  let maps = ref [] in
+  let rec skim depth : Dag_cbor.value -> Dag_cbor.skimmed = function
+    | `String text ->
+        Text text
+    | `Link cid ->
+        Link cid
+    | `Integer _ ->
+        Integer
+    | `Array items ->
+        Array.iter (fun item -> ignore (skim (depth + 1) item)) items ;
+        Other
+    | `Map map ->
+        let properties =
+          String_map.bindings map
+          |> List.map (fun (name, value) -> (name, skim (depth + 1) value))
+        in
+        let known, others =
+          List.partition (fun (name, _) -> List.mem name names) properties
+        in
+        maps := (depth, known, List.length others) :: !maps ;
+        Map
+    | _ ->
+        Other
+  in
+  let result = skim 0 value in
+  (result, List.sort compare !maps)
+
+let skim data =
+  let maps = ref [] in
+  let on_map ~depth ~properties ~others =
+    maps := (depth, List.sort compare properties, others) :: !maps
+  in
+  let result = Dag_cbor.skim ~names ~on_map data in
+  (result, List.sort compare !maps)
+
+(* it's right about valid data, and fails for the same data as decode *)
+let test_skim () =
+  let random = Random.State.make [|20261229|] in
+  let try_ f data =
+    match f data with
+    | result ->
+        Ok result
+    | exception (Failure _ | Invalid_argument _) ->
+        Error ()
+  in
+  let failed = ref 0 and changed = ref 0 in
+  for _ = 1 to 20_000 do
+    let data = Dag_cbor.encode (random_value random 4) in
+    Alcotest.(check bool)
+      "the same" true
+      (skimmed (Dag_cbor.decode data) = skim data) ;
+    (* and with some of it changed *)
+    let data =
+      match Random.State.int random 3 with
+      | 0 ->
+          Bytes.sub data 0 (Random.State.int random (Bytes.length data))
+      | 1 ->
+          Bytes.cat data (Bytes.make 1 '\x01')
+      | _ ->
+          let i = Random.State.int random (Bytes.length data) in
+          Bytes.set data i (Char.chr (Random.State.int random 256)) ;
+          data
+    in
+    match (try_ Dag_cbor.decode data, try_ skim data) with
+    | Error (), Error () ->
+        incr failed
+    | Ok value, Ok (result, maps) ->
+        incr changed ;
+        Alcotest.(check bool) "the same kind" true (fst (skimmed value) = result) ;
+        (* unless a name is there twice, which decode forgets *)
+        Alcotest.(check bool)
+          "has all maps" true
+          (List.length maps >= List.length (snd (skimmed value)))
+    | Ok _, Error () ->
+        Alcotest.failf "only decode accepts %S" (Bytes.to_string data)
+    | Error (), Ok _ ->
+        Alcotest.failf "only skim accepts %S" (Bytes.to_string data)
+  done ;
+  if !failed < 5000 || !changed < 1000 then
+    Alcotest.failf "%d failed and %d didn't" !failed !changed ;
+  let deep n = Bytes.of_string (String.make n '\x81' ^ "\x00") in
+  let fails data =
+    match skim data with exception Invalid_argument _ -> true | _ -> false
+  in
+  Alcotest.(check bool)
+    "as deep as decode" false
+    (fails (deep Json_input.max_existing_depth)) ;
+  Alcotest.(check bool)
+    "too deep" true
+    (fails (deep (Json_input.max_existing_depth + 1))) ;
+  Alcotest.(check bool) "far too deep" true (fails (deep 5_000_000)) ;
+  (* a length that's longer than what's there *)
+  Alcotest.(check bool)
+    "too long" true
+    (fails (Bytes.of_string "\x9b\x00\xff\xff\xff\xff\xff\xff\xff")) ;
+  (* the first one counts *)
+  Alcotest.(check bool)
+    "twice" true
+    ( skim (Bytes.of_string "\xa2\x61a\x01\x61a\x61b")
+    = (Map, [(0, [("a", Dag_cbor.Integer)], 0)]) )
+
 let () =
   Alcotest.run "dag-cbor"
     [ ( "dag-cbor encoding"
@@ -575,4 +708,5 @@ let () =
         ; ("yojson_bytes", `Quick, test_yojson_bytes)
         ; ("yojson unrepresentable values", `Quick, test_yojson_unrepresentable)
         ; ("yojson floats", `Quick, test_yojson_floats)
-        ; ("canonical", `Quick, test_decode_canonical) ] ) ]
+        ; ("canonical", `Quick, test_decode_canonical)
+        ; ("skim", `Quick, test_skim) ] ) ]

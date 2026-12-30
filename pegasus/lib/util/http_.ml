@@ -406,6 +406,30 @@ let body_reader req : unit -> string option Lwt.t =
         let chunk = Dream.read body in
         if Lwt.is_sleeping chunk then Lwt.choose [chunk; client_gone] else chunk
 
+(* a request's body as it arrives, for ones that are too large for the memory. whoever
+   sends it can take up to [max_duration] seconds, but has to go on sending: [max_stall]
+   is for each chunk. [what] it is goes into the errors *)
+let body_chunks ~what ~max_stall ~max_duration req : bytes Lwt_seq.t =
+  let read = body_reader req in
+  let started_at = Unix.gettimeofday () in
+  let too_slow () =
+    Errors.invalid_request ("it took too long to get the " ^ what)
+  in
+  let rec next () =
+    if Unix.gettimeofday () -. started_at > max_duration then too_slow () ;
+    match%lwt Lwt_unix.with_timeout max_stall read with
+    | None ->
+        Lwt.return Lwt_seq.Nil
+    | Some chunk ->
+        Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, next))
+    | exception Lwt_unix.Timeout ->
+        too_slow ()
+    | exception Client_gone ->
+        Errors.invalid_request
+          (Printf.sprintf "the end of the %s is missing" what)
+  in
+  next
+
 (* like [Dream.websocket], for handlers that only send. [closed] is when the client
    closes it or leaves, which makes [send] fail. what it sends before that isn't
    kept, and its pings are answered *)

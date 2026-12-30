@@ -44,7 +44,11 @@ let is_valid_mst_key (key : string) : bool =
       false
 
 let ensure_valid_key (key : string) : unit =
-  if not (is_valid_mst_key key) then raise (Invalid_argument "invalid mst key")
+  if not (is_valid_mst_key key) then
+    let shown =
+      if String.length key <= 100 then key else String.sub key 0 100 ^ "..."
+    in
+    invalid_arg (Printf.sprintf "invalid mst key: %S" shown)
 
 let rec last (lst : 'a list) : 'a option =
   match lst with [] -> None | [x] -> Some x | _ :: xs -> last xs

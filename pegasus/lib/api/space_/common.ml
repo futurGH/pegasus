@@ -289,31 +289,18 @@ let max_archive_size = ref Env.max_repo_import_size
 (* in bytes. an archive costs one point, and another one for each time it has this many *)
 let size_per_point = 1024 * 1024
 
-(* what's in the body of a request. whoever sends it can take a while, but has to go on
-   sending *)
+(* what's in the body of a request *)
 let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
-  let read = Util.Http.body_reader ctx.req in
-  let started_at = Unix.gettimeofday () in
-  let too_slow () =
-    Errors.invalid_request "it took too long to get the archive"
-  in
-  let rec from size () =
-    if Unix.gettimeofday () -. started_at > !Space.Archive.max_duration then
-      too_slow () ;
-    match%lwt Lwt_unix.with_timeout !Space.Archive.max_stall read with
-    | None ->
-        Lwt.return Lwt_seq.Nil
-    | Some chunk ->
-        let next_size = size + String.length chunk in
-        let points = (next_size / size_per_point) - (size / size_per_point) in
-        if points > 0 then consume_rate_limits "space-import" ~did ~points ;
-        Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, from next_size))
-    | exception Lwt_unix.Timeout ->
-        too_slow ()
-    | exception Util.Http.Client_gone ->
-        Errors.invalid_request "the end of the archive is missing"
-  in
-  from 0
+  let size = ref 0 in
+  Util.Http.body_chunks ctx.req ~what:"archive"
+    ~max_stall:!Space.Archive.max_stall
+    ~max_duration:!Space.Archive.max_duration
+  |> Lwt_seq.map (fun chunk ->
+      let previous = !size in
+      size := previous + Bytes.length chunk ;
+      let points = (!size / size_per_point) - (previous / size_per_point) in
+      if points > 0 then consume_rate_limits "space-import" ~did ~points ;
+      chunk )
 
 (* every request counts, whatever is in it. so apps can only make them if there's a space
    that they could be allowed to do this in, or any app could use up what their owner needs
