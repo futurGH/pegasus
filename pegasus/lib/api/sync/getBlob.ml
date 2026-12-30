@@ -39,12 +39,11 @@ let handler =
           | None -> (
             (* no CDN, serve it ourselves *)
             match%lwt
-              User_store.get_blob db cid_parsed
+              User_store.open_blob db cid_parsed
             with
-            | Some {mimetype; data; _} ->
-                Lwt.return
-                @@ Dream.response
-                     ~headers:(headers_for ~cid:cid_parsed ~mimetype)
-                     (Bytes.to_string data)
+            | Some {mimetype; contents; _} ->
+                Util.Http.send_contents contents
+                  ~what:(User_store.describe_blob db cid_parsed)
+                  ~headers:(headers_for ~cid:cid_parsed ~mimetype)
             | None ->
                 Errors.internal_error ~msg:"blob data not found" () ) ) )
