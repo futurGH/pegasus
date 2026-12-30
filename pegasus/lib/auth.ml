@@ -60,7 +60,9 @@ let find_account ?iat ~did db : Data_store.Types.actor option Lwt.t =
       let sessions_since = sessions_since / 1000 in
       (* if the clock was set back since, new tokens look older than the account. it can
          be slightly newer than now, see Data_store.end_sessions *)
-      let is_clock_right = sessions_since <= Util.Time.now_s () + 2 in
+      let is_clock_right =
+        sessions_since <= Util.Time.now_s () + Data_store.max_seconds_ahead
+      in
       let is_earlier =
         Option.fold iat ~none:false ~some:(( > ) sessions_since)
       in

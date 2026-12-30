@@ -197,7 +197,7 @@ let[@react.component] make
                            (string "Loading passkeys...")
                          </p>
                        ; <div className="flex flex-row gap-x-3">
-                           <div className="flex-1">
+                           <div className="flex-1 min-w-0">
                              <Input
                                name="passkey_name"
                                label="Passkey name"
@@ -336,7 +336,7 @@ let[@react.component] make
                         |> Array.of_list |> React.array )
                       </ul> )
                   <div className="flex flex-row gap-x-3">
-                    <div className="flex-1">
+                    <div className="flex-1 min-w-0">
                       <Input
                         name="passkey_name"
                         label="Passkey name"
@@ -1076,7 +1076,7 @@ let[@react.component] make
                   ( if List.length securityKeysState < 5 then
                       <div className="flex flex-col gap-y-2">
                         <div className="flex flex-row gap-x-3">
-                          <div className="flex-1">
+                          <div className="flex-1 min-w-0">
                             <Input
                               name="security_key_name"
                               label="Security key name"

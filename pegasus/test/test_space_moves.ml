@@ -2016,8 +2016,8 @@ let test_limits db =
 let test_changes_meanwhile db =
   let files = open_files () in
   let%lwt archive = repo_archive records in
-  let during f expected =
-    let%lwt socket = start_upload "importRepo" in
+  let during ?(name = "importRepo") ?(archive = archive) f expected =
+    let%lwt socket = start_upload name in
     let%lwt () = send_chunk socket (half archive) in
     let%lwt () =
       eventually (fun () -> "isn't there") (fun () -> Spool.count did = 1)
@@ -2046,6 +2046,24 @@ let test_changes_meanwhile db =
   let%lwt () = during (fun () -> start_over db) (400, "RepoNotFound") in
   let%lwt state = get_state lobby in
   check bool "nothing for the new account" true (state = None) ;
+  (* everyone is signed out *)
+  let%lwt member =
+    meta_archive own
+      [policy_pair list_policy; member_pair ("did:plc:someone", true, true)]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun change ->
+        let%lwt () = during change (400, "ExpiredToken") in
+        during ~name:"importSpaceMeta" ~archive:member change
+          (400, "ExpiredToken") )
+      [ (fun () -> Data_store.update_password ~did ~password:"new" db)
+      ; (fun () -> Data_store.end_sessions ~did db) ]
+  in
+  let%lwt state = get_state lobby in
+  check bool "nothing after they were signed out" true (state = None) ;
+  let%lwt members = list_members_of own in
+  check int "nobody after they were signed out" 0 (List.length members) ;
   (* its own space *)
   let%lwt space = create_space db "own" in
   let%lwt archive = repo_archive ~space records in

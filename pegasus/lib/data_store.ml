@@ -830,6 +830,20 @@ let update_email ~did ~email conn =
    wouldn't sign out who signed in after the first *)
 let ending_sessions = Util.Keyed_lock.create ()
 
+(* how far a [sessions_since] can be ahead of the clock. it's further if the clock was set
+   back since *)
+let max_seconds_ahead = 3
+
+(* there's enough time for requests that are being answered. it's always another one than
+   [previous], which can be ahead: cookies from then would work again otherwise *)
+let find_next_sessions_since ~previous =
+  let now = Util.Time.now_ms () in
+  let next = ((now + 500) / 1000) + 1 in
+  let after_previous = (previous / 1000) + 1 in
+  if after_previous <= (now / 1000) + max_seconds_ahead then
+    max next after_previous * 1000
+  else next * 1000
+
 (* for when [ending_sessions] is locked. returns the account's new [sessions_since] *)
 let end_sessions_now ?(also = fun _ -> Lwt.return_ok ()) ~did conn : int Lwt.t =
   let update find_time =
@@ -838,27 +852,27 @@ let end_sessions_now ?(also = fun _ -> Lwt.return_ok ()) ~did conn : int Lwt.t =
     Util.Sqlite.transact ~immediate:true db (fun () ->
         let open Util.Syntax in
         let$! () = also db in
-        let signed_out_at = find_time () in
+        let$! starts = Queries.get_session_starts ~dids:[did] db in
+        let previous = match starts with [(_, since, _)] -> since | _ -> 0 in
+        let signed_out_at = find_time ~previous in
         let$! () = Queries.set_signed_out_at ~did ~signed_out_at db in
         Lwt.return_ok signed_out_at )
   in
-  (* there's enough time for requests that are being answered. see also
-     Auth.find_account *)
-  let find_next_second () = (((Util.Time.now_ms () + 500) / 1000) + 1) * 1000 in
   (* all tokens that were made until now are older than that, unless it took too long
      to save it. the ones from later would work then, and could be used to get new
      ones *)
   let rec start () =
-    let%lwt since = update find_next_second in
+    let%lwt since = update find_next_sessions_since in
     if since > Util.Time.now_ms () then Lwt.return since else start ()
   in
   let%lwt since = start () in
   let left = since - Util.Time.now_ms () in
   let%lwt () =
-    Lwt_unix.sleep (float_of_int (max 0 (min left 1500) + 5) /. 1000.)
+    Lwt_unix.sleep
+      (float_of_int (max 0 (min left (max_seconds_ahead * 1000)) + 5) /. 1000.)
   in
   (* they can have saved something after the first time *)
-  update (fun () -> since + 1)
+  update (fun ~previous:_ -> since + 1)
 
 (* nobody is signed in to the account anymore after this. tokens and cookies have to be
    from after it, and tokens only know the second they were made in. so this returns in

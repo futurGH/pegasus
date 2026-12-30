@@ -121,11 +121,16 @@ let post_handler =
                 let%lwt delete_pending =
                   Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
                 in
+                (* the handle can have been changed just now *)
+                let update_user (user : Session.actor) =
+                  if user.did = did then {user with handle= actor.handle}
+                  else user
+                in
                 Util.Html.render_page ?status ~title:"Account"
                   (module Frontend.AccountPage)
                   ~props:
-                    { current_user= {current_user with handle= actor.handle}
-                    ; logged_in_users
+                    { current_user= update_user current_user
+                    ; logged_in_users= List.map update_user logged_in_users
                     ; csrf_token
                     ; handle= actor.handle
                     ; new_handle

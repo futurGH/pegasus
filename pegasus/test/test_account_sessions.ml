@@ -702,6 +702,10 @@ let test_handle_on_the_page db =
            has (Printf.sprintf {|"new_handle":"%s"|} typed) ) ) ;
     let%lwt actor = get_actor ~did db in
     check string (handle ^ ": is now") is_now actor.handle ;
+    check bool
+      (handle ^ ": in the menu too")
+      (is_now = "handletest.invalid")
+      (has "handletest.invalid") ;
     Lwt.return_unit
   in
   let is_now = "handletest.invalid" in
@@ -1101,19 +1105,22 @@ let test_password_reset db =
               ; ("token", code)
               ; ("password", password) ]
         in
-        let%lwt body = Dream.body response in
-        Lwt.return
-          ( get_status response
-          , Util.str_contains ~affix:"all browsers and apps were signed out"
-              body )
+        Lwt.return (status_and_location response)
       in
       let%lwt code = create_code () in
       let%lwt result = send code "short" in
-      check (pair int bool) "too short" (400, false) result ;
+      check (pair int string) "too short" (400, "") result ;
       let%lwt result = send code "a new password" in
-      check (pair int bool) "changed" (200, true) result ;
+      let success = "/account/reset?step=success" in
+      check (pair int string) "changed" (303, success) result ;
       let%lwt result = send code "another password" in
-      check (pair int bool) "only once" (400, false) result ;
+      check (pair int string) "only once" (400, "") result ;
+      let%lwt response =
+        visit db browser ~target:success Api.Account_.Password_reset.get_handler
+      in
+      let%lwt body = Dream.body response in
+      check bool "says what happened" true
+        (Util.str_contains ~affix:"all browsers and apps were signed out" body) ;
       Lwt.return_unit )
 
 let test_password_reset_by_an_app db =
@@ -1122,16 +1129,21 @@ let test_password_reset_by_an_app db =
       let%lwt token =
         Auth_code.create ~purpose:Reset_password ~did ~ttl_ms:Util.Time.hour db
       in
-      let req =
-        Dream.request ~method_:`POST
-          ~headers:[("Content-Type", "application/json")]
-          (Yojson.Safe.to_string
-             (`Assoc
-                [ ("token", `String token)
-                ; ("password", `String "a new password") ] ) )
+      let send password =
+        let req =
+          Dream.request ~method_:`POST
+            ~headers:[("Content-Type", "application/json")]
+            (Yojson.Safe.to_string
+               (`Assoc [("token", `String token); ("password", `String password)]
+               ) )
+        in
+        let%lwt response = Api.Server.ResetPassword.handler {req; db} in
+        read response
       in
-      let%lwt response = Api.Server.ResetPassword.handler {req; db} in
-      check int "changed" 200 (get_status response) ;
+      let%lwt result = send "" in
+      check answer "an empty one" (400, "InvalidRequest") result ;
+      let%lwt result = send "a new password" in
+      check answer "changed, with the same code" (200, "") result ;
       Lwt.return_unit )
 
 let test_password_by_an_admin db =
@@ -1440,6 +1452,48 @@ let test_saved_during_change db =
   check counts "nothing is left" [0; 0; 0; 0] result ;
   Lwt.return_unit
 
+(* like [did], with its password *)
+let copy_account ~did:copy ~password_hash db =
+  execute db
+    (Printf.sprintf
+       {|CREATE TABLE copied AS SELECT * FROM actors WHERE did = '%s';
+         UPDATE copied SET id = NULL, did = '%s', handle = '%s', email = '%s',
+           password_hash = '%s';
+         INSERT INTO actors SELECT * FROM copied;
+         DROP TABLE copied|}
+       did copy
+       (List.nth (String.split_on_char ':' copy) 2 ^ ".invalid")
+       (List.nth (String.split_on_char ':' copy) 2 ^ "@example.invalid")
+       password_hash )
+
+(* everyone was signed out before, and then the clock was set back *)
+let test_clock_set_back db =
+  let password_hash = Bcrypt.(hash ~count:4 "test-only" |> string_of_hash) in
+  Lwt_list.iter_p
+    (fun seconds_ahead ->
+      let name = Printf.sprintf "%d seconds" seconds_ahead in
+      let did = Printf.sprintf "did:plc:clocktest%d" seconds_ahead in
+      let%lwt () = copy_account ~did ~password_hash db in
+      let before = ((Util.Time.now_s () + seconds_ahead) * 1000) + 1 in
+      let%lwt () =
+        execute db
+          (Printf.sprintf
+             "UPDATE actors SET signed_out_at = %d WHERE did = '%s'" before did )
+      in
+      let browser = new_browser () in
+      let%lwt () = sign_in db browser did in
+      let old_token = fst (Jwt.generate_jwt did) in
+      let%lwt () = Data_store.end_sessions ~did db in
+      let%lwt since = Data_store.get_sessions_since ~did db in
+      check bool (name ^ ": is another one") true (since <> Some before) ;
+      let%lwt () = check_accounts db browser (name ^ ": browser") (None, []) in
+      let%lwt result = get_session db old_token in
+      check answer (name ^ ": old token") expired result ;
+      let%lwt result = get_session db (fst (Jwt.generate_jwt did)) in
+      check answer (name ^ ": new token") (200, "") result ;
+      Lwt.return_unit )
+    [0; 1; 2; 3; 4; 5; 100]
+
 (* what an app wants, shown to the owner of the account *)
 let add_app_request ~did db id =
   let now = Util.Time.now_ms () in
@@ -1475,20 +1529,6 @@ let add_app_request ~did db id =
     ; shown_to= Some did
     ; expires_at
     ; used= false }
-
-(* like [did], with its password *)
-let copy_account ~did:copy ~password_hash db =
-  execute db
-    (Printf.sprintf
-       {|CREATE TABLE copied AS SELECT * FROM actors WHERE did = '%s';
-         UPDATE copied SET id = NULL, did = '%s', handle = '%s', email = '%s',
-           password_hash = '%s';
-         INSERT INTO actors SELECT * FROM copied;
-         DROP TABLE copied|}
-       did copy
-       (List.nth (String.split_on_char ':' copy) 2 ^ ".invalid")
-       (List.nth (String.split_on_char ':' copy) 2 ^ "@example.invalid")
-       password_hash )
 
 (* a new password at every point of requests that someone started with the old one, or
    while they were still signed in. in the end they aren't signed in *)
@@ -1823,6 +1863,7 @@ let () =
                    ~while_locked:(with_busy_database db) ) )
         ; case "unfinished sign-ins" test_unfinished_sign_ins
         ; case "saved during the change" test_saved_during_change
+        ; case "clock was set back" test_clock_set_back
         ; case "at every step of a request" test_new_password_meanwhile ] )
     ; ( "database"
       , [ case "deleted account" test_database
