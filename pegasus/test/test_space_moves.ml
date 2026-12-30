@@ -1383,7 +1383,7 @@ let test_round_trips db =
   in
   (* more than one page of everything *)
   let%lwt size = check_round_trip db ~count:4500 in
-  check bool "is large" true (size > Spool.chunk_size) ;
+  check bool "is large" true (size > Util.Contents.chunk_size) ;
   Lwt.return_unit
 
 (* blobs only come after the records that use them *)

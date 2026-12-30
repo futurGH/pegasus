@@ -5,7 +5,7 @@ module Archive = Space.Archive
    gets a part of it can tell, also without looking at how the response ended *)
 let stream reader archive response =
   try%lwt
-    Archive.chunks archive
+    Util.Contents.gather archive
     |> Lwt_seq.iter_s (fun chunk ->
         Archive.send reader ~size:(Bytes.length chunk) (fun () ->
             let%lwt () = Dream.write response (Bytes.unsafe_to_string chunk) in

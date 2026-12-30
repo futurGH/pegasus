@@ -675,6 +675,12 @@ let test_break () =
     Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
     Lwt.return_unit
   in
+  (* what has started already is finished before the file is closed, so it can also work *)
+  let check_stopped name reading =
+    let%lwt _ = Lwt_result.catch (fun () -> reading) in
+    Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
+    Lwt.return_unit
+  in
   let check_change (name, change) (path, (contents : Util.Contents.t), _) =
     change path ;
     let%lwt () = check_failed name (contents.read ()) in
@@ -706,13 +712,13 @@ let test_break () =
       (* closed while they're opened again *)
       let reading = closed.read () in
       let%lwt () = closed.close () in
-      let%lwt () = check_failed "closed meanwhile" reading in
+      let%lwt () = check_stopped "closed meanwhile" reading in
       let%lwt () = check_failed "closed before" (closed.read ()) in
       let reading = cancelled.read () in
       Lwt.cancel reading ;
       let%lwt () = cancelled.close () in
       let%lwt () = take_a_break () in
-      let%lwt () = check_failed "cancelled" reading in
+      let%lwt () = check_stopped "cancelled" reading in
       let%lwt second = contents.read () >|= Option.get in
       let%lwt () = take_a_break () in
       let read = first ^ second in
@@ -1280,6 +1286,16 @@ let () =
     Alcotest.test_case name `Quick (fun () ->
         Lwt_main.run (Lwt_unix.with_timeout 30. f) )
   in
+  (* the next test may count the open files, and the server still has to close some *)
+  let test_and_close name f =
+    test name (fun () ->
+        let before = open_files () in
+        let%lwt () = f () in
+        eventually
+          (fun () ->
+            Printf.sprintf "%d files left open" (open_files () - before) )
+          (fun () -> open_files () <= before) )
+  in
   Lwt.async (fun () -> Util.Http.serve ~interface:"127.0.0.1" ~port routes) ;
   Lwt_main.run
     (let rec wait () =
@@ -1288,7 +1304,9 @@ let () =
          let%lwt () = Lwt_unix.sleep 0.01 in
          wait ()
      in
-     wait () ) ;
+     let%lwt () = wait () in
+     (* the first test counts open files, and the server still has to close this one *)
+     Lwt_unix.sleep 0.2 ) ;
   let get ?read ?expect_told path =
     test path (leaves ?read ?expect_told (request path))
   in
@@ -1331,17 +1349,17 @@ let () =
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "files"
-      , [ test "sizes" test_file
-        ; test "shorter than expected" test_short_file
-        ; test "not read" test_unread_file
-        ; test "never read" test_never_read
-        ; test "end is never read" test_end_not_read
-        ; test "read slowly" test_read_slowly
-        ; test "started" test_start_reading
-        ; test "closed at the end" test_close_at_end
-        ; test "opened again" test_break
-        ; test "closed while it's used" test_close_while_in_use
-        ; test "take turns" test_file_takes_turns ] )
+      , [ test_and_close "sizes" test_file
+        ; test_and_close "shorter than expected" test_short_file
+        ; test_and_close "not read" test_unread_file
+        ; test_and_close "never read" test_never_read
+        ; test_and_close "end is never read" test_end_not_read
+        ; test_and_close "read slowly" test_read_slowly
+        ; test_and_close "started" test_start_reading
+        ; test_and_close "closed at the end" test_close_at_end
+        ; test_and_close "opened again" test_break
+        ; test_and_close "closed while it's used" test_close_while_in_use
+        ; test_and_close "take turns" test_file_takes_turns ] )
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
         ; test "waiting clients" test_waiting

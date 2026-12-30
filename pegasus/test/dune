@@ -35,6 +35,8 @@
   test_read_ahead
   test_open_databases
   test_turns
+  test_temp_files
+  test_incoming_files
   test_page_requests
   test_account_sessions
   test_outside_moves

@@ -1275,7 +1275,7 @@ let write_error_message : write_error -> string = function
 
 (* writes a file that no row points to yet. start_using_file has to be next, or it
    gets deleted again. needs the blob's lock *)
-let write_file t cid storage data : (unit, write_error) Lwt_result.t =
+let write_file t cid storage source : (unit, write_error) Lwt_result.t =
   let storage_column, s3_key = file_columns storage in
   let%lwt is_claimed =
     write_transaction t (fun conn ->
@@ -1296,7 +1296,7 @@ let write_file t cid storage data : (unit, write_error) Lwt_result.t =
   in
   if is_claimed then Lwt.return_error `Being_deleted
   else
-    Blob_store.put ~did:t.did ~cid ~storage data
+    Blob_store.put ~did:t.did ~cid ~storage source
     |> Lwt_result.map_error (fun e -> `Failed (Blob_store.error_to_string e))
 
 let account_exists t : bool Lwt.t =
@@ -1377,27 +1377,37 @@ let start_using_file ?copied_from t cid storage
   | result ->
       Lwt.return result
 
-(* whether these are a blob's contents. [f] also gets all of them. closes them. a blob
-   can't be moved for longer than it takes to send a file to s3 *)
-let check_contents ?(timeout = Blob_store.s3_transfer_timeout) (cid : Cid.t)
-    ?(f = ignore) contents : (bool, Blob_store.error) Lwt_result.t =
-  let hash = ref Digestif.SHA256.empty in
+let has_hash (cid : Cid.t) sha256 =
+  String.equal sha256 (Bytes.to_string cid.digest.contents)
+
+(* gives all of a file to [write], and closes it. a file can't be moved for longer than it
+   takes to send one to s3 *)
+let read_all ?(timeout = Blob_store.s3_transfer_timeout) contents write :
+    (unit, Blob_store.error) Lwt_result.t =
   let read () =
-    Util.Contents.iter
-      (fun part ->
-        hash := Digestif.SHA256.feed_string !hash part ;
-        f part ;
-        Lwt.return_unit )
-      contents
+    Lwt_unix.with_timeout timeout (fun () -> Util.Contents.iter write contents)
   in
-  match%lwt
-    Lwt.finalize (fun () -> Lwt_unix.with_timeout timeout read) contents.close
-  with
+  match%lwt Lwt.finalize read contents.close with
   | () ->
-      let digest = Digestif.SHA256.(to_raw_string (get !hash)) in
-      Lwt.return_ok (String.equal digest (Bytes.to_string cid.digest.contents))
+      Lwt.return_ok ()
   | exception exn ->
       Lwt.return_error (Blob_store.No_answer (Printexc.to_string exn))
+
+(* whether these are a blob's contents. closes them *)
+let check_contents ?timeout cid contents : (bool, Blob_store.error) Lwt_result.t
+    =
+  let hash = ref Digestif.SHA256.empty in
+  read_all ?timeout contents (fun part ->
+      hash := Digestif.SHA256.feed_string !hash part ;
+      Lwt.return_unit )
+  |> Lwt_result.map (fun () ->
+      has_hash cid Digestif.SHA256.(to_raw_string (get !hash)) )
+
+(* the same, and writes them to [file] *)
+let copy_contents cid contents file : (bool, Blob_store.error) Lwt_result.t =
+  read_all contents (fun part ->
+      Util.Temp_file.write file (Bytes.unsafe_of_string part) )
+  |> Lwt_result.map (fun () -> has_hash cid (Util.Temp_file.sha256 file))
 
 (* for the log *)
 let describe_blob t cid =
@@ -1484,7 +1494,7 @@ let find_file t (blob : blob)
   | Ok (Some _) | Error (Refused _ | No_answer _) ->
       Lwt.return (in_storage blob.storage fetched)
 
-(* limits how many blobs are in memory at once *)
+(* limits how many blobs are moved at once *)
 let moves = Lwt_pool.create 4 (fun () -> Lwt.return_unit)
 
 (* [choose] says where a blob's file should go, if anywhere *)
@@ -1514,31 +1524,39 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
         failed "its file is missing" ;
         Lwt.return `Missing
     | Ok (Some (contents, copied_from)) -> (
-        let data = Buffer.create contents.size in
-        match%lwt check_contents cid contents ~f:(Buffer.add_string data) with
-        | Error e ->
-            failed "%s" (Blob_store.error_to_string e) ;
-            Lwt.return `Try_again
-        | Ok false ->
-            failed "its file has the wrong contents" ;
-            Lwt.return `Missing
-        | Ok true -> (
-          match%lwt write_file t cid storage (Buffer.to_bytes data) with
+        let move ~is_right source =
+          match%lwt is_right with
           | Error e ->
-              failed "%s" (write_error_message e) ;
+              failed "%s" (Blob_store.error_to_string e) ;
               Lwt.return `Try_again
-          | Ok () -> (
-            match%lwt
-              start_using_file ~copied_from t cid storage (fun current ->
-                  if current = usage then Some blob.mimetype else None )
-            with
-            | `Saved ->
-                Lwt.return `Moved
-            (* something changed in the meantime *)
-            | `Not_needed | `Lost ->
+          | Ok false ->
+              failed "its file has the wrong contents" ;
+              Lwt.return `Missing
+          | Ok true -> (
+            match%lwt write_file t cid storage source with
+            | Error e ->
+                failed "%s" (write_error_message e) ;
                 Lwt.return `Try_again
-            | `Account_deleted ->
-                Lwt.return `Not_needed ) ) ) )
+            | Ok () -> (
+              match%lwt
+                start_using_file ~copied_from t cid storage (fun current ->
+                    if current = usage then Some blob.mimetype else None )
+              with
+              | `Saved ->
+                  Lwt.return `Moved
+              (* something changed in the meantime *)
+              | `Not_needed | `Lost ->
+                  Lwt.return `Try_again
+              | `Account_deleted ->
+                  Lwt.return `Not_needed ) )
+        in
+        match copied_from with
+        | Local ->
+            move Local_file ~is_right:(check_contents cid contents)
+        | S3 | S3_private _ ->
+            Blob_store.with_new_file ~did:t.did (fun file ->
+                move (New_file file) ~is_right:(copy_contents cid contents file) )
+        ) )
 
 let move_blob_to_s3 t cid =
   move_blob t cid (function
@@ -2629,7 +2647,7 @@ let list_spaces_with_blob t cid ~limit : string list Lwt.t =
 
 (* the write lock is only held while the row is saved, so that a slow upload doesn't
    hold up other writes *)
-let put_blob t cid mimetype data : Cid.t Lwt.t =
+let store_blob t cid mimetype (file : Util.Temp_file.t) : unit Lwt.t =
   let rec go ?storage attempts =
     let%lwt usage = get_blob_usage t cid in
     let storage =
@@ -2644,7 +2662,7 @@ let put_blob t cid mimetype data : Cid.t Lwt.t =
       | None, _ ->
           Blob_store.new_private_storage ~did:t.did ~cid
     in
-    match%lwt write_file t cid storage data with
+    match%lwt write_file t cid storage (New_file file) with
     | Error `Being_deleted when attempts > 1 ->
         go
           ~storage:(Blob_store.new_private_storage ~did:t.did ~cid)
@@ -2660,10 +2678,17 @@ let put_blob t cid mimetype data : Cid.t Lwt.t =
       | `Account_deleted ->
           Errors.invalid_request ~name:"RepoNotFound" "the account was deleted"
       | `Saved ->
-          Lwt.return cid )
+          Lwt.return_unit )
   in
-  let%lwt cid = with_blob_lock t cid (fun () -> go 3) in
-  tidy_blobs ~cids:[cid] t ; Lwt.return cid
+  let%lwt () = with_blob_lock t cid (fun () -> go 3) in
+  tidy_blobs ~cids:[cid] t ; Lwt.return_unit
+
+(* for small ones, which are in memory already *)
+let put_blob t cid mimetype data : Cid.t Lwt.t =
+  Blob_store.with_new_file ~did:t.did (fun file ->
+      let%lwt () = Util.Temp_file.write file data in
+      let%lwt () = store_blob t cid mimetype file in
+      Lwt.return cid )
 
 (* deletes the rows of those of the given blobs that nothing uses. meant to run
    inside of a transaction with the write lock; tidy_blobs deletes their files once

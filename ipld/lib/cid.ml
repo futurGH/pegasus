@@ -28,19 +28,22 @@ let codec_byte = function Raw -> codec_raw | Dcbor -> codec_dcbor
 
 let codec_of_byte b = if b = codec_raw then Raw else Dcbor
 
-let create codec data =
+(* for data whose hash is known already *)
+let of_sha256 codec digest =
   let buf = Buffer.create 36 in
   Buffer.add_uint8 buf version ;
   Buffer.add_uint8 buf @@ codec_byte codec ;
   Buffer.add_uint8 buf hash_sha256 ;
   Buffer.add_uint8 buf 32 ;
-  let digest = Digestif.SHA256.(data |> digest_bytes |> to_raw_string) in
   Buffer.add_string buf digest ;
   let bytes = Buffer.to_bytes buf in
   { version
   ; codec
   ; digest= {codec= hash_sha256; contents= Bytes.of_string digest}
   ; bytes }
+
+let create codec data =
+  of_sha256 codec Digestif.SHA256.(data |> digest_bytes |> to_raw_string)
 
 let create_empty codec =
   let buf = Buffer.create 4 in

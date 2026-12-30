@@ -365,7 +365,7 @@ let import_archive (ctx : Xrpc.context) ?authority ~ops ~error
                 |> Util.Turns.while_reading turn
                 |> Space.Spool.save file |> check
               in
-              let save = save (Space.Spool.read file) in
+              let save = save (Util.Temp_file.read file) in
               Space.Changes.import actor ctx.db (fun tx ->
                   let%lwt () = Auth.assert_sender_unchanged ctx.req in
                   save tx ) )

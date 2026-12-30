@@ -16,6 +16,27 @@ let () =
 
 let chunk_size = 64 * 1024
 
+(* larger parts than the ones that arrive over a connection, for example. it isn't worth it to
+   write each of those to a file *)
+let gather (parts : bytes Lwt_seq.t) : bytes Lwt_seq.t =
+  let buffer = Buffer.create 4096 in
+  let rec next parts () =
+    match%lwt parts () with
+    | Lwt_seq.Cons (part, rest) ->
+        Buffer.add_bytes buffer part ;
+        if Buffer.length buffer < chunk_size then next rest () else take rest
+    | Nil when Buffer.length buffer = 0 ->
+        Lwt.return Lwt_seq.Nil
+    | Nil ->
+        take Lwt_seq.empty
+  and take rest =
+    let part = Buffer.to_bytes buffer in
+    (* it could've grown a lot *)
+    Buffer.reset buffer ;
+    Lwt.return (Lwt_seq.Cons (part, next rest))
+  in
+  next parts
+
 (* an open file. what was started is finished before the file is closed, even if nobody
    waits for it anymore. otherwise it could happen to another file, which the system gives
    the same number *)
@@ -146,6 +167,20 @@ let iter (f : string -> unit Lwt.t) {size; read; _} : unit Lwt.t =
         Lwt.fail Wrong_size
   in
   from 0
+
+(* for sending it somewhere else. like [iter], but closes it at the end *)
+let to_stream {size; read; close} : string Lwt_stream.t =
+  let left = ref size in
+  Lwt_stream.from (fun () ->
+      match%lwt read () with
+      | Some part when String.length part <= !left ->
+          left := !left - String.length part ;
+          Lwt.return_some part
+      | None when !left = 0 ->
+          let%lwt () = close () in
+          Lwt.return_none
+      | _ ->
+          Lwt.fail Wrong_size )
 
 (* for ones that aren't too large *)
 let to_bytes contents : bytes Lwt.t =

@@ -90,6 +90,20 @@ let check_refused what response = check (pair int string) what refused response
 
 let encodings = [("with a length", With_length); ("in chunks", Chunked)]
 
+(* makes it known where to send requests for [service] *)
+let add_service service port =
+  `Assoc
+    [ ("id", `String service)
+    ; ( "service"
+      , `List
+          [ `Assoc
+              [ ("id", `String "#test_service")
+              ; ("type", `String "TestService")
+              ; ( "serviceEndpoint"
+                , `String (Printf.sprintf "http://127.0.0.1:%d" port) ) ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache service
+
 let create_account db did =
   let name = Str.last_chars did 10 in
   let%lwt () =
@@ -121,6 +135,72 @@ let test_files port =
       check_refused what response ;
       Lwt.return_unit )
     encodings
+
+let open_files () = Array.length (Sys.readdir "/dev/fd")
+
+(* nothing stays open after [f] *)
+let check_open_files f =
+  let before = open_files () in
+  let%lwt () = f () in
+  let rec wait remaining =
+    if open_files () > before && remaining > 0 then
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait (remaining - 1)
+    else Lwt.return_unit
+  in
+  let%lwt () = wait 200 in
+  check int "files left open" 0 (max 0 (open_files () - before)) ;
+  check int "turns" 0 (List.length Incoming_file.turns.running) ;
+  Lwt.return_unit
+
+(* the whole file is there, with the type that the client or its start says *)
+let test_stored_files port =
+  let png size =
+    let start = "\x89PNG\r\n\x1a\n" in
+    start ^ content (max 0 (size - String.length start))
+  in
+  let check_stored what ~encoding ?mimetype data expected_type =
+    let%lwt us = User_store.connect did in
+    let cid = Cid.create Raw (Bytes.of_string data) in
+    let%lwt () = User_store.delete_blob us cid in
+    let%lwt status, body =
+      send port "POST" "com.atproto.repo.uploadBlob" data ~encoding
+        ~headers:(List.map (( ^ ) "Content-Type: ") (Option.to_list mimetype))
+    in
+    check int (what ^ body) 200 status ;
+    let member = Yojson.Safe.Util.member in
+    let blob = Yojson.Safe.from_string body |> member "blob" in
+    check string (what ^ "cid")
+      (Yojson.Safe.to_string (Cid.to_yojson cid))
+      (Yojson.Safe.to_string (member "ref" blob)) ;
+    check int (what ^ "size") (String.length data)
+      (Yojson.Safe.Util.to_int (member "size" blob)) ;
+    check string (what ^ "type") expected_type
+      (Yojson.Safe.Util.to_string (member "mimeType" blob)) ;
+    let%lwt stored = User_store.get_blob us cid in
+    let stored = Option.get stored in
+    check bool (what ^ "contents") true (Bytes.to_string stored.data = data) ;
+    check string (what ^ "stored type") expected_type stored.mimetype ;
+    Lwt.return_unit
+  in
+  check_open_files (fun () ->
+      Lwt_list.iter_s
+        (fun size ->
+          Lwt_list.iter_s
+            (fun (how, encoding) ->
+              let what = Printf.sprintf "%d %s: " size how in
+              let%lwt () =
+                check_stored what ~encoding ~mimetype:"video/mp4" (content size)
+                  "video/mp4"
+              in
+              check_stored (what ^ "png, ") ~encoding (png size) "image/png" )
+            encodings )
+        [ 0
+        ; 1
+        ; 65_536
+        ; !Util.Temp_file.max_in_memory
+        ; !Util.Temp_file.max_in_memory + 1
+        ; Env.blob_upload_limit ] )
 
 (* the start of a car file with a block of 2 MB, which is never complete *)
 let car size =
@@ -162,12 +242,105 @@ let test_passed_on port =
   in
   Lwt_list.iter_s
     (fun (what, encoding) ->
-      let%lwt response = pass_on encoding limit in
-      check (pair int string) what (202, string_of_int limit) response ;
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun size ->
+            let%lwt status, hash = pass_on encoding size in
+            let what = Printf.sprintf "%s, %d" what size in
+            check int what 202 status ;
+            check string what
+              (Digest.to_hex (Digest.string (content size)))
+              hash ;
+            Lwt.return_unit )
+          [ 0
+          ; 1
+          ; !Util.Temp_file.max_in_memory
+          ; !Util.Temp_file.max_in_memory + 1
+          ; limit ]
+      in
       let%lwt response = pass_on encoding (limit + 1) in
       check_refused what response ;
       Lwt.return_unit )
     encodings
+
+(* a service that answers before it has all of the body, or not at all. [after] is what it
+   does once it has read the headers *)
+let with_impatient_service after f =
+  let port = free_port () in
+  let%lwt server =
+    Lwt_io.establish_server_with_client_socket
+      (ADDR_INET (Unix.inet_addr_loopback, port))
+      (fun _ socket ->
+        let input = Lwt_io.of_fd ~mode:Input ~close:Lwt.return socket in
+        let rec read_head () =
+          match%lwt Lwt_io.read_line input with
+          | "" ->
+              Lwt.return_unit
+          | _ ->
+              read_head ()
+        in
+        let%lwt () = read_head () in
+        try%lwt after socket with Unix.Unix_error _ -> Lwt.return_unit )
+  in
+  let name = "did:web:impatient.invalid" in
+  add_service name port ;
+  let%lwt () = f name in
+  Lwt_io.shutdown_server server
+
+let test_early_answers port =
+  let limit = 5 * 1024 * 1024 in
+  let answer =
+    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nlate"
+  in
+  let write socket =
+    Lwt_unix.write_string socket answer 0 (String.length answer)
+    |> Lwt.map ignore
+  in
+  let buffer = Bytes.create 65_536 in
+  let rec read_rest socket =
+    match%lwt Lwt_unix.read socket buffer 0 65_536 with
+    | 0 ->
+        Lwt.return_unit
+    | _ ->
+        read_rest socket
+  in
+  let check_answer name expected after =
+    check_open_files (fun () ->
+        with_impatient_service after (fun service ->
+            let%lwt response =
+              send port "POST" "app.example.upload" (content limit)
+                ~headers:["atproto-proxy: " ^ service ^ "#test_service"]
+            in
+            check (pair int string) name expected response ;
+            Lwt.return_unit ) )
+  in
+  let answered = (429, "late") in
+  let%lwt () =
+    check_answer "reads the rest" answered (fun socket ->
+        let%lwt () = write socket in
+        read_rest socket )
+  in
+  let%lwt () =
+    check_answer "stops reading" answered (fun socket ->
+        let%lwt () = write socket in
+        Lwt_unix.sleep 0.5 )
+  in
+  let before = !Xrpc.proxy_timeout in
+  Xrpc.proxy_timeout := 0.5 ;
+  let timed_out =
+    ( 500
+    , {|{"error":"InternalServerError","message":"proxy request timed out"}|} )
+  in
+  let%lwt () =
+    check_answer "never answers" timed_out (fun socket ->
+        let%lwt () = read_rest socket in
+        Lwt_unix.sleep 1. )
+  in
+  let%lwt () =
+    check_answer "never reads it" timed_out (fun _ -> Lwt_unix.sleep 1.)
+  in
+  Xrpc.proxy_timeout := before ;
+  Lwt.return_unit
 
 let test_described port =
   let%lwt status, body =
@@ -291,9 +464,11 @@ let check_closed what other =
   Lwt.return_unit
 
 let fetch_blob client =
-  match%lwt Remote.fetch_blob ~did ~cid:"abc" client with
-  | Ok (data, _) ->
-      Lwt.return (string_of_int (Bytes.length data))
+  Blob_store.with_new_file ~did
+  @@ fun file ->
+  match%lwt Remote.fetch_blob ~did ~cid:"abc" client file with
+  | Ok _ ->
+      Lwt.return (string_of_int file.size)
   | Error Too_large ->
       Lwt.return "too large"
   | Error (Unavailable e) ->
@@ -459,21 +634,10 @@ let start () =
       [ Dream.post "/xrpc/**" (fun req ->
             Util.Http.allow_body req ~max_size:max_int ;
             let%lwt body = Dream.body req in
-            Dream.respond ~status:`Accepted (string_of_int (String.length body)) )
+            Dream.respond ~status:`Accepted (Digest.to_hex (Digest.string body)) )
       ]
   in
-  `Assoc
-    [ ("id", `String service)
-    ; ( "service"
-      , `List
-          [ `Assoc
-              [ ("id", `String "#test_service")
-              ; ("type", `String "TestService")
-              ; ( "serviceEndpoint"
-                , `String (Printf.sprintf "http://127.0.0.1:%d" service_port) )
-              ] ] ) ]
-  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
-  |> Ttl_cache.String_cache.set Id_resolver.Did.cache service ;
+  add_service service service_port ;
   let xrpc handler req = handler ({req; db} : Xrpc.init) in
   serve
     [ Dream.post "/xrpc/com.atproto.repo.uploadBlob"
@@ -494,8 +658,10 @@ let () =
   run "upload limits"
     [ ( "requests"
       , [ test "files" test_files
+        ; test "stored files" test_stored_files
         ; test "repos" test_repos
-        ; test "passed on" test_passed_on ] )
+        ; test "passed on" test_passed_on
+        ; test "early answers" test_early_answers ] )
     ; ( "moves"
       , [ test "limits" test_moves
         ; test "stopped" test_stopped_moves

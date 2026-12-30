@@ -4,21 +4,30 @@ let handler =
   Xrpc.handler ~auth:AuthorizationOrServiceAuth ~allow_deactivated:true
     (fun ctx ->
       let did = Auth.get_authed_did_exn ctx.auth in
-      Util.Http.allow_body ctx.req ~max_size:Env.blob_upload_limit ;
-      let%lwt data = Util.Http.large_body ctx.req in
-      let%lwt () = Auth.assert_sender_unchanged ctx.req in
-      let mime_type =
-        match Dream.header ctx.req "Content-Type" with
-        | Some ct ->
-            ct
-        | None ->
-            Util.Mime_sniff.sniff data
+      let assert_allowed mime = Auth.assert_blob_scope ctx.auth ~mime in
+      let given_type = Dream.header ctx.req "Content-Type" in
+      Option.iter assert_allowed given_type ;
+      Blob_store.with_new_file ~did
+      @@ fun file ->
+      let%lwt () =
+        Incoming_file.receive ctx.req file ~what:"file" ~owner:did
+          ~app:(Auth.Verifiers.find_app ctx.req ctx.auth)
+          ~max_size:Env.blob_upload_limit
       in
-      Auth.assert_blob_scope ctx.auth ~mime:mime_type ;
-      let size = Int64.of_int @@ Bytes.length data in
-      let cid = Cid.create Raw data in
+      let%lwt () = Auth.assert_sender_unchanged ctx.req in
+      let%lwt mime_type =
+        match given_type with
+        | Some mime ->
+            Lwt.return mime
+        | None ->
+            let%lwt start = Util.Temp_file.read_at file 0 in
+            let mime = Util.Mime_sniff.sniff start in
+            assert_allowed mime ; Lwt.return mime
+      in
+      let cid = Cid.of_sha256 Raw (Util.Temp_file.sha256 file) in
+      let size = Int64.of_int file.size in
       let%lwt user_db = User_store.connect did in
-      let%lwt _ = User_store.put_blob user_db cid mime_type data in
+      let%lwt () = User_store.store_blob user_db cid mime_type file in
       Dream.json @@ Yojson.Safe.to_string
       @@ output_to_yojson
            { blob=

@@ -22,27 +22,6 @@ let write ({ver; repo; space; rev; data} : Mac.commit)
   in
   Star.write meta (Lwt_seq.map pair records)
 
-(* larger chunks than the ones that an archive consists of when it's written *)
-let chunks (archive : Star.stream) : bytes Lwt_seq.t =
-  let buffer = Buffer.create (2 * Spool.chunk_size) in
-  let rec next archive () =
-    match%lwt archive () with
-    | Lwt_seq.Cons (bytes, rest) ->
-        Buffer.add_bytes buffer bytes ;
-        if Buffer.length buffer < Spool.chunk_size then next rest ()
-        else take rest
-    | Nil when Buffer.length buffer = 0 ->
-        Lwt.return Lwt_seq.Nil
-    | Nil ->
-        take Lwt_seq.empty
-  and take rest =
-    let chunk = Buffer.to_bytes buffer in
-    (* it could've grown a lot *)
-    Buffer.reset buffer ;
-    Lwt.return (Lwt_seq.Cons (chunk, next rest))
-  in
-  next archive
-
 (* archives from other servers *)
 
 let commit_of_meta (meta : Star.meta) : Mac.commit =

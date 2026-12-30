@@ -103,7 +103,11 @@ let routes =
           Util.Http.allow_body req ~max_size:raised_limit ;
           body_or_error
             (fun req ->
-              Lwt.map Bytes.unsafe_to_string (Util.Http.large_body req) )
+              Util.Http.body_chunks req ~what:"body" ~max_stall:60.
+                ~max_duration:60.
+              |> Lwt_seq.map Bytes.to_string
+              |> Lwt_seq.to_list
+              |> Lwt.map (String.concat "") )
             req )
     ; Dream.post "/xrpc/com.atproto.server.createSession" (fun req ->
           let%lwt db = Data_store.connect ~create:true () in
