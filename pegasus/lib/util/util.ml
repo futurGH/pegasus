@@ -69,7 +69,8 @@ let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
   in
   take [] 0 0 items
 
-(* how many bytes can still be written to the disk that [path] is on *)
+(* how many bytes can still be written to the disk that [path] is on, or max_int if it
+   doesn't say *)
 external free_space : string -> int = "pegasus_free_space"
 
 (* doesn't touch a file that exists. closing a database that's in use would drop the

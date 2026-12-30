@@ -901,14 +901,18 @@ let import_car ?(signing_keys = published_signing_keys)
           records
       in
       let$! () = User_store.Bulk.put_records rows conn in
-      let refs =
-        List.concat_map
-          (fun ({path; blobs; _} : Incoming_repo.record) ->
-            List.map (fun cid -> (path, cid)) blobs )
-          records
-      in
-      let$! () = User_store.Bulk.put_blob_refs refs conn in
-      Lwt.return_unit
+      Incoming_repo.check_space_left () ;
+      (* they can take up a lot more than their records *)
+      Lwt_seq.of_list records
+      |> Lwt_seq.flat_map (fun ({path; blobs; _} : Incoming_repo.record) ->
+          Lwt_seq.of_list blobs |> Lwt_seq.map (fun cid -> (path, cid)) )
+      |> Util.in_batches ~max_length:User_store.Bulk.max_rows
+           ~max_size:User_store.Bulk.max_size ~size:(fun (path, _) ->
+             String.length path )
+      |> Lwt_seq.iter_s (fun refs ->
+          let$! () = User_store.Bulk.put_blob_refs refs conn in
+          Incoming_repo.check_space_left () ;
+          Lwt.return_unit )
     in
     let replace conn =
       (* reading the stream can take hours, so what's here is only known now that
@@ -927,6 +931,7 @@ let import_car ?(signing_keys = published_signing_keys)
       let%lwt () =
         Incoming_repo.iter_nodes incoming (fun nodes ->
             let$! () = User_store.Bulk.put_blocks nodes conn in
+            Incoming_repo.check_space_left () ;
             Lwt.return_unit )
       in
       let$! () = User_store.Queries.clear_records conn in
@@ -957,11 +962,16 @@ let import_car ?(signing_keys = published_signing_keys)
       in
       (* here already, so that nothing's left if the server stops right after
          this *)
-      if is_active then User_store.delete_dropped_blobs_in_transaction conn
-      else Lwt.return_unit
+      let%lwt () =
+        if is_active then User_store.delete_dropped_blobs_in_transaction conn
+        else Lwt.return_unit
+      in
+      Incoming_repo.check_space_left () ;
+      Lwt.return_unit
     in
     let%lwt () =
       Incoming_repo.with_space incoming
+        ~db:(Util.Constants.user_db_filepath t.did)
       @@ fun () ->
       Lwt.finalize
         (fun () ->

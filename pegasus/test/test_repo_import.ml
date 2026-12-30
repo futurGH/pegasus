@@ -164,7 +164,7 @@ let temporary_files () =
 
 let check_nothing_left () =
   check (list string) "temporary files" [] (temporary_files ()) ;
-  check int "reserved space" 0 !Incoming_repo.reserved_space ;
+  check int "reservations" 0 (List.length !Incoming_repo.reservations) ;
   let wal = Util.Constants.user_db_filepath did ^ "-wal" in
   let size = if Sys.file_exists wal then (Unix.stat wal).st_size else 0 in
   if size > megabyte then failf "the wal still has %d bytes" size
@@ -405,11 +405,15 @@ let test_refused repo =
     ; ( "a node that's too large"
       , (fun () -> car repo (fst wide) [wide; a])
       , "an mst node is too large" )
-    ; ("a path without a collection", (fun () -> with_key "a"), "key")
-    ; ("a path with a space", (fun () -> with_key (path "a b")), "key")
+    ; ( "a path without a collection"
+      , (fun () -> with_key "a")
+      , {|invalid mst key: "a"|} )
+    ; ( "a path with a space"
+      , (fun () -> with_key (path "a b"))
+      , Printf.sprintf {|invalid mst key: "%s"|} (path "a b") )
     ; ( "a path that's too long"
       , (fun () -> with_key (path (String.make 1024 'a')))
-      , "key" )
+      , {|aaaa..."|} )
     ; ( "a record that's too large"
       , (fun () ->
           with_record
@@ -483,6 +487,27 @@ let test_refused repo =
           (car repo (fst shared) [shared; large])
           "larger than 1 MB" )
   in
+  (* what's saved about the blobs of a record has its path, too *)
+  let blobs =
+    record "blobs"
+      ~fields:
+        [ ( "images"
+          , `Array
+              (Array.init 100 (fun i ->
+                   map
+                     [ ("$type", `String "blob")
+                     ; ("ref", `Link (blob_cid (string_of_int i))) ] ) ) ) ]
+  in
+  let long i = path (String.make 900 'a' ^ Printf.sprintf "%03d" i) in
+  let with_blobs count =
+    let root = node (List.init count (fun i -> entry (long i) blobs)) in
+    car repo (fst root) [root; blobs]
+  in
+  let%lwt () =
+    with_ref Incoming_repo.max_size megabyte (fun () ->
+        let%lwt () = refuses "many blobs" (with_blobs 11) "larger than 1 MB" in
+        import_exn repo (with_blobs 10) )
+  in
   (* it's fine otherwise *)
   let%lwt () = import_exn repo (car repo (fst shared) [shared; large]) in
   let%lwt {records; _} = saved repo in
@@ -492,13 +517,17 @@ let test_refused repo =
 let test_disk_space repo =
   let%lwt () = write repo [create "here" "here"] in
   let%lwt before = saved repo in
-  let a = record (String.make megabyte 'a') in
-  let root = node [entry (path "a") a] in
-  let stream () = car repo (fst root) [root; a] in
+  (* what's written is in the memory first, up to 2 MB of it *)
+  let records =
+    List.init 5 (fun i ->
+        (path (string_of_int i), record (String.make megabyte 'a' ^ string_of_int i)) )
+  in
+  let root = node (List.map (fun (path, record) -> entry path record) records) in
+  let stream () = car repo (fst root) (root :: List.map snd records) in
   let free = Util.free_space Util.Constants.data_dir in
-  let refuses name reserved =
+  let refuses name needed =
     let%lwt () =
-      with_ref Incoming_repo.reserved_space reserved (fun () ->
+      with_ref Incoming_repo.reservations [needed] (fun () ->
           match%lwt import repo (stream ()) with
           | Error (Incoming_repo.Not_enough_space as exn) ->
               check string "for people"
@@ -514,28 +543,171 @@ let test_disk_space repo =
     let%lwt after = saved repo in
     check_same name before after ; check_nothing_left () ; Lwt.return_unit
   in
-  (* some file systems don't say how much there is *)
-  if free = 0 then Lwt.return_unit
-  else
-    let%lwt () = refuses "no space" free in
-    (* one that's being saved needs the rest *)
-    let%lwt () =
-      let started, start = Lwt.wait () and finished, finish = Lwt.wait () in
-      let first =
-        Incoming_repo.with_new (fun incoming ->
-            incoming.saved_size <- (free - Incoming_repo.spare_space) / 4 ;
-            Incoming_repo.with_space incoming (fun () ->
-                Lwt.wakeup_later start () ;
-                finished ) )
+  let%lwt () = refuses "no space" (fun () -> free) in
+  let wal_size () =
+    Incoming_repo.file_size (Util.Constants.user_db_filepath did ^ "-wal")
+  in
+  (* there was enough at first *)
+  let%lwt () =
+    refuses "while it's saved" (fun () ->
+        if wal_size () > megabyte then free else 0 )
+  in
+  let%lwt () = import_exn repo (stream ()) in
+  check_nothing_left () ; Lwt.return_unit
+
+(* what's still needed for a repo gets less while it's saved, so that others can be
+   imported *)
+let test_reservations () =
+  Lwt_main.run
+  @@
+  let db = Filename.concat Util.Constants.data_dir "reservations.db" in
+  let write path size =
+    Out_channel.with_open_bin path (fun file ->
+        Out_channel.output_string file (String.make size 'a') )
+  in
+  let reserved () =
+    List.fold_left (fun sum size -> sum + size ()) 0 !Incoming_repo.reservations
+  in
+  Util.mkfile_p db ~perm:0o644 ;
+  write db 1000 ;
+  Incoming_repo.with_new (fun incoming ->
+      incoming.saved_size <- 5000 ;
+      let%lwt () =
+        Incoming_repo.with_space incoming ~db (fun () ->
+            check int "all of it, twice" 10_000 (reserved ()) ;
+            write (db ^ "-wal") 2000 ;
+            check int "a part is written" 8000 (reserved ()) ;
+            write (db ^ "-wal") 6000 ;
+            check int "it's larger than expected" 6000 (reserved ()) ;
+            write db 4000 ;
+            check int "a part is in the database" 3000 (reserved ()) ;
+            write db 9000 ;
+            check int "all of it is" 0 (reserved ()) ;
+            Incoming_repo.with_space incoming ~db:(db ^ "2") (fun () ->
+                check int "two at once" 10_000 (reserved ()) ;
+                Lwt.return_unit ) )
       in
-      let%lwt () = started in
-      check bool "reserved" true
-        (!Incoming_repo.reserved_space > (free - Incoming_repo.spare_space) / 3) ;
-      Lwt.wakeup_later finish () ;
-      first
+      check int "none is left" 0 (reserved ()) ;
+      incoming.saved_size <- Util.free_space Util.Constants.data_dir / 2 ;
+      match%lwt
+        Incoming_repo.with_space incoming ~db (fun () ->
+            fail "there isn't enough" )
+      with
+      | exception Incoming_repo.Not_enough_space ->
+          check int "nothing is reserved" 0 (reserved ()) ;
+          List.iter Sys.remove [db; db ^ "-wal"] ;
+          Lwt.return_unit
+      | () ->
+          Lwt.return_unit )
+
+(* what a repo needs is known before it's saved, whatever its shape is *)
+let test_saved_size repo =
+  let blobs count =
+    [ ( "images"
+      , `Array
+          (Array.init count (fun i ->
+               map
+                 [ ("$type", `String "blob")
+                 ; ("ref", `Link (blob_cid (string_of_int i))) ] ) ) ) ]
+  in
+  let db = Util.Constants.user_db_filepath did in
+  (* how much larger the database gets *)
+  let import_new root blocks =
+    let empty = node [] in
+    let%lwt () = import_exn repo (car repo (fst empty) [empty]) in
+    let%lwt () =
+      Util.Sqlite.use_pool repo.db.db (fun conn ->
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          C.exec
+            Caqti_request.Infix.(
+              Caqti_type.(unit ->. unit) ~oneshot:true "VACUUM" )
+            () )
     in
-    let%lwt () = import_exn repo (stream ()) in
-    check_nothing_left () ; Lwt.return_unit
+    let%lwt () = Util.Sqlite.truncate_wal repo.db.db in
+    let before = Incoming_repo.file_size db in
+    let%lwt () = import_exn repo (car repo (fst root) blocks) in
+    Lwt.return (Incoming_repo.file_size db - before)
+  in
+  let estimate root blocks =
+    Incoming_repo.with_new (fun incoming ->
+        let%lwt () = Incoming_repo.receive incoming (Lwt_seq.of_list blocks) in
+        let%lwt () = Incoming_repo.read_tree incoming (fst root) in
+        Lwt.return incoming.saved_size )
+  in
+  Lwt_list.iter_s
+    (fun (name, count, key_length, blob_count, size) ->
+      let records =
+        List.init count (fun i ->
+            ( path (Printf.sprintf "%0*d" key_length i)
+            , record (String.make size 'a' ^ string_of_int i)
+                ~fields:(blobs blob_count) ) )
+      in
+      let root = node (List.map (fun (key, record) -> entry key record) records) in
+      let blocks = root :: List.map snd records in
+      let%lwt estimated = estimate root blocks in
+      let%lwt actual = import_new root blocks in
+      let ratio = float_of_int estimated /. float_of_int actual in
+      Printf.printf "%s: %d instead of %d, %.2f\n" name estimated actual ratio ;
+      if ratio < 0.8 || ratio > 1.25 then
+        failf "%s: %d instead of %d" name estimated actual ;
+      Lwt.return_unit )
+    [ ("small", 2000, 13, 0, 100)
+    ; ("two for each page", 500, 13, 0, 1900)
+    ; ("one for each page", 500, 13, 0, 2100)
+    ; ("more than a page", 500, 13, 0, 4100)
+    ; ("large", 20, 13, 0, 300_000)
+    ; ("blobs", 200, 13, 50, 10)
+    ; ("long paths", 200, 700, 0, 100)
+    ; ("the longest paths", 200, 1000, 0, 100)
+    ; ("long paths with blobs", 20, 700, 100, 100)
+    ; ("the longest paths with blobs", 20, 1000, 100, 100) ]
+
+(* looking up a block doesn't take longer if there are many copies of it, or of others
+   whose cids start in the same way *)
+let test_copies repo =
+  let data = Dag_cbor.encode (map []) in
+  let cid codec = Cid.create codec data in
+  let copies = Seq.repeat (cid Raw, data) |> Seq.take 100_000 |> Lwt_seq.of_seq in
+  let record = (cid Dcbor, data) in
+  let root =
+    node (List.init 2000 (fun i -> entry (path (Printf.sprintf "%04d" i)) record))
+  in
+  let started = Unix.gettimeofday () in
+  let%lwt () =
+    Lwt_seq.append copies (Lwt_seq.of_list [root; record; record])
+    |> make_car repo (fst root)
+    |> import_exn repo
+  in
+  let duration = Unix.gettimeofday () -. started in
+  if duration > 10. then failf "it took %f seconds" duration ;
+  let%lwt {records; _} = saved repo in
+  check int "records" 2000 (List.length records) ;
+  check_nothing_left () ; Lwt.return_unit
+
+(* a blob's cid can also be one without a digest *)
+let test_short_cid repo =
+  let cid = Cid.create_empty Raw in
+  let with_blobs =
+    record "short"
+      ~fields:
+        [ ( "image"
+          , map [("$type", `String "blob"); ("ref", `Link cid)] )
+        ; ( "old"
+          , map
+              [ ("cid", `String (Cid.to_string (blob_cid "old")))
+              ; ("mimeType", `String "image/png") ] ) ]
+  in
+  let root = node [entry (path "a") with_blobs] in
+  let%lwt () = import_exn repo (car repo (fst root) [root; with_blobs]) in
+  let%lwt {blobs; _} = saved repo in
+  check
+    (list (pair string string))
+    "blobs"
+    (List.sort compare
+       [ (path "a", Cid.to_string cid)
+       ; (path "a", Cid.to_string (blob_cid "old")) ] )
+    blobs ;
+  Lwt.return_unit
 
 (* nothing is half done if the database fails *)
 let test_failing_database repo =
@@ -742,7 +914,11 @@ let () =
       , [ ("blocks in any order", `Quick, with_account test_any_order)
         ; ("unusual trees", `Quick, with_account test_unusual_trees)
         ; ("refused", `Quick, with_account test_refused)
+        ; ("many copies", `Quick, with_account test_copies)
+        ; ("a blob's cid without a digest", `Quick, with_account test_short_cid)
         ; ("disk space", `Quick, with_account test_disk_space)
+        ; ("reservations", `Quick, test_reservations)
+        ; ("saved size", `Quick, with_account test_saved_size)
         ; ("a database that fails", `Quick, with_account test_failing_database)
         ; ("large", `Quick, with_account test_large)
         ; ("temporary database", `Quick, test_temporary_database) ] )

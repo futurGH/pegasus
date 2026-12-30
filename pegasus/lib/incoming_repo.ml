@@ -14,6 +14,7 @@ type t =
   ; mutable received: int  (** in bytes, like everything below *)
   ; mutable has_blob_refs: bool
   ; mutable records_size: int  (** with their paths *)
+  ; mutable refs_size: int  (** the paths and cids of the records' blobs *)
   ; mutable saved_size: int  (** about what all of it takes up once it's saved *) }
 
 type record = {path: string; cid: Cid.t; data: bytes; blobs: Cid.t list}
@@ -31,8 +32,8 @@ let explain_error = function
 
 let mb = 1024 * 1024
 
-(* for a whole repo. records that are the same are only sent once, but each of them counts
-   here *)
+(* for a whole repo, and for all of its records, and what's saved about their blobs.
+   records that are the same are only sent once, but each of them counts here *)
 let max_size = ref (1024 * mb)
 
 (* records can be up to 1 MB. ones that were made here can be larger, but not larger than
@@ -43,8 +44,8 @@ let max_block_size = Util.Http.max_record_size
 let max_section_size = max_block_size + 64
 
 (* nodes and commits are decoded, which takes up much more memory. a node usually has
-   about four records *)
-let max_node_size = mb
+   about four records, and this is enough for more than two thousand *)
+let max_node_size = mb / 4
 
 let max_commit_size = 64 * 1024
 
@@ -65,8 +66,6 @@ let batch_length = 1000
 let tables =
   [ {| CREATE TABLE block (
          id INTEGER PRIMARY KEY,
-         -- the cid's key_of_cid
-         key INTEGER NOT NULL,
          cid BLOB NOT NULL,
          blobs INTEGER NOT NULL,
          -- why it can't be a record, if it can't
@@ -92,22 +91,24 @@ let tables =
          size INTEGER NOT NULL
        ) WITHOUT ROWID |} ]
 
-(* only once all blocks are there, since that's a lot faster. it would be several times
-   as large with the cids themselves *)
-let index = "CREATE INDEX block_key_idx ON block (key)"
+(* only once all blocks are there, since that's a lot faster *)
+let index = "CREATE INDEX block_cid_idx ON block (cid)"
+
+(* what that takes up for each block, with the files that it's sorted in *)
+let index_space = 150
 
 module Queries = struct
-  (* each one is [key, start, length, blobs, error]. that's where its data is, right
-     after the cid *)
+  (* each one is [start, length, blobs, error]. that's where its data is, right after
+     the cid *)
   let put_blocks =
     [%rapper
       execute
-        {sql| INSERT INTO block (id, key, cid, blobs, error, data)
-              SELECT %int{first} + key, json_extract(value, '$[0]'),
-                substr(%Octets{data}, json_extract(value, '$[1]') - 35, 36),
-                json_extract(value, '$[3]'), json_extract(value, '$[4]'),
-                substr(%Octets{data}, json_extract(value, '$[1]') + 1,
-                  json_extract(value, '$[2]'))
+        {sql| INSERT INTO block (id, cid, blobs, error, data)
+              SELECT %int{first} + key,
+                substr(%Octets{data}, json_extract(value, '$[0]') - 35, 36),
+                json_extract(value, '$[2]'), json_extract(value, '$[3]'),
+                substr(%Octets{data}, json_extract(value, '$[0]') + 1,
+                  json_extract(value, '$[1]'))
               FROM json_each(%string{blocks})
         |sql}]
 
@@ -120,18 +121,17 @@ module Queries = struct
               FROM json_each(%string{blocks})
         |sql}]
 
-  (* takes the cids and their keys. returns a row for each one, in the same order. if a
-     block was sent more than once, it's the first one *)
+  (* takes the cids, and where each one starts. returns a row for each one, in the same
+     order. if a block was sent more than once, it's the first one *)
   let find_blocks =
     [%rapper
       get_many
         {sql| SELECT @int?{block.id}, @int?{length(block.data)},
                 @int?{block.blobs}, @string?{block.error}
-              FROM json_each(%string{keys}) AS wanted
+              FROM json_each(%string{positions}) AS wanted
               LEFT JOIN block ON block.id = (
                 SELECT found.id FROM block AS found
-                WHERE found.key = wanted.value
-                AND found.cid = substr(%Octets{cids}, wanted.key * 36 + 1, 36)
+                WHERE found.cid = substr(%Octets{cids}, wanted.value, 36)
                 ORDER BY found.id
                 LIMIT 1
               )
@@ -203,13 +203,8 @@ let to_json rows = Yojson.Safe.to_string (`List rows)
 
 let ints_to_json ints = to_json (List.map (fun n -> `Int n) ints)
 
-(* a part of the digest, so there's hardly ever more than one cid with the same key.
-   nobody can choose what it is, except by trying *)
-let key_of_cid (cid : Cid.t) : int =
-  if Bytes.length cid.bytes < 12 then 0
-  else Int64.to_int (Bytes.get_int64_be cid.bytes 4)
-
-(* all of them are in 36 bytes. there's one that is shorter, which nothing can have *)
+(* all of them are in 36 bytes. one without a digest is shorter. no block can have it, but
+   a blob in a record can *)
 let pack_cids (cids : Cid.t list) : bytes =
   let packed = Bytes.make (36 * List.length cids) '\000' in
   List.iteri
@@ -217,6 +212,9 @@ let pack_cids (cids : Cid.t list) : bytes =
       Bytes.blit bytes 0 packed (36 * i) (Bytes.length bytes) )
     cids ;
   packed
+
+let unpack_cid (bytes : bytes) : Cid.t =
+  Cid.decode (Bytes.sub bytes 0 (4 + Bytes.get_uint8 bytes 3))
 
 let execute conn query =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
@@ -227,25 +225,23 @@ let execute conn query =
   in
   Lwt.return_unit
 
-(* what the repos that are being saved right now need *)
-let reserved_space = ref 0
+(* how much more each of the repos that are being saved right now needs *)
+let reservations : (unit -> int) list ref = ref []
 
 (* fails if there isn't enough for [size] more *)
-let check_space size =
-  let needed = size + !reserved_space + spare_space in
-  match Util.free_space Util.Constants.data_dir with
-  | 0 ->
-      (* some file systems don't say how much there is *)
-      ()
-  | free when free < needed ->
-      Logs.err (fun m ->
-          m
-            "there isn't enough disk space for importing a repo: %d MB are \
-             free, %d MB are needed"
-            (free / mb) (needed / mb) ) ;
-      raise Not_enough_space
-  | _ ->
-      ()
+let check_space ?(spare = spare_space) size =
+  let reserved =
+    List.fold_left (fun total needed -> total + needed ()) 0 !reservations
+  in
+  let needed = size + reserved + spare in
+  let free = Util.free_space Util.Constants.data_dir in
+  if free < needed then (
+    Logs.err (fun m ->
+        m
+          "there isn't enough disk space for importing a repo: %d MB are free, \
+           %d MB are needed"
+          (free / mb) (needed / mb) ) ;
+    raise Not_enough_space )
 
 let with_new (f : t -> 'a Lwt.t) : 'a Lwt.t =
   check_space 0 ;
@@ -258,6 +254,7 @@ let with_new (f : t -> 'a Lwt.t) : 'a Lwt.t =
         ; received= 0
         ; has_blob_refs= false
         ; records_size= 0
+        ; refs_size= 0
         ; saved_size= 0 } )
 
 (* receiving its blocks *)
@@ -282,11 +279,7 @@ let put_blocks t (blocks : (Cid.t * bytes * (Cid.t list, string) result) list) =
         in
         ( start + length
         , `List
-            [ `Int (key_of_cid cid)
-            ; `Int start
-            ; `Int length
-            ; `Int blob_count
-            ; error ] ) )
+            [`Int start; `Int length; `Int blob_count; error] ) )
       0 blocks
   in
   let$! () =
@@ -336,7 +329,7 @@ let receive t (blocks : (Cid.t * bytes) Lwt_seq.t) : unit Lwt.t =
          ~size:(fun (_, data, _) -> Bytes.length data)
     |> Lwt_seq.iter_s (fun blocks -> check_space 0 ; put_blocks t blocks)
   in
-  check_space 0 ;
+  check_space (t.blocks * index_space) ;
   (* the rest is only for one or two repos at a time *)
   let%lwt () = execute t.conn "PRAGMA cache_size=-16384" in
   execute t.conn index
@@ -347,7 +340,7 @@ type block = {id: int; size: int; blob_count: int; error: string option}
 let find_blocks t cids : block option list Lwt.t =
   let$! rows =
     Queries.find_blocks t.conn ~cids:(pack_cids cids)
-      ~keys:(ints_to_json (List.map key_of_cid cids))
+      ~positions:(ints_to_json (List.mapi (fun i _ -> (36 * i) + 1) cids))
   in
   let to_block = function
     | Some id, Some size, Some blob_count, error ->
@@ -409,6 +402,41 @@ let assert_found ~what cid = function
   | None ->
       failwith (Printf.sprintf "missing %s block: %s" what (Cid.to_string cid))
 
+(* sqlite's pages have 4 KB. what's too long for the one it's in continues in others,
+   which it doesn't share. returns what's left of it, and the size of the others *)
+let split_long ~max_length length =
+  if length <= max_length then (length, 0)
+  else
+    let rest = 489 + ((length - 489) mod 4092) in
+    let rest = if rest > max_length then 489 else rest in
+    (rest, (length - rest + 4091) / 4092 * 4096)
+
+(* about what a row takes up in a table. they're added at the end, so its pages have as
+   many as they can *)
+let row_size length =
+  let length, others = split_long ~max_length:4061 length in
+  (4096 / (4088 / (length + 10))) + others
+
+(* the same for an index, whose pages always have some space left *)
+let index_entry_size length =
+  let length, others = split_long ~max_length:1002 (length + 10) in
+  (length * 4 / 3) + others
+
+let cid_size = 59
+
+(* everything is in the tables of user_store.ml, with cids as text *)
+let saved_node_size size =
+  row_size (cid_size + size) + index_entry_size cid_size
+
+let saved_record_size ~path_size size =
+  let rev_size = 13 in
+  row_size (path_size + cid_size + rev_size + size)
+  + index_entry_size path_size + index_entry_size cid_size
+  + index_entry_size rev_size
+
+let saved_blob_ref_size ~path_size =
+  row_size (path_size + cid_size) + (2 * index_entry_size (path_size + cid_size))
+
 let put_nodes t nodes : unit Lwt.t =
   let rows =
     List.map
@@ -416,7 +444,7 @@ let put_nodes t nodes : unit Lwt.t =
         let {id; size; _} = assert_found ~what:"mst node" cid found in
         if size > max_node_size then failwith "an mst node is too large" ;
         if depth > max_depth then failwith "the mst is too deep" ;
-        t.saved_size <- t.saved_size + size + 160 ;
+        t.saved_size <- t.saved_size + saved_node_size size ;
         `List [`Int id; `Int depth; `String previous] )
       nodes
   in
@@ -436,16 +464,16 @@ let put_records t records : unit Lwt.t =
           error ;
         let path_size = String.length path in
         t.records_size <- t.records_size + size + path_size ;
-        (* its path and the cids of its blobs are in several tables and indexes, which
-           are never quite full *)
+        t.refs_size <- t.refs_size + (blob_count * (path_size + cid_size)) ;
         t.saved_size <-
-          t.saved_size + size
-          + ((3 * path_size) + 220)
-          + (blob_count * ((3 * path_size) + 310)) ;
+          t.saved_size
+          + saved_record_size ~path_size size
+          + (blob_count * saved_blob_ref_size ~path_size) ;
         `List [`String path; `Int id; `Int size] )
       records
   in
-  if t.records_size > !max_size then too_large () ;
+  if t.records_size > !max_size || t.refs_size > !max_size then too_large () ;
+  check_space 0 ;
   let$! () = Queries.put_records ~records:(to_json rows) t.conn in
   Lwt.return_unit
 
@@ -498,16 +526,35 @@ let count_records t : int Lwt.t =
 
 (* saving it *)
 
-(* fails if there isn't enough space for saving the repo, and keeps it for this one while
-   [f] runs. everything is written twice, since the first copy is only for the case that
-   it goes wrong *)
-let with_space t (f : unit -> 'a Lwt.t) : 'a Lwt.t =
+let file_size path =
+  match Unix.stat path with
+  | {st_size; _} ->
+      st_size
+  | exception Unix.Unix_error _ ->
+      0
+
+(* fails if there isn't enough space for saving the repo in [db], and keeps it for this one
+   while [f] runs. everything is written twice, first to the wal, and then from there to
+   the database *)
+let with_space t ~db (f : unit -> 'a Lwt.t) : 'a Lwt.t =
   let size = 2 * t.saved_size in
   check_space size ;
-  reserved_space := !reserved_space + size ;
+  let size_before = file_size db in
+  let needed () =
+    let in_wal = file_size (db ^ "-wal") in
+    let in_db = Int.max 0 (file_size db - size_before) in
+    (* [size] is only about right, but what's in the wal has to fit into the database *)
+    Int.max 0 (Int.max (size - in_wal) in_wal - in_db)
+  in
+  reservations := needed :: !reservations ;
   Lwt.finalize f (fun () ->
-      reserved_space := !reserved_space - size ;
+      reservations := List.filter (( != ) needed) !reservations ;
       Lwt.return_unit )
+
+(* fails if there isn't enough space for going on inside of [with_space]. if it was only
+   noticed after the transaction, the wal would stay, and nothing could be written
+   anymore. what others have written meanwhile is no reason to stop yet *)
+let check_space_left () = check_space ~spare:(spare_space / 2) 0
 
 (* calls [f] with a few nodes at a time *)
 let iter_nodes t (f : (Cid.t * bytes) list -> unit Lwt.t) : unit Lwt.t =
@@ -538,7 +585,7 @@ let iter_records t (f : record list -> unit Lwt.t) : unit Lwt.t =
       in
       let blobs = Hashtbl.create 16 in
       List.iter
-        (fun (block, cid) -> Hashtbl.add blobs block (Cid.decode cid))
+        (fun (block, cid) -> Hashtbl.add blobs block (unpack_cid cid))
         refs ;
       let%lwt () =
         f
