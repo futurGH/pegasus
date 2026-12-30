@@ -48,8 +48,9 @@ let error_to_string = function Not_allowed e | Refused e | No_answer e -> e
 (* what we need from s3 *)
 type s3 =
   { put: key:string -> string -> (unit, error) Lwt_result.t
-  ; get: key:string -> (string option, error) Lwt_result.t
+  ; get: key:string -> (Util.Contents.t option, error) Lwt_result.t
         (** none if there's no such file *)
+  ; size: key:string -> (int option, error) Lwt_result.t
   ; delete: key:string -> (unit, error) Lwt_result.t
         (** fine if there's no such file *)
   ; exists: key:string -> (bool, error) Lwt_result.t
@@ -66,8 +67,8 @@ let connect_s3
     ({credentials_obj= credentials; endpoint_obj= endpoint; bucket; _} :
       Env.s3_config ) : s3 =
   let module S3 = Util.S3_client in
-  let request ?missing timeout f =
-    match%lwt S3.with_timeout timeout f with
+  let check_answer ?missing (answer : (_, S3.error) Lwt_result.t) =
+    match%lwt answer with
     | Ok result ->
         Lwt.return_ok result
     | Error e -> (
@@ -81,6 +82,9 @@ let connect_s3
       | _ ->
           Lwt.return_error (No_answer (S3.error_to_string e)) )
   in
+  let request ?missing timeout f =
+    check_answer ?missing (S3.with_timeout timeout f)
+  in
   { put=
       (fun ~key data ->
         request s3_transfer_timeout
@@ -88,9 +92,12 @@ let connect_s3
         |> Lwt_result.map ignore )
   ; get=
       (fun ~key ->
-        request s3_transfer_timeout ~missing:None (fun () ->
-            S3.get ~credentials ~endpoint ~bucket ~key ()
-            |> Lwt_result.map Option.some ) )
+        S3.get_contents ~credentials ~endpoint ~bucket ~key ()
+        |> Lwt_result.map Option.some |> check_answer ~missing:None )
+  ; size=
+      (fun ~key ->
+        S3.get_size ~credentials ~endpoint ~bucket ~key ()
+        |> Lwt_result.map Option.some |> check_answer ~missing:None )
   ; delete=
       (fun ~key ->
         request s3_request_timeout ~missing:()
@@ -193,12 +200,6 @@ let put_local ~did ~cid data : unit =
     (try if Sys.file_exists temp then Sys.remove temp with _ -> ()) ;
     raise exn
 
-let get_local ~did ~cid : bytes option =
-  let file = local_path ~did ~cid:(Cid.to_string cid) in
-  if Sys.file_exists file then
-    Some (In_channel.with_open_bin file In_channel.input_all |> Bytes.of_string)
-  else None
-
 let delete_local ~did ~cid : unit =
   let file = local_path ~did ~cid:(Cid.to_string cid) in
   if Sys.file_exists file then Sys.remove file
@@ -233,19 +234,42 @@ let put ~did ~cid ~storage data : (unit, error) Lwt_result.t =
   | S3_private key ->
       put_s3 key
 
+(* for a local file, with none if it doesn't exist *)
+let if_exists f : ('a option, error) Lwt_result.t =
+  match%lwt f () with
+  | result ->
+      Lwt.return_ok (Some result)
+  | exception Unix.Unix_error (ENOENT, _, _) ->
+      Lwt.return_ok None
+  | exception exn ->
+      Lwt.return_error (Refused (Printexc.to_string exn))
+
 (* none if there's no file *)
-let fetch ~did ~cid ~storage : (bytes option, error) Lwt_result.t =
-  let get_s3 key =
-    with_s3 (fun s3 -> s3.get ~key)
-    |> Lwt_result.map (Option.map Bytes.of_string)
-  in
+let fetch ~did ~cid ~storage : (Util.Contents.t option, error) Lwt_result.t =
+  let get_s3 key = with_s3 (fun s3 -> s3.get ~key) in
   match storage with
   | Local ->
-      run_local (fun () -> get_local ~did ~cid)
+      if_exists (fun () ->
+          Util.Contents.of_path (local_path ~did ~cid:(Cid.to_string cid)) )
   | S3 ->
       get_s3 (s3_public_key ~did ~cid)
   | S3_private key ->
       get_s3 key
+
+(* none if there's no file *)
+let size ~did ~cid ~storage : (int option, error) Lwt_result.t =
+  let s3_size key = with_s3 (fun s3 -> s3.size ~key) in
+  match storage with
+  | Local ->
+      if_exists (fun () ->
+          let%lwt {st_size; _} =
+            Lwt_unix.stat (local_path ~did ~cid:(Cid.to_string cid))
+          in
+          Lwt.return st_size )
+  | S3 ->
+      s3_size (s3_public_key ~did ~cid)
+  | S3_private key ->
+      s3_size key
 
 (* fine if there's no file *)
 let delete ~did ~cid ~storage : (unit, error) Lwt_result.t =
@@ -281,14 +305,3 @@ let list_private ~did ~cid : (storage list, error) Lwt_result.t =
         Refused (explain e)
     | No_answer e ->
         No_answer (explain e) )
-
-(* also none if it can't be read *)
-let get ~did ~cid ~storage : bytes option Lwt.t =
-  match%lwt fetch ~did ~cid ~storage with
-  | Ok data ->
-      Lwt.return data
-  | Error e ->
-      Log.err (fun log ->
-          log "failed to read blob %s of %s: %s" (Cid.to_string cid) did
-            (error_to_string e) ) ;
-      Lwt.return_none

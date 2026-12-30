@@ -57,6 +57,13 @@ module Types = struct
 
   type blob = {cid: Cid.t; mimetype: string; storage: Blob_store.storage}
 
+  (* for a file that can be too large for the memory *)
+  type open_blob =
+    { cid: Cid.t
+    ; mimetype: string
+    ; contents: Util.Contents.t
+    ; storage: Blob_store.storage }
+
   type blob_with_contents =
     {cid: Cid.t; mimetype: string; data: Blob.t; storage: Blob_store.storage}
 end
@@ -1198,19 +1205,24 @@ let start_using_file ?copied_from t cid storage
   | result ->
       Lwt.return result
 
-(* hashes a bit at a time, so that a large blob doesn't hold up everything else *)
-let matches_cid (cid : Cid.t) data : bool Lwt.t =
-  let rec hash ctx off =
-    let len = min (Bytes.length data - off) 1_000_000 in
-    let ctx = Digestif.SHA256.feed_bytes ctx ~off ~len data in
-    if off + len >= Bytes.length data then
-      Lwt.return Digestif.SHA256.(to_raw_string (get ctx))
-    else
-      let%lwt () = Lwt.pause () in
-      hash ctx (off + len)
+(* whether these are a blob's contents. [f] also gets all of them. closes them *)
+let check_contents (cid : Cid.t) ?(f = ignore) contents :
+    (bool, Blob_store.error) Lwt_result.t =
+  let hash = ref Digestif.SHA256.empty in
+  let read () =
+    Util.Contents.iter
+      (fun part ->
+        hash := Digestif.SHA256.feed_string !hash part ;
+        f part ;
+        Lwt.return_unit )
+      contents
   in
-  let%lwt digest = hash Digestif.SHA256.empty 0 in
-  Lwt.return (String.equal digest (Bytes.to_string cid.digest.contents))
+  match%lwt Lwt.finalize read contents.close with
+  | () ->
+      let digest = Digestif.SHA256.(to_raw_string (get !hash)) in
+      Lwt.return_ok (String.equal digest (Bytes.to_string cid.digest.contents))
+  | exception exn ->
+      Lwt.return_error (Blob_store.No_answer (Printexc.to_string exn))
 
 let fetch_file t ({cid; storage; _} : blob) =
   Blob_store.fetch ~did:t.did ~cid ~storage
@@ -1227,9 +1239,14 @@ let look_for_file t (blob : blob) : place Lwt.t =
         first_of others
     | storage :: others -> (
       match%lwt fetch_file t {blob with storage} with
-      | Ok (Some data) ->
-          if%lwt matches_cid blob.cid data then Lwt.return_ok (Some storage)
-          else first_of others
+      | Ok (Some contents) -> (
+        match%lwt check_contents blob.cid contents with
+        | Ok true ->
+            Lwt.return_ok (Some storage)
+        | Ok false ->
+            first_of others
+        | Error e ->
+            Lwt.return_error e )
       | Ok None | Error (Not_allowed _) ->
           first_of others
       | Error e ->
@@ -1268,10 +1285,13 @@ let place_of_file t (blob : blob) : place Lwt.t =
       place
 
 (* for when [fetch_file] may not have found a file. also returns where it is *)
-let find_file t (blob : blob) (fetched : (bytes option, Blob_store.error) result)
-    : ((bytes * Blob_store.storage) option, Blob_store.error) Lwt_result.t =
+let find_file t (blob : blob)
+    (fetched : (Util.Contents.t option, Blob_store.error) result) :
+    ( (Util.Contents.t * Blob_store.storage) option
+    , Blob_store.error )
+    Lwt_result.t =
   let in_storage storage =
-    Result.map (Option.map (fun data -> (data, storage)))
+    Result.map (Option.map (fun contents -> (contents, storage)))
   in
   match fetched with
   | Ok None | Error (Not_allowed _) -> (
@@ -1314,28 +1334,32 @@ let move_blob t cid (choose : blob_usage -> Blob_store.storage option) :
     | Ok None ->
         failed "its file is missing" ;
         Lwt.return `Missing
-    | Ok (Some (data, copied_from)) -> (
-      match%lwt matches_cid cid data with
-      | false ->
-          failed "its file has the wrong contents" ;
-          Lwt.return `Missing
-      | true -> (
-        match%lwt write_file t cid storage data with
+    | Ok (Some (contents, copied_from)) -> (
+        let data = Buffer.create contents.size in
+        match%lwt check_contents cid contents ~f:(Buffer.add_string data) with
         | Error e ->
-            failed "%s" (write_error_message e) ;
+            failed "%s" (Blob_store.error_to_string e) ;
             Lwt.return `Try_again
-        | Ok () -> (
-          match%lwt
-            start_using_file ~copied_from t cid storage (fun current ->
-                if current = usage then Some blob.mimetype else None )
-          with
-          | `Saved ->
-              Lwt.return `Moved
-          (* something changed in the meantime *)
-          | `Not_needed | `Lost ->
+        | Ok false ->
+            failed "its file has the wrong contents" ;
+            Lwt.return `Missing
+        | Ok true -> (
+          match%lwt write_file t cid storage (Buffer.to_bytes data) with
+          | Error e ->
+              failed "%s" (write_error_message e) ;
               Lwt.return `Try_again
-          | `Account_deleted ->
-              Lwt.return `Not_needed ) ) ) )
+          | Ok () -> (
+            match%lwt
+              start_using_file ~copied_from t cid storage (fun current ->
+                  if current = usage then Some blob.mimetype else None )
+            with
+            | `Saved ->
+                Lwt.return `Moved
+            (* something changed in the meantime *)
+            | `Not_needed | `Lost ->
+                Lwt.return `Try_again
+            | `Account_deleted ->
+                Lwt.return `Not_needed ) ) ) )
 
 let move_blob_to_s3 t cid =
   move_blob t cid (function
@@ -2202,18 +2226,19 @@ let put_record_raw t ~path ~cid ~data ~since : unit Lwt.t =
 let get_blob_metadata t cid : blob option Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.get_blob ~cid >|= Option.map blob_of_row
 
-let rec get_blob ?(attempts = 3) t cid : blob_with_contents option Lwt.t =
+(* whoever gets its contents has to close them *)
+let rec open_blob ?(attempts = 3) t cid : open_blob option Lwt.t =
   match%lwt get_blob_metadata t cid with
   | None ->
       Lwt.return_none
   | Some ({mimetype; storage; _} as blob) -> (
     match%lwt fetch_file t blob with
-    | Ok (Some data) ->
-        Lwt.return_some {cid; mimetype; data; storage}
+    | Ok (Some contents) ->
+        Lwt.return_some {cid; mimetype; contents; storage}
     | fetched -> (
       match%lwt get_blob_metadata t cid with
       | Some moved when moved.storage <> storage && attempts > 1 ->
-          get_blob ~attempts:(attempts - 1) t cid
+          open_blob ~attempts:(attempts - 1) t cid
       | _ -> (
           let failed e =
             Log.err (fun log ->
@@ -2222,12 +2247,26 @@ let rec get_blob ?(attempts = 3) t cid : blob_with_contents option Lwt.t =
             Lwt.return_none
           in
           match%lwt find_file t blob fetched with
-          | Ok (Some (data, storage)) ->
-              Lwt.return_some {cid; mimetype; data; storage}
+          | Ok (Some (contents, storage)) ->
+              Lwt.return_some {cid; mimetype; contents; storage}
           | Ok None ->
               failed "its file is missing"
           | Error e ->
               failed (Blob_store.error_to_string e) ) ) )
+
+(* only for ones that can't be large. none if it's larger than [max_size] *)
+let get_blob ?(max_size = max_int) t cid : blob_with_contents option Lwt.t =
+  match%lwt open_blob t cid with
+  | None ->
+      Lwt.return_none
+  | Some {mimetype; contents; storage; _} ->
+      Lwt.finalize
+        (fun () ->
+          if contents.size > max_size then Lwt.return_none
+          else
+            let%lwt data = Util.Contents.to_bytes contents in
+            Lwt.return_some {cid; mimetype; data; storage} )
+        contents.close
 
 (* like get_blob_metadata, but only finds blobs that a record in the public repo
    refers to. use this for anything served without auth *)

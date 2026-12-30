@@ -3,10 +3,9 @@ open Pegasus
 open Lwt.Infix
 module S3 = Util.S3_client
 
-(* a server that remembers what it received, and sends [answer] as soon as it gets
-   something. [f] gets its endpoint and connections, which end once the client has
-   closed them. it only starts to read from one after [wait] *)
-let with_server ?(answer = "") ?(wait = Lwt.return_unit) f () =
+(* a server that does [receive] with each connection. [f] gets its endpoint, and what
+   [receive] returns *)
+let with_connections receive f () =
   Lwt_main.run
     (let connections = Queue.create () in
      let socket = Lwt_unix.(socket PF_INET SOCK_STREAM 0) in
@@ -22,29 +21,6 @@ let with_server ?(answer = "") ?(wait = Lwt.return_unit) f () =
      in
      Lwt_unix.setsockopt_int socket SO_RCVBUF 65_536 ;
      Lwt_unix.listen socket 10 ;
-     let receive client =
-       let received = Buffer.create 100 in
-       let buffer = Bytes.create 4096 in
-       let rec go () =
-         let%lwt length =
-           try%lwt Lwt_unix.read client buffer 0 4096
-           with Unix.Unix_error _ -> Lwt.return 0
-         in
-         match length with
-         | 0 ->
-             let%lwt () = Lwt_unix.close client in
-             Lwt.return (Buffer.contents received)
-         | length ->
-             Buffer.add_subbytes received buffer 0 length ;
-             let%lwt _ =
-               Lwt_result.catch (fun () ->
-                   Lwt_unix.write_string client answer 0 (String.length answer) )
-             in
-             go ()
-       in
-       let%lwt () = wait in
-       go ()
-     in
      let rec accept () =
        let%lwt client, _ = Lwt_unix.accept socket in
        Queue.add (receive client) connections ;
@@ -61,6 +37,32 @@ let with_server ?(answer = "") ?(wait = Lwt.return_unit) f () =
            [ accept ()
            ; Lwt_unix.with_timeout 10. (fun () -> f endpoint connections) ] )
        (fun () -> Lwt_unix.close socket) )
+
+(* one that remembers what it received, and sends [answer] as soon as it gets something.
+   a connection ends once the client has closed it, and is only read from after [wait] *)
+let with_server ?(answer = "") ?(wait = Lwt.return_unit) =
+  with_connections (fun client ->
+      let received = Buffer.create 100 in
+      let buffer = Bytes.create 4096 in
+      let rec go () =
+        let%lwt length =
+          try%lwt Lwt_unix.read client buffer 0 4096
+          with Unix.Unix_error _ -> Lwt.return 0
+        in
+        match length with
+        | 0 ->
+            let%lwt () = Lwt_unix.close client in
+            Lwt.return (Buffer.contents received)
+        | length ->
+            Buffer.add_subbytes received buffer 0 length ;
+            let%lwt _ =
+              Lwt_result.catch (fun () ->
+                  Lwt_unix.write_string client answer 0 (String.length answer) )
+            in
+            go ()
+      in
+      let%lwt () = wait in
+      go () )
 
 (* the server can take a moment to notice a connection *)
 let rec next connections =
@@ -85,7 +87,7 @@ let large_file = String.make 50_000_000 'x'
 
 let result = Alcotest.result unit string
 
-let error_to_string = Lwt_result.map_error S3.error_to_string
+let error_to_string result = Lwt_result.map_error S3.error_to_string result
 
 let test_answer =
   with_server ~answer:"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
@@ -196,6 +198,56 @@ let test_connected_too_late =
       check string "nothing is sent" "" received ;
       Lwt.return_unit )
 
+(* s3 calculates the signature from what it received *)
+let check_signature request =
+  let lines = Str.split (Str.regexp_string "\r\n") request in
+  let meth, path =
+    Scanf.sscanf (List.hd lines) "%s %s" (fun meth path -> (meth, path))
+  in
+  let header name =
+    List.find_map
+      (fun line ->
+        match String.index_opt line ':' with
+        | Some i when String.lowercase_ascii (String.sub line 0 i) = name ->
+            Some (String.trim (Str.string_after line (i + 1)))
+        | _ ->
+            None )
+      lines
+    |> Option.get
+  in
+  let authorization = header "authorization" in
+  let signed_names =
+    let start = "SignedHeaders=" in
+    let pos = Str.search_forward (Str.regexp_string start) authorization 0 in
+    Str.string_after authorization (pos + String.length start)
+    |> String.split_on_char ',' |> List.hd |> String.split_on_char ';'
+  in
+  let sent_at = header "x-amz-date" in
+  let date = String.sub sent_at 0 8 and time = String.sub sent_at 9 6 in
+  let open Aws_s3.Authorization in
+  let scope = make_scope ~date ~region:"test" ~service:"s3" in
+  let signature, signed_headers =
+    make_signature ~date ~time ~verb:meth ~path ~query:[] ~scope
+      ~headers:
+        (List.fold_left
+           (fun headers key ->
+             Aws_s3__Headers.add ~key ~value:(header key) headers )
+           Aws_s3__Headers.empty signed_names )
+      ~payload_sha:(header "x-amz-content-sha256")
+      ~signing_key:
+        (make_signing_key ~date ~region:"test" ~credentials ~service:"s3" ())
+  in
+  check bool "signs where it goes" true (List.mem "host" signed_names) ;
+  check string "signature"
+    (make_auth_header ~credentials ~scope ~signed_headers ~signature)
+    authorization
+
+(* closes it too *)
+let read_all (contents : Util.Contents.t) : string Lwt.t =
+  Lwt.finalize
+    (fun () -> Util.Contents.to_bytes contents >|= Bytes.to_string)
+    contents.close
+
 (* what each of the blob store's requests makes of an answer *)
 let test_blob_store () =
   let connect endpoint =
@@ -234,10 +286,24 @@ let test_blob_store () =
         ()
     in
     let put, get, delete, exists, list = expected in
+    let get_size =
+      match get with
+      | "missing" | "not allowed" | "refused" | "no answer" ->
+          get
+      | contents ->
+          string_of_int (String.length contents)
+    in
     check_one "put" put (fun s3 ->
         s3.put ~key:"a" "data" >|= show (fun () -> "done") ) ;
     check_one "get" get (fun s3 ->
-        s3.get ~key:"a" >|= show (Option.value ~default:"missing") ) ;
+        match%lwt s3.get ~key:"a" with
+        | Ok (Some contents) ->
+            read_all contents
+        | answer ->
+            Lwt.return (show (fun _ -> "missing") answer) ) ;
+    check_one "size" get_size (fun s3 ->
+        s3.size ~key:"a"
+        >|= show (Option.fold ~none:"missing" ~some:string_of_int) ) ;
     check_one "delete" delete (fun s3 ->
         s3.delete ~key:"a" >|= show (fun () -> "done") ) ;
     check_one "exists" exists (fun s3 ->
@@ -296,7 +362,7 @@ let test_blob_store () =
     (answer "416 Range Not Satisfiable")
     ("refused", "refused", "refused", "true", "refused") ;
   check_all (answer "504 Gateway Timeout") no_answer ;
-  let check_request name expected request =
+  let check_request ?(is_ours = false) name expected request =
     with_server ~answer:(answer "404 Not Found")
       (fun endpoint connections ->
         let%lwt _ = request (connect endpoint) in
@@ -305,14 +371,199 @@ let test_blob_store () =
           (name ^ ": " ^ received)
           true
           (Util.str_contains ~affix:expected received) ;
+        if is_ours then check_signature received ;
         Lwt.return_unit )
       ()
   in
   check_request "only reads one byte" "bytes=0-0" (fun s3 -> s3.exists ~key:"a") ;
+  (* the same way in all requests *)
+  let key = "blobs/did:web:localhost%3A80/a" in
+  let sent_key = " /test/blobs/did:web:localhost:80/a HTTP/1.1" in
+  check_request "puts" ("PUT" ^ sent_key) (fun s3 -> s3.put ~key "data") ;
+  check_request "gets" ("GET" ^ sent_key) ~is_ours:true (fun s3 -> s3.get ~key) ;
+  check_request "asks for the size" ("HEAD" ^ sent_key) ~is_ours:true (fun s3 ->
+      s3.size ~key ) ;
   (* this is where the other requests put its files *)
   check_request "decodes did:webs with a port"
     "prefix=blobs/did:web:localhost:80/ " (fun s3 ->
       s3.list ~prefix:"blobs/did:web:localhost%3A80/" )
+
+(* files *)
+
+let file = String.init 300_000 (fun i -> Char.chr (i * i / 7 mod 256))
+
+let head ?(headers = []) status length =
+  String.concat "\r\n"
+    ( ("HTTP/1.1 " ^ status)
+    :: Printf.sprintf "Content-Length: %d" length
+    :: headers )
+  ^ "\r\n\r\n"
+
+(* the part of the file that a request wants *)
+let requested_part request =
+  match
+    Re.(exec_opt (compile (seq [str "bytes="; group (rep1 digit)]))) request
+  with
+  | Some found ->
+      int_of_string (Re.Group.get found 1)
+  | None ->
+      0
+
+let answer_with_file request =
+  let first = requested_part request in
+  let rest = String.sub file first (String.length file - first) in
+  if first = 0 then head "200 OK" (String.length rest) ^ rest
+  else
+    head "206 Partial Content" (String.length rest)
+      ~headers:
+        [ Printf.sprintf "Content-Range: bytes %d-%d/%d" first
+            (String.length file - 1)
+            (String.length file) ]
+    ^ rest
+
+(* sends what [answer] returns for each request and hangs up, or only does that once the
+   client has if it isn't [impatient]. [f] gets the client's contents and a function that
+   waits for all of its requests, with how much of each answer was sent *)
+let with_file ?(impatient = true) answer f =
+  let count = ref 0 in
+  with_connections
+    (fun client ->
+      incr count ;
+      let buffer = Bytes.create 4096 in
+      let%lwt length = Lwt_unix.read client buffer 0 4096 in
+      let request = Bytes.sub_string buffer 0 length in
+      let answer = answer !count request in
+      let rec send sent =
+        if sent = String.length answer then Lwt.return sent
+        else
+          match%lwt
+            Lwt_unix.write_string client answer sent
+              (min 10_000 (String.length answer - sent))
+          with
+          | length ->
+              send (sent + length)
+          | exception Unix.Unix_error _ ->
+              Lwt.return sent
+      in
+      let%lwt sent = send 0 in
+      let%lwt () =
+        if impatient then Lwt.return_unit
+        else
+          try%lwt Lwt_unix.read client buffer 0 1 >|= ignore
+          with Unix.Unix_error _ -> Lwt.return_unit
+      in
+      let%lwt () = Lwt_unix.close client in
+      Lwt.return (request, sent) )
+    (fun endpoint connections ->
+      let requests () =
+        Lwt_list.map_s (fun _ -> next connections) (List.init !count ignore)
+      in
+      let get () =
+        S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a" ()
+        |> error_to_string
+      in
+      f get requests )
+
+let open_file get =
+  get () >|= function Ok contents -> contents | Error e -> fail e
+
+let check_file name actual =
+  check bool (name ^ ": the same file") true (String.equal file actual)
+
+let parts requests =
+  List.map (fun (request, _) -> requested_part request) requests
+
+let test_file () =
+  List.iter
+    (fun size ->
+      let file = String.sub file 0 size in
+      with_file
+        (fun _ _ -> head "200 OK" size ^ file)
+        (fun get requests ->
+          let%lwt contents = open_file get in
+          check int "size" size contents.size ;
+          let%lwt actual = read_all contents in
+          check bool "contents" true (file = actual) ;
+          let%lwt requests = requests () in
+          check int "requests" 1 (List.length requests) ;
+          let request = fst (List.hd requests) in
+          check bool "request" true
+            (String.starts_with ~prefix:"GET /test/a HTTP/1.1\r\n" request) ;
+          check_signature request ;
+          Lwt.return_unit )
+        () )
+    [0; 1; String.length file]
+
+(* the connection to s3 can end before all of a file was read, because reading it can
+   take a long time *)
+let test_interrupted_file () =
+  let cut_off n request =
+    let answer = answer_with_file request in
+    if n < 4 then String.sub answer 0 (String.length answer / 2) else answer
+  in
+  with_file cut_off
+    (fun get requests ->
+      let%lwt contents = open_file get in
+      let%lwt actual = read_all contents in
+      check_file "goes on" actual ;
+      let%lwt requests = requests () in
+      check int "requests" 4 (List.length requests) ;
+      List.iter (fun (request, _) -> check_signature request) requests ;
+      check bool "where it stopped" true
+        (List.sort_uniq compare (parts requests) = parts requests) ;
+      Lwt.return_unit )
+    () ;
+  let fails name ~requests:expected answer =
+    with_file
+      (fun n request ->
+        if n = 1 then String.sub (answer_with_file request) 0 100_000
+        else answer request )
+      (fun get requests ->
+        let%lwt contents = open_file get in
+        let%lwt result = Lwt_result.catch (fun () -> read_all contents) in
+        check bool (name ^ ": fails") true (Result.is_error result) ;
+        let%lwt requests = requests () in
+        check int (name ^ ": requests") expected (List.length requests) ;
+        Lwt.return_unit )
+      ()
+  in
+  fails "no answer" ~requests:2 (fun _ -> "") ;
+  fails "not allowed anymore" ~requests:2 (fun _ -> answer "403 Forbidden") ;
+  fails "sends all of it" ~requests:2 (fun _ -> answer_with_file "") ;
+  fails "sends another part" ~requests:2 (fun request ->
+      let left = String.length file - requested_part request in
+      head "206 Partial Content" left
+        ~headers:[Printf.sprintf "Content-Range: bytes 1-%d/%d" left left]
+      ^ String.sub file 1 left ) ;
+  fails "sends nothing more" ~requests:2 (fun request ->
+      let answer = answer_with_file request in
+      String.sub answer 0
+        (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 4) )
+
+let test_unknown_size =
+  with_file ~impatient:false
+    (fun _ _ -> "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na")
+    (fun get requests ->
+      let%lwt result = get () in
+      check bool "fails" true (Result.is_error result) ;
+      (* only returns once the connection is closed *)
+      let%lwt _ = requests () in
+      Lwt.return_unit )
+
+(* a file isn't received faster than it's read, and not at all anymore once it's closed *)
+let test_unread_file =
+  with_file ~impatient:false
+    (fun _ _ -> head "200 OK" (String.length large_file) ^ large_file)
+    (fun get requests ->
+      let%lwt contents = open_file get in
+      let%lwt first = contents.read () in
+      check bool "first part" true (first <> None) ;
+      let%lwt () = Lwt_unix.sleep 0.3 in
+      let%lwt () = contents.close () in
+      let%lwt requests = requests () in
+      let sent = snd (List.hd requests) in
+      check bool (Printf.sprintf "only sent %d" sent) true (sent < 10_000_000) ;
+      Lwt.return_unit )
 
 let () =
   Sys.(set_signal sigpipe Signal_ignore) ;
@@ -324,4 +575,9 @@ let () =
         ; test_case "early answer" `Quick test_early_answer
         ; test_case "refusals" `Quick test_refusals
         ; test_case "connected too late" `Quick test_connected_too_late ] )
+    ; ( "files"
+      , [ test_case "whole files" `Quick test_file
+        ; test_case "interrupted" `Quick test_interrupted_file
+        ; test_case "unknown size" `Quick test_unknown_size
+        ; test_case "read slowly" `Quick test_unread_file ] )
     ; ("blob store", [test_case "answers" `Quick test_blob_store]) ]

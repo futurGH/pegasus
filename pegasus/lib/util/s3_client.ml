@@ -143,6 +143,159 @@ let error_to_string : error -> string = function
   | Not_found ->
       "not found"
 
+(* in seconds, for the start of an answer *)
+let answer_timeout = 60.
+
+(* aws-s3 only returns a file once all of it is in memory. so this sends the request by
+   itself, and only lets aws-s3 sign it. [first] is where in the file to start *)
+let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
+    ?(first = 0) meth : (Hermes.Http_backend.exchange, error) Lwt_result.t =
+  let open Aws_s3.Authorization in
+  let module Headers = Aws_s3__Headers in
+  let date, time = Aws_s3__Time.iso8601_of_time (Unix.gettimeofday ()) in
+  let path = Printf.sprintf "/%s/%s" bucket key in
+  let payload_sha = to_hex (hash_sha256 "") in
+  let scheme, default_port =
+    match endpoint.scheme with `Http -> ("http", 80) | `Https -> ("https", 443)
+  in
+  let port =
+    if endpoint.port = default_port then None else Some endpoint.port
+  in
+  let uri = Uri.make ~scheme ~host:endpoint.host ?port ~path () in
+  let headers =
+    [ ( "Host"
+      , Some
+          (Option.fold port ~none:endpoint.host
+             ~some:(Printf.sprintf "%s:%d" endpoint.host) ) )
+    ; ("x-amz-content-sha256", Some payload_sha)
+    ; ("x-amz-date", Some (Printf.sprintf "%sT%sZ" date time))
+    ; ("x-amz-security-token", credentials.Aws_s3.Credentials.token)
+    ; ( "Range"
+      , if first = 0 then None else Some (Printf.sprintf "bytes=%d-" first) ) ]
+    |> List.fold_left
+         (fun headers (key, value) -> Headers.add_opt ~key ~value headers)
+         Headers.empty
+  in
+  let region = Aws_s3.Region.to_string endpoint.region in
+  let scope = make_scope ~date ~region ~service:"s3" in
+  let signature, signed_headers =
+    make_signature ~date ~time
+      ~verb:(Cohttp.Code.string_of_method meth)
+      ~path ~headers ~query:[] ~scope ~payload_sha
+      ~signing_key:
+        (make_signing_key ~date ~region ~credentials ~service:"s3" ())
+  in
+  let headers =
+    ( "Authorization"
+    , make_auth_header ~credentials ~scope ~signed_headers ~signature )
+    :: Headers.bindings headers
+    |> Cohttp.Header.of_list
+  in
+  match%lwt
+    Lwt_unix.with_timeout answer_timeout (fun () ->
+        Hermes.Http_backend.start ~headers meth uri )
+  with
+  | exception exn ->
+      Lwt.return_error (Failed exn)
+  | {response; close; _} as exchange -> (
+      let refused error =
+        let%lwt () = close () in
+        Lwt.return_error error
+      in
+      let starts_at_first () =
+        Cohttp.Header.get (Cohttp.Response.headers response) "Content-Range"
+        |> Option.fold ~none:false
+             ~some:
+               (String.starts_with ~prefix:(Printf.sprintf "bytes %d-" first))
+      in
+      match Cohttp.Response.status response with
+      | `OK when first = 0 ->
+          Lwt.return_ok exchange
+      | `Partial_content when first > 0 && starts_at_first () ->
+          Lwt.return_ok exchange
+      | `Forbidden ->
+          refused Forbidden
+      | `Not_found ->
+          refused Not_found
+      | `Internal_server_error | `Service_unavailable ->
+          refused Throttled
+      | status ->
+          refused
+            (Unknown
+               ( Cohttp.Code.code_of_status status
+               , Cohttp.Code.reason_phrase_of_code
+                   (Cohttp.Code.code_of_status status) ) ) )
+
+let content_length {Hermes.Http_backend.response; _} :
+    (int, error) Stdlib.result =
+  match
+    Option.bind
+      (Cohttp.Header.get (Cohttp.Response.headers response) "Content-Length")
+      int_of_string_opt
+  with
+  | Some length when length >= 0 ->
+      Ok length
+  | _ ->
+      Error (Failed (Failure "didn't say how large the file is"))
+
+let get_size ~credentials ~endpoint ~bucket ~key () : (int, error) Lwt_result.t
+    =
+  start ~credentials ~endpoint ~bucket ~key `HEAD
+  |> Lwt.map (fun answer -> Result.bind answer content_length)
+
+let get_contents ~credentials ~endpoint ~bucket ~key () :
+    (Contents.t, error) Lwt_result.t =
+  let get first = start ~credentials ~endpoint ~bucket ~key ~first `GET in
+  match%lwt get 0 with
+  | Error e ->
+      Lwt.return_error e
+  | Ok exchange -> (
+    match content_length exchange with
+    | Error e ->
+        let%lwt () = exchange.close () in
+        Lwt.return_error e
+    | Ok size ->
+        let current = ref exchange in
+        (* how much of it has arrived, now and when the last request was sent *)
+        let received = ref 0 and started_at = ref 0 in
+        let rec fill buffer =
+          if !received = size || Buffer.length buffer >= Contents.chunk_size
+          then Lwt.return_unit
+          else
+            let%lwt part =
+              Lwt_result.catch (fun () ->
+                  Lwt_stream.get (Cohttp_lwt.Body.to_stream !current.body) )
+            in
+            match part with
+            | Ok (Some part) ->
+                Buffer.add_string buffer part ;
+                received := !received + String.length part ;
+                fill buffer
+            (* the connection doesn't stay open forever if whoever reads this takes a
+               long break *)
+            | (Ok None | Error _) when !received > !started_at -> (
+                let%lwt () = !current.close () in
+                started_at := !received ;
+                match%lwt get !received with
+                | Ok exchange ->
+                    current := exchange ;
+                    fill buffer
+                | Error e ->
+                    Lwt.fail_with ("S3: " ^ error_to_string e) )
+            | Ok None ->
+                Lwt.fail Contents.Wrong_size
+            | Error exn ->
+                Lwt.reraise exn
+        in
+        let read () =
+          let buffer = Buffer.create (min Contents.chunk_size size) in
+          let%lwt () = fill buffer in
+          if Buffer.length buffer = 0 then Lwt.return_none
+          else Lwt.return_some (Buffer.contents buffer)
+        in
+        Lwt.return_ok Contents.{size; read; close= (fun () -> !current.close ())}
+    )
+
 let key_element =
   Re.(compile (seq [str "<Key>"; group (rep1 (compl [char '<'])); str "</Key>"]))
 

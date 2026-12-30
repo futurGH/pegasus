@@ -311,6 +311,17 @@ let stream ?status ?headers handler =
        Stream.no_writer ) ;
   Lwt.return res
 
+(* a response with something that can be too large for the memory. closes it at the end *)
+let send_contents ~headers (contents : Contents.t) =
+  let headers = ("Content-Length", string_of_int contents.size) :: headers in
+  stream ~headers (fun stream ->
+      let%lwt () =
+        Lwt.finalize
+          (fun () -> Contents.iter (Dream.write stream) contents)
+          contents.close
+      in
+      Dream.close stream )
+
 let max_body_size : int Dream.field = Dream.new_field ()
 
 (* most requests are small. handlers that can get larger ones have to call this

@@ -67,11 +67,34 @@ let request name key f =
   | None, Some result ->
       Lwt.return_ok result
 
+(* how many files haven't been closed yet *)
+let open_files = ref 0
+
+(* in several parts *)
+let contents_of data : Util.Contents.t =
+  incr open_files ;
+  let size = String.length data and offset = ref 0 in
+  { size
+  ; read=
+      (fun () ->
+        let length = min (1 + (size / 3)) (size - !offset) in
+        let part = String.sub data !offset length in
+        offset := !offset + length ;
+        Lwt.return (if part = "" then None else Some part) )
+  ; close= (fun () -> decr open_files ; Lwt.return_unit) }
+
 let fake_s3 : Blob_store.s3 =
   { put=
       (fun ~key data ->
         request "put" key (fun () -> Hashtbl.replace objects key data) )
-  ; get= (fun ~key -> request "get" key (fun () -> Hashtbl.find_opt objects key))
+  ; get=
+      (fun ~key ->
+        request "get" key (fun () -> Hashtbl.find_opt objects key)
+        |> Lwt_result.map (Option.map contents_of) )
+  ; size=
+      (fun ~key ->
+        request "size" key (fun () ->
+            Hashtbl.find_opt objects key |> Option.map String.length ) )
   ; delete=
       (fun ~key -> request "delete" key (fun () -> Hashtbl.remove objects key))
   ; exists=
@@ -156,6 +179,7 @@ let copy_db ?(is_ours = true) (store : User_store.t) =
    with [backup] as the account's database if there is one *)
 let with_store f () =
   Hashtbl.reset objects ;
+  open_files := 0 ;
   Queue.clear late ;
   requests := [] ;
   (problem := fun _ _ -> None) ;
@@ -196,7 +220,9 @@ let with_store f () =
          let%lwt _ = User_store.backfill_blob_refs store.db in
          let%lwt repo = Repository.load did in
          let%lwt _ = Repository.put_initial_commit repo in
-         f (snd data_store) store restart )
+         let%lwt () = f (snd data_store) store restart in
+         check int "files left open" 0 !open_files ;
+         Lwt.return_unit )
        (fun () ->
          Blob_store.config := config ;
          List.iter
@@ -307,6 +333,15 @@ let rec settle ?(attempts = 200) (store : User_store.t) =
     settle ~attempts:(attempts - 1) store
   else Lwt.return_unit
 
+let read_file (file : Util.Contents.t option) : bytes option Lwt.t =
+  match file with
+  | Some contents ->
+      Lwt.finalize
+        (fun () -> Util.Contents.to_bytes contents >|= Option.some)
+        contents.close
+  | None ->
+      Lwt.return_none
+
 (* every blob has its file, and there are no others *)
 let check_files name (store : User_store.t) =
   let%lwt cids = User_store.list_blobs store ~limit:10_000 ~cursor:"" in
@@ -317,7 +352,8 @@ let check_files name (store : User_store.t) =
         let blob = Option.get usage.blob in
         let name = name ^ ": " ^ Cid.to_string cid in
         let%lwt data =
-          Blob_store.fetch ~did ~cid ~storage:blob.storage >|= Result.get_ok
+          Blob_store.fetch ~did ~cid ~storage:blob.storage
+          >|= Result.get_ok >>= read_file
         in
         check bool (name ^ " has its file") true
           (Option.map (Cid.create Raw) data = Some cid) ;
@@ -1885,8 +1921,8 @@ let test_missing_file =
       let find ?(did = did) storage =
         let blob : User_store.Types.blob = {cid; mimetype= "a/b"; storage} in
         match%lwt User_store.find_file {store with did} blob (Ok None) with
-        | Ok data ->
-            Lwt.return (Option.map (fun (data, _) -> Bytes.to_string data) data)
+        | Ok file ->
+            read_file (Option.map fst file) >|= Option.map Bytes.to_string
         | Error e ->
             Lwt.fail_with (Blob_store.error_to_string e)
       in
@@ -2049,12 +2085,14 @@ let test_random_restores =
               (fun cid ->
                 let%lwt usage = User_store.get_blob_usage new_store cid in
                 let blob = Option.get usage.blob in
-                let%lwt file = User_store.fetch_file new_store blob in
+                let%lwt file =
+                  User_store.fetch_file new_store blob
+                  >|= Result.get_ok >>= read_file
+                in
                 let is_expected =
                   List.exists (fun text -> Cid.equal (cid_of text) cid) expected
                 in
-                check bool (name ^ ", in its place") is_expected
-                  (Result.get_ok file <> None) ;
+                check bool (name ^ ", in its place") is_expected (file <> None) ;
                 if is_expected && usage.is_public then
                   check storage (name ^ ", public") (Some S3) (Some blob.storage) ;
                 if not usage.is_public then
@@ -2121,6 +2159,132 @@ let test_move_to_s3 =
       let%lwt () = settle store in
       check_files "at the end" store )
 
+(* the admin page doesn't read files to know how large they are, and only asks about the
+   ones that it shows *)
+let test_admin_page =
+  with_store (fun db store _ ->
+      let load ?(cursor = "") () =
+        requests := [] ;
+        let%lwt blobs, next =
+          Api.Admin_.Blobs.list_all_blobs ~limit:2 ~cursor db
+        in
+        Lwt.return
+          ( List.map
+              (fun (blob : Frontend.AdminBlobsPage.blob) ->
+                (blob.cid, blob.storage, blob.size) )
+              blobs
+          , next
+          , List.map fst !requests )
+      in
+      let page =
+        triple
+          (list (triple string string string))
+          (option string) (list string)
+      in
+      let%lwt local = upload store (String.make 1536 'a') in
+      use_s3 () ;
+      let%lwt large = upload store (String.make 2_621_440 'a') in
+      let%lwt empty = upload store "" in
+      let blobs =
+        List.sort
+          (fun (a, _, _) (b, _, _) -> Cid.compare a b)
+          [ (local, "local", "1.5 KB")
+          ; (large, "s3", "2.5 MB")
+          ; (empty, "s3", "0 B") ]
+      in
+      let expected first count =
+        List.filteri (fun i _ -> first <= i && i < first + count) blobs
+        |> List.map (fun (cid, storage, size) ->
+            (Cid.to_string cid, storage, size) )
+      in
+      let sizes blobs =
+        List.filter (fun (_, storage, _) -> storage = "s3") blobs
+        |> List.map (fun _ -> "size")
+      in
+      let first = expected 0 2 and last = expected 2 1 in
+      let cursor =
+        let cid, _, _ = List.nth first 1 in
+        did ^ ":" ^ cid
+      in
+      let%lwt actual = load () in
+      check page "first page" (first, Some cursor, sizes first) actual ;
+      let%lwt actual = load ~cursor () in
+      check page "last page" (last, None, sizes last) actual ;
+      (* it's still shown if its size isn't known *)
+      Hashtbl.reset objects ;
+      Blob_store.delete_local ~did ~cid:local ;
+      let unknown = List.map (fun (cid, storage, _) -> (cid, storage, "0 B")) in
+      let%lwt actual = load () in
+      check page "missing" (unknown first, Some cursor, sizes first) actual ;
+      (problem := fun _ _ -> Some (Fails Before)) ;
+      let%lwt actual = load () in
+      check page "s3 is down" (unknown first, Some cursor, sizes first) actual ;
+      (problem := fun _ _ -> None) ;
+      Lwt.return_unit )
+
+(* pages contain the avatars of everyone who's signed in *)
+let test_avatars =
+  with_store (fun _ store _ ->
+      let set_avatar cid =
+        let%lwt repo = Repository.load did in
+        let value : Mist.Lex.repo_record =
+          Mist.Lex.repo_record_of_yojson
+            (`Assoc
+               [ ("$type", `String "app.bsky.actor.profile")
+               ; ( "avatar"
+                 , `Assoc
+                     [ ("$type", `String "blob")
+                     ; ("ref", Cid.to_yojson cid)
+                     ; ("mimeType", `String "image/png")
+                     ; ("size", `Int 1) ] ) ] )
+          |> Result.get_ok
+        in
+        let collection = "app.bsky.actor.profile" in
+        let%lwt current = User_store.get_record store (collection ^ "/self") in
+        let write : Repository.repo_write =
+          if current = None then
+            Create
+              { type'= Repository.Write_op.create
+              ; collection
+              ; rkey= Some "self"
+              ; value }
+          else
+            Update
+              { type'= Repository.Write_op.update
+              ; collection
+              ; rkey= "self"
+              ; value
+              ; swap_record= None }
+        in
+        Repository.apply_writes repo [write] None >|= ignore
+      in
+      let check_avatar name ~mimetype ~size is_shown =
+        let data = Bytes.make size 'a' in
+        let%lwt cid =
+          User_store.put_blob store (Cid.create Raw data) mimetype data
+        in
+        let%lwt () = set_avatar cid in
+        let%lwt avatar = Session.find_avatar did in
+        check bool name true
+          ( avatar
+          =
+          if is_shown then Some (Util.Html.make_data_uri ~mimetype ~data)
+          else None ) ;
+        Lwt.return_unit
+      in
+      let check_all () =
+        let%lwt () = check_avatar "image" ~mimetype:"image/png" ~size:10 true in
+        let%lwt () =
+          check_avatar "largest" ~mimetype:"image/png" ~size:1_000_000 true
+        in
+        let%lwt () =
+          check_avatar "too large" ~mimetype:"image/png" ~size:1_000_001 false
+        in
+        check_avatar "not an image" ~mimetype:"video/mp4" ~size:11 false
+      in
+      let%lwt () = check_all () in
+      use_s3 () ; check_all () )
+
 let () =
   run "blob files"
     [ ( "files"
@@ -2153,4 +2317,6 @@ let () =
           ; ("missing file", test_missing_file)
           ; ("after an older version", test_older_version)
           ; ("random, with restores", test_random_restores)
-          ; ("move to s3", test_move_to_s3) ] ) ]
+          ; ("move to s3", test_move_to_s3)
+          ; ("admin page", test_admin_page)
+          ; ("avatars", test_avatars) ] ) ]

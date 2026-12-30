@@ -223,6 +223,9 @@ let is_logged_in req did =
   | None ->
       Lwt.return false
 
+(* the limit in app.bsky.actor.profile *)
+let max_avatar_size = 1_000_000
+
 let find_avatar did =
   try%lwt
     let%lwt us = User_store.connect did in
@@ -230,7 +233,7 @@ let find_avatar did =
     | Some {value= profile; _} -> (
       match Mist.Lex.String_map.find_opt "avatar" profile with
       | Some (`BlobRef {ref; _}) -> (
-        match%lwt User_store.get_blob us ref with
+        match%lwt User_store.get_blob us ref ~max_size:max_avatar_size with
         | Some {data; mimetype; _}
           when String.starts_with ~prefix:"image/" mimetype ->
             Lwt.return_some (Util.Html.make_data_uri ~mimetype ~data)

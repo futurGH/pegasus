@@ -7,6 +7,7 @@ module Types = Types
 module Sqlite = Sqlite_
 module Time = Time
 module Closable = Closable
+module Contents = Contents
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
