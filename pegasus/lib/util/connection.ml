@@ -41,12 +41,20 @@ let has_open_body t =
   | None ->
       false
 
+(* ends what's sent and received, but the socket still has to be closed. does one after
+   the other, because macos refuses SHUTDOWN_ALL if one of them was ended before, and
+   leaves the other as it is *)
+let shut_down socket =
+  let shut_down side =
+    if Lwt_unix.state socket = Opened then
+      try Lwt_unix.shutdown socket side with Unix.Unix_error _ -> ()
+  in
+  shut_down SHUTDOWN_SEND ; shut_down SHUTDOWN_RECEIVE
+
 let finish t =
   let limit =
     let%lwt () = Lwt_unix.sleep max_time_to_finish in
-    if Lwt_unix.state t.socket = Opened then
-      Lwt_unix.shutdown t.socket SHUTDOWN_ALL ;
-    Lwt.return_unit
+    shut_down t.socket ; Lwt.return_unit
   in
   t.finishing <- Some limit
 

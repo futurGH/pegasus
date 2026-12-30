@@ -494,15 +494,12 @@ let handle_connection handler =
   let handler = Http.built_in_middleware error_handler handler in
   fun client socket ->
     let closed, close = Lwt.wait () in
-    let cut_off () =
-      if Lwt_unix.state socket = Opened then
-        try Lwt_unix.shutdown socket SHUTDOWN_ALL with Unix.Unix_error _ -> ()
-    in
     let handler req =
       Dream.set_field req connection_closed closed ;
       let%lwt res = handler req in
       Option.iter
-        (fun failed -> Lwt.on_success failed cut_off)
+        (fun failed ->
+          Lwt.on_success failed (fun () -> Connection.shut_down socket) )
         (Dream.field res response_failed) ;
       Lwt.return res
     in

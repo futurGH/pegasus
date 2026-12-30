@@ -224,6 +224,34 @@ let test_whole path length () =
   Alcotest.(check int) "received" length count ;
   close socket
 
+(* some systems refuse to end both sides of a connection if one was ended already *)
+let test_shut_down () =
+  let check ended =
+    let socket, client = Lwt_unix.(socketpair PF_UNIX SOCK_STREAM 0) in
+    List.iter (Lwt_unix.shutdown socket) ended ;
+    Util.Connection.shut_down socket ;
+    Util.Connection.shut_down socket ;
+    let check_ended name socket =
+      let%lwt received =
+        Lwt_unix.with_timeout 1. (fun () ->
+            Lwt_unix.read socket (Bytes.create 10) 0 10 )
+      in
+      Alcotest.(check int) name 0 received ;
+      Lwt.return_unit
+    in
+    let%lwt () = check_ended "sending" client in
+    let%lwt () = check_ended "receiving" socket in
+    let%lwt () = close socket in
+    (* does nothing then *)
+    Util.Connection.shut_down socket ;
+    close client
+  in
+  Lwt_list.iter_s check
+    [ []
+    ; [Unix.SHUTDOWN_RECEIVE]
+    ; [Unix.SHUTDOWN_SEND]
+    ; [Unix.SHUTDOWN_SEND; SHUTDOWN_RECEIVE] ]
+
 let test_close_frame () =
   told := 0 ;
   let%lwt socket = connect () in
@@ -627,6 +655,7 @@ let () =
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "whole stream" (test_whole "/stream" 6_000_000)
+        ; test "ending both sides" test_shut_down
         ; test "close frame" test_close_frame
         ; test "out of files" test_out_of_files ] )
     ; ( "simultaneous downloads"

@@ -1,3 +1,4 @@
+module Connection = Connection
 module Constants = Constants
 module Syntax = Syntax
 module Space_uri = Space_uri
