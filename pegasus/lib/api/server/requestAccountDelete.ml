@@ -3,9 +3,12 @@ let request_account_delete (actor : Data_store.Types.actor) db =
     Auth_code.create ~purpose:Delete_account ~did:actor.did
       ~ttl_ms:(15 * Util.Time.minute) db
   in
+  let%lwt spaces = Space.Store.count_own_spaces actor.did in
   Util.send_email_or_log ~recipients:[To actor.email]
     ~subject:(Printf.sprintf "Account deletion request for %s" actor.handle)
-    ~body:(Emails.AccountDelete.make ~handle:actor.handle ~code)
+    ~body:
+      (Emails.AccountDelete.make ~handle:actor.handle ~code ~spaces
+         ~is_active:(actor.deactivated_at = None) )
 
 let calc_key_did ctx = Some (Auth.get_authed_did_exn ctx.Xrpc.auth)
 

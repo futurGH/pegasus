@@ -1,7 +1,6 @@
 (tests
  (names
   test_backup
-  test_account_move
   test_public_blobs
   test_sequencer
   test_scopes
@@ -40,12 +39,13 @@
   test_incoming_files
   test_page_requests
   test_account_sessions
-  test_access_control
   test_outside_moves
   test_repo_import)
  (modules
   :standard
   \
+  test_account_move
+  test_access_control
   test_proxy
   test_remote_records
   test_upload_limits
@@ -57,6 +57,7 @@
   test_client_auth
   test_space_moves
   test_moving_spaces
+  test_space_retention
   space_requests)
  (package pegasus)
  (libraries
@@ -127,7 +128,44 @@
            (setenv PDS_CRAWLERS relay.invalid
             (run %{test})))))))))))))
 
-; have spaces turned on
+; what's different without spaces. these run with them too, like all of the others
+
+(tests
+ (names test_account_move test_access_control)
+ (modules test_account_move test_access_control)
+ (package pegasus)
+ (libraries
+  aws-s3
+  core_unix
+  ipld
+  pegasus
+  lwt
+  lwt.unix
+  lwt_ppx
+  alcotest
+  base64
+  digestif
+  mirage-crypto-ec
+  sqlite3
+  str)
+ (preprocess
+  (pps lwt_ppx))
+ (action
+  (setenv PDS_HOSTNAME oauth-test.invalid
+   (setenv PDS_CRAWLERS crawler.invalid
+    (setenv PDS_ADMIN_PASSWORD test-only
+     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        (progn
+         (setenv PDS_SPACES_ENABLED false
+          (setenv PDS_DATA_DIR data-%{test}-without-spaces
+           (run %{test})))
+         (setenv PDS_SPACES_ENABLED true
+          (setenv PDS_DATA_DIR data-%{test}
+           (run %{test}))))))))))))
+
+; the endpoints for spaces
 
 (library
  (name space_requests)
@@ -137,22 +175,31 @@
   (pps lwt_ppx)))
 
 (tests
- (names test_spaces test_space_sync test_space_policies test_space_moves)
- (modules test_spaces test_space_sync test_space_policies test_space_moves)
+ (names
+  test_spaces
+  test_space_sync
+  test_space_policies
+  test_space_moves
+  test_space_retention)
+ (modules
+  test_spaces
+  test_space_sync
+  test_space_policies
+  test_space_moves
+  test_space_retention)
  (package pegasus)
  (libraries ipld pegasus space_requests lwt lwt.unix lwt_ppx alcotest)
  (preprocess
   (pps lwt_ppx))
  (action
-  (setenv PDS_SPACES_ENABLED true
-   (setenv PDS_HOSTNAME oauth-test.invalid
-    (setenv PDS_DATA_DIR data-%{test}
-     (setenv PDS_ADMIN_PASSWORD test-only
-      (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-       (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-        (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-         (setenv PDS_CRAWLERS relay.invalid
-          (run %{test})))))))))))
+  (setenv PDS_HOSTNAME oauth-test.invalid
+   (setenv PDS_DATA_DIR data-%{test}
+    (setenv PDS_ADMIN_PASSWORD test-only
+     (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+      (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        (setenv PDS_CRAWLERS relay.invalid
+         (run %{test}))))))))))
 
 ; the same, with other services on this machine
 
@@ -184,12 +231,11 @@
   (pps lwt_ppx))
  (action
   (setenv PDS_DISABLE_SSRF_PROTECTION true
-   (setenv PDS_SPACES_ENABLED true
-    (setenv PDS_HOSTNAME oauth-test.invalid
-     (setenv PDS_DATA_DIR data-%{test}
-      (setenv PDS_ADMIN_PASSWORD test-only
-       (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-        (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
-         (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-          (setenv PDS_CRAWLERS relay.invalid
-           (run %{test}))))))))))))
+   (setenv PDS_HOSTNAME oauth-test.invalid
+    (setenv PDS_DATA_DIR data-%{test}
+     (setenv PDS_ADMIN_PASSWORD test-only
+      (setenv PDS_ROTATION_KEY_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+       (setenv PDS_JWK_MULTIBASE z3vLgZEjxuPfHA7vrBSwGFprfpW9Rwam5j5fH6swEPkcikNv
+        (setenv PDS_DPOP_NONCE_SECRET AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+         (setenv PDS_CRAWLERS relay.invalid
+          (run %{test})))))))))))

@@ -1634,12 +1634,13 @@ let rec check_file ?(attempts = 3) t cid :
     | Error e ->
         failed e )
 
-(* before a copy of a database is used as a backup *)
+(* before a copy of a database is used as a backup. this is also for the main one *)
 let prepare_backup file : unit Lwt.t =
   Util.Sqlite.with_connection (Util.Sqlite.uri_of_file file) (fun conn ->
       let module C = (val conn : Caqti_lwt.CONNECTION) in
       let open Caqti_request.Infix in
       let open Lwt_result.Syntax in
+      let* () = Util.Sqlite.set_from_backup conn true in
       (* databases that weren't opened by this version don't have the table, but
          they also don't have files that could be moved or deleted later *)
       let* can_be_marked =
@@ -1650,18 +1651,18 @@ let prepare_backup file : unit Lwt.t =
               'backup_mark')" )
           ()
       in
-      if not can_be_marked then Lwt.return_ok ()
-      else
-        let* () = Queries.mark_backup conn in
-        (* the -wal file isn't part of the backup *)
-        let* is_busy, _, _ =
-          C.find
-            (Caqti_type.(unit ->! t3 bool int int)
-               ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
-            ()
-        in
-        if is_busy then Lwt.fail_with "couldn't finish the copy"
-        else Lwt.return_ok () )
+      let* () =
+        if can_be_marked then Queries.mark_backup conn else Lwt.return_ok ()
+      in
+      (* the -wal file isn't part of the backup *)
+      let* is_busy, _, _ =
+        C.find
+          (Caqti_type.(unit ->! t3 bool int int)
+             ~oneshot:true "PRAGMA wal_checkpoint(TRUNCATE)" )
+          ()
+      in
+      if is_busy then Lwt.fail_with "couldn't finish the copy"
+      else Lwt.return_ok () )
 
 (* whether files in s3 have to stay as they are, see 007_private_blobs.sql *)
 let is_backup t : bool Lwt.t =
@@ -2274,61 +2275,61 @@ let find_file_problem did : string option =
   in
   List.find_map check [file; file ^ "-wal"; file ^ "-shm"]
 
-(* the latest commit, for looking at many accounts. with [connect], databases that are
-   being used would be closed to make room for the others.
+let has_file did =
+  is_supported_did did && Sys.file_exists (Util.Constants.user_db_filepath did)
 
-   none if there's no repo, or if it can't be read until someone repairs it. it fails
-   if there's another problem, which might be gone the next time *)
-let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
-  let has_file () =
-    is_supported_did did
-    && Sys.file_exists (Util.Constants.user_db_filepath did)
-  in
-  let get_commit conn =
-    let open Lwt_result.Syntax in
-    (* the server might have stopped before it was set up *)
-    let* tables = Queries.count_tables ~name:"repo_commit" conn in
-    if tables = 0 then Lwt.return_ok None else Queries.get_commit conn
-  in
+(* runs [f] with a connection to an account's database, for looking at many accounts. with
+   [connect], databases that are being used would be closed to make room for the others.
+   [f] can't rely on any table being there: the server might have stopped before the
+   database was set up, or hasn't updated it yet.
+
+   returns an error if the database can't be read until someone repairs it. it fails if
+   there's another problem, which might be gone the next time *)
+let peek did (f : Caqti_lwt.connection -> ('a, Caqti_error.t) Lwt_result.t) :
+    ('a, string) Lwt_result.t =
   let read_file () =
     let uri =
       Uri.add_query_params' (db_location did)
         [("create", "false"); ("write", "true")]
     in
-    Util.Sqlite.with_connection uri get_commit
+    Util.Sqlite.with_connection uri f
   in
-  let read () =
-    try%lwt
-      match%lwt
-        (* so that the account isn't deleted and created again until it's closed.
-           closing deletes the -wal file, which would be the one of the new
-           database *)
-        with_connect_lock did (fun () ->
-            match (find_file_problem did, Hashtbl.find_opt pool_cache did) with
-            | Some problem, _ ->
-                Lwt.return_error problem
-            | None, Some t when Util.Sqlite.is_open t.db ->
-                (* others can use it for a while first, and nobody has to wait for the
-                   lock until then *)
-                Lwt.return_ok
-                  (`Reading
-                     (Util.Sqlite.use_pool ~on_unusable:Fun.id t.db get_commit)
-                  )
-            | None, _ ->
-                let%lwt commit = read_file () in
-                Lwt.return_ok (`Read commit) )
-      with
-      | Ok (`Reading commit) ->
-          Lwt.map Result.ok commit
-      | Ok (`Read commit) ->
-          Lwt.return_ok commit
-      | Error problem ->
-          Lwt.return_error problem
-    with exn when Util.Sqlite.is_unusable exn ->
-      Lwt.return_error
-        (Option.value
-           (Util.Sqlite.explain_error exn)
-           ~default:(Printexc.to_string exn) )
+  try%lwt
+    match%lwt
+      (* so that the account isn't deleted and created again until it's closed. closing
+         deletes the -wal file, which would be the one of the new database *)
+      with_connect_lock did (fun () ->
+          match (find_file_problem did, Hashtbl.find_opt pool_cache did) with
+          | Some problem, _ ->
+              Lwt.return_error problem
+          | None, Some t when Util.Sqlite.is_open t.db ->
+              (* others can use it for a while first, and nobody has to wait for the
+                 lock until then *)
+              Lwt.return_ok
+                (`Reading (Util.Sqlite.use_pool ~on_unusable:Fun.id t.db f))
+          | None, _ ->
+              let%lwt result = read_file () in
+              Lwt.return_ok (`Read result) )
+    with
+    | Ok (`Reading result) ->
+        Lwt.map Result.ok result
+    | Ok (`Read result) ->
+        Lwt.return_ok result
+    | Error problem ->
+        Lwt.return_error problem
+  with exn when Util.Sqlite.is_unusable exn ->
+    Lwt.return_error
+      (Option.value
+         (Util.Sqlite.explain_error exn)
+         ~default:(Printexc.to_string exn) )
+
+(* the latest commit. none if there's no repo, or if it can't be read until someone
+   repairs it. fails like [peek] does *)
+let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
+  let get_commit conn =
+    let open Lwt_result.Syntax in
+    let* tables = Queries.count_tables ~name:"repo_commit" conn in
+    if tables = 0 then Lwt.return_ok None else Queries.get_commit conn
   in
   let skip_empty () =
     Log.warn (fun log -> log "%s isn't listed, because it has no repo" did) ;
@@ -2338,9 +2339,9 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     Log.err (fun log -> log "%s isn't listed: %s" did problem) ;
     Lwt.return_none
   in
-  if not (has_file ()) then skip_empty ()
+  if not (has_file did) then skip_empty ()
   else
-    match%lwt read () with
+    match%lwt peek did get_commit with
     | Ok None ->
         skip_empty ()
     | Ok (Some commit) -> (
@@ -2352,7 +2353,7 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     | Error problem ->
         skip_broken problem
     (* it was just deleted *)
-    | exception _ when not (has_file ()) ->
+    | exception _ when not (has_file did) ->
         skip_empty ()
 
 (* records *)

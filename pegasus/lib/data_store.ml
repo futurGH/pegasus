@@ -975,6 +975,15 @@ let is_space_credential_revoked ~space ~jti conn : bool Lwt.t =
   in
   Lwt.return (Option.is_some revoked)
 
+(* the ones that would be refused anyway by now. using a token or revoking a credential
+   deletes them too *)
+let delete_expired_space_tokens conn : unit Lwt.t =
+  let now = Util.Time.now_s () in
+  let%lwt () =
+    Util.Sqlite.use_pool conn @@ Queries.delete_expired_space_tokens ~now
+  in
+  Util.Sqlite.use_pool conn @@ Queries.delete_expired_space_credentials ~now
+
 (* [until] is when all of them will have expired, in seconds *)
 let revoke_space_credentials ~space ~until jtis conn : unit Lwt.t =
   Util.Sqlite.use_pool conn (fun conn ->

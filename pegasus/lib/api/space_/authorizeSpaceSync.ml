@@ -207,7 +207,7 @@ let confirm (ctx : Xrpc.context) ~space ({endpoint; token} : Store.registration)
     not_confirmed "the notify endpoint didn't confirm the registration"
   in
   match answer with
-  | Rejected reason | Unavailable reason ->
+  | Rejected {reason; _} | Unavailable reason ->
       refuse reason
   | Accepted body -> (
     match

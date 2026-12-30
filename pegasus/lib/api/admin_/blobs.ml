@@ -29,8 +29,12 @@ let get_blob_size ~did ~cid ~storage : int Lwt.t =
 (* s3 has to be asked for each size *)
 let size_pool = Lwt_pool.create 10 (fun () -> Lwt.return_unit)
 
-let blob_to_view (did, handle, created_at, cid, mimetype, storage) :
-    Frontend.AdminBlobsPage.blob Lwt.t =
+let blob_to_view
+    ( did
+    , handle
+    , created_at
+    , ({cid; mimetype; storage} : User_store.Types.blob)
+    , usage ) : Frontend.AdminBlobsPage.blob Lwt.t =
   let%lwt size =
     Lwt_pool.use size_pool (fun () -> get_blob_size ~did ~cid ~storage)
   in
@@ -41,7 +45,9 @@ let blob_to_view (did, handle, created_at, cid, mimetype, storage) :
     ; cid= Cid.to_string cid
     ; mimetype
     ; storage= Blob_store.storage_to_string storage
-    ; size= format_size size }
+    ; size= format_size size
+    ; is_public= usage.User_store.is_public
+    ; is_in_space= usage.is_in_space }
 
 let list_all_blobs ~limit ~cursor db =
   let%lwt actors = Data_store.list_actors ~limit:1000 db in
@@ -54,19 +60,12 @@ let list_all_blobs ~limit ~cursor db =
           let%lwt blob_metadata =
             Lwt_list.map_s
               (fun cid ->
-                let%lwt blob_opt = User_store.get_blob_metadata user_db cid in
-                match blob_opt with
-                | Some blob ->
-                    Lwt.return
-                      (Some
-                         ( actor.did
-                         , actor.handle
-                         , actor.created_at
-                         , cid
-                         , blob.mimetype
-                         , blob.storage ) )
-                | None ->
-                    Lwt.return None )
+                let%lwt usage = User_store.get_blob_usage user_db cid in
+                Lwt.return
+                  (Option.map
+                     (fun blob ->
+                       (actor.did, actor.handle, actor.created_at, blob, usage) )
+                     usage.blob ) )
               blobs
           in
           let filtered_blobs = List.filter_map (fun x -> x) blob_metadata in
@@ -80,19 +79,18 @@ let list_all_blobs ~limit ~cursor db =
   in
   let sorted_blobs =
     List.sort
-      (fun (did1, _, _, cid1, _, _) (did2, _, _, cid2, _, _) ->
+      (fun (did1, _, _, (blob1 : User_store.Types.blob), _)
+           (did2, _, _, (blob2 : User_store.Types.blob), _) ->
         let did_cmp = String.compare did1 did2 in
-        if did_cmp <> 0 then did_cmp else Cid.compare cid1 cid2 )
+        if did_cmp <> 0 then did_cmp else Cid.compare blob1.cid blob2.cid )
       all_blobs
+  in
+  let cursor_of (did, _, _, ({cid; _} : User_store.Types.blob), _) =
+    did ^ ":" ^ Cid.to_string cid
   in
   let filtered =
     if cursor = "" then sorted_blobs
-    else
-      List.filter
-        (fun (did, _, _, cid, _, _) ->
-          let key = did ^ ":" ^ Cid.to_string cid in
-          key > cursor )
-        sorted_blobs
+    else List.filter (fun blob -> cursor_of blob > cursor) sorted_blobs
   in
   (* take limit + 1 for pagination *)
   let page =
@@ -102,13 +100,7 @@ let list_all_blobs ~limit ~cursor db =
   in
   let has_more = List.length filtered > limit in
   let next_cursor =
-    if has_more then
-      match List.rev page with
-      | (did, _, _, cid, _, _) :: _ ->
-          Some (did ^ ":" ^ Cid.to_string cid)
-      | [] ->
-          None
-    else None
+    if has_more then Option.map cursor_of (Mist.Util.last page) else None
   in
   let%lwt blobs = Lwt_list.map_p blob_to_view page in
   Lwt.return (blobs, next_cursor)
@@ -148,6 +140,7 @@ let view_handler =
           | Ok cid -> (
             try%lwt
               let%lwt user_db = User_store.connect did in
+              let%lwt {is_public; _} = User_store.get_blob_usage user_db cid in
               match%lwt User_store.open_blob user_db cid with
               | Some blob ->
                   let content_disposition =
@@ -167,7 +160,9 @@ let view_handler =
                         , "default-src 'none'; img-src 'self'; media-src \
                            'self'; style-src 'unsafe-inline'; sandbox \
                            allow-same-origin" )
-                      ; ("Cache-Control", "private, max-age=31536000") ]
+                      ; ( "Cache-Control"
+                        , if is_public then "private, max-age=31536000"
+                          else "no-store" ) ]
               | None ->
                   Dream.respond ~status:`Not_Found "Blob not found"
             with e ->

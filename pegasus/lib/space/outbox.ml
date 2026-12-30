@@ -114,6 +114,23 @@ module Queries = struct
                 next_attempt_at = %int{next_attempt_at}
               WHERE id = %int{id} AND version = %int{version}
         |sql}]
+
+  let renew_app_notices =
+    [%rapper
+      execute
+        {sql| UPDATE space_notice SET version = version + 1, attempts = 0,
+                next_attempt_at = %int{now}, expires_at = %int{expires_at}
+              WHERE did = %string{did} AND endpoint <> ''
+        |sql}]
+
+  let get_deletion =
+    [%rapper
+      get_opt
+        {sql| SELECT @int{id} FROM space_notice
+              WHERE did = %string{did} AND space = %string{space}
+              AND kind = 'deleted'
+              LIMIT 1
+        |sql}]
 end
 
 (* when to try again after this many failures, before it's shortened at random *)
@@ -173,6 +190,13 @@ let add_repo_notices ~did (spaces : Space_uri.space list) conn =
       ~now
       ~expires_at:(now + time_for_authorities)
       conn )
+
+(* what apps weren't told while the account [did] was deactivated is sent once it's active
+   again, as if it was new *)
+let renew_app_notices ~did conn =
+  has_new := true ;
+  let now = !Clock.now () in
+  Queries.renew_app_notices ~did ~now ~expires_at:(now + time_for_apps) conn
 
 let put_repo_notices ~did spaces db : unit Lwt.t =
   if List.is_empty spaces then Lwt.return_unit
@@ -283,3 +307,12 @@ let try_later {id; version; space; recipient; kind; attempts; _} db : unit Lwt.t
   Util.Sqlite.use_pool db
   @@ Queries.try_later ~id ~version ~recipient
        ~next_attempt_at:(!Clock.now () + delay)
+
+(* whether there's an app that still has to be told that a space was deleted *)
+let has_deletion (space : Space_uri.space) db : bool Lwt.t =
+  let%lwt id =
+    Util.Sqlite.use_pool db
+    @@ Queries.get_deletion ~did:space.authority
+         ~space:(Space_uri.space_to_string space)
+  in
+  Lwt.return (Option.is_some id)

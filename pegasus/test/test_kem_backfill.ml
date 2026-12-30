@@ -391,8 +391,8 @@ let inspect ~endpoint did =
   Kem_backfill.inspect ~endpoint actor db |> Lwt.map show_finding
 
 (* asks for a key like an admin does, and has the server handle that *)
-let publish ?restore ~endpoint did =
-  let%lwt () = Kem_backfill.request_now ?restore ~did db in
+let publish ?permission ~endpoint did =
+  let%lwt () = Kem_backfill.request_now ?permission ~did db in
   Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
 
 let process ~endpoint did =
@@ -982,7 +982,9 @@ let test_removed ~endpoint directory =
   let%lwt () = check_left_alone "a move that was undone" stolen in
   (* an admin can put it back *)
   run_sql "DELETE FROM firehose" ;
-  let%lwt outcome = publish ~restore:true ~endpoint did in
+  let%lwt outcome =
+    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
+  in
   check string "restored" "done" outcome ;
   let%lwt () = check_published ~operations:5 directory did in
   (* only once *)
@@ -992,7 +994,9 @@ let test_removed ~endpoint directory =
   Directory.on directory Submit (fun answer ->
       ignore (answer ()) ;
       Directory.error 502 "Bad Gateway" ) ;
-  let%lwt outcome = publish ~restore:true ~endpoint did in
+  let%lwt outcome =
+    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
+  in
   check string "uncertain"
     "postponed for everyone: the PLC directory isn't available: Bad Gateway \
      (HTTP 502)"
@@ -1006,11 +1010,137 @@ let test_removed ~endpoint directory =
       ignore (answer ()) ;
       remove did ;
       Directory.error 412 "Outdated" ) ;
-  let%lwt outcome = publish ~restore:true ~endpoint did in
+  let%lwt outcome =
+    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
+  in
   check string "removed at once" ("obstructed: " ^ removed) outcome ;
   check int "put back once" (operations + 2)
     (List.length (Directory.log directory did)) ;
   Lwt.return_unit
+
+(* a key that isn't ours is only replaced if an admin says so *)
+let test_replaced ~endpoint directory =
+  let foreign = Kem_backfill.obstacle_to_string Foreign_key in
+  let with_key key (op : Plc.unsigned_operation_op) =
+    { op with
+      verification_methods=
+        ("atproto_kem", key)
+        :: List.remove_assoc "atproto_kem" op.verification_methods }
+  in
+  let check_left_alone ?permission ?(reason = foreign) name did =
+    let operations = List.length (Directory.log directory did) in
+    let%lwt outcome = publish ?permission ~endpoint did in
+    check string name ("obstructed: " ^ reason) outcome ;
+    check int (name ^ ", untouched") operations
+      (List.length (Directory.log directory did)) ;
+    Lwt.return_unit
+  in
+  (* the main database was replaced with one from before the key was made *)
+  let did =
+    new_account directory "alice" ~change:(fun op ->
+        { op with
+          rotation_keys= [new_did_key (); pds_key]
+        ; verification_methods= ("a", new_did_key ()) :: op.verification_methods
+        } )
+  in
+  let%lwt _ = publish ~endpoint did in
+  let earlier = published_key directory did in
+  let before = latest directory did in
+  run_sql
+    (Printf.sprintf
+       "UPDATE actors SET kem_key = NULL WHERE did = '%s'; DELETE FROM \
+        kem_publication WHERE did = '%s'; DELETE FROM firehose"
+       did did ) ;
+  let%lwt found = inspect ~endpoint did in
+  check string "found" ("blocked: " ^ foreign) found ;
+  let%lwt () = check_left_alone "by using a space" did in
+  let%lwt () =
+    check_left_alone ~permission:Restore "only allowed to put one back" did
+  in
+  let%lwt outcome = publish ~permission:Replace ~endpoint did in
+  check string "replaced" "done" outcome ;
+  let%lwt () = check_published ~operations:3 directory did in
+  check bool "another key" true (published_key directory did <> earlier) ;
+  let after = latest directory did in
+  let others (op : Plc.signed_operation_op) =
+    List.remove_assoc "atproto_kem" op.verification_methods |> List.sort compare
+  in
+  check
+    (list (pair string string))
+    "the other keys are the same" (others before) (others after) ;
+  check int "one of each"
+    (List.length before.verification_methods)
+    (List.length after.verification_methods) ;
+  check (list string) "the same rotation keys" before.rotation_keys
+    after.rotation_keys ;
+  check (list string) "the same names" before.also_known_as after.also_known_as ;
+  check bool "the same services" true (before.services = after.services) ;
+  (* only once *)
+  change directory did (with_key (new_did_key ())) ;
+  let%lwt () = check_left_alone "changed again" did in
+  (* also while we don't know yet that it worked *)
+  Directory.on directory Submit (fun answer ->
+      ignore (answer ()) ;
+      Directory.error 502 "Bad Gateway" ) ;
+  let%lwt outcome = publish ~permission:Replace ~endpoint did in
+  check string "uncertain"
+    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+     (HTTP 502)"
+    outcome ;
+  change directory did (with_key (new_did_key ())) ;
+  let operations = List.length (Directory.log directory did) in
+  let%lwt outcome = process ~endpoint did in
+  check string "changed before we knew" ("obstructed: " ^ foreign) outcome ;
+  check int "and left alone" operations
+    (List.length (Directory.log directory did)) ;
+  (* the permission stays for as long as nothing was sent *)
+  Directory.on directory Read_last (fun _ -> lost) ;
+  let%lwt _ = publish ~permission:Replace ~endpoint did in
+  directory.intercept <- Directory.as_usual ;
+  let%lwt outcome = process ~endpoint did in
+  check string "tried again" "done" outcome ;
+  (* it doesn't cover anything else *)
+  change directory did (fun op ->
+      { op with
+        verification_methods=
+          List.remove_assoc "atproto_kem" op.verification_methods } ) ;
+  let%lwt () =
+    check_left_alone ~permission:Replace
+      ~reason:(Kem_backfill.obstacle_to_string Removed)
+      "removed" did
+  in
+  let refuse name change obstacle =
+    let did =
+      new_account directory name ~change:(fun op ->
+          change (with_key (new_did_key ()) op) )
+    in
+    let%lwt _ = Kem_backfill.generate_keys db in
+    check_left_alone ~permission:Replace
+      ~reason:(Kem_backfill.obstacle_to_string obstacle)
+      name did
+  in
+  let%lwt () =
+    refuse "elsewhere"
+      (fun op ->
+        { op with
+          services=
+            [ ( "atproto_pds"
+              , { type'= "AtprotoPersonalDataServer"
+                ; endpoint= "https://elsewhere.invalid" } ) ] } )
+      Moved
+  in
+  let%lwt () =
+    refuse "another-signing-key"
+      (fun op ->
+        { op with
+          verification_methods=
+            ("atproto", new_did_key ())
+            :: List.remove_assoc "atproto" op.verification_methods } )
+      Moved
+  in
+  refuse "not-ours-to-change"
+    (fun op -> {op with rotation_keys= [new_did_key ()]})
+    Unreplaceable_key
 
 let test_hold ~endpoint directory =
   let did = new_account directory "alice" in
@@ -1900,6 +2030,7 @@ let () =
         ; test "accounts to leave alone" test_obstacles
         ; test "accounts that only look like that" test_not_obstacles
         ; test "removed keys" test_removed
+        ; test "replaced keys" test_replaced
         ; test "owners with an operation" test_hold
         ; test "corrupt keys" test_corrupt_keys
         ; test "legacy operations" test_legacy

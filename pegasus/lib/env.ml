@@ -9,16 +9,42 @@ let getenv_opt name ~default =
   | _ ->
       default
 
+let refuse name value ~expected =
+  (* docker keeps the ones in a file for --env-file *)
+  let has_quotes = String.exists (fun c -> c = '"' || c = '\'') value in
+  failwith
+    (Printf.sprintf "%s has to be %s, but it's set to %s%s" name expected value
+       (if has_quotes then ". leave out the quotes" else "") )
+
 (* a size in bytes *)
 let size name ~default =
-  match
-    int_of_string_opt (getenv_opt name ~default:(string_of_int default))
-  with
+  let value = getenv_opt name ~default:(string_of_int default) in
+  match int_of_string_opt value with
   | Some size when size > 0 ->
       size
   | _ ->
-      failwith
-        (Printf.sprintf "%s has to be a number of bytes, like %d" name default)
+      refuse name value
+        ~expected:(Printf.sprintf "a number of bytes, like %d" default)
+
+let flag name ~default =
+  let value = getenv_opt name ~default:(string_of_bool default) in
+  match String.lowercase_ascii (String.trim value) with
+  | "true" ->
+      true
+  | "false" ->
+      false
+  | _ ->
+      refuse name value ~expected:"true or false"
+
+(* a number of days *)
+let days name ~default =
+  let value = getenv_opt name ~default:(string_of_int default) in
+  match int_of_string_opt (String.trim value) with
+  | Some days when days > 0 && days <= 36_500 ->
+      days
+  | _ ->
+      refuse name value
+        ~expected:(Printf.sprintf "a number of days, like %d" default)
 
 let log_level =
   match getenv_opt "PDS_LOG_LEVEL" ~default:"info" with
@@ -97,8 +123,10 @@ let trusted_proxies =
 let disable_ssrf_protection =
   getenv_opt "PDS_DISABLE_SSRF_PROTECTION" ~default:"false" = "true"
 
-(* off until everything that spaces need is there *)
-let spaces_enabled = getenv_opt "PDS_SPACES_ENABLED" ~default:"false" = "true"
+let spaces_enabled = flag "PDS_SPACES_ENABLED" ~default:true
+
+(* how long the log of what changed in a space is kept *)
+let space_log_days = days "PDS_SPACES_LOG_DAYS" ~default:30
 
 let invite_required =
   getenv_opt "PDS_INVITE_CODE_REQUIRED" ~default:"true" = "true"

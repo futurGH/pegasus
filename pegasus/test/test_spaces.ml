@@ -1469,6 +1469,30 @@ let test_list_spaces db =
     (Json.to_string (member "data" view)) ;
   Lwt.return_unit
 
+let put_public_record ~blobs =
+  let blob cid =
+    `Assoc
+      [ ("$type", `String "blob")
+      ; ("ref", `Assoc [("$link", `String cid)])
+      ; ("mimeType", `String "text/html")
+      ; ("size", `Int 5) ]
+  in
+  let value =
+    `Assoc
+      [ ("$type", `String "com.example.post")
+      ; ("files", `List (List.map blob blobs)) ]
+    |> Repository.Lex.repo_record_of_yojson |> Result.get_ok
+  in
+  let%lwt repo = Repository.load did in
+  Repository.apply_writes repo
+    [ Create
+        { type'= "com.atproto.repo.applyWrites#create"
+        ; collection= "com.example.post"
+        ; rkey= None
+        ; value } ]
+    None
+  >|= ignore
+
 let test_blobs db =
   let%lwt store = User_store.connect did in
   let upload text =
@@ -1540,9 +1564,131 @@ let test_blobs db =
     put db foreign "com.example.post/a" ~value:(value (List.tl cids)) >|= ignore
   in
   let%lwt () = refuse db "getBlob" (get foreign (List.hd cids)) not_found in
-  refuse db "putRecord"
-    (at own "com.example.post/a" [("record", value [List.hd cids])])
-    not_found
+  let%lwt () =
+    refuse db "putRecord"
+      (at own "com.example.post/a" [("record", value [List.hd cids])])
+      not_found
+  in
+  (* admins see where files are used, and their browsers don't keep the ones that aren't
+     public *)
+  let%lwt repo = Repository.load did in
+  let%lwt _ = Repository.put_initial_commit repo in
+  let%lwt used_publicly = upload "public" in
+  let%lwt () = put_public_record ~blobs:[used_publicly] in
+  let%lwt used_twice = upload "public and in a space" in
+  let%lwt () = put_public_record ~blobs:[used_twice] in
+  let%lwt () =
+    put db own "com.example.post/b" ~value:(value [used_twice]) >|= ignore
+  in
+  let%lwt listed, _ =
+    Api.Admin_.Blobs.list_all_blobs ~limit:100 ~cursor:"" db
+  in
+  let uses =
+    List.map
+      (fun ({cid; is_public; is_in_space; _} : Frontend.AdminBlobsPage.blob) ->
+        (cid, (is_public, is_in_space)) )
+      listed
+  in
+  let check_use what cid expected =
+    check (option (pair bool bool)) what expected (List.assoc_opt cid uses)
+  in
+  check_use "in a space" (List.nth cids 1) (Some (false, true)) ;
+  check_use "not used yet" unused (Some (false, false)) ;
+  check_use "public" used_publicly (Some (true, false)) ;
+  check_use "both" used_twice (Some (true, true)) ;
+  let caching cid =
+    let view req =
+      let%lwt () = Session.set_admin_authenticated req true in
+      Api.Admin_.Blobs.view_handler {req; db}
+    in
+    let%lwt response =
+      Dream.memory_sessions view
+        (Dream.request
+           ~target:(Printf.sprintf "/admin/blobs/view?did=%s&cid=%s" did cid)
+           "" )
+    in
+    check int "can be opened" 200 (Dream.status_to_int (Dream.status response)) ;
+    Lwt.return (Dream.header response "Cache-Control")
+  in
+  let%lwt () =
+    caching (List.nth cids 1)
+    >|= check (option string) "secret" (Some "no-store")
+  in
+  caching used_twice
+  >|= check (option string) "public" (Some "private, max-age=31536000")
+
+(* deleting an account ends its spaces for everyone in them, so everything that asks about
+   that says so *)
+let test_before_deleting db =
+  let check_count what expected =
+    Store.count_own_spaces did >|= check int what expected
+  in
+  let%lwt () = check_count "none" 0 in
+  let%lwt () = put db foreign "com.example.post/a" >|= ignore in
+  let%lwt () = check_count "someone else's doesn't end" 0 in
+  let%lwt one = create_space db "one" in
+  let%lwt () = check_count "one" 1 in
+  let%lwt _ = create_space db "two" in
+  let%lwt _ = create_space db "three" in
+  let%lwt () = check_count "three" 3 in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String one)] in
+  let%lwt () = check_count "without a deleted one" 2 in
+  let%lwt actor = Data_store.get_actor_by_identifier did db >|= Option.get in
+  let%lwt view = Api.Admin_.Users.actor_to_view actor in
+  check int "for admins" 2 view.spaces ;
+  let%lwt () = Store.count_own_spaces other_did >|= check int "another" 0 in
+  let%lwt () =
+    Store.count_own_spaces "did:plc:nobody" >|= check int "no database" 0
+  in
+  check bool "nothing is created" false (User_store.has_file "did:plc:nobody") ;
+  let email ~spaces ~is_active =
+    match
+      Emails.AccountDelete.make ~handle:"a.invalid" ~code:"the-code" ~spaces
+        ~is_active
+    with
+    | Mixed (plain, html, _) ->
+        (plain, html)
+    | _ ->
+        fail "not both"
+  in
+  List.iter
+    (fun (spaces, is_active, expected) ->
+      let plain, html = email ~spaces ~is_active in
+      List.iter
+        (fun text ->
+          check bool "the code" true (Util.str_contains ~affix:"the-code" text) ;
+          check bool
+            (Printf.sprintf "%d spaces" spaces)
+            (expected <> "")
+            (Util.str_contains ~affix:"also deletes your" text) )
+        [plain; html] ;
+      check bool expected true
+        (Util.str_contains
+           ~affix:
+             ( if expected = "" then "confirm this action:\n\nthe-code\n\n"
+               else "confirm this action:\n\n" ^ expected ^ "\n\nthe-code\n\n"
+             )
+           plain ) )
+    [ (0, true, "")
+    ; (0, false, "")
+    ; (1, true, "This also deletes your space, for everyone in it.")
+    ; (3, true, "This also deletes your 3 spaces, for everyone in them.")
+    ; ( 1
+      , false
+      , "Unless you've moved to another server, this also deletes your space, \
+         for everyone in it." ) ] ;
+  (* one that can't be read can still be deleted *)
+  let%lwt () =
+    match Hashtbl.find_opt User_store.pool_cache other_did with
+    | Some {db; _} ->
+        Util.Sqlite.close db
+    | None ->
+        Lwt.return_unit
+  in
+  remove_store other_did ;
+  Out_channel.with_open_bin (Util.Constants.user_db_filepath other_did)
+    (fun file -> Out_channel.output_string file (String.make 10_000 'a') ) ;
+  Store.count_own_spaces other_did >|= check int "damaged" 0
 
 (* anything can happen between checking who sent a request and writing *)
 let test_account_changes db =
@@ -1957,6 +2103,7 @@ let () =
         ; test "validation" test_validation
         ; test "pages" test_pages
         ; test "blobs" test_blobs
+        ; test "before an account is deleted" test_before_deleting
         ; test "many at once" test_concurrent_writes ] )
     ; ( "access"
       , [ test "authentication" test_authentication

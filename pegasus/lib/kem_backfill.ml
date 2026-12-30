@@ -19,6 +19,10 @@ module Types = struct
     ; next_attempt_at: int option
     ; updated_at: int }
 
+  (* what may be done about a key that was removed from the document, or one that isn't
+     this server's. an admin has to agree to that *)
+  type permission = Only_add | Restore | Replace
+
   (* why a key can't be added to an account's document *)
   type obstacle =
     | Did_web
@@ -29,6 +33,7 @@ module Types = struct
     | Moved
     | No_rotation_key
     | Foreign_key
+    | Unreplaceable_key  (** like [Foreign_key], and without our rotation key *)
     | Removed
 end
 
@@ -56,6 +61,23 @@ module State : Rapper.CUSTOM with type t = state = struct
     Caqti_type.(custom ~encode ~decode string)
 end
 
+module Permission : Rapper.CUSTOM with type t = permission = struct
+  type t = permission
+
+  let numbers = [(Only_add, 0); (Restore, 1); (Replace, 2)]
+
+  let t =
+    let encode permission = Ok (List.assoc permission numbers) in
+    let decode number =
+      match List.find_opt (fun (_, n) -> n = number) numbers with
+      | Some (permission, _) ->
+          Ok permission
+      | None ->
+          Error (Printf.sprintf "unknown permission %d" number)
+    in
+    Caqti_type.(custom ~encode ~decode int)
+end
+
 module Queries = struct
   let get =
     [%rapper
@@ -70,7 +92,7 @@ module Queries = struct
     [%rapper
       execute
         {sql| INSERT INTO kem_publication (did, state, next_attempt_at, restore, updated_at)
-              VALUES (%string{did}, 'queued', %int{now}, %bool{restore}, %int{now})
+              VALUES (%string{did}, 'queued', %int{now}, %Permission{permission}, %int{now})
               ON CONFLICT (did) DO UPDATE SET
                 state = CASE state WHEN 'submitting' THEN state ELSE 'queued' END,
                 detail = NULL,
@@ -122,11 +144,11 @@ module Queries = struct
         {sql| UPDATE kem_publication
               SET attempts = attempts + 1, updated_at = %int{now}
               WHERE did = %string{did} AND next_attempt_at IS NOT NULL
-              RETURNING @State{state}, @int{attempts}, @bool{restore}
+              RETURNING @State{state}, @int{attempts}, @Permission{restore}
         |sql}]
 
-  (* a removed key is only put back once. if it's gone when we look again, it may
-     have been removed again *)
+  (* a key is only put back or replaced once. if that's undone when we look again, it may
+     have been on purpose *)
   let start_submitting =
     [%rapper
       get_opt
@@ -226,20 +248,21 @@ let had_key ~held (past : Plc.past_operation list) =
     past
   || had_one_here past
 
-let add_key ~kem_did_key ~cid (op : Plc.signed_operation_op) =
+let set_key ~kem_did_key ~cid (op : Plc.signed_operation_op) =
   Plc.sign_operation Env.rotation_key
     (Operation
        { type'= op.type'
        ; rotation_keys= op.rotation_keys
        ; verification_methods=
-           op.verification_methods @ [(Plc.kem_method, kem_did_key)]
+           List.remove_assoc Plc.kem_method op.verification_methods
+           @ [(Plc.kem_method, kem_did_key)]
        ; also_known_as= op.also_known_as
        ; services= op.services
        ; prev= Some cid } )
 
 (* a last look at exactly what's going to be sent: apart from the new key, it has
    to say the same as the operation it follows *)
-let only_adds_key ~kem_did_key ~(latest : Plc.latest_operation) operation =
+let only_sets_key ~kem_did_key ~(latest : Plc.latest_operation) operation =
   match
     ( latest.operation
     , Plc.signed_operation_to_yojson operation
@@ -253,11 +276,13 @@ let only_adds_key ~kem_did_key ~(latest : Plc.latest_operation) operation =
       && after.also_known_as = before.also_known_as
       && sort after.services = sort before.services
       && sort after.verification_methods
-         = sort ((Plc.kem_method, kem_did_key) :: before.verification_methods)
+         = sort
+             ( (Plc.kem_method, kem_did_key)
+             :: List.remove_assoc Plc.kem_method before.verification_methods )
   | _ ->
       false
 
-let find_in_plc ?endpoint ~restore (actor : Data_store.Types.actor) =
+let find_in_plc ?endpoint ~permission (actor : Data_store.Types.actor) =
   let held = Option.map Plc.did_key_of_multikey actor.kem_key in
   let signing_key = Plc.did_key_of_multikey actor.signing_key in
   let rotation_key =
@@ -278,19 +303,22 @@ let find_in_plc ?endpoint ~restore (actor : Data_store.Types.actor) =
         match List.assoc_opt Plc.kem_method op.verification_methods with
         | Some _ as listed when listed = held ->
             Ok Listed
-        | Some _ ->
+        | listed when not (List.mem rotation_key op.rotation_keys) ->
+            Ok
+              (Blocked
+                 (if listed = None then No_rotation_key else Unreplaceable_key)
+              )
+        | Some _ when permission <> Replace ->
             Ok (Blocked Foreign_key)
-        | None when not (List.mem rotation_key op.rotation_keys) ->
-            Ok (Blocked No_rotation_key)
-        | None when (not restore) && had_key ~held past ->
+        | None when permission <> Restore && had_key ~held past ->
             Ok (Blocked Removed)
-        | None -> (
+        | _ -> (
           match held with
           | None ->
               Ok (Addable {latest; operation= None})
           | Some kem_did_key ->
-              let operation = add_key ~kem_did_key ~cid op in
-              if only_adds_key ~kem_did_key ~latest operation then
+              let operation = set_key ~kem_did_key ~cid op in
+              if only_sets_key ~kem_did_key ~latest operation then
                 Ok (Addable {latest; operation= Some operation})
               else
                 Error
@@ -312,10 +340,9 @@ let find_in_document (actor : Data_store.Types.actor) =
   | _ ->
       Lwt.return (Blocked Did_web)
 
-(* only reads. a key that was removed from the document is only added again to
-   [restore] it *)
-let inspect ?endpoint ?(restore = false) (actor : Data_store.Types.actor) db :
-    (finding, Plc.directory_error) Lwt_result.t =
+(* only reads *)
+let inspect ?endpoint ?(permission = Only_add) (actor : Data_store.Types.actor)
+    db : (finding, Plc.directory_error) Lwt_result.t =
   let open Lwt_result.Syntax in
   let* () =
     match
@@ -330,7 +357,7 @@ let inspect ?endpoint ?(restore = false) (actor : Data_store.Types.actor) db :
   in
   let* finding =
     if String.starts_with ~prefix:"did:plc:" actor.did then
-      find_in_plc ?endpoint ~restore actor
+      find_in_plc ?endpoint ~permission actor
     else Lwt_result.ok (find_in_document actor)
   in
   match finding with
@@ -368,14 +395,14 @@ let no_if_match =
 (* [submitted] is whether an operation of ours could be in the directory without
    anyone having been told. every step can be done again, so whatever interrupts
    this, it can start over *)
-let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
+let rec attempt ?endpoint ?(tries = 3) ~permission ~submitted ~did db :
     outcome Lwt.t =
   let find () =
     match%lwt Data_store.get_actor_by_identifier did db with
     | None ->
         Lwt.return_none
     | Some actor ->
-        inspect ?endpoint ~restore actor db |> Lwt.map Option.some
+        inspect ?endpoint ~permission actor db |> Lwt.map Option.some
   in
   let announce ~submitted =
     Id_resolver.Did.forget did ;
@@ -404,8 +431,8 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
   | Some (Ok (Addable {operation= None; _})) ->
       Lwt.return (Postponed {reason= "the account has no key"; directory= false})
   | Some (Ok (Addable {latest; operation= Some operation})) -> (
-      let start_over ~restore ~submitted =
-        attempt ?endpoint ~tries:(tries - 1) ~restore ~submitted ~did db
+      let start_over ~permission ~submitted =
+        attempt ?endpoint ~tries:(tries - 1) ~permission ~submitted ~did db
       in
       (* asking the directory again is the only way to tell whether it has our
          operation, except for when it says that it does *)
@@ -416,13 +443,13 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
         | Error (Outdated _) ->
             (* what it's outdated by can be the same operation, if something on
                the way sent it twice *)
-            start_over ~restore:false ~submitted:true
+            start_over ~permission:Only_add ~submitted:true
         | Error (Refused reason) -> (
           match%lwt find () with
           | Some (Ok Listed) ->
               announce ~submitted:true
           | Some (Ok (Addable {latest= {cid; _}; _})) when cid <> latest.cid ->
-              start_over ~restore:false ~submitted:true
+              start_over ~permission:Only_add ~submitted:true
           | _ ->
               Lwt.return (Rejected ("the PLC directory refused it: " ^ reason))
           )
@@ -441,7 +468,7 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
       in
       match%lwt Plc.honours_if_match ?endpoint ~latest did with
       | Error (Outdated _) ->
-          start_over ~restore ~submitted
+          start_over ~permission ~submitted
       | Error e ->
           Lwt.return (postponed_by_directory e)
       | Ok false ->
@@ -478,7 +505,12 @@ let obstacle_to_string = function
       "this server's rotation key isn't in its DID document, so only its owner \
        can add the key"
   | Foreign_key ->
-      "its DID document has a KEM key that isn't ours"
+      "its DID document has a KEM key that this server doesn't have, so apps \
+       can't read what it has in spaces"
+  | Unreplaceable_key ->
+      "its DID document has a KEM key that this server doesn't have, so apps \
+       can't read what it has in spaces, and only its owner can replace the \
+       key, because this server's rotation key isn't in the document"
   | Removed ->
       "its DID document had a KEM key before, which has been removed"
 
@@ -496,7 +528,7 @@ let process ?endpoint ~did db : outcome Lwt.t =
   match%lwt query (Queries.start_attempt ~did ~now:(Util.Time.now_ms ())) with
   | None ->
       Lwt.return Withdrawn
-  | Some (state, attempts, restore) ->
+  | Some (state, attempts, permission) ->
       let%lwt outcome =
         try%lwt
           let%lwt () =
@@ -507,7 +539,8 @@ let process ?endpoint ~did db : outcome Lwt.t =
                 Lwt.return_unit
           in
           Plc.with_update_lock did (fun () ->
-              attempt ?endpoint ~restore ~submitted:(state = Submitting) ~did db )
+              attempt ?endpoint ~permission ~submitted:(state = Submitting) ~did
+                db )
         with exn ->
           Lwt.return
             (Postponed
@@ -528,7 +561,20 @@ let process ?endpoint ~did db : outcome Lwt.t =
             finish Published None
         | Obstructed obstacle ->
             let reason = obstacle_to_string obstacle in
-            Log.info (fun log -> log "no KEM key added for %s: %s" did reason) ;
+            ( match obstacle with
+            (* these happen after an older main database was restored *)
+            | Foreign_key ->
+                Log.warn (fun log ->
+                    log
+                      "no KEM key added for %s: %s. run kem-keys publish %s to \
+                       replace it"
+                      did reason did )
+            | Unreplaceable_key ->
+                Log.warn (fun log ->
+                    log "no KEM key added for %s: %s" did reason )
+            | _ ->
+                Log.info (fun log ->
+                    log "no KEM key added for %s: %s" did reason ) ) ;
             finish Skipped (Some reason)
         | Rejected reason ->
             Log.err (fun log ->
@@ -548,11 +594,12 @@ let process ?endpoint ~did db : outcome Lwt.t =
 let requested : unit Lwt_condition.t = Lwt_condition.create ()
 
 (* [did]'s key will be published in the background, even if that was tried before.
-   if it was removed from the document since, only to [restore] it *)
-let request_now ?(restore = false) ~did db =
+   if there's another one in the document, or it was removed from there, that takes an
+   admin's [permission] *)
+let request_now ?(permission = Only_add) ~did db =
   let%lwt () =
     Util.Sqlite.use_pool db
-    @@ Queries.request ~did ~restore ~now:(Util.Time.now_ms ())
+    @@ Queries.request ~did ~permission ~now:(Util.Time.now_ms ())
   in
   Lwt.return (Lwt_condition.broadcast requested ())
 
@@ -647,7 +694,7 @@ let run ?endpoint ?(poll_interval = 5.) ?(spacing = 1.) db =
       with exn ->
         Log.err (fun log ->
             log "adding KEM keys was interrupted: %s" (Printexc.to_string exn) ) ;
-        Lwt_unix.sleep 60.
+        Util.Time.wait_to_start_over ()
     in
     restart ()
   in

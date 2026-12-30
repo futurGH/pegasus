@@ -151,7 +151,7 @@ and send_next app place : unit Lwt.t =
         | Accepted _ ->
             app.failures <- 0 ;
             Lwt.return_unit
-        | Rejected reason ->
+        | Rejected {reason; _} ->
             Log.info (fun log ->
                 log "%s refused to be told about a space: %s" app.host reason ) ;
             app.failures <- 0 ;

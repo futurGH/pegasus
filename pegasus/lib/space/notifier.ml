@@ -7,26 +7,58 @@ type outcome =
   | Arrived
   | Not_owed  (** it isn't true anymore *)
   | Refused of string  (** there's no point in trying again *)
-  | Failed of string
+  | Refused_for_now of string  (** that could be over soon, or not be from it *)
+  | Failed of string  (** there was no answer *)
   | On_hold  (** the account that it's from is deactivated *)
 
-let outcome_of_answer : Remote.answer -> outcome = function
-  | Accepted _ ->
-      Arrived
-  | Rejected reason ->
-      Refused reason
-  | Unavailable reason ->
-      Failed reason
+(* how often a notice is tried at least, also after its time is over, which can be because
+   the server wasn't running. with the usual delays, that takes an hour or two, or more
+   than a day if it's for an app *)
+let min_attempts = 8
+
+(* whether the authority of a space doesn't want to know about a repo, however often it's
+   told. [attempts] is how many have failed before.
+
+   the authority can have moved a moment ago, which this server only finds out if it looks
+   that up again half a minute later. so nothing is final the first time. other
+   implementations have no name of their own for someone who may not write, and that one
+   can also be from what's in front of the server.
+
+   everything else can be over a minute later, and nobody would notice if this was given up:
+   the clock of one of the servers is wrong, a key that was replaced is still known there,
+   or what's in front of the server has a problem *)
+let is_final error ~attempts =
+  match error with
+  | "SpaceNotFound" | "SpaceDeleted" ->
+      attempts > 0
+  | "Forbidden" ->
+      attempts + 1 >= min_attempts
+  | _ ->
+      false
 
 (* tells the authority of a space about the state of [actor]'s repo in it *)
 let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
-    ({rev; hash} : Store.repo) db : outcome Lwt.t =
+    ({rev; hash} : Store.repo) ~attempts db : outcome Lwt.t =
   let data = Lthash.digest hash in
+  let outcome_of_answer : Remote.answer -> outcome = function
+    | Accepted _ ->
+        Arrived
+    | Rejected {reason; error= Some error} when is_final error ~attempts ->
+        Refused reason
+    | Rejected {reason; _} ->
+        Refused_for_now reason
+    | Unavailable reason ->
+        Failed reason
+  in
   let tell : Remote.host -> outcome Lwt.t = function
     | Nowhere ->
-        Lwt.return (Refused "the account isn't on this server")
+        let reason = "the account isn't on this server" in
+        Lwt.return
+          (if attempts > 0 then Refused reason else Refused_for_now reason)
     | Here _ -> (
-      match%lwt Changes.receive space ~repo:actor.did ~rev ~data db with
+      match%lwt
+        Changes.receive space ~is_here:true ~repo:actor.did ~rev ~data db
+      with
       | () ->
           Lwt.return Arrived
       | exception Errors.InvalidRequestError (name, _) ->
@@ -53,7 +85,7 @@ let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
   | Ok host -> (
       let%lwt outcome = tell host in
       match (outcome, host) with
-      | (Refused _ | Failed _), Elsewhere _ -> (
+      | (Refused _ | Refused_for_now _ | Failed _), Elsewhere _ -> (
         (* it could have moved *)
         match%lwt
           Remote.find_host ~skip_cache:true ~did db
@@ -65,13 +97,26 @@ let tell_authority (actor : Data_store.Types.actor) (space : Space_uri.space)
       | _ ->
           Lwt.return outcome )
 
+(* an app that doesn't want to know this is told a few more times, since nothing shows
+   whether it was the app that refused. what's in front of it can have names for errors too,
+   and an app that never hears that a space was deleted keeps everything in it *)
 let tell_app ({endpoint; token} : Store.registration) ~space update :
     outcome Lwt.t =
   let open Lexicon.NotifySpaceUpdate.Main in
-  Remote.tell ~endpoint ~nsid (input_to_yojson {space; token; update})
-  |> Lwt.map outcome_of_answer
+  let%lwt answer =
+    Remote.tell ~endpoint ~nsid (input_to_yojson {space; token; update})
+  in
+  Lwt.return
+    ( match answer with
+    | Accepted _ ->
+        Arrived
+    | Rejected {reason; _} ->
+        Refused_for_now reason
+    | Unavailable reason ->
+        Failed reason )
 
-let deliver ({did; space= uri; kind; _} : Outbox.notice) db : outcome Lwt.t =
+let deliver ({did; space= uri; kind; attempts; _} : Outbox.notice) db :
+    outcome Lwt.t =
   match%lwt Data_store.get_actor_by_identifier did db with
   | None ->
       Lwt.return Not_owed
@@ -88,7 +133,7 @@ let deliver ({did; space= uri; kind; _} : Outbox.notice) db : outcome Lwt.t =
         | None ->
             Lwt.return Not_owed
         | Some repo ->
-            tell_authority actor space repo db )
+            tell_authority actor space repo ~attempts db )
       | Space_deleted app -> (
         match%lwt read (fun conn -> Store.get_space conn space) with
         | Some (Deleted _) ->
@@ -103,8 +148,7 @@ let deliver ({did; space= uri; kind; _} : Outbox.notice) db : outcome Lwt.t =
           then tell_app app ~space:uri (RegistrationExpired {space_rev})
           else Lwt.return Not_owed )
 
-(* an app that can't be told that its registration has expired, or doesn't want to be,
-   isn't told anything anymore *)
+(* an app that can't be told that its registration has expired isn't told anything anymore *)
 let give_up (notice : Outbox.notice) db : unit Lwt.t =
   let%lwt () =
     match (notice.kind, Space_uri.parse_space notice.space) with
@@ -127,7 +171,8 @@ let process (notice : Outbox.notice) db : unit Lwt.t =
         Lwt.return (Failed (Printexc.to_string exn))
   in
   ( match outcome with
-  | (Arrived | Refused _ | Failed _) when Util.Syntax.is_did notice.recipient ->
+  | (Arrived | Refused _ | Refused_for_now _ | Failed _)
+    when Util.Syntax.is_did notice.recipient ->
       Room.note_speed notice.recipient
         ~answered:(match outcome with Failed _ -> false | _ -> true)
         ~seconds:(Unix.gettimeofday () -. started)
@@ -145,19 +190,22 @@ let process (notice : Outbox.notice) db : unit Lwt.t =
         log "%s %s about a space of %s (attempt %d): %s" what whom notice.did
           (notice.attempts + 1) reason )
   in
-  let is_last = notice.expires_at <= !Clock.now () in
+  let is_expired = notice.expires_at <= !Clock.now () in
   match outcome with
   | Arrived | Not_owed ->
       Outbox.remove notice db
   | Refused reason ->
       log_failure "gave up telling" reason ;
       give_up notice db
-  | Failed reason when is_last ->
+  | (Refused_for_now reason | Failed reason)
+    when is_expired && notice.attempts + 1 >= min_attempts ->
       log_failure "gave up telling" reason ;
       give_up notice db
-  | On_hold when is_last ->
-      give_up notice db
-  | Failed reason ->
+  (* authorities are told about the repos of an account when it's active again. nobody else
+     tells the apps *)
+  | On_hold when is_expired && not (Outbox.is_for_app notice.kind) ->
+      Outbox.remove notice db
+  | Refused_for_now reason | Failed reason ->
       log_failure "couldn't tell" reason ;
       Outbox.try_later notice db
   | On_hold ->
@@ -298,7 +346,7 @@ let run ?(poll_interval = 10.) db =
           Log.err (fun log ->
               log "sending notices about spaces was interrupted: %s"
                 (Printexc.to_string exn) ) ;
-          Lwt_unix.sleep 60.
+          Util.Time.wait_to_start_over ()
     in
     restart ()
   in

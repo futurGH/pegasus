@@ -128,8 +128,8 @@ type reader =
   ; started_at: float
   ; mutable sent: int  (** in bytes *)
   ; mutable checked_at: float
-        (** when the account was last known to be active *)
-  ; check_account: unit -> unit Lwt.t
+        (** when the reader was last known to be allowed to have this *)
+  ; check_access: unit -> unit Lwt.t
   ; ended: unit Lwt.t
         (** fails with [Ended] when another one needs its place *)
   ; end_: unit Lwt.u
@@ -270,7 +270,7 @@ let make_room ~limit is_in_group readers =
         refuse ~limit group
 
 (* none of this waits for anything, so nobody else can take the place meanwhile *)
-let add_reader ~did ~address ~check_account space : reader =
+let add_reader ~did ~address ~check_access space : reader =
   let all = List.filter is_reading (readers_of did) in
   let is_wal_too_large = is_wal_too_large did in
   let rest =
@@ -306,7 +306,7 @@ let add_reader ~did ~address ~check_account space : reader =
     ; started_at= now
     ; sent= 0
     ; checked_at= now
-    ; check_account
+    ; check_access
     ; ended
     ; end_
     ; closed
@@ -352,13 +352,13 @@ type large =
   ; close: unit -> unit Lwt.t  (** has to be called after that *) }
 
 (* the state of a repo and all of its records, for the account itself or for someone at
-   [address]. raises Rate_limit_exceeded if too many are being read. [check_account]
-   has to raise an exception if the account isn't active anymore *)
-let open_large ?address ~check_account (store : User_store.t) space :
+   [address]. raises Rate_limit_exceeded if too many are being read. [check_access]
+   has to raise an exception once they aren't allowed to have it anymore *)
+let open_large ?address ~check_access (store : User_store.t) space :
     large option Lwt.t =
   let did = store.did in
   let%lwt () = wait_until_emptied did in
-  let reader = add_reader ~did ~address ~check_account space in
+  let reader = add_reader ~did ~address ~check_access space in
   let remove () = remove_reader reader ; Lwt.return_unit in
   let%lwt conn, close =
     try%lwt
@@ -390,9 +390,9 @@ let send reader ~size (write : unit -> unit Lwt.t) : unit Lwt.t =
     if now -. reader.checked_at < !check_interval then Lwt.return_unit
     else (
       reader.checked_at <- now ;
-      try%lwt reader.check_account ()
+      try%lwt reader.check_access ()
       with exn ->
-        raise (Ended ("its account can't be read: " ^ Printexc.to_string exn)) )
+        raise (Ended ("it can't be read anymore: " ^ Printexc.to_string exn)) )
   in
   let written =
     try%lwt Lwt_unix.with_timeout !max_stall write

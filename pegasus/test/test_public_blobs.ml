@@ -227,7 +227,7 @@ let test_admin_viewer =
         let%lwt () = Session.set_admin_authenticated req true in
         Api.Admin_.Blobs.view_handler {req; db}
       in
-      let%lwt response =
+      let request cid =
         Dream.memory_sessions view
           (Dream.request
              ~target:
@@ -235,6 +235,7 @@ let test_admin_viewer =
                   (Cid.to_string cid) )
              "" )
       in
+      let%lwt response = request cid in
       check int "shown to admins" 200
         (Dream.status_to_int (Dream.status response)) ;
       let policy =
@@ -248,9 +249,13 @@ let test_admin_viewer =
         (List.mem "default-src 'none'" policy) ;
       check bool "no scripts" false
         (List.exists (String.starts_with ~prefix:"script-src") policy) ;
+      let caching response = Dream.header response "Cache-Control" in
+      check (option string) "not kept, since it isn't public" (Some "no-store")
+        (caching response) ;
+      let%lwt () = create "one" [cid] in
+      let%lwt response = request cid in
       check (option string) "not cached by proxies"
-        (Some "private, max-age=31536000")
-        (Dream.header response "Cache-Control") ;
+        (Some "private, max-age=31536000") (caching response) ;
       Lwt.return_unit )
 
 (* the did is used in a file name *)

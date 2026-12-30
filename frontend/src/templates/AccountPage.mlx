@@ -21,6 +21,7 @@ type props =
   ; email_change_pending: bool [@default false]
   ; pending_email: string option [@default None]
   ; delete_pending: bool [@default false]
+  ; spaces: int [@default 0] (* the ones that end when it's deleted *)
   ; error: string option [@default None]
   ; success: string option [@default None] }
 [@@deriving json]
@@ -39,6 +40,7 @@ let[@react.component] make
        ; email_change_pending
        ; pending_email
        ; delete_pending
+       ; spaces
        ; error
        ; success } :
         props ) () =
@@ -118,6 +120,21 @@ let[@react.component] make
   in
   let fileInputRef : Dom.element Js.nullable React.ref =
     useRef Js.Nullable.null
+  in
+  let spacesNote ~className =
+    if spaces = 0 then null
+    else
+      let your, them =
+        if spaces = 1 then ("your space", "it")
+        else ("your " ^ string_of_int spaces ^ " spaces", "them")
+      in
+      <p className>
+        (string
+           ( ( if deactivated then
+                 "Unless you've moved to another server, this also deletes "
+               else "This also deletes " )
+           ^ your ^ ", for everyone in " ^ them ^ "." ) )
+      </p>
   in
   let deleteDialog =
     <ClientOnly
@@ -208,6 +225,7 @@ let[@react.component] make
                           (string
                              "Enter the confirmation code sent to your email." )
                         </p>
+                        (spacesNote ~className:"text-mist-100 text-sm")
                         <Input
                           name="token"
                           label="Confirmation code"
@@ -248,6 +266,7 @@ let[@react.component] make
                              "This action is irreversible. A confirmation code \
                               will be sent to your email." )
                         </p>
+                        (spacesNote ~className:"text-mist-100")
                         (showError deleteErrorState)
                         <div className="flex flex-row gap-x-3 mt-2">
                           <Button

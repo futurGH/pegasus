@@ -38,7 +38,7 @@ let renew_if_moved ~did db =
 (* the other servers that have to know about the account's repos in spaces are told that
    those are here now *)
 let activate_with_spaces ~did ~is_new ~also db =
-  let%lwt announce_repos = Space.Changes.announce_repos ~did in
+  let%lwt announce = Space.Changes.announce_account ~did in
   let%lwt store = User_store.connect did in
   let%lwt spaces =
     Space.Store.(read store (fun conn -> list_spaces conn ~limit:1))
@@ -47,7 +47,7 @@ let activate_with_spaces ~did ~is_new ~also db =
     Sequencer.activate_account db ~did ~is_new ~also:(fun conn ->
         let open Lwt_result.Syntax in
         let* () = also conn in
-        announce_repos conn )
+        announce conn )
   in
   Space.Outbox.wake () ;
   (* it couldn't be published while the account was on its way, and a tool that moved it

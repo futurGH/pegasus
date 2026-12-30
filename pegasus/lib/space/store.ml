@@ -91,6 +91,20 @@ module Queries = struct
         |sql}]
       ~uri
 
+  let list_own_spaces =
+    [%rapper
+      get_many
+        {sql| SELECT @string{uri} FROM space WHERE deleted_at IS NULL |sql}]
+      ()
+
+  let count_spaces =
+    [%rapper
+      get_one
+        {sql| SELECT count(*) AS @int{count} FROM space
+              WHERE deleted_at IS NULL
+        |sql}]
+      ()
+
   let put_space =
     [%rapper
       execute
@@ -111,6 +125,13 @@ module Queries = struct
       execute
         {sql| UPDATE space SET policy = NULL, deleted_at = %int{deleted_at}
               WHERE uri = %string{uri}
+        |sql}]
+
+  let renew_deletions =
+    [%rapper
+      execute
+        {sql| UPDATE space SET deleted_at = %int{deleted_at}
+              WHERE deleted_at IS NOT NULL
         |sql}]
 
   let get_member =
@@ -800,6 +821,100 @@ module Queries = struct
                 WINDOW page AS (ORDER BY rev, idx ROWS UNBOUNDED PRECEDING)
               ) AS totals
         |sql}]
+
+  (* what's only kept for a while. see retention.ml.
+
+     others go by revs, and not by when something was removed here. these can be from
+     another time, if the clock was wrong or the space is from another server. so both have
+     to be old. the newest writer of a space stays, since the space's rev comes from it *)
+  let list_outdated =
+    [%rapper
+      get_many
+        {sql| SELECT @string{space}, @string{kind} FROM (
+                SELECT space, 'log' AS kind FROM space_repo
+                WHERE EXISTS (
+                  SELECT 1 FROM space_op
+                  WHERE space_op.space = space_repo.space
+                  AND space_op.rev < %string{log_start}
+                )
+                UNION ALL
+                SELECT DISTINCT space, 'writers' FROM space_writer
+                WHERE removed_at <= %int{removed_by}
+                AND space_rev < %string{removed_by_rev}
+                AND space_rev < (
+                  SELECT max(space_rev) FROM space_writer AS other
+                  WHERE other.space = space_writer.space
+                )
+                UNION ALL
+                SELECT uri, 'space' FROM space
+                WHERE deleted_at <= %int{deleted_by}
+                AND NOT EXISTS (
+                  SELECT 1 FROM space_writer
+                  WHERE space_writer.space = space.uri
+                  AND space_rev >= %string{deleted_by_rev}
+                )
+              ) AS outdated
+        |sql}]
+
+  let get_nth_op =
+    [%rapper
+      get_opt
+        {sql| SELECT @string{rev}, @int{idx} FROM space_op
+              WHERE space = %string{space} AND rev < %string{before}
+              ORDER BY rev, idx
+              LIMIT 1 OFFSET %int{n} - 1
+        |sql}]
+
+  let delete_ops_upto =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_op
+              WHERE space = %string{space}
+              AND (rev, idx) <= (%string{rev}, %int{idx})
+        |sql}]
+
+  let delete_ops_before =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_op
+              WHERE space = %string{space} AND rev < %string{before}
+        |sql}]
+
+  let list_removed_writers =
+    [%rapper
+      get_many
+        {sql| SELECT @string{did} FROM space_writer
+              WHERE space = %string{space} AND did > %string{after}
+              AND removed_at <= %int{removed_by}
+              AND space_rev < %string{removed_by_rev}
+              AND space_rev < (
+                SELECT max(space_rev) FROM space_writer AS other
+                WHERE other.space = %string{space}
+              )
+              ORDER BY did
+              LIMIT %int{limit}
+        |sql}]
+
+  let delete_writers =
+    [%rapper
+      execute
+        {sql| DELETE FROM space_writer
+              WHERE space = %string{space}
+              AND did IN (SELECT value FROM json_each(%string{dids}))
+        |sql}]
+
+  let delete_deleted_space =
+    [%rapper
+      get_opt
+        {sql| DELETE FROM space
+              WHERE uri = %string{uri} AND deleted_at <= %int{deleted_by}
+              AND NOT EXISTS (
+                SELECT 1 FROM space_writer
+                WHERE space_writer.space = space.uri
+                AND space_rev >= %string{deleted_by_rev}
+              )
+              RETURNING @string{uri}
+        |sql}]
 end
 
 (* transactions *)
@@ -1078,6 +1193,11 @@ let list_spaces_of_others (store : User_store.t) conn :
     |> List.filter (fun (space : Space_uri.space) ->
         space.authority <> store.did ) )
 
+(* the ones that the account is the authority for *)
+let list_own_spaces conn : Space_uri.space list Lwt.t =
+  let$! spaces = Queries.list_own_spaces conn in
+  Lwt.return (List.filter_map Space_uri.parse_space spaces)
+
 let list_blobs ?(cursor = "") conn space ~limit : Cid.t list Lwt.t =
   let$! cids =
     Queries.list_blobs
@@ -1138,6 +1258,24 @@ let list_spaces ?authority ?space_type ?(cursor = "") conn ~limit :
          in
          {uri; repo; space_rev} )
        rows )
+
+(* how many spaces end for everyone in them if this account is deleted. that has to work
+   without knowing it too, so it's 0 if the account's database can't be read *)
+let count_own_spaces did : int Lwt.t =
+  let count conn =
+    let open Lwt_result.Syntax in
+    let* tables = User_store.Queries.count_tables ~name:"space" conn in
+    if tables = 0 then Lwt.return_ok 0 else Queries.count_spaces conn
+  in
+  match%lwt User_store.peek did count with
+  | Ok count ->
+      Lwt.return count
+  | Error _ ->
+      Lwt.return 0
+  | exception (Lwt.Canceled as exn) ->
+      Lwt.reraise exn
+  | exception _ ->
+      Lwt.return 0
 
 let assert_authority tx (space : Space_uri.space) =
   if not (Space_uri.is_space space && space.authority = tx.store.did) then
@@ -1242,6 +1380,12 @@ let delete_space tx space : bool Lwt.t =
           tx.conn
       in
       Lwt.return_true
+
+(* spaces that were deleted are remembered as if that was now. for an account that was
+   deactivated, because nobody could find out about it until then *)
+let renew_deletions conn : unit Lwt.t =
+  let$! () = Queries.renew_deletions ~deleted_at:(Util.Time.now_ms ()) conn in
+  Lwt.return_unit
 
 (* deletes everything about the account's own repo in someone else's space, for when it's
    gone on the server that it's moving from *)
@@ -2031,6 +2175,30 @@ let renew_writers tx space ~latest : unit Lwt.t =
   | Some rev ->
       renew ~cursor:"" ~upto:rev (max latest (Some rev))
 
+(* tells the apps that are registered for a space which had the rev [before] about the last
+   one of its changes since. that shows them if they've missed others, and they ask for all
+   of them *)
+let add_last_update tx space ~before : unit Lwt.t =
+  let$! latest =
+    Queries.list_latest_writers
+      ~space:(Space_uri.space_to_string space)
+      ~limit:2 tx.conn
+  in
+  let is_new ({space_rev; _} : writer) = Some space_rev > before in
+  ( match List.map writer_of_row latest with
+  | writer :: rest when is_new writer ->
+      let previous =
+        match rest with
+        | [other] when is_new other ->
+            Some other.space_rev
+        | _ ->
+            before
+      in
+      add_update tx space writer ~previous
+  | _ ->
+      () ) ;
+  Lwt.return_unit
+
 (* makes [writers], which are sorted by their dids, the only ones of a space. [latest] is
    the last rev that the space had on the other server.
 
@@ -2144,22 +2312,7 @@ let import_writers ?(keep_after = "") tx (space : Space_uri.space) ~latest
   if Option.is_some duplicate then
     Errors.invalid_request ~name:"InvalidSpaceMeta"
       "two writers have the same spaceRev" ;
-  let$! latest = Queries.list_latest_writers ~space:uri ~limit:2 conn in
-  (* apps that are registered here only need to hear of the last change. it shows them if
-     they've missed others, and they ask for all of them *)
-  let is_new ({space_rev; _} : writer) = Some space_rev > before in
-  ( match List.map writer_of_row latest with
-  | writer :: rest when is_new writer ->
-      let previous =
-        match rest with
-        | [other] when is_new other ->
-            Some other.space_rev
-        | _ ->
-            before
-      in
-      add_update tx space writer ~previous
-  | _ ->
-      () ) ;
+  let%lwt () = add_last_update tx space ~before in
   match own_repo with
   | None ->
       Lwt.return_unit
@@ -2177,3 +2330,83 @@ let import_writers ?(keep_after = "") tx (space : Space_uri.space) ~latest
           known
       then Lwt.return_unit
       else put_writer tx space ~did:space.authority ~rev ~data
+
+(* what's only kept for a while. see retention.ml. everything here is done a bit at a
+   time, so that the account's other requests don't have to wait for long *)
+
+type outdated =
+  | Log  (** operations of the account's own repo in a space *)
+  | Removed_writers
+  | Deleted_space
+
+(* everything with a rev before this is from before [ms]. tids can't be from before 1970 *)
+let rev_at ms =
+  Mist.Tid.of_timestamp_ms ~clockid:0 (Int64.of_int (Int.max 0 ms))
+
+(* the spaces that have something in them which isn't needed anymore: operations with a rev
+   before [log_start], writers that were removed by [removed_by], and spaces that were
+   deleted by [deleted_by]. this is also for databases that aren't up to date *)
+let list_outdated ~log_start ~removed_by ~deleted_by conn :
+    ((string * outdated) list, Caqti_error.t) Lwt_result.t =
+  let open Lwt_result.Syntax in
+  let* tables = User_store.Queries.count_tables ~name:"space_op" conn in
+  if tables = 0 then Lwt.return_ok []
+  else
+    let* rows =
+      Queries.list_outdated ~log_start ~removed_by
+        ~removed_by_rev:(rev_at removed_by) ~deleted_by
+        ~deleted_by_rev:(rev_at deleted_by) conn
+    in
+    Lwt.return_ok
+      (List.map
+         (fun (space, kind) ->
+           ( space
+           , match kind with
+             | "log" ->
+                 Log
+             | "writers" ->
+                 Removed_writers
+             | _ ->
+                 Deleted_space ) )
+         rows )
+
+(* forgets at most [limit] operations with a rev before [before], starting with the oldest
+   ones. whoever would need them has to read the whole repo. returns whether there are
+   more *)
+let forget_ops tx space ~before ~limit : bool Lwt.t =
+  let space = Space_uri.space_to_string space in
+  let$! last = Queries.get_nth_op ~space ~before ~n:limit tx.conn in
+  match last with
+  | Some (rev, idx) ->
+      let$! () = Queries.delete_ops_upto ~space ~rev ~idx tx.conn in
+      Lwt.return_true
+  | None ->
+      let$! () = Queries.delete_ops_before ~space ~before tx.conn in
+      Lwt.return_false
+
+(* forgets at most [limit] writers that were removed by [removed_by], in the order of their
+   dids. returns the last one if there can be more, which the next call goes on after *)
+let forget_removed_writers ?(cursor = "") tx space ~removed_by ~limit :
+    string option Lwt.t =
+  assert_authority tx space ;
+  let space = Space_uri.space_to_string space in
+  let$! dids =
+    Queries.list_removed_writers ~space ~after:cursor ~removed_by
+      ~removed_by_rev:(rev_at removed_by) ~limit tx.conn
+  in
+  let$! () = Queries.delete_writers ~space ~dids:(json_strings dids) tx.conn in
+  Lwt.return
+    ( if List.compare_length_with dids limit < 0 then None
+      else Mist.Util.last dids )
+
+(* forgets that there was a space, if it was deleted by [deleted_by]. returns false if it
+   wasn't, or if it exists again. if its rev is from later than that, it's still needed,
+   because the space would start with an earlier one if it was made again *)
+let forget_deleted_space tx space ~deleted_by : bool Lwt.t =
+  assert_authority tx space ;
+  let$! deleted =
+    Queries.delete_deleted_space
+      ~uri:(Space_uri.space_to_string space)
+      ~deleted_by ~deleted_by_rev:(rev_at deleted_by) tx.conn
+  in
+  Lwt.return (Option.is_some deleted)

@@ -41,8 +41,8 @@ let handler =
           | Some (_, None) -> (
             match%lwt
               Archive.open_large store space
-                ?address:(Common.reader_address ctx) ~check_account:(fun () ->
-                  Common.check_account ctx ~did:repo )
+                ?address:(Common.reader_address ctx) ~check_access:(fun () ->
+                  Common.assert_can_still_read ctx space ~repo )
             with
             | None ->
                 Common.repo_not_found repo
