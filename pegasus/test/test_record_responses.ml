@@ -739,6 +739,14 @@ let test_too_large db store () =
   let%lwt () = put store (rkey 98) (text 3) in
   nothing_left () ; Lwt.return_unit
 
+(* whether the connection is closed instead of ending the response like a complete one *)
+let is_cut_off response =
+  match Dream.field response Util.Http.response_failed with
+  | Some failed ->
+      not (Lwt.is_sleeping failed)
+  | None ->
+      false
+
 (* a page ends when its account is deactivated *)
 let test_deactivated db store () =
   let%lwt () = put store (rkey 98) (text 900_000) in
@@ -754,12 +762,11 @@ let test_deactivated db store () =
   in
   let is_whole response =
     let%lwt body = Dream.body response in
-    Lwt.return
-      ( match Yojson.Safe.from_string body with
-      | _ ->
-          true
-      | exception _ ->
-          false )
+    let is_json =
+      match Yojson.Safe.from_string body with _ -> true | exception _ -> false
+    in
+    check bool "is cut off" (not is_json) (is_cut_off response) ;
+    Lwt.return is_json
   in
   let%lwt () =
     Lwt_list.iter_s

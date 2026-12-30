@@ -2430,6 +2430,14 @@ let test_replaced_versions db =
   no_turns_left () ;
   Lwt.return_unit
 
+(* whether the connection is closed instead of ending the response like a complete one *)
+let is_cut_off response =
+  match Dream.field response Util.Http.response_failed with
+  | Some failed ->
+      not (Lwt.is_sleeping failed)
+  | None ->
+      false
+
 let test_changes_while_sending db =
   let%lwt () = put_big db big >|= ignore in
   let reader = get_credential lobby in
@@ -2443,7 +2451,11 @@ let test_changes_while_sending db =
     ; ("listRecords", in_repo lobby [])
     ; ("listRepoOps", in_repo lobby []) ]
   in
-  let whole response = Dream.body response >|= whole_or_none in
+  let whole response =
+    let%lwt body = Dream.body response >|= whole_or_none in
+    check bool "is cut off" (body = None) (is_cut_off response) ;
+    Lwt.return body
+  in
   (* nobody can get half of one version and half of another, or go on once the account is
      deactivated *)
   let%lwt () =
@@ -2546,6 +2558,10 @@ let test_access_ends db =
     ( Fun.const headers
     , fun () -> Data_store.revoke_token db ~did ~jti:(jti (token headers)) )
   in
+  let new_password =
+    ( Fun.const (my_headers ())
+    , fun () -> Data_store.update_password ~did ~password:"another one" db )
+  in
   let app_signed_out =
     ( (fun target ->
         auth_headers
@@ -2594,6 +2610,9 @@ let test_access_ends db =
             (Printf.sprintf "%s: all of %s" name method_)
             expected
             (Option.is_some (whole_or_none body)) ;
+          check bool
+            (Printf.sprintf "%s: %s is cut off" name method_)
+            (not expected) (is_cut_off response) ;
           Lwt.return_unit
         in
         let%lwt responses = Lwt_list.map_s start methods in
@@ -2609,6 +2628,7 @@ let test_access_ends db =
       [ ("revoked", revoked)
       ; ("expired", expired ())
       ; ("signed out", signed_out)
+      ; ("new password", new_password)
       ; ("app", app_signed_out) ]
   in
   Hashtbl.remove Oauth.Dpop.revocation_cache did ;

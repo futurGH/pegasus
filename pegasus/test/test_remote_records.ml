@@ -106,6 +106,17 @@ let fetches ~max_size ~pds ~did ~collection rkey =
   works (fun () ->
       Remote_record.fetch_up_to ~max_size ~pds ~did ~collection ~rkey )
 
+(* whether the connection is closed instead of ending the response like a complete one *)
+let is_cut_off response =
+  match Dream.field response Util.Http.response_failed with
+  | Some failed ->
+      not (Lwt.is_sleeping failed)
+  | None ->
+      false
+
+(* only has this part of the response *)
+exception Cut_off of string
+
 (* what getRecord answers for a record on the other server *)
 let get_record db rkey =
   let target =
@@ -118,6 +129,7 @@ let get_record db rkey =
   in
   let%lwt body = Dream.body response in
   let content_type = Dream.header response "Content-Type" in
+  if is_cut_off response then raise (Cut_off body) ;
   Lwt.return (Dream.status_to_int (Dream.status response), content_type, body)
 
 let has_lexicon ~did nsid =
@@ -202,10 +214,14 @@ let test_other_server pds () =
       ; "half" ]
   in
   (* it isn't known at the start that this is too large *)
-  let%lwt _, _, body = get_record db "chunked-6000000" in
-  check bool "never whole" true
-    (String.length body < 5 * 1024 * 1024 && body.[String.length body - 1] = 'x') ;
-  Lwt.return_unit
+  match%lwt get_record db "chunked-6000000" with
+  | exception Cut_off body ->
+      check bool "never whole" true
+        ( String.length body < 5 * 1024 * 1024
+        && body.[String.length body - 1] = 'x' ) ;
+      Lwt.return_unit
+  | _ ->
+      fail "too large, but it isn't cut off"
 
 (* a server that sends [responses] as they are, by the name of the record, and then waits
    for the other side to close the connection. counts those that are still open *)
@@ -319,33 +335,35 @@ let test_not_records _ () =
     in
     wait 200
   in
-  let check_record (rkey, _) f =
-    let%lwt status, _, body = get_record db rkey in
-    f status body ; all_closed rkey
-  in
   let is_json body =
     match Yojson.Safe.from_string body with _ -> true | exception _ -> false
   in
   let%lwt () =
     Lwt_list.iter_s
-      (fun ((rkey, _) as record) ->
-        check_record record (fun status body ->
-            check int (rkey ^ ": status") 200 status ;
-            check bool (rkey ^ ": body") true (body = whole) ) )
+      (fun (rkey, _) ->
+        let%lwt status, _, body = get_record db rkey in
+        check int (rkey ^ ": status") 200 status ;
+        check bool (rkey ^ ": body") true (body = whole) ;
+        all_closed rkey )
       good
   in
   let%lwt () =
     Lwt_list.iter_s
-      (fun ((rkey, _) as record) ->
-        check_record record (fun status body ->
-            check int (rkey ^ ": status") 500 status ;
-            check bool (rkey ^ ": body") true (is_json body) ) )
+      (fun (rkey, _) ->
+        let%lwt status, _, body = get_record db rkey in
+        check int (rkey ^ ": status") 500 status ;
+        check bool (rkey ^ ": body") true (is_json body) ;
+        all_closed rkey )
       bad
   in
   Lwt_list.iter_s
-    (fun ((rkey, _) as record) ->
-      check_record record (fun _ body ->
-          check bool (rkey ^ " isn't whole") false (is_json body) ) )
+    (fun (rkey, _) ->
+      match%lwt get_record db rkey with
+      | exception Cut_off body ->
+          check bool (rkey ^ " isn't whole") false (is_json body) ;
+          all_closed rkey
+      | _ ->
+          failf "%s isn't cut off" rkey )
     ends_badly
 
 let create_account db ~did ~name =
