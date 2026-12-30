@@ -1228,27 +1228,29 @@ let test_unknown_spaces db =
            it does, they aren't here, because this PDS doesn't have them \
            turned on." ] )
       (is_complete, notices) ;
-    (* the person was asked about some of them already, and wants to try again *)
+    (* some of them are known from when this server had spaces *)
     let uri = "at:space/" ^ did ^ "/com.example.forum/one" in
     let%lwt store = User_store.connect did in
     let%lwt () =
       Space.Store.transact store (fun {conn; _} ->
-          let%lwt () =
-            Space.Moving.put_listed conn
-              ~move:(Spaces.current_move state)
-              ~now:1
-              [{uri; repo= No_repo; space_rev= None}]
-          in
-          Space.Moving.put_problem conn ~uri ~now:1 Spaces.spaces_off )
+          Space.Moving.put_listed conn
+            ~move:(Spaces.current_move state)
+            ~now:1
+            [{uri; repo= No_repo; space_rev= None}] )
     in
     let state =
       {state with spaces= {state.spaces with step= To_list; unlisted= None}}
     in
     let%lwt outcome, state = copy state in
-    check bool "has to be asked again" true
+    check bool "has to be asked" true
       ( outcome = Some_failed
       && state.spaces.step = Blocked
       && state.spaces.unlisted = None ) ;
+    let%lwt {groups; _} = Spaces.describe_problems state db in
+    check (list string) "says why" [Spaces.spaces_off]
+      (List.map
+         (fun ({reason; _} : Frontend.MigratePage.space_group) -> reason)
+         groups ) ;
     let%lwt spaces = Spaces.accept_problems state db |> Lwt.map Result.get_ok in
     let%lwt outcome, state = copy {state with spaces} ~is_last:true in
     check bool "went on" true (outcome = All_copied) ;
