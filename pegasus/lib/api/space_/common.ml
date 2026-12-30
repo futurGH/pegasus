@@ -104,20 +104,6 @@ let parse_cid cid : Cid.t =
   | Error _ ->
       Errors.invalid_request "invalid cid"
 
-(* has to be called with each record on a page. others get their turn in between, since
-   large records take a while *)
-let pauses () : bytes option -> unit Lwt.t =
-  let unpaused = ref 0 in
-  fun data ->
-    unpaused := !unpaused + Option.fold data ~none:0 ~some:Bytes.length ;
-    if !unpaused < 65536 then Lwt.return_unit
-    else (
-      unpaused := 0 ;
-      Lwt.pause () )
-
-let record_to_yojson data =
-  Mist.Lex.repo_record_to_yojson (Mist.Lex.of_cbor data)
-
 (* for methods that change who is a member *)
 let check_member_dids dids =
   let max_length = 100 in
@@ -219,9 +205,10 @@ let reader_address (ctx : Xrpc.context) =
 (* calls [f] with the store that has [repo], to read from it. that's for the account
    itself, and for those who the space's authority gave a credential. to anyone else,
    it's as if the account had no repo in the space. [not_found] is raised if the account
-   isn't here *)
-let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
-    (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
+   isn't here. [takes_turn] is false for a request that has had one already, and only
+   goes on *)
+let with_repo ?(not_found = repo_not_found) ?(takes_turn = true)
+    (ctx : Xrpc.context) space ~repo (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
   check_did repo ;
   match ctx.auth with
   | SpaceCredential credential ->
@@ -232,21 +219,38 @@ let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
       then
         Errors.invalid_request ~name:"InvalidCredential"
           "the space credential is for something else" ;
+      let read () =
+        match%lwt Data_store.get_actor_by_identifier repo ctx.db with
+        | Some {deactivated_at= None; _} ->
+            Lwt.bind (User_store.connect repo) f
+        | Some _ ->
+            Errors.invalid_request ~name:"RepoDeactivated"
+              ("repository " ^ repo ^ " is deactivated")
+        | None ->
+            not_found repo
+      in
       let address = Util.request_network ctx.req in
-      Space.Turns.with_turn ~did:repo ~address (fun () ->
-          match%lwt Data_store.get_actor_by_identifier repo ctx.db with
-          | Some {deactivated_at= None; _} ->
-              Lwt.bind (User_store.connect repo) f
-          | Some _ ->
-              Errors.invalid_request ~name:"RepoDeactivated"
-                ("repository " ^ repo ^ " is deactivated")
-          | None ->
-              not_found repo )
+      if takes_turn then Space.Turns.with_turn ~did:repo ~address read
+      else read ()
   | _ ->
       let did = Auth.get_authed_did_exn ctx.auth in
       if repo <> did then repo_not_found repo ;
       assert_scope ctx space ReadOwnRepo ;
       Lwt.bind (User_store.connect did) f
+
+(* for Record_response. [find] says which record each key is for, like in
+   [Store.read_records], and [view] what's sent for it *)
+
+let read_records_with conn space ~find ~view ~always ~max_size keys =
+  Store.read_records conn space (List.map find keys) ~always ~max_size
+  |> Lwt.map (Record_response.view_all view keys)
+
+let read_records ctx space ~repo ~find ~view : 'key Record_response.read =
+ fun ~on_start ~always ~max_size keys ->
+  with_repo ctx space ~repo ~takes_turn:false (fun store ->
+      Store.read store (fun conn ->
+          on_start () ;
+          read_records_with conn space ~find ~view ~always ~max_size keys ) )
 
 (* for reads that take a while. raises an exception if they have to end, because the
    account was deleted, or deactivated and someone else is reading *)

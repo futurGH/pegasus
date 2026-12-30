@@ -294,6 +294,20 @@ let use_pool ?(timeout = 60.0) pool
       gave_up := true ;
       Lwt.reraise exn
 
+(* the first rows of a query, for as long as [f] returns true for each of them. the rows
+   after that aren't read, however many there are *)
+let take_while (module Db : Rapper_helper.CONNECTION) query parameters
+    ~(f : 'row -> bool) : ('row list, Caqti_error.t) Lwt_result.t =
+  let exception Enough in
+  let rows = ref [] in
+  let add row () =
+    if f row then rows := row :: !rows else raise_notrace Enough
+  in
+  let%lwt result =
+    try%lwt Db.fold query add parameters () with Enough -> Lwt.return_ok ()
+  in
+  Lwt.return (Result.map (fun () -> List.rev !rows) result)
+
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)
 let transact ?(immediate = false) conn fn : ('a, 'e) Lwt_result.t =

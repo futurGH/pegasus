@@ -1,19 +1,25 @@
-(* the value of a record from the repo's pds, for records referenced by users or apps. if that's
-   this server, it's read directly, since our own hostname might resolve to a private address here.
-   fails if it's longer than [max_size] bytes as json *)
+(* records referenced by users or apps, from the repo's pds *)
+
+open Lexicons.Com.Atproto.Repo.GetRecord.Main
+
+(* the value of a record, for our own use. if the repo is on this server, it's read
+   directly, since our own hostname might resolve to a private address here. fails if it's
+   longer than [max_size] bytes as json *)
 let fetch_up_to ~max_size ~pds ~did ~collection ~rkey =
   if pds = Env.host_endpoint then
-    let%lwt repo = Repository.load ~ensure_active:true did in
-    match%lwt Repository.get_record repo (collection ^ "/" ^ rkey) with
-    | Some {value; _} ->
-        let value = Repository.Lex.repo_record_to_yojson value in
-        if String.length (Yojson.Safe.to_string value) > max_size then
-          failwith "record is too large" ;
-        Lwt.return value
+    let%lwt {db; _} = Repository.load ~ensure_active:true did in
+    match%lwt
+      User_store.get_small_record db (collection ^ "/" ^ rkey) ~max_size
+    with
+    | Some data ->
+        let json = Cbor_json.create data in
+        let out = Buffer.create 4096 in
+        Cbor_json.write json out ~max_length:(max_size + 1) ;
+        if Buffer.length out > max_size then failwith "record is too large" ;
+        Lwt.return (Json_input.of_existing_string (Buffer.contents out))
     | None ->
-        failwith "record not found"
+        failwith "record not found, or it's too large"
   else
-    let open Lexicons.Com.Atproto.Repo.GetRecord.Main in
     let module Xrpc = Util.Http.Make_public_xrpc (struct
       let max_size = max_size
     end) in
@@ -26,4 +32,69 @@ let fetch_up_to ~max_size ~pds ~did ~collection ~rkey =
     in
     Lwt.return value
 
-let fetch = fetch_up_to ~max_size:Util.Http.max_record_size
+(* how much is read before the response starts. it's only parsed if that's all of it *)
+let max_parsed = 128 * 1024
+
+(* the start of a response, and whether that's all of it *)
+let read_start ({body; _} : Util.Http.exchange) : (string * bool) Lwt.t =
+  let chunks = Cohttp_lwt.Body.to_stream body in
+  let buffer = Buffer.create 4096 in
+  let rec read () =
+    if Buffer.length buffer > max_parsed then
+      Lwt.return (Buffer.contents buffer, false)
+    else
+      match%lwt Lwt_stream.get chunks with
+      | Some chunk ->
+          Buffer.add_string buffer chunk ;
+          read ()
+      | None ->
+          Lwt.return (Buffer.contents buffer, true)
+  in
+  read ()
+
+(* answers with what another server has. fails if it doesn't have the record *)
+let respond ~pds ~did ~collection ~rkey : Dream.response Lwt.t =
+  let max_size = Util.Http.max_record_size in
+  let uri =
+    Uri.with_query'
+      (Uri.with_path (Uri.of_string pds) ("/xrpc/" ^ nsid))
+      [("repo", did); ("collection", collection); ("rkey", rkey)]
+  in
+  let headers = Http.Header.of_list [("Accept", "application/json")] in
+  let with_timeout f = Lwt_unix.with_timeout 30. f in
+  let%lwt ({response; close; _} as exchange) =
+    with_timeout (fun () ->
+        Util.Http.start ~public_only:true ~max_size ~headers `GET uri )
+  in
+  try%lwt
+    let status = Http.Status.to_int (Http.Response.status response) in
+    if status < 200 || status > 299 then
+      failwith ("unexpected status " ^ string_of_int status) ;
+    let content_length =
+      match Cohttp.Response.encoding response with
+      | Fixed length when Int64.compare length (Int64.of_int max_size) > 0 ->
+          failwith "record is too large"
+      | Fixed length ->
+          [("Content-Length", Int64.to_string length)]
+      | _ ->
+          []
+    in
+    match%lwt with_timeout (fun () -> read_start exchange) with
+    | json, true -> (
+      match output_of_yojson (Json_input.of_existing_string json) with
+      | Ok record ->
+          output_to_yojson record |> Yojson.Safe.to_string |> Dream.json
+      | Error e ->
+          failwith e )
+    | first, false ->
+        if not (String.starts_with ~prefix:"{" (String.trim first)) then
+          failwith "expected an object" ;
+        (* parsing something of this size takes a while. the client has to do that anyway *)
+        Util.Http.pass_on exchange ~first
+          ~headers:
+            ( ("Content-Type", Dream.application_json)
+            :: ("X-Content-Type-Options", "nosniff")
+            :: content_length )
+  with exn ->
+    let%lwt () = close () in
+    Lwt.reraise exn

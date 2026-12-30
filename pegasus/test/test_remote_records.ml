@@ -15,12 +15,16 @@ let nested levels = String.make levels '[' ^ String.make levels ']'
 (* the name of a record says what it's like *)
 let value rkey =
   match String.split_on_char '-' rkey with
-  | ["size"; size] ->
+  | [("size" | "chunked"); size] ->
       Printf.sprintf {|{"text":"%s"}|} (String.make (int_of_string size) 'x')
   | ["depth"; levels] ->
       nested (int_of_string levels)
   | _ ->
       {|{"text":"short"}|}
+
+let whole_record rkey =
+  Printf.sprintf {|{"uri":"at://%s/com.example.record/%s","value":%s}|} did rkey
+    (value rkey)
 
 let client_path = "/client-metadata.json"
 
@@ -34,10 +38,32 @@ let routes =
                host client_path ) )
     ; Dream.get "/xrpc/com.atproto.repo.getRecord" (fun req ->
           let rkey = Option.get (Dream.query req "rkey") in
-          Dream.json
-            (Printf.sprintf
-               {|{"uri":"at://%s/com.example.record/%s","value":%s}|} did rkey
-               (value rkey) ) ) ]
+          let answer = String.split_on_char '-' rkey in
+          let json = whole_record rkey in
+          match answer with
+          | ["chunked"; _] ->
+              Dream.stream (fun stream ->
+                  let rec write i =
+                    if i >= String.length json then Lwt.return_unit
+                    else
+                      let length = min 50_000 (String.length json - i) in
+                      let%lwt () =
+                        Dream.write stream (String.sub json i length)
+                      in
+                      let%lwt () = Dream.flush stream in
+                      write (i + length)
+                  in
+                  write 0 )
+          | ["page"; size] ->
+              Dream.html ("<p>" ^ String.make (int_of_string size) 'x')
+          | ["error"; size] ->
+              Dream.json ~status:`Bad_Request
+                (Printf.sprintf {|{"error":"RecordNotFound","message":"%s"}|}
+                   (String.make (int_of_string size) 'x') )
+          | ["half"] ->
+              Dream.json (String.sub json 0 20)
+          | _ ->
+              Dream.json json ) ]
 
 let serve () =
   let socket = Unix.socket PF_INET SOCK_STREAM 0 in
@@ -76,8 +102,23 @@ let cache_did did endpoint =
 let works f =
   match%lwt f () with _ -> Lwt.return_true | exception _ -> Lwt.return_false
 
-let fetches ~pds ~did ~collection rkey =
-  works (fun () -> Remote_record.fetch ~pds ~did ~collection ~rkey)
+let fetches ~max_size ~pds ~did ~collection rkey =
+  works (fun () ->
+      Remote_record.fetch_up_to ~max_size ~pds ~did ~collection ~rkey )
+
+(* what getRecord answers for a record on the other server *)
+let get_record db rkey =
+  let target =
+    Printf.sprintf
+      "/xrpc/com.atproto.repo.getRecord?repo=%s&collection=com.example.record&rkey=%s"
+      did rkey
+  in
+  let%lwt response =
+    Api.Repo.GetRecord.handler ({req= Dream.request ~target ""; db} : Xrpc.init)
+  in
+  let%lwt body = Dream.body response in
+  let content_type = Dream.header response "Content-Type" in
+  Lwt.return (Dream.status_to_int (Dream.status response), content_type, body)
 
 let has_lexicon ~did nsid =
   Lwt.map Result.is_ok (Lexicon_resolver.fetch_lexicon ~did ~nsid)
@@ -89,25 +130,6 @@ let check_all name f expected =
       check bool (name ^ ": " ^ rkey) is_ok result ;
       Lwt.return_unit )
     expected
-
-let test_other_server pds () =
-  let%lwt () =
-    check_all "record"
-      (fetches ~pds ~did ~collection:"com.example.record")
-      [ ("short", true)
-      ; ("size-1000000", true)
-      ; ("size-6000000", false)
-      ; ("depth-256", true)
-      ; ("depth-4999", true)
-      ; ("depth-5001", false)
-      ; ("depth-2000000", false) ]
-  in
-  check_all "lexicon" (has_lexicon ~did)
-    [ ("short", true)
-    ; ("size-500000", true)
-    ; ("size-600000", false)
-    ; ("depth-2000000", false)
-    ; ("short", true) ]
 
 let open_db () =
   let path = Filename.temp_file "pegasus-records-test" ".db" in
@@ -121,6 +143,69 @@ let open_db () =
   let%lwt () = Migrations.run_migrations Data_store db in
   Data_store.pool := Some db ;
   Lwt.return db
+
+let test_other_server pds () =
+  let%lwt () =
+    check_all "record"
+      (fetches ~max_size:200_000 ~pds ~did ~collection:"com.example.record")
+      [ ("short", true)
+      ; ("size-190000", true)
+      ; ("size-210000", false)
+      ; ("depth-256", true)
+      ; ("depth-4999", true)
+      ; ("depth-5001", false) ]
+  in
+  let%lwt () =
+    check_all "lexicon" (has_lexicon ~did)
+      [ ("short", true)
+      ; ("size-500000", true)
+      ; ("size-600000", false)
+      ; ("depth-2000000", false)
+      ; ("short", true) ]
+  in
+  let%lwt db = open_db () in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun rkey ->
+        let%lwt status, content_type, body = get_record db rkey in
+        check int (rkey ^ ": status") 200 status ;
+        check (option string) (rkey ^ ": type") (Some Dream.application_json)
+          content_type ;
+        (* too long to print *)
+        check bool (rkey ^ ": body") true (body = whole_record rkey) ;
+        Lwt.return_unit )
+      [ "short"
+      ; "size-100000"
+      ; "size-131072"
+      ; "size-1000000"
+      ; "size-5000000"
+      ; "chunked-10"
+      ; "chunked-100000"
+      ; "chunked-1000000"
+      ; "chunked-5000000"
+      ; "depth-4999" ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun rkey ->
+        let%lwt status, _, body = get_record db rkey in
+        check int (rkey ^ ": status") 500 status ;
+        check string (rkey ^ ": error") "RecordNotFound"
+          Yojson.Safe.(from_string body |> Util.member "error" |> Util.to_string) ;
+        Lwt.return_unit )
+      [ "size-6000000"
+      ; "depth-5001"
+      ; "page-10"
+      ; "page-1000000"
+      ; "error-10"
+      ; "error-1000000"
+      ; "half" ]
+  in
+  (* it isn't known at the start that this is too large *)
+  let%lwt _, _, body = get_record db "chunked-6000000" in
+  check bool "never whole" true
+    (String.length body < 5 * 1024 * 1024 && body.[String.length body - 1] = 'x') ;
+  Lwt.return_unit
 
 let create_account db ~did ~name =
   let signing_key, _ = Kleidos.K256.generate_keypair () in
@@ -152,7 +237,7 @@ let test_own_account _ () =
              ; value=
                  Yojson.Safe.from_string (value rkey)
                  |> Repository.Lex.repo_record_of_yojson |> Result.get_ok } )
-         ["short"; "size-500000"; "size-600000"] )
+         ["short"; "size-500000"; "size-600000"; "size-600001"] )
       None
   in
   let%lwt () =
@@ -163,8 +248,9 @@ let test_own_account _ () =
       ; ("missing", false) ]
   in
   check_all "record"
-    (fetches ~pds:Env.host_endpoint ~did:own_did ~collection:lexicon_collection)
-    [("short", true); ("size-600000", true)]
+    (fetches ~max_size:600_048 ~pds:Env.host_endpoint ~did:own_did
+       ~collection:lexicon_collection )
+    [("short", true); ("size-600000", true); ("size-600001", false)]
 
 (* an app can ask for one of the accounts that someone is signed in with *)
 let test_login_hint endpoint () =

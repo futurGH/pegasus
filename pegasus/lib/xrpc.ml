@@ -403,7 +403,7 @@ let service_proxy ?lxm ?aud (ctx : context) =
             , Dream.header ctx.req "atproto-accept-labelers" )
           ; ("authorization", Some ("Bearer " ^ jwt)) ]
       in
-      let%lwt {response= res; body; close} =
+      let%lwt ({response= res; _} as exchange) =
         try%lwt
           let%lwt send =
             match Dream.method_ ctx.req with
@@ -430,28 +430,9 @@ let service_proxy ?lxm ?aud (ctx : context) =
         Log.err (fun log ->
             log "error when proxying to %s: %s" (Uri.to_string uri)
               (Http.Status.to_string res.status) ) ;
-      Util.Http.stream
+      Util.Http.pass_on exchange
         ~status:(Dream.int_to_status (Http.Status.to_int res.status))
         ~headers:(forwarded_headers res)
-        (fun stream ->
-          let chunks = Body.to_stream body in
-          (* how long the client may take to make room for the next chunk *)
-          let write_timeout = 120. in
-          let rec forward () =
-            match%lwt Lwt_stream.get chunks with
-            | None ->
-                Lwt.return_unit
-            | Some chunk ->
-                let%lwt () =
-                  Lwt_unix.with_timeout write_timeout (fun () ->
-                      let%lwt () = Dream.write stream chunk in
-                      Dream.flush stream )
-                in
-                (* lets everyone else have a turn when chunks keep arriving *)
-                let%lwt () = Lwt.pause () in
-                forward ()
-          in
-          Lwt.finalize forward close )
   | Error e ->
       Log.err (fun log -> log "error when resolving destination service: %s" e) ;
       Errors.internal_error ~msg:"failed to resolve destination service" ()

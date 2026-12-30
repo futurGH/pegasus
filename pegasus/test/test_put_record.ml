@@ -403,6 +403,7 @@ let test_reads_odd_records =
       let%lwt () = put "4" (map [("file", map [("$type", `String "blob")])]) in
       let%lwt records = read_records db collection in
       let link = Cid.to_string (Cid.create Raw Bytes.empty) in
+      (* with their properties in the order that they're stored in *)
       check
         (list (pair string string))
         "records"
@@ -411,7 +412,7 @@ let test_reads_odd_records =
         ; ("2", {|{"v":null}|})
         ; ( "3"
           , Printf.sprintf
-              {|{"file":{"$type":"blob","mimeType":"a/b","ref":{"$link":"%s"},"size":null}}|}
+              {|{"file":{"ref":{"$link":"%s"},"size":null,"$type":"blob","mimeType":"a/b"}}|}
               link )
         ; ("4", {|{"file":{"$type":"blob"}}|}) ]
         ( List.map

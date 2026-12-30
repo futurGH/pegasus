@@ -223,10 +223,6 @@ end)
 (* records can be up to 1 MB, and take up more space as json *)
 let max_record_size = 5 * 1024 * 1024
 
-module Public_xrpc = Make_public_xrpc (struct
-  let max_size = max_record_size
-end)
-
 (* whether a page of another website sent this request. browsers say so, others don't
    need to *)
 let is_from_another_site req =
@@ -287,6 +283,33 @@ let stream ?status ?headers handler =
           ~abort:(Stream.abort body) )
        Stream.no_writer ) ;
   Lwt.return res
+
+(* sends the rest of a response from another service as it arrives, after [first]. raises
+   an exception if it isn't complete, or the client doesn't keep up *)
+let pass_on ?status ?headers ?(first = "") ({body; close; _} : exchange) =
+  stream ?status ?headers (fun stream ->
+      let chunks = Cohttp_lwt.Body.to_stream body in
+      let write chunk =
+        (* how long the client may take to make room for the next chunk *)
+        Lwt_unix.with_timeout 120. (fun () ->
+            let%lwt () = Dream.write stream chunk in
+            Dream.flush stream )
+      in
+      let rec forward () =
+        match%lwt Lwt_stream.get chunks with
+        | None ->
+            Lwt.return_unit
+        | Some chunk ->
+            let%lwt () = write chunk in
+            (* lets everyone else have a turn when chunks keep arriving *)
+            let%lwt () = Lwt.pause () in
+            forward ()
+      in
+      Lwt.finalize
+        (fun () ->
+          let%lwt () = if first = "" then Lwt.return_unit else write first in
+          forward () )
+        close )
 
 let max_body_size : int Dream.field = Dream.new_field ()
 

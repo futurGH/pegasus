@@ -37,7 +37,15 @@ let stop turn =
     turn.is_running <- false ;
     turn.turns.running <-
       List.filter (fun owner -> owner <> turn.owner) turn.turns.running ;
+    (* everyone else goes first now, however much more this owner has to do *)
+    let own, others =
+      List.partition (fun (owner, _) -> owner = turn.owner) turn.turns.waiting
+    in
+    turn.turns.waiting <- others @ own ;
     start_next turn.turns )
+
+let count_waiting turns ~owner =
+  List.length (List.filter (fun (other, _) -> other = owner) turns.waiting)
 
 let with_turn turns ~owner (f : turn -> 'a Lwt.t) : 'a Lwt.t =
   let turn = {turns; owner; is_running= false} in

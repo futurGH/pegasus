@@ -48,6 +48,24 @@ let test_order () =
   let%lwt _ = Lwt.all [a; a2; b; b2; c] in
   nothing_left turns ; Lwt.return_unit
 
+(* someone who has a lot to do doesn't keep others waiting for all of it *)
+let test_many_from_one () =
+  let turns = Turns.create ~max:1 in
+  let started = ref [] in
+  let start = start_work turns started in
+  let greedy = List.init 5 (fun _ -> start "a") in
+  let other, stop_other = start "b" in
+  let another, stop_another = start "c" in
+  List.iter (fun (_, stop) -> Lwt.wakeup stop ()) greedy ;
+  Lwt.wakeup stop_other () ;
+  Lwt.wakeup stop_another () ;
+  let%lwt _ = Lwt.all (other :: another :: List.map fst greedy) in
+  let%lwt () =
+    check_started "one of them, and then the others" started
+      ["a"; "b"; "c"; "a"; "a"; "a"; "a"]
+  in
+  nothing_left turns ; Lwt.return_unit
+
 let test_errors () =
   let turns = Turns.create ~max:1 in
   let fail_with f =
@@ -133,6 +151,7 @@ let () =
   run "turns"
     [ ( "turns"
       , [ test "order" test_order
+        ; test "many from one owner" test_many_from_one
         ; test "errors" test_errors
         ; test "waiting" test_waiting
         ; test "many" test_many ] ) ]

@@ -2,6 +2,7 @@
  (names
   test_cid
   test_dag_cbor
+  test_cbor_json
   test_car
   test_lthash
   test_star

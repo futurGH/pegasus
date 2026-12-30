@@ -7,22 +7,32 @@ let handler =
         Lwt_result.catch @@ fun () -> Xrpc.resolve_repo_did ctx input.repo
       in
       match input_did with
-      | Ok input_did -> (
+      | Ok input_did ->
           let uri =
             Util.Syntax.make_at_uri ~repo:input_did ~collection:input.collection
               ~rkey:input.rkey ~fragment:None
           in
           let%lwt repo = Repository.load ~ensure_active:true input_did in
           let path = input.collection ^ "/" ^ input.rkey in
-          match%lwt Repository.get_record repo path with
-          | Some {cid; value; _}
-            when input.cid = None || input.cid = Some (Cid.to_string cid) ->
-              Dream.json @@ Yojson.Safe.to_string
-              @@ output_to_yojson
-                   { uri
-                   ; cid= Some (Cid.to_string cid)
-                   ; value= Repository.Lex.repo_record_to_yojson value }
-          | _ ->
+          let view _ (record : User_store.Types.block option) =
+            match record with
+            | Some {cid; _}
+              when input.cid = None || input.cid = Some (Cid.to_string cid) ->
+                output_to_yojson
+                  {uri; cid= Some (Cid.to_string cid); value= `Null}
+                |> Record_response.entry_of_json ?record
+                |> Option.some
+            | _ ->
+                None
+          in
+          let%lwt entries =
+            Util.Sqlite.use_pool repo.db.db (fun conn ->
+                Record_response.read_repo_with conn view [path] ~always:0
+                  ~max_size:Record_response.max_small )
+          in
+          Record_response.create ctx [path] ~entries
+            ~read:(Record_response.read_repo repo.db view)
+          |> Record_response.respond ~not_found:(fun () ->
               Errors.invalid_request ~name:"RecordNotFound"
                 ("could not find record " ^ uri) )
       | Error _ -> (
@@ -55,14 +65,9 @@ let handler =
             Errors.internal_error ~name:"RecordNotFound"
               ~msg:("could not resolve user " ^ input.repo)
               () ;
-          let client = Hermes.make_client ~service:pds () in
           try%lwt
-            let%lwt record =
-              Util.Http.Public_xrpc.query client nsid
-                (params_to_yojson {input with repo= input_did; cid= None})
-                output_of_yojson
-            in
-            record |> output_to_yojson |> Yojson.Safe.to_string |> Dream.json
+            Remote_record.respond ~pds ~did:input_did
+              ~collection:input.collection ~rkey:input.rkey
           with _ ->
             Errors.internal_error ~name:"RecordNotFound"
               ~msg:

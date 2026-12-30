@@ -1256,8 +1256,8 @@ let test_own_records () =
      cache_did own_did ~service_id:"#atproto_pds"
        ~service_endpoint:Env.host_endpoint ;
      let fetch rkey =
-       Remote_record.fetch ~pds:Env.host_endpoint ~did:own_did
-         ~collection:"app.example.thing" ~rkey
+       Remote_record.fetch_up_to ~max_size:1000 ~pds:Env.host_endpoint
+         ~did:own_did ~collection:"app.example.thing" ~rkey
      in
      let%lwt value = fetch "self" in
      check string "value" "local"
