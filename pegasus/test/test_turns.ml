@@ -23,7 +23,7 @@ let check_started name started expected =
   Lwt.return_unit
 
 let nothing_left (turns : Turns.t) =
-  check (list string) "nobody has a turn" [] turns.running ;
+  check int "nobody has a turn" 0 (List.length turns.running) ;
   check int "nobody waits" 0 (List.length turns.waiting)
 
 let test_order () =
@@ -110,6 +110,43 @@ let test_groups () =
   nothing_left turns ;
   Lwt.return_unit
 
+(* some turns are always left for others *)
+let test_limits () =
+  let turns = Turns.create_with_limits ~max:4 ~max_of_owner:2 ~max_of_group:3 in
+  let started = ref [] in
+  let start (owner, group) =
+    let turn = Turns.create_turn turns ~owner ~group in
+    Lwt.async (fun () ->
+        let%lwt () = Turns.start turn in
+        started := owner :: !started ;
+        Lwt.return_unit ) ;
+    turn
+  in
+  let check_started = Fun.flip check_started started in
+  let first = List.map start [("a1", "a"); ("a1", "a"); ("a1", "a")] in
+  let%lwt () = check_started "two of an owner" ["a1"; "a1"] in
+  let more = List.map start [("a2", "a"); ("a2", "a"); ("a3", "a")] in
+  let%lwt () = check_started "three of a group" ["a1"; "a1"; "a2"] in
+  check bool "nobody could start" false (Turns.is_wanted (List.nth more 1)) ;
+  check bool "one could" true (Turns.is_wanted (List.hd first)) ;
+  let other = start ("b", "b") in
+  let%lwt () = check_started "one is left" ["a1"; "a1"; "a2"; "b"] in
+  let another = start ("c", "c") in
+  started := [] ;
+  let%lwt () = check_started "now there's none" [] in
+  check bool "wanted by another one" true (Turns.is_wanted other) ;
+  Turns.stop (List.hd first) ;
+  let%lwt () = check_started "another one" ["c"] in
+  Turns.stop other ;
+  let%lwt () = check_started "the next one of the group" ["c"; "a2"] in
+  Turns.stop (List.hd more) ;
+  let%lwt () = check_started "and the last ones" ["c"; "a2"; "a3"] in
+  Turns.stop (List.nth first 1) ;
+  let%lwt () = check_started "of all" ["c"; "a2"; "a3"; "a1"] in
+  List.iter Turns.stop ((another :: first) @ more) ;
+  nothing_left turns ;
+  Lwt.return_unit
+
 (* whoever keeps a turn without needing it learns that others do *)
 let test_wanted () =
   let turns = Turns.create ~max:2 in
@@ -185,13 +222,17 @@ let test_waiting () =
         Turns.while_reading turn stream
         |> Lwt_seq.iter_s (fun item ->
             (* nobody else is doing anything while this is *)
-            check (list string) "has its turn" ["a"] turns.running ;
+            check
+              (list (pair string string))
+              "has its turn"
+              [("a", "a")]
+              turns.running ;
             step item ;
             Lwt.pause () ) )
   in
   let%lwt () = settle () in
   check (list string) "waits for more" ["first"] !steps ;
-  check (list string) "without a turn" [] turns.running ;
+  check int "without a turn" 0 (List.length turns.running) ;
   let other, stop = start_work turns steps "b" in
   let%lwt () = settle () in
   Lwt.wakeup arrive () ;
@@ -233,6 +274,7 @@ let () =
       , [ test "order" test_order
         ; test "many from one owner" test_many_from_one
         ; test "groups" test_groups
+        ; test "limits" test_limits
         ; test "wanted" test_wanted
         ; test "errors" test_errors
         ; test "waiting" test_waiting

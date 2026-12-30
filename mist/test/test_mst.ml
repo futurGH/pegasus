@@ -1234,6 +1234,187 @@ let test_stream_with_missing_nodes () =
   | exception Mst.Missing_node _ ->
       Lwt.return_ok ()
 
+(* reading a node one entry after the other has to find the same as decoding all of it *)
+let test_node_reader () =
+  let decode node =
+    let ({l; e} : Mst.node_raw) = Mst.decode_block_raw node in
+    (l, List.map (fun ({p; k; v; t} : Mst.entry_raw) -> (p, k, v, t)) e)
+  in
+  let read node =
+    let left, first = Mist.Node_reader.read_left node in
+    let rec entries = function
+      | None ->
+          []
+      | Some offset ->
+          let ({p; k; v; t; next} : Mist.Node_reader.entry) =
+            Mist.Node_reader.read_entry node offset
+          in
+          (p, k, v, t) :: entries next
+    in
+    (left, entries first)
+  in
+  let result f node =
+    match f node with
+    | found ->
+        Some found
+    | exception (Invalid_argument _ | Not_found | Failure _) ->
+        None
+  in
+  let link () =
+    Cid.create Dcbor (Bytes.of_string (string_of_int (Random.bits ())))
+  in
+  let maybe_link () : Dag_cbor.value =
+    if Random.bool () then `Link (link ()) else `Null
+  in
+  (* what isn't known has to be ignored, whatever it is *)
+  let rec other depth : Dag_cbor.value =
+    match Random.int (if depth = 0 then 8 else 10) with
+    | 0 ->
+        `Null
+    | 1 ->
+        `Boolean (Random.bool ())
+    | 2 ->
+        `Integer (Int64.of_int (Random.int 100_000 - 50_000))
+    | 3 ->
+        `Integer 9_007_199_254_740_991L
+    | 4 ->
+        `Float 1.5
+    | 5 ->
+        `Bytes (Bytes.make (Random.int 300) 'b')
+    | 6 ->
+        `String (String.make (Random.int 300) 's')
+    | 7 ->
+        `Link (link ())
+    | 8 ->
+        `Array (Array.init (Random.int 4) (fun _ -> other (depth - 1)))
+    | _ ->
+        `Map (map depth [])
+  and map depth known =
+    let others =
+      List.filter_map
+        (fun name ->
+          if depth > 0 && Random.int 10 = 0 then Some (name, other (depth - 1))
+          else None )
+        ["a"; "ee"; "kk"; "m"; "z"; "$type"]
+    in
+    Dag_cbor.String_map.of_seq (List.to_seq (known @ others))
+  in
+  let entry () : Dag_cbor.value =
+    let k =
+      Bytes.make (Random.int (if Random.int 5 = 0 then 700 else 30)) 'k'
+    in
+    `Map
+      (map 3
+         [ ("p", `Integer (Int64.of_int (Random.int 400)))
+         ; ("k", `Bytes k)
+         ; ("v", `Link (link ()))
+         ; ("t", maybe_link ()) ] )
+  in
+  let node () =
+    let count = Random.int (if Random.int 5 = 0 then 300 else 5) in
+    `Map
+      (map 3
+         ( ("e", `Array (Array.init count (fun _ -> entry ())))
+         :: (if Random.int 10 = 0 then [] else [("l", maybe_link ())]) ) )
+    |> Dag_cbor.encode
+  in
+  let same = ref 0 and refused = ref 0 and only_read = ref 0 in
+  for _ = 1 to 300 do
+    let node = node () in
+    if read node <> decode node then Alcotest.fail "found something else" ;
+    for _ = 1 to 30000 / Bytes.length node do
+      let node = Bytes.copy node in
+      let node =
+        if Random.int 4 = 0 then
+          Bytes.sub node 0 (Random.int (Bytes.length node))
+        else (
+          Bytes.set_uint8 node (Random.int (Bytes.length node)) (Random.int 256) ;
+          node )
+      in
+      match (result read node, result decode node) with
+      | Some found, Some expected ->
+          if found <> expected then Alcotest.fail "found something else" ;
+          incr same
+      | None, None ->
+          incr refused
+      (* it doesn't look at everything that it leaves out *)
+      | Some _, None ->
+          incr only_read
+      | None, Some (_, entries)
+        when List.exists (fun (p, _, _, _) -> p < 0) entries ->
+          incr refused
+      | None, Some _ ->
+          Alcotest.fail "can't read a node"
+    done
+  done ;
+  if !same < 1000 || !refused < 1000 || !only_read * 20 > !refused then
+    Alcotest.failf "%d the same, %d refused, %d not refused" !same !refused
+      !only_read ;
+  (* these have to be refused, wherever the mistake is *)
+  let check_refused name node =
+    Alcotest.(check bool) name true (result read node = None)
+  in
+  let cid = link () in
+  let entry =
+    `Map
+      (Dag_cbor.String_map.of_list
+         [ ("p", `Integer 0L)
+         ; ("k", `Bytes (Bytes.of_string "a.b.c/d"))
+         ; ("v", `Link cid)
+         ; ("t", `Null) ] )
+  in
+  let node entries =
+    `Map (Dag_cbor.String_map.of_list [("e", `Array entries); ("l", `Link cid)])
+    |> Dag_cbor.encode
+  in
+  let whole = node [|entry; entry|] in
+  Alcotest.(check int) "entries" 2 (List.length (snd (read whole))) ;
+  for length = 0 to Bytes.length whole - 1 do
+    check_refused "cut off" (Bytes.sub whole 0 length)
+  done ;
+  check_refused "longer" (Bytes.cat whole (Bytes.make 1 '\x00')) ;
+  check_refused "other entries" (node [|entry; `Integer 5L; entry|]) ;
+  check_refused "no entries at all"
+    (Dag_cbor.encode (`Map (Dag_cbor.String_map.of_list [("l", `Link cid)]))) ;
+  (* the first property of several with the same name counts *)
+  let with_another (value : Dag_cbor.value) name other =
+    let encoded = Dag_cbor.encode value in
+    Bytes.set_uint8 encoded 0 (Bytes.get_uint8 encoded 0 + 1) ;
+    Bytes.concat Bytes.empty
+      [ encoded
+      ; Dag_cbor.encode (`String name)
+      ; Dag_cbor.encode (other : Dag_cbor.value) ]
+  in
+  let check_first name node =
+    if read node <> decode node then Alcotest.failf "another %s" name
+  in
+  let node = `Map (Dag_cbor.String_map.of_list [("e", `Array [|entry|])]) in
+  check_first "e" (with_another node "e" (`Array [|entry; entry|])) ;
+  check_first "l"
+    (with_another
+       (`Map
+          (Dag_cbor.String_map.of_list [("e", `Array [||]); ("l", `Link cid)])
+       )
+       "l"
+       (`Link (link ())) ) ;
+  let nested depth =
+    let rec nest depth value : Dag_cbor.value =
+      if depth = 0 then value else nest (depth - 1) (`Array [|value|])
+    in
+    with_another node "other" (nest depth `Null)
+  in
+  check_first "nested" (nested 1000) ;
+  check_refused "nested too deep" (nested 6000) ;
+  let start = Bytes.sub (Dag_cbor.encode node) 0 4 in
+  List.iter
+    (fun (name, other) ->
+      check_first name (Bytes.cat start (with_another entry name other)) )
+    [ ("p", `Integer 1L)
+    ; ("k", `Bytes (Bytes.of_string "other"))
+    ; ("v", `Link (link ()))
+    ; ("t", `Link (link ())) ] ;
+  Lwt.return_ok ()
+
 (* a stream has to go on after any item, also if it gets fewer nodes than it asked for *)
 let test_stream_positions () =
   let store = Storage.Memory_blockstore.create () in
@@ -1324,7 +1505,19 @@ let test_stream_positions () =
       | Cons (_, rest) ->
           skip (n - 1) rest
   in
-  let stream = Mem_mst.to_ordered_stream mst in
+  let get_blocks cids =
+    let%lwt {blocks; missing} =
+      Storage.Memory_blockstore.get_blocks store cids
+    in
+    let copies =
+      Storage.Block_map.entries blocks
+      |> List.map (fun (cid, data) -> (cid, Bytes.copy data))
+    in
+    Lwt.return
+      ( {blocks= Storage.Block_map.of_seq (List.to_seq copies); missing}
+        : Storage.Block_map.with_missing )
+  in
+  let stream = Mem_mst.to_ordered_stream mst ~get_blocks in
   let%lwt () =
     Lwt_list.iter_s
       (fun n ->
@@ -1376,6 +1569,8 @@ let () =
             (fun () -> run_test test_stream_with_missing_nodes )
         ; test_case "stream goes on after any item" `Quick (fun () ->
               run_test test_stream_positions )
+        ; test_case "reads nodes one entry at a time" `Quick (fun () ->
+              run_test test_node_reader )
         ; test_case "missing node is an error" `Quick (fun () ->
               run_test test_missing_node_is_an_error )
         ; test_case "insertion splits two layers down" `Quick (fun () ->

@@ -698,28 +698,35 @@ let open_for_export did : (t * (unit -> unit Lwt.t)) Lwt.t =
 
 (* reading a repo to send it takes turns, but not sending it. queries in several threads
    at once slow each other down, and everything else that needs the database. two at once
-   hardly do, and keep a slow disk busy enough *)
-let export_turns = Lwt_pool.create 2 Lwt.return
+   hardly do, and keep a slow disk busy enough.
+
+   that's how many one network can have. there's one more, so that others don't have to wait
+   for it *)
+let export_turns =
+  Util.Turns.create_with_limits ~max:3 ~max_of_owner:2 ~max_of_group:2
 
 (* single records and blocks don't have to wait for whole repos *)
-let lookup_turns = Lwt_pool.create 2 Lwt.return
+let lookup_turns =
+  Util.Turns.create_with_limits ~max:8 ~max_of_owner:6 ~max_of_group:6
 
-(* in seconds. an export that needs longer goes on without a turn. otherwise a file
-   that can't be read for a while would hold up all others *)
-let max_export_turn = 1.
-
-let with_export_turn ?(turns = export_turns) f =
-  let%lwt result =
-    Lwt_pool.use turns (fun () ->
-        let result = f () in
-        let is_done =
-          try%lwt Lwt.map ignore (Lwt.no_cancel result)
-          with _ -> Lwt.return_unit
-        in
-        let%lwt () = Lwt.pick [is_done; Lwt_unix.sleep max_export_turn] in
-        Lwt.return (fun () -> result) )
+(* a turn of someone at [ip]. what needs longer than [max_time] seconds goes on without it.
+   otherwise a database that can't be read for a while would hold up all others *)
+let with_turn turns ~max_time ip f =
+  let turn =
+    Util.Turns.create_turn turns ~owner:(Util.network_of_ip ip)
+      ~group:(Util.network_of_ip ip ~bits:48)
   in
-  result ()
+  let%lwt () = Util.Turns.start turn in
+  let result = Lwt.apply f () in
+  let is_done =
+    try%lwt Lwt.map ignore (Lwt.no_cancel result) with _ -> Lwt.return_unit
+  in
+  let%lwt () = Lwt.pick [is_done; Lwt_unix.sleep max_time] in
+  Util.Turns.stop turn ; result
+
+let with_export_turn ?(ip = "") f = with_turn export_turns ~max_time:1. ip f
+
+let with_lookup_turn ?(ip = "") f = with_turn lookup_turns ~max_time:0.25 ip f
 
 (* a CAR file is read in parts, however large it is. each part has as many blocks as fit
    into this many bytes, or a single one that's larger *)
@@ -740,16 +747,17 @@ type car_item =
    about how many bytes it takes to keep the ones that follow *)
 type 'position car_items = (car_item * 'position * (unit -> int)) Lwt_seq.t
 
-(* where to go on reading. [next] doesn't have to be kept, it can also be found again with
-   the position *)
-type 'position place =
-  { position: 'position
-  ; mutable next: 'position car_items option
-  ; mutable size: int  (** of [next], in bytes *) }
+type 'position next =
+  { items: 'position car_items
+  ; size: int  (** about how many bytes it takes to keep them *)
+  ; is_read: bool  (** none of them has to be read from the database *) }
 
-let forget_next place =
-  place.next <- None ;
-  place.size <- 0
+(* where to go on reading. what's [next] doesn't have to be kept, it can also be found
+   again with the position *)
+type 'position place = {position: 'position; mutable next: 'position next option}
+
+let size_of_place place =
+  Option.fold place.next ~none:0 ~some:(fun {size; _} -> size)
 
 type 'position part =
   { chunks: bytes list
@@ -800,9 +808,12 @@ let take_batch (items : 'position car_items) =
 
 (* [t] has to be loaded for reading. blocks that aren't there are left out, once
    [on_missing] has returned *)
-let read_part ?turns t ~on_missing
+let read_part t ~in_turn ~on_missing
     ~(items_after : 'position -> 'position car_items) (place : 'position place)
     : 'position part Lwt.t =
+  let is_read =
+    Option.fold place.next ~none:false ~some:(fun {is_read; _} -> is_read)
+  in
   let buffer = Buffer.create min_chunk_size and chunks = ref [] in
   let size = ref 0 and blocks = ref 0 in
   let end_chunk () =
@@ -856,9 +867,10 @@ let read_part ?turns t ~on_missing
           (fun size (item, _, _) -> size + size_of_item item)
           (held ()) rest
       in
-      let next = Lwt_seq.append (Lwt_seq.of_list rest) items in
+      let items = Lwt_seq.append (Lwt_seq.of_list rest) items in
       (* 1,000 for what's needed even if there's nothing in it *)
-      end_part (Some {position; next= Some next; size= size + 1000})
+      let next = {items; size= size + 1000; is_read} in
+      end_part (Some {position; next= Some next})
     in
     let rec add position = function
       | [] ->
@@ -891,29 +903,30 @@ let read_part ?turns t ~on_missing
     in
     add position batch
   in
-  with_export_turn ?turns (fun () ->
-      User_store.with_open_reader t.db (fun () ->
-          (* not any earlier, so that it can still be dropped while this waits for a
-             turn *)
-          let items =
-            match place.next with
-            | Some items ->
-                items
-            | None ->
-                items_after place.position
-          in
-          forget_next place ;
-          read_batches place.position items ) )
+  let read_all () =
+    (* not any earlier, so that it can still be dropped while this waits for a turn *)
+    let items =
+      match place.next with
+      | Some {items; _} ->
+          items
+      | None ->
+          items_after place.position
+    in
+    place.next <- None ;
+    read_batches place.position items
+  in
+  if is_read then read_all ()
+  else in_turn (fun () -> User_store.with_open_reader t.db read_all)
 
 type export_position =
   | Start
   | Commit
   | Tree of Mist.Mst.position option  (** none if it's before the tree *)
 
-(* all of an active account's repo. it can always be read to the end if [t] is from
-   [open_for_export], unless the account imports another repo, or replaces so much of it
-   that not all of that can be kept *)
-let export t : export_position car =
+(* all of an active account's repo, for someone at [ip]. it can always be read to the end
+   if [t] is from [open_for_export], unless the account imports another repo, or replaces
+   so much of it that not all of that can be kept *)
+let export ?ip t : export_position car =
   let root, commit = commit_of t in
   let commit_block = get_commit_block (root, commit) in
   let mst : Mst.t = {blockstore= t.db; root= commit.data} in
@@ -950,11 +963,12 @@ let export t : export_position car =
             in
             (item, Tree (Some after), held) )
   in
-  { start= {position= Start; next= None; size= 0}
-  ; read= read_part t ~on_missing ~items_after }
+  { start= {position= Start; next= None}
+  ; read= read_part t ~in_turn:(with_export_turn ?ip) ~on_missing ~items_after
+  }
 
-let export_car t : Car.stream =
-  let {start; read} = export t in
+let export_car ?ip t : Car.stream =
+  let {start; read} = export ?ip t in
   Lwt_seq.unfold_lwt
     (function
       | Some place ->
@@ -965,9 +979,9 @@ let export_car t : Car.stream =
     (Some start)
   |> Lwt_seq.flat_map Lwt_seq.of_list
 
-(* a CAR file with the commit and these blocks. [known] are ones that were read already,
-   and are only kept until something else needs the memory *)
-let blocks_car ?known t (cids : Cid.t list) : int car =
+(* a CAR file with the commit and these blocks, for someone at [ip]. [known] has all of
+   them if they were read already. it's only kept until something else needs the memory *)
+let blocks_car ?ip ?known t (cids : Cid.t list) : int car =
   let root, commit = commit_of t in
   let commit_block = get_commit_block (root, commit) in
   (* the whole cids take six times as much, and clients can be slow *)
@@ -980,32 +994,31 @@ let blocks_car ?known t (cids : Cid.t list) : int car =
           Block (root, commit_block)
       | n -> (
           let cid = Cid.decode cids.(n - 2) in
-          match Block_map.get cid known with
+          match Option.bind known (Block_map.get cid) with
           | Some data ->
               Block (cid, data)
           | None ->
               Stored cid )
     in
-    let held () = Block_map.byte_size known in
+    let held () = Option.fold known ~none:0 ~some:Block_map.byte_size in
     Seq.init (Array.length cids + 2) Fun.id
     |> Seq.drop position
     |> Seq.map (fun n -> (item n, n + 1, held))
     |> Lwt_seq.of_seq
   in
-  let start =
-    match known with
-    | Some known ->
-        { position= 0
-        ; next= Some (items_after known 0)
-        ; size= Block_map.byte_size known + 1000 }
-    | None ->
-        {position= 0; next= None; size= 0}
+  let next =
+    Option.map
+      (fun blocks ->
+        { items= items_after known 0
+        ; size= Block_map.byte_size blocks + 1000
+        ; is_read= true } )
+      known
   in
-  { start
+  { start= {position= 0; next}
   ; read=
-      read_part t ~turns:lookup_turns
+      read_part t ~in_turn:(with_lookup_turn ?ip)
         ~on_missing:(fun _ -> Lwt.fail Commit_replaced)
-        ~items_after:(items_after Block_map.empty) }
+        ~items_after:(items_after None) }
 
 (* which of these blocks an account doesn't have *)
 let find_missing_blocks t cids : Cid.t list Lwt.t =
@@ -1015,14 +1028,14 @@ let find_missing_blocks t cids : Cid.t list Lwt.t =
 
 (* a CAR file with what proves that an active account's repo has a certain record at
    [path], or nothing at all: the commit, the nodes of the tree from the root down, and the
-   record. the function has to be called at the end, like the one of [load_for_reading] *)
-let prove_record did path : (int car * (unit -> unit Lwt.t)) Lwt.t =
-  let prove t =
-    let commit_cid, commit = commit_of t in
-    let is_missing cid =
-      let%lwt () = check_missing t ~commit:commit_cid cid in
-      failwith (Cid.to_string cid ^ " is missing from the repo of " ^ t.did)
-    in
+   record. [t] has to be from [load_for_reading] *)
+let prove_record ?ip t path : int car Lwt.t =
+  let commit_cid, commit = commit_of t in
+  let is_missing cid =
+    let%lwt () = check_missing t ~commit:commit_cid cid in
+    failwith (Cid.to_string cid ^ " is missing from the repo of " ^ t.did)
+  in
+  let prove () =
     match%lwt Mst.find_with_path {blockstore= t.db; root= commit.data} path with
     | None, nodes ->
         Lwt.return nodes
@@ -1042,20 +1055,9 @@ let prove_record did path : (int car * (unit -> unit Lwt.t)) Lwt.t =
     | exception Mist.Mst.Missing_node cid ->
         is_missing cid
   in
-  let rec go attempts =
-    let%lwt t, stop = load_for_reading did in
-    match%lwt with_export_turn ~turns:lookup_turns (fun () -> prove t) with
-    | proof ->
-        let known = Block_map.of_seq (List.to_seq proof) in
-        Lwt.return (blocks_car t ~known (List.map fst proof), stop)
-    | exception Commit_replaced when attempts > 1 ->
-        let%lwt () = stop () in
-        go (attempts - 1)
-    | exception exn ->
-        let%lwt () = stop () in
-        Lwt.reraise exn
-  in
-  go 3
+  let%lwt proof = with_lookup_turn ?ip prove in
+  let known = Block_map.of_seq (List.to_seq proof) in
+  Lwt.return (blocks_car t ?ip ~known (List.map fst proof))
 
 (* the keys that a repo that's being imported can be signed with *)
 type signing_keys =
@@ -1117,8 +1119,7 @@ let add_linked_blobs blobs conn : Cid.t list Lwt.t =
             Lwt_list.map_s
               (fun (path, data) ->
                 let%lwt () = pause () in
-                Lwt.return
-                  (List.map (fun cid -> (path, cid)) (find_links data)) )
+                Lwt.return (List.map (fun cid -> (path, cid)) (find_links data)) )
               records
             |> Lwt.map List.concat
           in
@@ -1262,9 +1263,7 @@ let import_car ?(signing_keys = published_signing_keys)
       let$! blobs = User_store.Queries.list_referenced_blobs conn in
       let dropped = List.filter (Fun.negate (is_one_of blobs)) old_blobs in
       let$! unused = User_store.Queries.list_unused_blobs conn in
-      let%lwt unused =
-        add_linked_blobs (List.rev_append dropped unused) conn
-      in
+      let%lwt unused = add_linked_blobs (List.rev_append dropped unused) conn in
       (* an older copy doesn't say that anything was deleted, and a newer one can
          still replace it. neither does one from a host that the account has left,
          unless it isn't active here yet *)

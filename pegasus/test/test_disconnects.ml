@@ -443,7 +443,7 @@ let connect_slow () =
 
 let rec wait_until_same ?last f =
   let value = f () in
-  if last = Some value then Lwt.return value
+  if last = Some value && value > 0 then Lwt.return value
   else
     let%lwt () = Lwt_unix.sleep 0.3 in
     wait_until_same ~last:value f
@@ -647,7 +647,7 @@ let test_turns =
       check_no_readers () ;
       Lwt.return_unit )
 
-(* only two read from the database at the same time, unless they take long *)
+(* a network only reads from the database twice at the same time, unless that takes long *)
 let test_two_turns =
   with_repo (fun () ->
       let promise, resolver = Lwt.wait () in
@@ -656,12 +656,14 @@ let test_two_turns =
             Repository.with_export_turn (fun () ->
                 Lwt.map (fun () -> i) promise ) )
       in
-      let download =
+      let start ?ip () =
         let%lwt repo = Repository.load did in
-        let stream = Repository.export_car repo in
-        Lwt_seq.iter ignore stream
+        Repository.export_car ?ip repo |> Lwt_seq.iter ignore
       in
-      let%lwt () = Lwt_unix.sleep 0.5 in
+      let download = start () in
+      let%lwt () =
+        Lwt_unix.with_timeout 0.5 (fun () -> start ~ip:"10.0.0.1" ())
+      in
       Alcotest.(check bool) "has to wait" true (Lwt.is_sleeping download) ;
       let%lwt () = Lwt_unix.with_timeout 5. (fun () -> download) in
       Alcotest.(check bool)

@@ -16,9 +16,7 @@ type 'position t =
   ; kept: Util.Read_ahead.t }
 
 let keep t =
-  let size_of_place =
-    Option.fold ~none:0 ~some:(fun (place : _ Repository.place) -> place.size)
-  in
+  let size_of_place = Option.fold ~none:0 ~some:Repository.size_of_place in
   Util.Read_ahead.keep t.kept
     ( match !(t.part) with
     | Some part ->
@@ -30,7 +28,7 @@ let create ({start; read} : 'position Repository.car) =
   let place = ref (Some start) and part = ref None in
   let drop () =
     part := None ;
-    Option.iter Repository.forget_next !place
+    Option.iter (fun (place : _ Repository.place) -> place.next <- None) !place
   in
   let t =
     {read; place; part; sent= 0; size= 0; kept= Util.Read_ahead.create ~drop}
@@ -81,23 +79,51 @@ let rec next_piece t : string option Lwt.t =
   | None, None ->
       Lwt.return_none
 
-(* [prepare] returns the CAR file. [close] is called at the end, also if something
-   fails. a response that has started is cut off if the repo of [did] can't be read
-   anymore *)
-let respond ~did ~close prepare : Dream.response Lwt.t =
-  let rec send stream t = function
+(* another repo can take the place of the one of an account at any time, and an unfinished
+   response can't go on with that. but it's no problem before anything was sent *)
+let max_attempts = 3
+
+(* [load] is for reading the repo of [did], and has to return a function that's called at
+   the end, also if something fails. [prepare] returns the CAR file. a response that has
+   started is cut off if the repo can't be read anymore *)
+let respond ~did ~load prepare : Dream.response Lwt.t =
+  let rec start attempt =
+    let%lwt repo, close = load did in
+    let kept = ref None in
+    match%lwt
+      let%lwt car = prepare repo in
+      let t = create car in
+      kept := Some t ;
+      let%lwt first = next_piece t in
+      Lwt.return (t, first)
+    with
+    | t, first ->
+        Lwt.return (t, first, close)
+    | exception exn -> (
+        Option.iter forget !kept ;
+        let%lwt () = close () in
+        match exn with
+        | Repository.Commit_replaced when attempt < max_attempts ->
+            Log.info (fun log ->
+                log "the repo of %s was replaced, reading the new one" did ) ;
+            start (attempt + 1)
+        | _ ->
+            Lwt.reraise exn )
+  in
+  let%lwt t, first, close = start 1 in
+  let rec send stream = function
     | Some piece ->
         let%lwt () = Dream.write stream piece in
         let%lwt next = next_piece t in
-        send stream t next
+        send stream next
     | None ->
         Lwt.return_unit
   in
-  let send_all t first stream =
+  let send_all stream =
     let%lwt () =
       Lwt.finalize
         (fun () ->
-          try%lwt send stream t first
+          try%lwt send stream first
           with
           | ( Repository.Commit_replaced
             | Errors.InvalidRequestError ("RepoNotFound", _) ) as exn
@@ -110,19 +136,6 @@ let respond ~did ~close prepare : Dream.response Lwt.t =
     in
     Dream.close stream
   in
-  match%lwt
-    let%lwt car = prepare () in
-    let t = create car in
-    match%lwt next_piece t with
-    | first ->
-        Lwt.return (t, first)
-    | exception exn ->
-        forget t ; Lwt.reraise exn
-  with
-  | t, first ->
-      Util.Http.stream
-        ~headers:[("Content-Type", "application/vnd.ipld.car")]
-        (send_all t first)
-  | exception exn ->
-      let%lwt () = close () in
-      Lwt.reraise exn
+  Util.Http.stream
+    ~headers:[("Content-Type", "application/vnd.ipld.car")]
+    send_all
