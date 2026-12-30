@@ -345,7 +345,8 @@ let test_migration_page db =
   let%lwt () =
     match%lwt
       Api.Account_.Migrate.create_account ~email:"moving@example.invalid"
-        ~handle:"moving.invalid" ~password:"test-only" ~did ~invite_code
+        ~handle:"moving.invalid" ~password:"test-only" ~did
+        ~invite_code:(String.uppercase_ascii invite_code)
         ~service_auth_token:
           (Jwt.generate_service_jwt ~did ~aud:Env.did
              ~lxm:"com.atproto.server.createAccount" ~signing_key:old_host_key )
@@ -357,6 +358,8 @@ let test_migration_page db =
     | Error e ->
         fail e
   in
+  let%lwt invite = Data_store.get_invite ~code:invite_code db in
+  check int "uses the invite" 0 (Option.get invite).remaining ;
   let%lwt used = account_keys db did in
   check keys "has the reserved keys" reserved used ;
   let%lwt rows = reserved_keys db in

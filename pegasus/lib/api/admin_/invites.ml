@@ -50,7 +50,7 @@ let post_handler =
                   in
                   let code =
                     if String.length new_code > 0 then new_code
-                    else Server.CreateInviteCode.generate_code did
+                    else Server.CreateInviteCode.generate_code ()
                   in
                   match%lwt Data_store.get_invite ~code ctx.db with
                   | Some _ ->

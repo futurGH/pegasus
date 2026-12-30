@@ -12,8 +12,10 @@ end
 
 (* /public is served with max-age=86400, which browsers and any CDN in front of
    the PDS honour, so a deploy could keep serving the old client for a day.
-   the server sets this at startup to a URL carrying a hash of the bundle. *)
+   the server sets these at startup to URLs carrying a hash of the file. *)
 let client_script = ref "/public/client.js"
+
+let stylesheet = ref "/public/index.css"
 
 (* json for use inside a <script>, where the html parser would otherwise act on
    any tags in it. "<" can only appear within json strings *)
@@ -28,7 +30,8 @@ let render_page ?status ?title (type props)
   let page_data = Printf.sprintf "window.__PAGE__ = {props: %s};" props_json in
   let app = Template.make (Template.makeProps ~props ()) in
   let page =
-    Frontend.Layout.make ?title ~favicon:Env.favicon_url ~children:app ()
+    Frontend.Layout.make ?title ~favicon:Env.favicon_url ~stylesheet:!stylesheet
+      ~children:app ()
   in
   Http_.stream ?status
     ~headers:[("Content-Type", "text/html")]

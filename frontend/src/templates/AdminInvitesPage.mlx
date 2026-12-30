@@ -86,6 +86,7 @@ let[@react.component] make
                           name="new_code"
                           label="Code (optional)"
                           placeholder="Leave empty to generate"
+                          verbatim=true
                           showIndicator=false
                           value=newCode
                           onChange=(fun e ->
@@ -136,7 +137,8 @@ let[@react.component] make
       | Some msg ->
           <div className="mb-4">
             <span className="inline-flex items-center text-mana-100 text-sm">
-              <CheckmarkIcon className="w-4 h-4 mr-2" /> (string msg)
+              <CheckmarkIcon className="w-4 h-4 mr-2 flex-shrink-0" />
+              <span className="wrap-anywhere">(string msg)</span>
             </span>
           </div>
       | None ->
@@ -169,7 +171,7 @@ let[@react.component] make
             ( List.map
                 (fun (invite : invite) ->
                   <tr key=invite.code className="contents">
-                    <td className="py-3 pr-4">
+                    <td className="py-3 pr-4 wrap-anywhere">
                       <span className="font-mono text-mana-100">
                         (string invite.code)
                       </span>
@@ -232,7 +234,7 @@ let[@react.component] make
                             className="text-lg font-serif text-mana-200 mb-2">
                             (string "edit invite code")
                           </Aria.Heading>
-                          <p className="text-mist-80 text-sm">
+                          <p className="text-mist-80 text-sm wrap-anywhere">
                             (string ("Code: " ^ invite.code))
                           </p>
                           <input
@@ -311,7 +313,7 @@ let[@react.component] make
                             type_="hidden" name="action" value="delete_invite"
                           />
                           <input type_="hidden" name="code" value=invite.code />
-                          <p className="text-mist-100">
+                          <p className="text-mist-100 wrap-anywhere">
                             (string
                                ( "Are you sure you want to delete invite code "
                                ^ invite.code ^ "?" ) )

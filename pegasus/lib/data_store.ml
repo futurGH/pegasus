@@ -178,7 +178,7 @@ module Queries = struct
       get_many
         {sql| SELECT @string{code}, @string{did}, @int{remaining}
               FROM invite_codes
-              ORDER BY code ASC
+              ORDER BY rowid DESC
               LIMIT %int{limit}
         |sql}
         record_out]
@@ -735,6 +735,16 @@ let create_invite ~code ~did ~remaining conn =
 let get_invite ~code conn =
   Util.Sqlite.use_pool conn @@ Queries.get_invite ~code
 
+(* for a code that someone typed, where a phone may have added a capital letter. a
+   code that an admin chose can have some too, so an exact match goes first *)
+let find_invite ~code conn =
+  match%lwt get_invite ~code conn with
+  | Some invite ->
+      Lwt.return_some invite
+  | None ->
+      get_invite ~code:(String.lowercase_ascii code) conn
+
+(* newest first *)
 let list_invites ?(limit = 100) conn =
   Util.Sqlite.use_pool conn @@ Queries.list_invites ~limit
 
