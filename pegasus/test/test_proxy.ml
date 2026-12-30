@@ -25,6 +25,19 @@ let services_routes =
           Dream.json ~status:`Accepted (string_of_int (String.length body)) )
     ; Dream.get "/xrpc/**" (fun req -> Dream.respond (Dream.target req)) ]
 
+let set_service did port =
+  `Assoc
+    [ ("id", `String did)
+    ; ( "service"
+      , `List
+          [ `Assoc
+              [ ("id", `String "#test_service")
+              ; ("type", `String "TestService")
+              ; ( "serviceEndpoint"
+                , `String (Printf.sprintf "http://127.0.0.1:%d" port) ) ] ] ) ]
+  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
+  |> Ttl_cache.String_cache.set Id_resolver.Did.cache did
+
 let free_port () =
   let socket = Unix.socket PF_INET SOCK_STREAM 0 in
   Unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, 0)) ;
@@ -64,7 +77,7 @@ let read_response socket =
 
 let contains = Util.str_contains
 
-let request ?(meth = "POST") ?(headers = []) () =
+let request ?(meth = "POST") ?(headers = []) ?(service = service) () =
   String.concat "\r\n"
     ( [ meth ^ " /xrpc/app.example.doThing?a=b HTTP/1.1"
       ; "Host: localhost"
@@ -153,6 +166,57 @@ let test_too_slow data rest port =
   check (list string) "passed on" [] !received ;
   Lwt_unix.close socket
 
+let read_until_closed socket =
+  let buffer = Bytes.create 10_000 in
+  let rec go received =
+    match%lwt Lwt_unix.read socket buffer 0 10_000 with
+    | 0 ->
+        Lwt.return received
+    | n ->
+        go (received ^ Bytes.sub_string buffer 0 n)
+    | exception Unix.Unix_error (ECONNRESET, _, _) ->
+        Lwt.return received
+  in
+  go ""
+
+(* a client that gets the service's answer can tell whether that's all of it *)
+let test_answer answer ~is_complete port =
+  let service_port = free_port () in
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  Lwt_unix.setsockopt socket SO_REUSEADDR true ;
+  let%lwt () =
+    Lwt_unix.bind socket (ADDR_INET (Unix.inet_addr_loopback, service_port))
+  in
+  Lwt_unix.listen socket 1 ;
+  let server =
+    let%lwt connection, _ = Lwt_unix.accept socket in
+    let%lwt _ = read_response connection in
+    let%lwt () = write connection answer in
+    let%lwt () = Lwt_unix.close connection in
+    Lwt_unix.close socket
+  in
+  let service = "did:web:answers.invalid" in
+  set_service service service_port ;
+  let%lwt client = connect port in
+  let%lwt () = write client (request ~meth:"GET" ~service ()) in
+  let%lwt () = write client "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  let hook = !Lwt.async_exception_hook in
+  Lwt.async_exception_hook := ignore ;
+  let%lwt response =
+    Lwt.finalize
+      (fun () -> Lwt_unix.with_timeout 5. (fun () -> read_until_closed client))
+      (fun () ->
+        Lwt.async_exception_hook := hook ;
+        Lwt.return_unit )
+  in
+  let%lwt () = server in
+  check bool response true
+    (String.starts_with response ~prefix:"HTTP/1.1 200 OK") ;
+  check bool response true (contains response ~affix:half) ;
+  (* the next request on the same connection is only answered after a whole response *)
+  check bool response is_complete (contains response ~affix:"healthy") ;
+  Lwt_unix.close client
+
 (* like a PDS that keeps its blobs behind a cdn *)
 let test_redirected_blob _port =
   let module Remote = Api.Account_.Migrate.Remote in
@@ -229,22 +293,15 @@ let start () =
       ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
   in
   let%lwt service_port = serve services_routes in
-  `Assoc
-    [ ("id", `String service)
-    ; ( "service"
-      , `List
-          [ `Assoc
-              [ ("id", `String "#test_service")
-              ; ("type", `String "TestService")
-              ; ( "serviceEndpoint"
-                , `String (Printf.sprintf "http://127.0.0.1:%d" service_port) )
-              ] ] ) ]
-  |> Id_resolver.Did.Document.of_yojson |> Result.get_ok
-  |> Ttl_cache.String_cache.set Id_resolver.Did.cache service ;
+  set_service service service_port ;
   Xrpc.proxy_timeout := time_limit ;
   let handler = Xrpc.service_proxy_handler db in
   serve
-    (Dream.router [Dream.get "/xrpc/**" handler; Dream.post "/xrpc/**" handler])
+    (Dream.router
+       [ Dream.get "/xrpc/**" handler
+       ; Dream.post "/xrpc/**" handler
+       ; Dream.get "/health" (fun _ ->
+             Dream.respond ~headers:[("Connection", "close")] "healthy" ) ] )
 
 let () =
   Dream.initialize_log ~enable:false () ;
@@ -268,4 +325,22 @@ let () =
         ; test "too slow" (test_too_slow (with_length () ^ half) half)
         ; test "chunks that are too slow"
             (test_too_slow (chunked () ^ half_chunked) "0\r\n\r\n") ] )
+    ; ( "answers"
+      , List.map
+          (fun (name, header, body, is_complete) ->
+            test name
+              (test_answer ~is_complete
+                 ("HTTP/1.1 200 OK\r\n" ^ header ^ "\r\n\r\n" ^ body) ) )
+          [ ("whole", "Content-Length: 1000", whole, true)
+          ; ("half", "Content-Length: 1000", half, false)
+          ; ( "whole, in chunks"
+            , "Transfer-Encoding: chunked"
+            , half_chunked ^ "0\r\n\r\n"
+            , true )
+          ; ("some chunks", "Transfer-Encoding: chunked", half_chunked, false)
+          ; ( "an error between chunks"
+            , "Transfer-Encoding: chunked"
+            , half_chunked ^ "HTTP/1.1 500 Error\r\n\r\n"
+            , false )
+          ; ("until it's closed", "Connection: close", half, true) ] )
     ; ("somewhere else", [test "blob" test_redirected_blob]) ]
