@@ -444,7 +444,8 @@ let body_chunks ~what ~max_stall ~max_duration req : bytes Lwt_seq.t =
     | exception Lwt_unix.Timeout ->
         too_slow ()
     | exception Client_gone ->
-        Errors.invalid_request (Printf.sprintf "the end of the %s is missing" what)
+        Errors.invalid_request
+          (Printf.sprintf "the end of the %s is missing" what)
   in
   next
 

@@ -583,9 +583,9 @@ let rec random_value random depth : Dag_cbor.value =
       `Link (Cid.create Dcbor (Bytes.make (int 5) 'l'))
   | 8 | 9 ->
       `Map
-        (List.init (int 6) (fun _ ->
-             ( String.make (int 3) (Char.chr (97 + int 3))
-             , random_value random (depth - 1) ) )
+        ( List.init (int 6) (fun _ ->
+              ( String.make (int 3) (Char.chr (97 + int 3))
+              , random_value random (depth - 1) ) )
         |> String_map.of_list )
   | _ ->
       `Array (Array.init (int 6) (fun _ -> random_value random (depth - 1)))

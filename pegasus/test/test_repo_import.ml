@@ -93,8 +93,7 @@ let car ?commit repo data blocks =
 
 let import ?before_replacing (repo : Repository.t) stream =
   let current = Kleidos.derive_pubkey repo.key in
-  Repository.import_car ?before_replacing repo stream
-    ~signing_keys:(fun _ ->
+  Repository.import_car ?before_replacing repo stream ~signing_keys:(fun _ ->
       Lwt.return Repository.{current; earlier= (fun () -> Lwt.return_nil)} )
 
 let import_exn ?before_replacing repo stream =
@@ -127,8 +126,7 @@ let saved (repo : Repository.t) : saved Lwt.t =
         list (t2 string string) "SELECT cid, hex(data) FROM mst ORDER BY cid"
       in
       let* records =
-        list
-          (t3 string string string)
+        list (t3 string string string)
           "SELECT path, cid, typeof(data) || hex(data) FROM records ORDER BY \
            path"
       in
@@ -152,7 +150,8 @@ let check_same name expected actual =
   check
     (list (pair string string))
     (name ^ ": blobs") expected.blobs actual.blobs ;
-  check (list string) (name ^ ": nodes") (List.map fst expected.nodes)
+  check (list string) (name ^ ": nodes")
+    (List.map fst expected.nodes)
     (List.map fst actual.nodes) ;
   (* they can be too large to show *)
   check bool (name ^ ": everything") true (expected = actual)
@@ -244,7 +243,8 @@ let test_any_order repo =
   let other_root, other_node = node [entry (path "other") other] in
   let check_commit name =
     let%lwt commit = User_store.get_commit repo.db in
-    check (option string) (name ^ ": commit in memory")
+    check (option string)
+      (name ^ ": commit in memory")
       (Option.map (fun (cid, _) -> Cid.to_string cid) commit)
       (Option.map (fun (cid, _) -> Cid.to_string cid) repo.commit) ;
     Lwt.return_unit
@@ -285,13 +285,12 @@ let test_unusual_trees repo =
          (fun (rkey, (cid, _)) -> (path rkey, Cid.to_string cid))
          expected )
       (List.map (fun (path, cid, _) -> (path, cid)) records) ;
-    check_nothing_left () ; Lwt.return_unit
+    check_nothing_left () ;
+    Lwt.return_unit
   in
   (* the second one is relative to the key before it *)
   let after = node [entry ~shared:17 "c" a; entry ~shared:17 "d" b] in
-  let both =
-    node ~left:(fst low) [entry ~right:(fst after) (path "bb") a]
-  in
+  let both = node ~left:(fst low) [entry ~right:(fst after) (path "bb") a] in
   let%lwt () =
     check_records "keys that continue the one before"
       [("a", a); ("b", b); ("bb", a); ("c", a); ("d", b)]
@@ -352,8 +351,7 @@ let test_refused repo =
            [ ("version", `Integer 1L)
            ; ("roots", `Array (Array.map (fun cid -> `Link cid) roots)) ] )
     in
-    Lwt_seq.of_list
-      (Car.Varint.encode (Bytes.length header) :: [header])
+    Lwt_seq.of_list (Car.Varint.encode (Bytes.length header) :: [header])
   in
   let cases =
     [ ( "without a node"
@@ -396,8 +394,7 @@ let test_refused repo =
       , path "a" ^ ": " )
     ; ( "a record that's nested too deep"
       , (fun () ->
-          with_record
-            (raw ("\xa1\x61a" ^ String.make 100_000 '\x81' ^ "\x00")) )
+          with_record (raw ("\xa1\x61a" ^ String.make 100_000 '\x81' ^ "\x00")) )
       , path "a" ^ ": nested more than" )
     ; ( "a tree that's too deep"
       , (fun () -> car repo (fst (List.hd deep)) deep)
@@ -452,7 +449,9 @@ let test_refused repo =
           Lwt.reraise exn
     in
     let%lwt after = saved repo in
-    check_same name before after ; check_nothing_left () ; Lwt.return_unit
+    check_same name before after ;
+    check_nothing_left () ;
+    Lwt.return_unit
   in
   let%lwt () =
     Lwt_list.iter_s
@@ -505,34 +504,53 @@ let test_refused repo =
   in
   let%lwt () =
     with_ref Incoming_repo.max_size megabyte (fun () ->
-        let%lwt () = refuses "many blobs" (with_blobs 11) "larger than the 1 MB that" in
+        let%lwt () =
+          refuses "many blobs" (with_blobs 11) "larger than the 1 MB that"
+        in
         import_exn repo (with_blobs 10) )
   in
   (* it's fine otherwise *)
   let%lwt () = import_exn repo (car repo (fst shared) [shared; large]) in
   let%lwt {records; _} = saved repo in
   check int "records" 30 (List.length records) ;
-  check_nothing_left () ; Lwt.return_unit
+  check_nothing_left () ;
+  Lwt.return_unit
 
 let test_disk_space repo =
   let%lwt () = write repo [create "here" "here"] in
   let%lwt before = saved repo in
-  (* what's written is in the memory first, up to 2 MB of it *)
+  (* what's written is in the memory first, up to 2 MB of it. apple's sqlite would keep
+     80 MB there *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun query ->
+        Util.Sqlite.use_pool repo.db.db (fun conn ->
+            let module C = (val conn : Caqti_lwt.CONNECTION) in
+            C.exec
+              Caqti_request.Infix.(
+                Caqti_type.(unit ->. unit) ~oneshot:true query )
+              () ) )
+      ["PRAGMA cache_size=-2000"; "PRAGMA cache_spill=1"]
+  in
   let records =
     List.init 5 (fun i ->
-        (path (string_of_int i), record (String.make megabyte 'a' ^ string_of_int i)) )
+        ( path (string_of_int i)
+        , record (String.make megabyte 'a' ^ string_of_int i) ) )
   in
-  let root = node (List.map (fun (path, record) -> entry path record) records) in
+  let root =
+    node (List.map (fun (path, record) -> entry path record) records)
+  in
   let stream () = car repo (fst root) (root :: List.map snd records) in
-  let free = Util.free_space Util.Constants.data_dir in
+  (* others can write and delete files meanwhile *)
+  let free () = Util.free_space Util.Constants.data_dir in
   let refuses name needed =
     let%lwt () =
       with_ref Incoming_repo.reservations [needed] (fun () ->
           match%lwt import repo (stream ()) with
           | Error (Incoming_repo.Not_enough_space as exn) ->
               check string "for people"
-                "this server doesn't have enough disk space for the \
-                 repository right now"
+                "this server doesn't have enough disk space for the repository \
+                 right now"
                 (Incoming_repo.explain_error exn) ;
               Lwt.return_unit
           | Ok _ ->
@@ -541,16 +559,18 @@ let test_disk_space repo =
               Lwt.reraise exn )
     in
     let%lwt after = saved repo in
-    check_same name before after ; check_nothing_left () ; Lwt.return_unit
+    check_same name before after ;
+    check_nothing_left () ;
+    Lwt.return_unit
   in
-  let%lwt () = refuses "no space" (fun () -> free) in
+  let%lwt () = refuses "no space" free in
   let wal_size () =
     Incoming_repo.file_size (Util.Constants.user_db_filepath did ^ "-wal")
   in
   (* there was enough at first *)
   let%lwt () =
     refuses "while it's saved" (fun () ->
-        if wal_size () > megabyte then free else 0 )
+        if wal_size () > megabyte then free () else 0 )
   in
   let%lwt () = import_exn repo (stream ()) in
   check_nothing_left () ; Lwt.return_unit
@@ -639,10 +659,13 @@ let test_saved_size repo =
       let records =
         List.init count (fun i ->
             ( path (Printf.sprintf "%0*d" key_length i)
-            , record (String.make size 'a' ^ string_of_int i)
+            , record
+                (String.make size 'a' ^ string_of_int i)
                 ~fields:(blobs blob_count) ) )
       in
-      let root = node (List.map (fun (key, record) -> entry key record) records) in
+      let root =
+        node (List.map (fun (key, record) -> entry key record) records)
+      in
       let blocks = root :: List.map snd records in
       let%lwt estimated = estimate root blocks in
       let%lwt actual = import_new root blocks in
@@ -667,10 +690,13 @@ let test_saved_size repo =
 let test_copies repo =
   let data = Dag_cbor.encode (map []) in
   let cid codec = Cid.create codec data in
-  let copies = Seq.repeat (cid Raw, data) |> Seq.take 100_000 |> Lwt_seq.of_seq in
+  let copies =
+    Seq.repeat (cid Raw, data) |> Seq.take 100_000 |> Lwt_seq.of_seq
+  in
   let record = (cid Dcbor, data) in
   let root =
-    node (List.init 2000 (fun i -> entry (path (Printf.sprintf "%04d" i)) record))
+    node
+      (List.init 2000 (fun i -> entry (path (Printf.sprintf "%04d" i)) record))
   in
   let started = Unix.gettimeofday () in
   let%lwt () =
@@ -682,7 +708,8 @@ let test_copies repo =
   if duration > 10. then failf "it took %f seconds" duration ;
   let%lwt {records; _} = saved repo in
   check int "records" 2000 (List.length records) ;
-  check_nothing_left () ; Lwt.return_unit
+  check_nothing_left () ;
+  Lwt.return_unit
 
 (* a blob's cid can also be one without a digest *)
 let test_short_cid repo =
@@ -690,8 +717,7 @@ let test_short_cid repo =
   let with_blobs =
     record "short"
       ~fields:
-        [ ( "image"
-          , map [("$type", `String "blob"); ("ref", `Link cid)] )
+        [ ("image", map [("$type", `String "blob"); ("ref", `Link cid)])
         ; ( "old"
           , map
               [ ("cid", `String (Cid.to_string (blob_cid "old")))
@@ -724,7 +750,9 @@ let test_failing_database repo =
     List.init 2000 (fun i ->
         (path (Printf.sprintf "%04d" i), record (string_of_int i)) )
   in
-  let root = node (List.map (fun (path, record) -> entry path record) records) in
+  let root =
+    node (List.map (fun (path, record) -> entry path record) records)
+  in
   let blocks = root :: List.map snd records in
   let%lwt () =
     execute
@@ -755,7 +783,9 @@ let test_large repo =
   let count = 48 in
   let make i = record (String.make megabyte (Char.chr (65 + i))) in
   let root =
-    node (List.init count (fun i -> entry (path (Printf.sprintf "%02d" i)) (make i)))
+    node
+      (List.init count (fun i ->
+           entry (path (Printf.sprintf "%02d" i)) (make i) ) )
   in
   let stream =
     Lwt_seq.unfold (fun i -> if i = count then None else Some (i, i + 1)) 0
@@ -782,7 +812,8 @@ let test_large repo =
   if !longest > 0.5 then failf "nothing else ran for %f seconds" !longest ;
   let%lwt records = User_store.count_records repo.db in
   check int "records" count records ;
-  check_nothing_left () ; Lwt.return_unit
+  check_nothing_left () ;
+  Lwt.return_unit
 
 (* what the import is kept in *)
 let test_temporary_database () =
@@ -897,7 +928,9 @@ let test_links_to_blobs () =
               "\x00\x01\x55\x12\x20" )
     in
     let data = Bytes.of_string (String.concat "" pieces) in
-    let to_strings cids = List.map Cid.to_string cids |> List.sort String.compare in
+    let to_strings cids =
+      List.map Cid.to_string cids |> List.sort String.compare
+    in
     let expected =
       User_store.find_raw_cids data
       |> Cid.Set.elements

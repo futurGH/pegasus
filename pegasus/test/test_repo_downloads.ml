@@ -184,9 +184,7 @@ let nodes_and_leaves blocks root =
 (* the records of a complete repo, and which commit it's from *)
 let read_repo car =
   let%lwt ((root, blocks) as contents) = read_blocks car in
-  let nodes, leaves =
-    nodes_and_leaves blocks (commit_of contents).data
-  in
+  let nodes, leaves = nodes_and_leaves blocks (commit_of contents).data in
   let records =
     List.map
       (fun (path, cid) ->
@@ -614,10 +612,7 @@ let test_damaged =
       in
       let%lwt car = export () in
       let%lwt ((_, blocks) as contents) = read_blocks car in
-      let _, leaves =
-        nodes_and_leaves blocks
-          (commit_of contents).data
-      in
+      let _, leaves = nodes_and_leaves blocks (commit_of contents).data in
       Alcotest.(check (list string))
         "missing" damaged
         ( List.filter (fun (_, cid) -> not (Block_map.has cid blocks)) leaves

@@ -480,7 +480,8 @@ let test_import =
       let half = String.sub repo 0 (String.length repo / 2) in
       let send headers =
         request "/import" ~meth:"POST"
-          ~headers:(("Authorization: Bearer " ^ fst (Jwt.generate_jwt did)) :: headers)
+          ~headers:
+            (("Authorization: Bearer " ^ fst (Jwt.generate_jwt did)) :: headers)
         ^ half
       in
       let upload =
@@ -513,7 +514,9 @@ let test_import =
         Lwt.return socket
       in
       (* too many at once *)
-      let%lwt sockets = Lwt_list.map_p start (List.init clients Fun.id |> List.map ignore) in
+      let%lwt sockets =
+        Lwt_list.map_p start (List.init clients Fun.id |> List.map ignore)
+      in
       let%lwt () =
         eventually
           (fun () -> "they didn't start")
