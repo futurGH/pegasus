@@ -160,7 +160,7 @@ let test_too_slow data rest port =
   let%lwt () = write socket data in
   let%lwt response = read_response socket in
   check bool response true
-    (contains response ~affix:"timed out waiting for the request body") ;
+    (contains response ~affix:"it took too long to get the request body") ;
   let%lwt () = write socket rest in
   let%lwt () = Lwt_unix.sleep 0.2 in
   check (list string) "passed on" [] !received ;
@@ -245,8 +245,11 @@ let test_redirected_blob _port =
   in
   let fetch path =
     target := Printf.sprintf "http://127.0.0.1:%d%s" cdn_port path ;
-    match%lwt Remote.fetch_blob ~did ~cid:"abc" client with
-    | Ok (data, mimetype) ->
+    Blob_store.with_new_file ~did
+    @@ fun file ->
+    match%lwt Remote.fetch_blob ~did ~cid:"abc" client file with
+    | Ok mimetype ->
+        let%lwt data = Util.Temp_file.read_at file 0 in
         Lwt.return
           ( Bytes.to_string data
           ^ Option.fold mimetype ~none:"" ~some:(fun type' -> " " ^ type') )

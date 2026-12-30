@@ -145,9 +145,12 @@ let import ?(body = "not a car") db auth =
   call db auth `POST "com.atproto.repo.importRepo" ~body
     Api.Repo.ImportRepo.handler
 
-let upload db auth =
-  call db auth `POST "com.atproto.repo.uploadBlob" ~body:"blob"
-    ~headers:[("Content-Type", "text/plain")]
+let upload ?(body = "blob") ?(mimetype = Some "text/plain") db auth =
+  call db auth `POST "com.atproto.repo.uploadBlob" ~body
+    ~headers:
+      (List.map
+         (fun mimetype -> ("Content-Type", mimetype))
+         (Option.to_list mimetype) )
     Api.Repo.UploadBlob.handler
 
 let get_service_auth db auth query =
@@ -231,7 +234,75 @@ let test_upload_with_service_token db =
   let access, _ = Jwt.generate_jwt did in
   let%lwt status, _ = upload db (Bearer access) in
   check int "normal session" 200 status ;
-  Lwt.return_unit
+  (* services count as an app, and the account itself doesn't *)
+  let check_app name expected token =
+    let%lwt _, app =
+      call db (Bearer token) `POST "com.atproto.repo.uploadBlob"
+        (Xrpc.handler ~auth:AuthorizationOrServiceAuth (fun ctx ->
+             Auth.Verifiers.find_app ctx.req ctx.auth
+             |> Option.value ~default:"none"
+             |> Dream.respond ) )
+    in
+    check string name expected app ;
+    Lwt.return_unit
+  in
+  let%lwt () = check_app "normal session" "none" access in
+  let service = service_token "com.atproto.repo.uploadBlob" in
+  let%lwt () = check_app "service" "a service" service in
+  (* so their large files wait for different turns *)
+  let before = Incoming_file.(!max_small_size, !max_wait) in
+  let turns =
+    List.init 3 (fun _ ->
+        Util.Turns.create_turn Incoming_file.app_turns
+          ~owner:(did ^ " a service") ~group:did )
+  in
+  let set (small_size, wait) =
+    Incoming_file.max_small_size := small_size ;
+    Incoming_file.max_wait := wait
+  in
+  let check_upload name expected auth =
+    let%lwt status, _ = upload db auth in
+    check int ("large file from " ^ name) expected status ;
+    Lwt.return_unit
+  in
+  let app = App "atproto blob:*/*" in
+  Lwt.finalize
+    (fun () ->
+      set (1, 0.05) ;
+      let%lwt () = Lwt_list.iter_s Util.Turns.start turns in
+      let%lwt () = check_upload "a service" 429 (Bearer service) in
+      let%lwt () = check_upload "the owner" 200 (Bearer access) in
+      let%lwt () = check_upload "an app" 200 app in
+      List.iter Util.Turns.stop turns ;
+      check_upload "a service, later" 200 (Bearer service) )
+    (fun () ->
+      List.iter Util.Turns.stop turns ;
+      set before ;
+      Lwt.return_unit )
+
+(* what an app can upload depends on the type that it says, or on what's in the file *)
+let test_upload_scopes db =
+  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  let%lwt us = User_store.connect ~create:true did in
+  let png = "\x89PNG\r\n\x1a\n" in
+  Lwt_list.iteri_s
+    (fun i (what, mimetype, start, expected) ->
+      let body = Printf.sprintf "%s%d" start i in
+      let%lwt status, answer =
+        upload db (App "atproto blob:image/*") ~body ~mimetype
+      in
+      check int (what ^ answer) expected status ;
+      check bool what (expected <> 200)
+        (Util.str_contains ~affix:"InsufficientScope" answer) ;
+      let%lwt stored =
+        User_store.get_blob us (Cid.create Raw (Bytes.of_string body))
+      in
+      check bool (what ^ "stored") (expected = 200) (Option.is_some stored) ;
+      Lwt.return_unit )
+    [ ("image: ", Some "image/png", png, 200)
+    ; ("something else: ", Some "video/mp4", png, 401)
+    ; ("no type, image: ", None, png, 200)
+    ; ("no type, something else: ", None, "text", 401) ]
 
 let test_deactivate_scope db =
   let%lwt () =
@@ -1450,6 +1521,7 @@ let () =
     ; ( "scopes"
       , [ ("deactivateAccount", `Quick, with_db test_deactivate_scope)
         ; ("importRepo", `Quick, with_db test_import_scope)
+        ; ("uploadBlob", `Quick, with_db test_upload_scopes)
         ; ("preferences", `Quick, with_db test_preferences_scope)
         ; ("account:status expands", `Quick, test_status_scope_expands)
         ; ( "account actions aren't available to apps"

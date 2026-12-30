@@ -90,8 +90,13 @@ let contents_of data : Util.Contents.t =
 
 let fake_s3 : Blob_store.s3 =
   { put=
-      (fun ~key data ->
-        request "put" key (fun () -> Hashtbl.replace objects key data) )
+      (fun ~key ~sha256 contents ->
+        let%lwt data = Util.Contents.to_bytes contents in
+        let%lwt () = contents.close () in
+        let hash = Digestif.SHA256.(to_raw_string (digest_bytes data)) in
+        check bool "has the right hash" true (hash = sha256) ;
+        request "put" key (fun () ->
+            Hashtbl.replace objects key (Bytes.to_string data) ) )
   ; get=
       (fun ~key ->
         request "get" key (fun () -> Hashtbl.find_opt objects key)
@@ -149,6 +154,11 @@ let remove_db (path, db) =
   remove_db_file path ; Lwt.return_unit
 
 let blobs_dir = Util.Constants.user_blobs_location did
+
+let put_local cid data =
+  Blob_store.with_new_file ~did (fun file ->
+      let%lwt () = Util.Temp_file.write file (Bytes.of_string data) in
+      Blob_store.put ~did ~cid ~storage:Local (New_file file) >|= Result.get_ok )
 
 let local_files () =
   if Sys.file_exists blobs_dir then Array.to_list (Sys.readdir blobs_dir)
@@ -899,7 +909,7 @@ let test_claimed_files =
       (* it took so long that another process is deleting the file now *)
       let slow = cid_of "slow" in
       let has_file () = List.mem (Cid.to_string slow) (local_files ()) in
-      Blob_store.put_local ~did ~cid:slow (Bytes.of_string "slow") ;
+      let%lwt () = put_local slow "slow" in
       let%lwt () = claim ~cid:slow "local" (now + 60_000) in
       let delete claimed_until =
         User_store.delete_claimed_file store ~is_backup:false ~claimed_until
@@ -993,21 +1003,17 @@ let test_temp_files =
   with_store (fun _ store _ ->
       use_s3 ~upload:false ~cdn:false () ;
       let%lwt _ = upload store "hello" in
-      let add name age =
-        let file = Filename.concat blobs_dir name in
-        Out_channel.with_open_bin file (fun oc ->
-            Out_channel.output_string oc "hel" ) ;
-        let time = Unix.gettimeofday () -. age in
-        Unix.utimes file time time
+      let add name =
+        Out_channel.with_open_bin (Filename.concat blobs_dir name) (fun oc ->
+            Out_channel.output_string oc "hel" )
       in
-      add ".blob-old.tmp" 4000. ;
-      add ".blob-new.tmp" 100. ;
-      add "something-else" 4000. ;
+      add ".blob-old.tmp" ;
+      add "something-else" ;
       User_store.tidy_blobs ~all:true store ;
       let%lwt () = User_store.wait_for_tidying store in
       check (list string) "only the unfinished file is deleted"
         (List.sort String.compare
-           [".blob-new.tmp"; "something-else"; Cid.to_string (cid_of "hello")] )
+           ["something-else"; Cid.to_string (cid_of "hello")] )
         (List.sort String.compare (local_files ())) ;
       Lwt.return_unit )
 
@@ -1572,7 +1578,7 @@ let test_backup_next_to_server =
       let%lwt () = check_files "before" store in
       check int "two files" 2 (Hashtbl.length objects) ;
       let%lwt copy = restart ~backup () in
-      Blob_store.put_local ~did ~cid:local (Bytes.of_string "local") ;
+      let%lwt () = put_local local "local" in
       let%lwt unused =
         query copy.db "SELECT cid FROM unused_file WHERE storage = 's3'"
       in
@@ -1601,7 +1607,7 @@ let test_backup_next_to_server =
              (Cid.to_string local)
              (Util.Time.now_ms () + Util.Time.hour) )
       in
-      Blob_store.put_local ~did ~cid:local (Bytes.of_string "local") ;
+      let%lwt () = put_local local "local" in
       let%lwt result = migrate copy in
       check migration "no blobs" S3.Blob_migration.nothing result ;
       check (list string) "not deleted yet"
@@ -1654,7 +1660,7 @@ let test_backup_before_moves =
       in
       let before = files () in
       let%lwt copy = restart ~backup () in
-      Blob_store.put_local ~did ~cid:to_public (Bytes.of_string "to public") ;
+      let%lwt () = put_local to_public "to public" in
       requests := [] ;
       let%lwt () =
         Lwt_list.iter_s (fun () -> pass_time copy) (List.init 5 ignore)
@@ -1999,7 +2005,7 @@ let test_older_version =
       use_s3 () ;
       let%lwt cid = upload store "hello" in
       let%lwt () = execute store.db "UPDATE blobs SET storage = 'local'" in
-      Blob_store.put_local ~did ~cid (Bytes.of_string "hello") ;
+      let%lwt () = put_local cid "hello" in
       let%lwt () = public_create "a" [cid] in
       let%lwt status, _, body = get_blob db cid in
       check (pair int string) "can be fetched" (200, "hello") (status, body) ;
@@ -2025,7 +2031,7 @@ let test_older_version =
       let%lwt () =
         execute store.db "UPDATE blobs SET storage = 'local', s3_key = 'a'"
       in
-      Blob_store.put_local ~did ~cid (Bytes.of_string "hello") ;
+      let%lwt () = put_local cid "hello" in
       let%lwt _ = upload store "hello" in
       let%lwt () =
         execute store.db "UPDATE blobs SET storage = 'local', s3_key = 'a'"
@@ -2271,6 +2277,102 @@ let test_admin_page =
       (problem := fun _ _ -> None) ;
       Lwt.return_unit )
 
+(* ones that aren't kept in the memory *)
+let test_large_files =
+  with_store (fun _ store _ ->
+      let large =
+        String.init 2_000_000 (fun i -> Char.chr (i * i / 7 mod 256))
+      in
+      let check_large name cid expected =
+        let%lwt () = settle store in
+        let%lwt storage = storage_of store cid in
+        check string (name ^ ": where it is") expected
+          ( match storage with
+          | None ->
+              "nowhere"
+          | Some Local ->
+              "local"
+          | Some S3 ->
+              "public"
+          | Some (S3_private _) ->
+              "private" ) ;
+        let%lwt contents = read store cid in
+        check bool (name ^ ": the same file") true (contents = Some large) ;
+        let temporary dir =
+          Sys.readdir dir |> Array.to_list
+          |> List.filter (String.starts_with ~prefix:Blob_store.temp_prefix)
+        in
+        check (list string)
+          (name ^ ": no temporary files")
+          []
+          ( temporary Util.Constants.data_dir
+          @ if Sys.file_exists blobs_dir then temporary blobs_dir else [] ) ;
+        check_files name store
+      in
+      let check_move name expected actual =
+        check bool name true (actual = expected) ;
+        Lwt.return_unit
+      in
+      let without_space f =
+        Util.Temp_file.spare_space := 1 lsl 60 ;
+        Lwt.finalize f (fun () ->
+            Util.Temp_file.spare_space := 100 * 1024 * 1024 ;
+            Lwt.return_unit )
+      in
+      use_s3 ~upload:false ~cdn:false () ;
+      let%lwt cid = upload store large in
+      let%lwt () = check_large "uploaded" cid "local" in
+      let%lwt _ = upload store large in
+      let%lwt () = check_large "uploaded again" cid "local" in
+      use_s3 () ;
+      (* that's what someone could do about it *)
+      let%lwt result =
+        without_space (fun () -> User_store.move_blob_to_s3 store cid)
+      in
+      let%lwt () = check_move "moved without space" `Moved result in
+      let%lwt () = check_large "to s3" cid "private" in
+      let%lwt () = public_create "a" [cid] in
+      let%lwt () = check_large "made public" cid "public" in
+      let%lwt () = public_delete "a" in
+      let%lwt cid = upload store large in
+      let%lwt () = space_create store "a" [cid] in
+      let%lwt () = check_large "made private" cid "private" in
+      let%lwt _ = upload store large in
+      let%lwt () = check_large "uploaded again to s3" cid "private" in
+      use_s3 ~upload:false ~cdn:false () ;
+      let%lwt result =
+        without_space (fun () -> User_store.restore_file store cid)
+      in
+      let%lwt () = check_move "no space" `Try_again result in
+      let%lwt () = check_large "still there" cid "private" in
+      let%lwt result = User_store.restore_file store cid in
+      let%lwt () = check_move "enough space" `Moved result in
+      let%lwt () = check_large "back" cid "local" in
+      (* there's something wrong with the file *)
+      use_s3 () ;
+      let write_local data =
+        Out_channel.with_open_bin
+          (Filename.concat blobs_dir (Cid.to_string cid))
+          (fun oc -> Out_channel.output_string oc data)
+      in
+      let count = Hashtbl.length objects in
+      write_local (String.sub large 0 1_999_999) ;
+      let%lwt result = User_store.move_blob_to_s3 store cid in
+      let%lwt () = check_move "damaged" `Missing result in
+      check int "not sent" count (Hashtbl.length objects) ;
+      write_local large ;
+      (* or with the copy in s3 *)
+      let%lwt _ = User_store.move_blob_to_s3 store cid in
+      let%lwt () = settle store in
+      let key = List.hd (List.of_seq (Hashtbl.to_seq_keys objects)) in
+      Hashtbl.replace objects key (String.sub large 0 1_999_999) ;
+      use_s3 ~upload:false ~cdn:false () ;
+      let%lwt result = User_store.restore_file store cid in
+      let%lwt () = check_move "damaged" `Missing result in
+      check (list string) "not copied" [] (local_files ()) ;
+      Hashtbl.replace objects key large ;
+      Lwt.return_unit )
+
 (* pages contain the avatars of everyone who's signed in *)
 let test_avatars =
   with_store (fun _ store _ ->
@@ -2368,5 +2470,6 @@ let () =
           ; ("after an older version", test_older_version)
           ; ("random, with restores", test_random_restores)
           ; ("move to s3", test_move_to_s3)
+          ; ("large files", test_large_files)
           ; ("admin page", test_admin_page)
           ; ("avatars", test_avatars) ] ) ]

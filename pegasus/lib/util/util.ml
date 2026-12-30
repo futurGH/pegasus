@@ -8,6 +8,7 @@ module Sqlite = Sqlite_
 module Time = Time
 module Closable = Closable
 module Contents = Contents
+module Temp_file = Temp_file
 module Http = Http_
 module Html = Html
 module Mime_sniff = Mime_sniff
@@ -73,9 +74,7 @@ let in_batches ~max_length ~max_size ~size items : 'a list Lwt_seq.t =
   in
   take [] 0 0 items
 
-(* how many bytes can still be written to the disk that [path] is on, or max_int if it
-   doesn't say *)
-external free_space : string -> int = "pegasus_free_space"
+let free_space = Temp_file.free_space
 
 (* doesn't touch a file that exists. closing a database that's in use would drop the
    locks that sqlite has on it *)

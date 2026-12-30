@@ -139,7 +139,7 @@ let get_oauth_token_by_session conn ~session_id ~did ~dpop_jkt =
   @@ [%rapper
        get_opt
          {sql|
-        SELECT @string{scope}, @int{session_expires_at}
+        SELECT @string{scope}, @string{client_id}, @int{session_expires_at}
         FROM oauth_tokens
         WHERE session_id = %string{session_id}
           AND did = %string{did} AND dpop_jkt = %string{dpop_jkt}

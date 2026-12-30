@@ -33,6 +33,13 @@ let create ~max = create_with_limits ~max ~max_of_owner:1 ~max_of_group:max
 let create_turn ?group turns ~owner =
   {turns; owner; group= Option.value group ~default:owner; is_running= false}
 
+exception Waited_too_long
+
+let stop_waiting t group member =
+  group.members <- List.filter (( != ) member) group.members ;
+  if List.is_empty group.members then
+    t.waiting <- List.filter (( != ) group) t.waiting
+
 (* the first one goes behind everyone else once one of its owners had a turn *)
 let move_behind t ~group ~owner =
   match List.partition (fun {name; _} -> name = group) t.waiting with
@@ -69,28 +76,43 @@ let rec start_next t =
   | None ->
       ()
   | Some (group, ((owner, start) as member)) ->
-      group.members <- List.filter (( != ) member) group.members ;
-      if List.is_empty group.members then
-        t.waiting <- List.filter (( != ) group) t.waiting
-      else move_behind t ~group:group.name ~owner ;
+      stop_waiting t group member ;
+      move_behind t ~group:group.name ~owner ;
       t.running <- (group.name, owner) :: t.running ;
       Lwt.wakeup_later start () ;
       start_next t
 
-let start turn =
+(* raises Waited_too_long if it still has to wait after [max_wait] seconds *)
+let start ?max_wait turn =
   let {turns; owner; group; _} = turn in
   let started, start = Lwt.wait () in
   let member = (owner, start) in
-  ( match List.find_opt (fun {name; _} -> name = group) turns.waiting with
-  | Some group ->
-      group.members <- group.members @ [member]
-  | None ->
-      turns.waiting <- turns.waiting @ [{name= group; members= [member]}] ) ;
+  let group =
+    match List.find_opt (fun {name; _} -> name = group) turns.waiting with
+    | Some group ->
+        group.members <- group.members @ [member] ;
+        group
+    | None ->
+        let group = {name= group; members= [member]} in
+        turns.waiting <- turns.waiting @ [group] ;
+        group
+  in
   start_next turns ;
   if Lwt.is_sleeping started then Lwt_condition.broadcast turns.is_waiting () ;
-  let%lwt () = started in
-  turn.is_running <- true ;
-  Lwt.return_unit
+  let%lwt () =
+    match max_wait with
+    | None ->
+        started
+    | Some seconds ->
+        Lwt.no_cancel (Lwt.pick [started; Lwt_unix.sleep seconds])
+  in
+  (* both can happen at the same moment *)
+  if Lwt.is_sleeping started then (
+    stop_waiting turns group member ;
+    Lwt.fail Waited_too_long )
+  else (
+    turn.is_running <- true ;
+    Lwt.return_unit )
 
 (* all that are running, without this one *)
 let others {turns; owner; group; is_running} =
@@ -122,6 +144,13 @@ let rec until_wanted turn : unit Lwt.t =
   else
     let%lwt () = Lwt_condition.wait turn.turns.is_waiting in
     until_wanted turn
+
+let count_waiting_in_group turns ~group =
+  match List.find_opt (fun {name; _} -> name = group) turns.waiting with
+  | Some {members; _} ->
+      List.length members
+  | None ->
+      0
 
 let count_waiting turns ~owner =
   List.fold_left

@@ -1381,7 +1381,10 @@ let test_old_store () =
      let data = Bytes.of_string "old" in
      let cid = Cid.create Raw data in
      let%lwt () =
-       Blob_store.put ~did ~cid ~storage:Local data >|= Result.get_ok
+       Blob_store.with_new_file ~did (fun file ->
+           let%lwt () = Util.Temp_file.write file data in
+           Blob_store.put ~did ~cid ~storage:Local (New_file file)
+           >|= Result.get_ok )
      in
      let%lwt () =
        execute db
