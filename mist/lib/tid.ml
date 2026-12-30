@@ -77,14 +77,28 @@ let to_timestamp_ms (tid : t) : int64 * int =
   let clockid = Int64.to_int @@ s32_decode (String.sub tid 11 2) in
   (Int64.div timestamp 1000L, clockid)
 
-let now () : t =
-  let calibrator = Lazy.force Time_stamp_counter.calibrator in
-  Time_stamp_counter.Calibrator.calibrate calibrator ;
-  Time_stamp_counter.now ()
-  |> Time_stamp_counter.to_time ~calibrator
-  |> Time_float_unix.to_span_since_epoch |> Time_float_unix.Span.to_us
-  |> Int64.of_float
-  |> of_timestamp_us ~clockid:(Random.int_in_range ~min:0 ~max:1023)
+(* where [now] gets the time from, in seconds. tests replace it *)
+let clock = ref Unix.gettimeofday
+
+(* how far ahead of the clock [now] can be, in microseconds. relays refuse commits
+   that are more than 5 minutes ahead *)
+let max_ahead = 60_000_000
+
+(* the timestamp of the last tid that [now] made *)
+let last_timestamp = Atomic.make 0
+
+(* the current time. always later than the last one, even if several are made in the
+   same microsecond or the clock was set back a bit. if the clock was set back further
+   than [max_ahead], it was wrong before, so this goes back with it *)
+let rec now () : t =
+  let time = Float.to_int (!clock () *. 1_000_000.) in
+  let last = Atomic.get last_timestamp in
+  let timestamp =
+    if last - time > max_ahead then time else Int.max time (last + 1)
+  in
+  if Atomic.compare_and_set last_timestamp last timestamp then
+    of_timestamp_us (Int64.of_int timestamp)
+  else now ()
 
 (* the current time, unless that isn't after [previous] *)
 let next (previous : t option) : t =
