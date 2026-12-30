@@ -1198,7 +1198,7 @@ let test_other_networks =
       let stuck, go_on = Lwt.wait () in
       let check (in_turn : ip:string -> (unit -> unit Lwt.t) -> unit Lwt.t) =
         let slow =
-          List.init 10 (fun _ -> in_turn ~ip:"10.0.0.1" (fun () -> stuck))
+          List.init 20 (fun _ -> in_turn ~ip:"10.0.0.1" (fun () -> stuck))
         in
         let same = in_turn ~ip:"10.0.0.1" Lwt.return in
         let%lwt () =
@@ -1277,13 +1277,17 @@ let test_replaced_early =
           { start= {position= 0; next= Some next}
           ; read= (fun _ -> Lwt.fail Repository.Commit_replaced) }
         in
-        match%lwt
+        let%lwt res =
           Car_response.respond ~did ~load (fun () -> Lwt.return car)
-        with
-        | (_ : Dream.response) ->
-            Alcotest.fail "there's nothing to send"
-        | exception Repository.Commit_replaced ->
-            Lwt.return_unit
+        in
+        let%lwt body = Dream.body res in
+        Alcotest.(check (pair int string))
+          "try again later"
+          ( 503
+          , {|{"error":"NotEnoughResources","message":"the repo is being replaced, try again later"}|}
+          )
+          (Dream.status_to_int (Dream.status res), body) ;
+        Lwt.return_unit
       in
       Alcotest.(check (pair int int)) "attempts" (3, 3) (!loaded, !closed) ;
       Alcotest.(check int) "read ahead" 0 !Util.Read_ahead.total_size ;

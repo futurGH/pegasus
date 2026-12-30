@@ -2276,7 +2276,8 @@ exception Enough
 (* reads as many of the blocks of [cids], in their order, as fit into [max_size] bytes, but
    always the first one that's there. ones that it didn't get to have no data, and ones that
    aren't there are left out *)
-let get_that_fit query t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
+let get_that_fit query cids ~max_size conn :
+    (Blob.t option Cid.Map.t, Caqti_error.t) Lwt_result.t =
   let size = ref 0 and next = ref 0 and found = ref [] in
   (* called in another thread, for one row after the other *)
   let add (place, data) () =
@@ -2288,7 +2289,7 @@ let get_that_fit query t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
     next := place + 1 ;
     if !size >= max_size then raise Enough
   in
-  let read conn =
+  let read () =
     let module C = (val conn : Caqti_lwt.CONNECTION) in
     match%lwt C.fold query add (Queries.json_of_cids cids) () with
     | Ok () ->
@@ -2299,9 +2300,9 @@ let get_that_fit query t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
     | exception Enough ->
         Lwt.return_ok ()
   in
-  if List.is_empty cids then Lwt.return Cid.Map.empty
+  if List.is_empty cids then Lwt.return_ok Cid.Map.empty
   else
-    let%lwt () = Util.Sqlite.use_pool t.db read in
+    let$! () = read () in
     let cids = Array.of_list cids in
     let blocks =
       List.fold_left
@@ -2313,10 +2314,13 @@ let get_that_fit query t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
       if place < !next || Cid.Map.mem cid blocks then blocks
       else Cid.Map.add cid None blocks
     in
-    Lwt.return (Seq.fold_lefti add_unread blocks (Array.to_seq cids))
+    Lwt.return_ok (Seq.fold_lefti add_unread blocks (Array.to_seq cids))
 
 let get_nodes_that_fit t cids ~max_size : Block_map.with_missing Lwt.t =
-  let%lwt found = get_that_fit Queries.get_blocks_in_order t cids ~max_size in
+  let%lwt found =
+    Util.Sqlite.use_pool t.db
+    @@ get_that_fit Queries.get_blocks_in_order cids ~max_size
+  in
   let blocks =
     Cid.Map.fold
       (fun cid data blocks ->
@@ -2332,14 +2336,18 @@ let get_nodes_that_fit t cids ~max_size : Block_map.with_missing Lwt.t =
 
 (* records, and also nodes, with a limit of [max_size] for each of both *)
 let get_blocks_that_fit t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
-  let%lwt records =
-    get_that_fit Queries.get_records_in_order t cids ~max_size
-  in
-  let%lwt nodes =
-    get_that_fit Queries.get_blocks_in_order t ~max_size
-      (List.filter (fun cid -> not (Cid.Map.mem cid records)) cids)
-  in
-  Lwt.return (Cid.Map.union (fun _ data _ -> Some data) records nodes)
+  (* both at once, so that it only has to wait once for the connection *)
+  Util.Sqlite.use_pool t.db (fun conn ->
+      let$! records =
+        get_that_fit Queries.get_records_in_order cids ~max_size conn
+      in
+      let$! nodes =
+        let cids =
+          List.filter (fun cid -> not (Cid.Map.mem cid records)) cids
+        in
+        get_that_fit Queries.get_blocks_in_order cids ~max_size conn
+      in
+      Lwt.return_ok (Cid.Map.union (fun _ data _ -> Some data) records nodes) )
 
 let list_missing_blocks t cids : Cid.t list Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.list_missing_blocks cids

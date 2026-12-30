@@ -83,6 +83,11 @@ let rec next_piece t : string option Lwt.t =
    response can't go on with that. but it's no problem before anything was sent *)
 let max_attempts = 3
 
+(* a client can ask again later. it's the name that atproto has for this status *)
+let unavailable () =
+  Dream.json ~status:`Service_Unavailable
+    {|{"error":"NotEnoughResources","message":"the repo is being replaced, try again later"}|}
+
 (* [load] is for reading the repo of [did], and has to return a function that's called at
    the end, also if something fails. [prepare] returns the CAR file. a response that has
    started is cut off if the repo can't be read anymore *)
@@ -98,7 +103,7 @@ let respond ~did ~load prepare : Dream.response Lwt.t =
       Lwt.return (t, first)
     with
     | t, first ->
-        Lwt.return (t, first, close)
+        Lwt.return_some (t, first, close)
     | exception exn -> (
         Option.iter forget !kept ;
         let%lwt () = close () in
@@ -107,23 +112,28 @@ let respond ~did ~load prepare : Dream.response Lwt.t =
             Log.info (fun log ->
                 log "the repo of %s was replaced, reading the new one" did ) ;
             start (attempt + 1)
+        | Repository.Commit_replaced ->
+            Log.info (fun log ->
+                log
+                  "the repo of %s was replaced %d times while it was asked for"
+                  did max_attempts ) ;
+            Lwt.return_none
         | _ ->
             Lwt.reraise exn )
   in
-  let%lwt t, first, close = start 1 in
-  let rec send stream = function
+  let rec send t stream = function
     | Some piece ->
         let%lwt () = Dream.write stream piece in
         let%lwt next = next_piece t in
-        send stream next
+        send t stream next
     | None ->
         Lwt.return_unit
   in
-  let send_all stream =
+  let send_all (t, first, close) stream =
     let%lwt () =
       Lwt.finalize
         (fun () ->
-          try%lwt send stream first
+          try%lwt send t stream first
           with
           | ( Repository.Commit_replaced
             | Errors.InvalidRequestError ("RepoNotFound", _) ) as exn
@@ -136,6 +146,10 @@ let respond ~did ~load prepare : Dream.response Lwt.t =
     in
     Dream.close stream
   in
-  Util.Http.stream
-    ~headers:[("Content-Type", "application/vnd.ipld.car")]
-    send_all
+  match%lwt start 1 with
+  | Some started ->
+      Util.Http.stream
+        ~headers:[("Content-Type", "application/vnd.ipld.car")]
+        (send_all started)
+  | None ->
+      unavailable ()

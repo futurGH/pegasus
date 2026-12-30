@@ -705,9 +705,11 @@ let open_for_export did : (t * (unit -> unit Lwt.t)) Lwt.t =
 let export_turns =
   Util.Turns.create_with_limits ~max:3 ~max_of_owner:2 ~max_of_group:2
 
-(* single records and blocks don't have to wait for whole repos *)
+(* single records and blocks don't have to wait for whole repos. they're read quickly, so
+   there can be more of them, but not as many as there are threads for databases. a slow
+   disk needs that many to keep up *)
 let lookup_turns =
-  Util.Turns.create_with_limits ~max:8 ~max_of_owner:6 ~max_of_group:6
+  Util.Turns.create_with_limits ~max:16 ~max_of_owner:12 ~max_of_group:12
 
 (* a turn of someone at [ip]. what needs longer than [max_time] seconds goes on without it.
    otherwise a database that can't be read for a while would hold up all others *)
