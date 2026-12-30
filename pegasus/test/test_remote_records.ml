@@ -315,6 +315,7 @@ let test_not_records _ () =
   let ends_badly =
     [ ("half", answer (String.sub whole 0 300_000))
     ; ("half-chunked", chunked (String.sub whole 0 300_000))
+    ; ("half-at-once", answer (String.sub whole 0 140_000))
     ; ("no-uri", answer (Printf.sprintf {|{"value":"%s"}|} text))
     ; ("no-value", answer (Printf.sprintf {|{"uri":"%s"}|} text))
     ; ("after-text", answer (whole ^ "text"))
@@ -361,6 +362,12 @@ let test_not_records _ () =
       match%lwt get_record db rkey with
       | exception Cut_off body ->
           check bool (rkey ^ " isn't whole") false (is_json body) ;
+          (* with a length, a client can only tell if some of it is missing *)
+          let _, response =
+            List.find (fun (name, _) -> name = rkey) ends_badly
+          in
+          check bool (rkey ^ " is shorter") false
+            (body <> "" && String.ends_with response ~suffix:body) ;
           all_closed rkey
       | _ ->
           failf "%s isn't cut off" rkey )

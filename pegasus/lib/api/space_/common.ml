@@ -266,8 +266,7 @@ let read_records (ctx : Xrpc.context) space ~repo ~find ~view :
         read_records_with conn space ~find ~view ~always ~max_size keys )
   in
   match%lwt
-    Auth.Verifiers.space_read_again ~allow_deactivated:true
-      {req= ctx.req; db= ctx.db} ctx.auth
+    Auth.Verifiers.space_read_again {req= ctx.req; db= ctx.db} ctx.auth
   with
   | Ok auth ->
       let%lwt () = assert_can_read {ctx with auth} space ~repo in

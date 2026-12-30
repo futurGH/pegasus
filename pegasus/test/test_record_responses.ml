@@ -296,6 +296,44 @@ let test_long_turns db () =
   let%lwt () = Lwt.join reading in
   let%lwt () = Lwt_unix.sleep 0.2 in
   nothing_left () ;
+  (* the more would have to be read again, the longer it can wait *)
+  let max_idle = !Response.max_idle
+  and max_idle_if_wanted = !Response.max_idle_if_wanted in
+  Response.max_idle := 10. ;
+  Response.max_idle_if_wanted := 0.1 ;
+  let%lwt () =
+    Lwt.finalize
+      (fun () ->
+        let start size i =
+          start_large db ~size ~count:2 ~address:(Printf.sprintf "10.0.0.%d" i)
+          |> fst
+        in
+        let large = start 6_000_000 0 in
+        let small =
+          List.init (Response.turns.max - 1) (fun i -> start 200_000 (i + 1))
+        in
+        let idle = large :: small in
+        let has_turn (t : string Response.t) = t.turn.is_running in
+        let%lwt () = Lwt_unix.sleep 0.001 in
+        let%lwt _ = Lwt_list.map_p next idle in
+        (* enough that there's always someone who waits *)
+        let others = List.init 100 (fun i -> start 200_000 (i + 100)) in
+        let waiting = List.map next others in
+        let%lwt () = Lwt_unix.sleep 0.3 in
+        check bool "small ones don't have a turn" false
+          (List.exists has_turn small) ;
+        check bool "the large one still has" true (has_turn large) ;
+        let%lwt () = Lwt_unix.sleep 0.6 in
+        check bool "but not for ever" false (has_turn large) ;
+        let%lwt _ = Lwt.all waiting in
+        List.iter Response.let_go others ;
+        Lwt.return_unit )
+      (fun () ->
+        Response.max_idle := max_idle ;
+        Response.max_idle_if_wanted := max_idle_if_wanted ;
+        Lwt.return_unit )
+  in
+  nothing_left () ;
   (* without others, there's no reason to read anything again *)
   let reads = ref 0 in
   let before () = incr reads ; Lwt.return_unit in
