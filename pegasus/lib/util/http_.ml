@@ -225,10 +225,6 @@ end)
 (* records can be up to 1 MB, and take up more space as json *)
 let max_record_size = 5 * 1024 * 1024
 
-module Public_xrpc = Make_public_xrpc (struct
-  let max_size = max_record_size
-end)
-
 (* whether a page of another website sent this request. browsers say so, others don't
    need to *)
 let is_from_another_site req =
@@ -320,6 +316,33 @@ let stream ?status ?headers handler =
           ~abort:(Stream.abort body) )
        Stream.no_writer ) ;
   Lwt.return res
+
+(* sends the rest of a response from another service as it arrives, after [first]. raises
+   an exception if it isn't complete, or the client doesn't keep up *)
+let pass_on ?status ?headers ?(first = "") ({body; close; _} : exchange) =
+  stream ?status ?headers (fun stream ->
+      let chunks = Cohttp_lwt.Body.to_stream body in
+      let write chunk =
+        (* how long the client may take to make room for the next chunk *)
+        Lwt_unix.with_timeout 120. (fun () ->
+            let%lwt () = Dream.write stream chunk in
+            Dream.flush stream )
+      in
+      let rec forward () =
+        match%lwt Lwt_stream.get chunks with
+        | None ->
+            Lwt.return_unit
+        | Some chunk ->
+            let%lwt () = write chunk in
+            (* lets everyone else have a turn when chunks keep arriving *)
+            let%lwt () = Lwt.pause () in
+            forward ()
+      in
+      Lwt.finalize
+        (fun () ->
+          let%lwt () = if first = "" then Lwt.return_unit else write first in
+          forward () )
+        close )
 
 let max_body_size : int Dream.field = Dream.new_field ()
 
@@ -416,6 +439,29 @@ let body_reader req : unit -> string option Lwt.t =
         let chunk = Dream.read body in
         if Lwt.is_sleeping chunk then Lwt.choose [chunk; client_gone] else chunk
 
+(* a request's body as it arrives, for ones that are too large for the memory. whoever
+   sends it can take up to [max_duration] seconds, but has to go on sending: [max_stall]
+   is for each chunk. [what] it is goes into the errors *)
+let body_chunks ~what ~max_stall ~max_duration req : bytes Lwt_seq.t =
+  let read = body_reader req in
+  let started_at = Unix.gettimeofday () in
+  let too_slow () =
+    Errors.invalid_request ("it took too long to get the " ^ what)
+  in
+  let rec next () =
+    if Unix.gettimeofday () -. started_at > max_duration then too_slow () ;
+    match%lwt Lwt_unix.with_timeout max_stall read with
+    | None ->
+        Lwt.return Lwt_seq.Nil
+    | Some chunk ->
+        Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, next))
+    | exception Lwt_unix.Timeout ->
+        too_slow ()
+    | exception Client_gone ->
+        Errors.invalid_request (Printf.sprintf "the end of the %s is missing" what)
+  in
+  next
+
 (* like [Dream.websocket], for handlers that only send. [closed] is when the client
    closes it or leaves, which makes [send] fail. what it sends before that isn't
    kept, and its pings are answered *)
@@ -497,6 +543,26 @@ let websocket req
   Option.iter (fun (_, ws) -> read ws) (Message.get_websocket res) ;
   Lwt.return res
 
+(* http/1.0 has no chunks. a response whose length isn't known ends with the connection
+   there, but then nobody can tell if the end is missing. that doesn't matter for json, and
+   for anything else it's better to send chunks anyway, as dream does: proxies that use
+   http/1.0 can read them. this does what dream does otherwise *)
+let send_without_chunks reqd res =
+  let open Dream_pure in
+  Message.drop_content_length_headers res ;
+  Dream.set_header res "Connection" "close" ;
+  let status = Httpun.Status.of_code (Dream.status_to_int (Dream.status res)) in
+  Httpun.Response.create status
+    ~headers:(Httpun.Headers.of_list (Dream.all_headers res))
+  |> Httpun.Reqd.respond_with_streaming reqd
+  |> Dream__http.Adapt.forward_body res
+
+let can_be_without_chunks res =
+  (* decides if there will be chunks *)
+  Dream_pure.Message.set_content_length_headers res ;
+  Dream.header res "Transfer-Encoding" = Some "chunked"
+  && Dream.header res "Content-Type" = Some Dream.application_json
+
 (* what [Dream.serve] does with a connection, for http without tls *)
 let handle_connection handler =
   let open Dream__http in
@@ -504,23 +570,31 @@ let handle_connection handler =
   let handler = Http.built_in_middleware error_handler handler in
   fun client socket ->
     let closed, close = Lwt.wait () in
-    let handler req =
+    let handler reqd req =
       Dream.set_field req connection_closed closed ;
       let%lwt res = handler req in
       Option.iter
         (fun failed ->
           Lwt.on_success failed (fun () -> Connection.shut_down socket) )
         (Dream.field res response_failed) ;
-      Lwt.return res
+      let {Httpun.Request.version; _} = Httpun.Reqd.request reqd in
+      if version.major = 1 && version.minor = 0 && can_be_without_chunks res
+      then (
+        send_without_chunks reqd res ;
+        (* there's nothing left for dream to do *)
+        fst (Lwt.wait ()) )
+      else Lwt.return res
+    in
+    let request_handler client ({Gluten.Reqd.reqd; _} as upgradable) =
+      Http.wrap_handler false error_handler (handler reqd) socket client
+        upgradable
     in
     let%lwt () =
       try%lwt
         (* some systems refuse this if the client has already gone *)
         ( try Lwt_unix.setsockopt socket TCP_NODELAY true
           with Unix.Unix_error _ -> () ) ;
-        Connection.handle
-          ~request_handler:
-            (Http.wrap_handler false error_handler handler socket)
+        Connection.handle ~request_handler
           ~error_handler:(Error_handler.httpaf error_handler)
           client socket
       with exn ->

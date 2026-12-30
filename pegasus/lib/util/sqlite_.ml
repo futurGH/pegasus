@@ -130,6 +130,39 @@ let file_of_uri db_uri = Uri.pct_decode (Uri.path db_uri)
 let uri_of_file file =
   Uri.make ~scheme:"sqlite3" ~path:(Uri.pct_encode ~component:`Path file) ()
 
+(* sqlite deletes its temporary files as soon as it has opened them. /tmp can be a part of
+   the memory, and imports check how much space there is here *)
+let () =
+  if Sys.getenv_opt "SQLITE_TMPDIR" = None then
+    Unix.putenv "SQLITE_TMPDIR" Constants.data_dir
+
+(* a database in a temporary file, for what could be too large for the memory. it's gone
+   once [f] is done *)
+let with_temporary (f : Caqti_lwt.connection -> 'a Lwt.t) : 'a Lwt.t =
+  let run conn =
+    let open Lwt_result.Syntax in
+    let module C = (val conn : Caqti_lwt.CONNECTION) in
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    (* it's never committed, or every change would have to be written right away. what was
+       there before a transaction goes into the journal, which is nothing here *)
+    let* _ =
+      C.find ((unit ->! string) ~oneshot:true "PRAGMA journal_mode=MEMORY") ()
+    in
+    let* () = C.start () in
+    Lwt.finalize
+      (fun () -> Lwt.map Result.ok (f conn))
+      (fun () ->
+        (* gives the space back. after an error, caqti can't close the database until the
+           next garbage collection *)
+        Lwt.map ignore (C.rollback ()) )
+  in
+  match%lwt Caqti_lwt_unix.with_connection (Uri.make ~scheme:"sqlite3" ()) run with
+  | Ok result ->
+      Lwt.return result
+  | Error e ->
+      raise (Caqti_error.Exn e)
+
 (* gives [f] an sqlite handle, and closes it afterwards. nothing is changed about the
    database's settings.
 
@@ -349,6 +382,20 @@ let keep_open pool (f : unit -> 'a Lwt.t) : 'a Lwt.t =
         else use_pool pool (fun _ -> Lwt.return_ok ())
       in
       f () )
+
+(* the first rows of a query, for as long as [f] returns true for each of them. the rows
+   after that aren't read, however many there are *)
+let take_while (module Db : Rapper_helper.CONNECTION) query parameters
+    ~(f : 'row -> bool) : ('row list, Caqti_error.t) Lwt_result.t =
+  let exception Enough in
+  let rows = ref [] in
+  let add row () =
+    if f row then rows := row :: !rows else raise_notrace Enough
+  in
+  let%lwt result =
+    try%lwt Db.fold query add parameters () with Enough -> Lwt.return_ok ()
+  in
+  Lwt.return (Result.map (fun () -> List.rev !rows) result)
 
 (* a transaction that reads before it writes should be [immediate]. sqlite fails
    it at once if another connection is writing by then, rather than waiting *)

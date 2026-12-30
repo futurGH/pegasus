@@ -34,7 +34,7 @@ let open_file () : Unix.file_descr =
     (fun () -> Unix.openfile name [O_RDWR; O_CLOEXEC] 0)
 
 (* raises Rate_limit_exceeded if the account has too many *)
-let create ?(for_app = false) owner : t Lwt.t =
+let take_place ~for_app owner =
   let used = count owner in
   let limit = if for_app then !max_files - !kept_from_apps else !max_files in
   if used >= limit then
@@ -45,7 +45,17 @@ let create ?(for_app = false) owner : t Lwt.t =
          ; remaining_points= 0
          ; ms_before_next= 10_000
          ; consumed_points= used } ) ;
-  set_count owner (used + 1) ;
+  set_count owner (used + 1)
+
+let leave_place owner = set_count owner (count owner - 1)
+
+(* for anything else that keeps what an account sends in a file *)
+let with_place ?(for_app = false) owner (f : unit -> 'a Lwt.t) : 'a Lwt.t =
+  take_place ~for_app owner ;
+  Lwt.finalize f (fun () -> leave_place owner ; Lwt.return_unit)
+
+let create ?(for_app = false) owner : t Lwt.t =
+  take_place ~for_app owner ;
   match%lwt Lwt_preemptive.detach open_file () with
   | fd ->
       Lwt.return
@@ -53,12 +63,9 @@ let create ?(for_app = false) owner : t Lwt.t =
         ; fd= Lwt_unix.of_unix_file_descr ~blocking:true ~set_flags:false fd
         ; size= 0 }
   | exception exn ->
-      set_count owner (count owner - 1) ;
-      Lwt.reraise exn
+      leave_place owner ; Lwt.reraise exn
 
-let close {owner; fd; _} : unit Lwt.t =
-  set_count owner (count owner - 1) ;
-  Lwt_unix.close fd
+let close {owner; fd; _} : unit Lwt.t = leave_place owner ; Lwt_unix.close fd
 
 let with_file ?for_app owner (f : t -> 'a Lwt.t) : 'a Lwt.t =
   let%lwt file = create ?for_app owner in

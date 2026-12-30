@@ -115,8 +115,8 @@ let post_handler =
                               | None ->
                                   user_agent
                             in
-                            let%lwt () =
-                              Queries.insert_oauth_token ctx.db
+                            let%lwt is_still_signed_in =
+                              Queries.insert_oauth_token_for_code ctx.db ~code
                                 { session_id
                                 ; refresh_token= refresh_token.token
                                 ; client_id= req.client_id
@@ -133,6 +133,7 @@ let post_handler =
                                 ; last_ip= auth_ip
                                 ; last_user_agent= auth_user_agent }
                             in
+                            if not is_still_signed_in then refuse "invalid code" ;
                             let nonce = Dpop.next_nonce () in
                             Dream.json
                               ~headers:

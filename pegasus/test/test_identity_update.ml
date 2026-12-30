@@ -100,14 +100,17 @@ let create_operation key =
     ; ("prev", `Null)
     ; ("sig", `String "") ]
 
-let operation ?(also_known_as = ["at://" ^ handle]) key =
+let operation ?(also_known_as = ["at://" ^ handle]) ?pds key =
   Plc.signed_operation_to_yojson
     (Operation
        { type'= "plc_operation"
        ; rotation_keys= [pds_key]
        ; verification_methods= [("atproto", key)]
        ; also_known_as
-       ; services= []
+       ; services=
+           Option.to_list pds
+           |> List.map (fun endpoint : (string * Plc.service) ->
+               ("atproto_pds", {type'= "AtprotoPersonalDataServer"; endpoint}) )
        ; prev= Some "prev"
        ; signature= "" } )
 
@@ -162,6 +165,7 @@ let test_has_lived_here () =
     ; signing_key= Kleidos.K256.privkey_to_multikey signing_key
     ; preferences= `List []
     ; created_at= 0
+    ; sessions_since= 0
     ; deactivated_at= Some 0
     ; pending_email= None
     ; email_2fa_enabled= 0
@@ -400,10 +404,13 @@ let test_import () =
 (* names from elsewhere, which stay when the handle changes *)
 let aliases = ["at://alias.invalid"; "https://blog." ^ Env.hostname]
 
-(* a directory that keeps what it's sent. [delay] is how long it takes to answer *)
+(* a directory that keeps what it's sent. [delay] is how long it takes to answer.
+   [on_read] and [on_submit] can answer instead, and get what the usual answer is *)
 let with_handles f =
   let logs = Hashtbl.create 2 in
-  let accepts = ref true in
+  let as_usual answer = answer () in
+  let on_read = ref as_usual in
+  let on_submit = ref as_usual in
   let delay = ref 0. in
   let respond status body =
     Cohttp_lwt_unix.Server.respond_string ~status ~body ()
@@ -412,20 +419,24 @@ let with_handles f =
     let path = Cohttp.Request.uri req |> Uri.path in
     match (Cohttp.Request.meth req, String.split_on_char '/' path) with
     | `GET, [""; did; "log"; "audit"] ->
+        !on_read
+        @@ fun () ->
         let log = Hashtbl.find logs did in
         let%lwt () = Lwt_unix.sleep !delay in
         respond `OK (Yojson.Safe.to_string (`List log))
     | `POST, [""; did] ->
         let%lwt body = Cohttp_lwt.Body.to_string body in
+        !on_submit
+        @@ fun () ->
         let operation = Yojson.Safe.from_string body in
         let log = Hashtbl.find logs did in
         let last = Mist.Util.last log |> Option.get in
         let open Yojson.Safe.Util in
-        if !accepts && member "prev" operation = member "cid" last then (
+        if member "prev" operation = member "cid" last then (
           let cid = Printf.sprintf "op%d" (List.length log) in
           Hashtbl.replace logs did (log @ [entry cid operation]) ;
           respond `OK "" )
-        else respond `Bad_request "refused"
+        else respond `Conflict "outdated"
     | _ ->
         respond `Not_found ""
   in
@@ -451,7 +462,7 @@ let with_handles f =
                 |> fst |> Kleidos.P256.privkey_to_multikey ) )
           dids
       in
-      let update ?(did = did) name =
+      let update ?(did = did) ?(endpoint = endpoint) name =
         Identity_util.update_handle ~plc_endpoint:endpoint ~did
           ~handle:(name ^ "." ^ Env.hostname)
           db
@@ -461,20 +472,22 @@ let with_handles f =
           | Error e ->
               Identity_util.update_handle_error_to_string e )
       in
-      let check_names ?(did = did) message name =
-        let handle = name ^ "." ^ Env.hostname in
+      let check_names ?(did = did) ?in_directory message name =
+        let full name = name ^ "." ^ Env.hostname in
         let%lwt actor = Data_store.get_actor_by_identifier did db in
-        check string (message ^ ": here") handle (Option.get actor).handle ;
-        let%lwt latest = Plc.get_latest_operation ~endpoint did in
+        check string (message ^ ": here") (full name) (Option.get actor).handle ;
+        let latest = Hashtbl.find logs did |> Mist.Util.last |> Option.get in
         check (list string)
           (message ^ ": in the directory")
-          (("at://" ^ handle) :: aliases)
-          (Result.get_ok latest).operation.also_known_as ;
+          (("at://" ^ full (Option.value in_directory ~default:name)) :: aliases)
+          Yojson.Safe.Util.(
+            latest |> member "operation" |> member "alsoKnownAs"
+            |> convert_each to_string ) ;
         Lwt.return_unit
       in
       let operations did = List.length (Hashtbl.find logs did) in
       Lwt.finalize
-        (fun () -> f ~update ~check_names ~operations ~accepts ~delay)
+        (fun () -> f ~update ~check_names ~operations ~on_read ~on_submit ~delay)
         (fun () ->
           Lwt_list.iter_s
             (fun did ->
@@ -483,7 +496,8 @@ let with_handles f =
             dids ) )
 
 let test_handles =
-  with_handles (fun ~update ~check_names ~operations ~accepts ~delay ->
+  with_handles
+    (fun ~update ~check_names ~operations ~on_read:_ ~on_submit:_ ~delay ->
       let other = did ^ "2" in
       let%lwt result = update "first" in
       check string "changed" "ok" result ;
@@ -522,17 +536,206 @@ let test_handles =
       let%lwt results = Lwt.both (update "fifth") (update "fifth") in
       check (pair string string) "the same twice" ("ok", "ok") results ;
       check int "is sent once" (before + 1) (operations did) ;
-      delay := 0. ;
-      accepts := false ;
-      let%lwt result = update "sixth" in
-      check string "refused" "failed to submit plc operation: 400 refused"
-        result ;
-      accepts := true ;
-      let%lwt result = update "sixth" in
-      check string "tried again" "ok" result ;
-      let%lwt () = check_names "tried again" "sixth" in
       check int "no locks are left" 0 (Hashtbl.length Plc.updating) ;
       Lwt.return_unit )
+
+let respond status body = Cohttp_lwt_unix.Server.respond_string ~status ~body ()
+
+(* the handle is only changed if the directory has it too *)
+let test_unchanged_handles =
+  with_handles
+    (fun ~update ~check_names ~operations ~on_read ~on_submit ~delay:_ ->
+      let as_usual answer = answer () in
+      let refuse status body _ = respond status body in
+      let expect ?endpoint name result =
+        let before = operations did in
+        let%lwt actual = update ?endpoint "wanted" in
+        check string name result actual ;
+        check int (name ^ ": nothing is saved") before (operations did) ;
+        check_names name "start0"
+      in
+      let message text = Printf.sprintf {|{"message":"%s"}|} text in
+      let try_submit name status body result =
+        on_submit := refuse status body ;
+        let%lwt () = expect name result in
+        on_submit := as_usual ;
+        Lwt.return_unit
+      in
+      let%lwt () =
+        try_submit "refused" `Bad_request (message "Invalid handle")
+          "the PLC directory refused the new handle: Invalid handle (HTTP 400)"
+      in
+      let%lwt () =
+        try_submit "without a reason" `Bad_request "<html>"
+          "the PLC directory refused the new handle: it answered with HTTP 400"
+      in
+      let not_updated reason =
+        "the handle wasn't changed: the PLC directory couldn't be updated: "
+        ^ reason
+      in
+      let%lwt () =
+        try_submit "too many" `Too_many_requests
+          (message "Rate limit exceeded")
+          (not_updated "Rate limit exceeded (HTTP 429)")
+      in
+      let%lwt () =
+        try_submit "down" `Bad_gateway "<html>"
+          (not_updated "it answered with HTTP 502")
+      in
+      let%lwt () =
+        try_submit "always outdated" `Conflict (message "Outdated")
+          (not_updated "Outdated (HTTP 409)")
+      in
+      (* before anything was sent *)
+      on_read := refuse `Service_unavailable "<html>" ;
+      let%lwt () =
+        expect "can't be read"
+          "the handle wasn't changed: the PLC directory can't be read: it \
+           answered with HTTP 503"
+      in
+      on_read := as_usual ;
+      let%lwt () =
+        expect "can't be reached" ~endpoint:"http://127.0.0.1:1"
+          "the handle wasn't changed: couldn't reach the PLC directory"
+      in
+      (* it works for the first request, and not for any later one *)
+      let reads = ref 0 in
+      (on_read :=
+         fun answer ->
+           incr reads ;
+           if !reads = 1 then answer () else respond `Bad_gateway "" ) ;
+      let%lwt () =
+        try_submit "goes down" `Bad_gateway ""
+          (not_updated "it answered with HTTP 502")
+      in
+      reads := 0 ;
+      let%lwt () =
+        try_submit "goes down after it was outdated" `Conflict ""
+          "the handle wasn't changed: the PLC directory can't be read: it \
+           answered with HTTP 502"
+      in
+      on_read := as_usual ;
+      (* nothing is left over from that *)
+      let%lwt result = update ~did:(did ^ "2") "wanted" in
+      check string "someone else can have it" "ok" result ;
+      let%lwt result = update "wanted" in
+      check string "and then it's taken" "handle already taken" result ;
+      let%lwt result = update "other" in
+      check string "another one" "ok" result ;
+      let%lwt () = check_names "another one" "other" in
+      check int "no locks are left" 0 (Hashtbl.length Plc.updating) ;
+      Lwt.return_unit )
+
+(* the directory has the change, but doesn't say so *)
+let test_saved_despite_errors =
+  with_handles
+    (fun ~update ~check_names ~operations ~on_read ~on_submit ~delay:_ ->
+      let as_usual answer = answer () in
+      let save_and status answer =
+        let%lwt _ = answer () in
+        respond status ""
+      in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i status ->
+            let name = Printf.sprintf "name%d" i in
+            let before = operations did in
+            on_submit := save_and status ;
+            let%lwt result = update name in
+            check string name "ok" result ;
+            check int (name ^ " is saved once") (before + 1) (operations did) ;
+            check_names name name )
+          [`Bad_gateway; `Bad_request; `Conflict; `Precondition_failed]
+      in
+      (* and can't be asked about it either. nobody can know then *)
+      let is_down = ref false in
+      (on_read :=
+         fun answer -> if !is_down then respond `Bad_gateway "" else answer ()
+      ) ;
+      (on_submit :=
+         fun answer ->
+           is_down := true ;
+           save_and `Bad_gateway answer ) ;
+      let%lwt result = update "unclear" in
+      check string "unclear"
+        "the handle wasn't changed: the PLC directory couldn't be updated: it \
+         answered with HTTP 502"
+        result ;
+      let%lwt () = check_names "unclear" "name3" ~in_directory:"unclear" in
+      is_down := false ;
+      let before = operations did in
+      let%lwt result = update "unclear" in
+      check string "tried again" "ok" result ;
+      check int "it's there already" before (operations did) ;
+      let%lwt () = check_names "tried again" "unclear" in
+      (* they'd rather keep the one from before *)
+      is_down := false ;
+      let%lwt _ = update "unclear2" in
+      is_down := false ;
+      on_submit := as_usual ;
+      let%lwt () = check_names "again" "unclear" ~in_directory:"unclear2" in
+      let%lwt result = update "unclear" in
+      check string "the one from before" "ok" result ;
+      check_names "the one from before" "unclear" )
+
+(* someone else takes the old handle while the directory is asked *)
+let test_old_handle_is_taken =
+  with_handles
+    (fun ~update ~check_names ~operations:_ ~on_read:_ ~on_submit ~delay:_ ->
+      let as_usual answer = answer () in
+      let other = did ^ "2" in
+      (on_submit :=
+         fun _ ->
+           on_submit := as_usual ;
+           let%lwt result = update ~did:other "start0" in
+           check string "someone else" "ok" result ;
+           respond `Bad_gateway "" ) ;
+      let%lwt result = update "wanted" in
+      check string "can't be undone"
+        "the handle was changed here, but not in the PLC directory: the PLC \
+         directory couldn't be updated: it answered with HTTP 502"
+        result ;
+      let%lwt () = check_names "for now" "wanted" ~in_directory:"start0" in
+      let%lwt () = check_names ~did:other "someone else" "start0" in
+      let%lwt result = update "wanted" in
+      check string "saved again" "ok" result ;
+      check_names "saved again" "wanted" )
+
+(* saving the page of an account that has moved away doesn't change its handle there *)
+let test_moved_away =
+  with_handles
+    (fun ~update ~check_names ~operations ~on_read ~on_submit:_ ~delay:_ ->
+      let moved_to pds _ =
+        entry "op0"
+          (operation ~also_known_as:["at://there.invalid"] ~pds pds_key)
+        |> fun entry -> respond `OK (Yojson.Safe.to_string (`List [entry]))
+      in
+      on_read := moved_to "https://elsewhere.invalid" ;
+      let%lwt result = update "start0" in
+      check string "elsewhere"
+        "the identity points to another PDS, which is where its handle can be \
+         changed"
+        result ;
+      check int "nothing is sent" 1 (operations did) ;
+      let%lwt () = check_names "elsewhere" "start0" in
+      on_read := moved_to (Env.host_endpoint ^ "/") ;
+      let%lwt result = update "start0" in
+      check string "here" "ok" result ;
+      check int "is sent" 2 (operations did) ;
+      Lwt.return_unit )
+
+let test_handle_messages () =
+  let describe = Identity_util.describe_update_handle_error in
+  List.iter
+    (fun (expected, error) -> check string expected expected (describe error))
+    [ ("Handle can't contain periods.", InvalidFormat "can't contain periods")
+    ; ("Handle already taken.", HandleTaken)
+    ; ( "The handle wasn't changed, because the PLC directory refused it: \
+         Invalid handle (HTTP 400)."
+      , Refused "Invalid handle (HTTP 400)" )
+    ; ( "The handle wasn't changed: couldn't reach the PLC directory. Please \
+         try again in a few minutes."
+      , Unavailable "couldn't reach the PLC directory" ) ]
 
 let test_failures () =
   let describe ?pds ?message status error =
@@ -579,5 +782,11 @@ let () =
         ; ("deleted identity", `Quick, test_tombstone)
         ; ("who was here before", `Quick, test_has_lived_here) ] )
     ; ("repo", [("importing an older copy", `Quick, test_import)])
-    ; ("handles", [("changing", `Quick, test_handles)])
+    ; ( "handles"
+      , [ ("changing", `Quick, test_handles)
+        ; ("errors", `Quick, test_unchanged_handles)
+        ; ("saved despite errors", `Quick, test_saved_despite_errors)
+        ; ("old handle is taken", `Quick, test_old_handle_is_taken)
+        ; ("moved away", `Quick, test_moved_away)
+        ; ("messages", `Quick, test_handle_messages) ] )
     ; ("errors", [("of the old PDS", `Quick, test_failures)]) ]

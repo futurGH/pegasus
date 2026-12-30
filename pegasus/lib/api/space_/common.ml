@@ -104,20 +104,6 @@ let parse_cid cid : Cid.t =
   | Error _ ->
       Errors.invalid_request "invalid cid"
 
-(* has to be called with each record on a page. others get their turn in between, since
-   large records take a while *)
-let pauses () : bytes option -> unit Lwt.t =
-  let unpaused = ref 0 in
-  fun data ->
-    unpaused := !unpaused + Option.fold data ~none:0 ~some:Bytes.length ;
-    if !unpaused < 65536 then Lwt.return_unit
-    else (
-      unpaused := 0 ;
-      Lwt.pause () )
-
-let record_to_yojson data =
-  Mist.Lex.repo_record_to_yojson (Mist.Lex.of_cbor data)
-
 (* for methods that change who is a member *)
 let check_member_dids dids =
   let max_length = 100 in
@@ -216,15 +202,14 @@ let reader_address (ctx : Xrpc.context) =
   | _ ->
       None
 
-(* calls [f] with the store that has [repo], to read from it. that's for the account
-   itself, and for those who the space's authority gave a credential. to anyone else,
-   it's as if the account had no repo in the space. [not_found] is raised if the account
-   isn't here *)
-let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
-    (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
+(* raises an exception if [repo] can't be read. it can be by the account itself, and by
+   those who the space's authority gave a credential. to anyone else, it's as if the
+   account had no repo in the space. [not_found] is raised if the account isn't here *)
+let assert_can_read ?(not_found = repo_not_found) (ctx : Xrpc.context) space
+    ~repo : unit Lwt.t =
   check_did repo ;
   match ctx.auth with
-  | SpaceCredential credential ->
+  | SpaceCredential credential -> (
       (* the verifier has already checked this, but with its own look at the query *)
       if
         credential.space <> Space_uri.space_to_string space
@@ -232,21 +217,63 @@ let with_repo ?(not_found = repo_not_found) (ctx : Xrpc.context) space ~repo
       then
         Errors.invalid_request ~name:"InvalidCredential"
           "the space credential is for something else" ;
-      let address = Util.request_network ctx.req in
-      Space.Turns.with_turn ~did:repo ~address (fun () ->
-          match%lwt Data_store.get_actor_by_identifier repo ctx.db with
-          | Some {deactivated_at= None; _} ->
-              Lwt.bind (User_store.connect repo) f
-          | Some _ ->
-              Errors.invalid_request ~name:"RepoDeactivated"
-                ("repository " ^ repo ^ " is deactivated")
-          | None ->
-              not_found repo )
+      match%lwt Data_store.get_actor_by_identifier repo ctx.db with
+      | Some {deactivated_at= None; _} ->
+          Lwt.return_unit
+      | Some _ ->
+          Errors.invalid_request ~name:"RepoDeactivated"
+            ("repository " ^ repo ^ " is deactivated")
+      | None ->
+          not_found repo )
   | _ ->
       let did = Auth.get_authed_did_exn ctx.auth in
       if repo <> did then repo_not_found repo ;
       assert_scope ctx space ReadOwnRepo ;
-      Lwt.bind (User_store.connect did) f
+      Lwt.return_unit
+
+(* calls [f] with the store that has [repo], to read from it *)
+let with_repo ?not_found (ctx : Xrpc.context) space ~repo
+    (f : User_store.t -> 'a Lwt.t) : 'a Lwt.t =
+  let read () =
+    let%lwt () = assert_can_read ?not_found ctx space ~repo in
+    Lwt.bind (User_store.connect repo) f
+  in
+  match reader_address ctx with
+  | Some address ->
+      check_did repo ;
+      Space.Turns.with_turn ~did:repo ~address read
+  | None ->
+      read ()
+
+(* for Record_response. [find] says which record each key is for, like in
+   [Store.read_records], and [view] what's sent for what was found *)
+
+let read_records_with conn space ~find ~view ~always ~max_size keys =
+  Store.read_records conn space (List.map find keys) ~always ~max_size
+  |> Lwt.map (Record_response.view_all view keys)
+
+(* this is for a request that has had its turn, and only goes on. that can be a while after
+   it was accepted, so it's checked again. it's after the records were read, so that they're
+   never newer than the check *)
+let read_records (ctx : Xrpc.context) space ~repo ~find ~view :
+    'key Record_response.read =
+ fun ~on_start ~always ~max_size keys ->
+  let%lwt () = assert_can_read ctx space ~repo in
+  let%lwt store = User_store.connect repo in
+  let%lwt entries =
+    Store.read store (fun conn ->
+        on_start () ;
+        read_records_with conn space ~find ~view ~always ~max_size keys )
+  in
+  match%lwt
+    Auth.Verifiers.space_read_again ~allow_deactivated:true
+      {req= ctx.req; db= ctx.db} ctx.auth
+  with
+  | Ok auth ->
+      let%lwt () = assert_can_read {ctx with auth} space ~repo in
+      Lwt.return entries
+  | Error e ->
+      Lwt.fail e
 
 (* for reads that take a while. raises an exception if they have to end, because the
    account was deleted, or deactivated and someone else is reading *)
@@ -289,31 +316,17 @@ let max_archive_size = ref Env.max_repo_import_size
 (* in bytes. an archive costs one point, and another one for each time it has this many *)
 let size_per_point = 1024 * 1024
 
-(* what's in the body of a request. whoever sends it can take a while, but has to go on
-   sending *)
+(* what's in the body of a request *)
 let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
-  let read = Util.Http.body_reader ctx.req in
-  let started_at = Unix.gettimeofday () in
-  let too_slow () =
-    Errors.invalid_request "it took too long to get the archive"
-  in
-  let rec from size () =
-    if Unix.gettimeofday () -. started_at > !Space.Archive.max_duration then
-      too_slow () ;
-    match%lwt Lwt_unix.with_timeout !Space.Archive.max_stall read with
-    | None ->
-        Lwt.return Lwt_seq.Nil
-    | Some chunk ->
-        let next_size = size + String.length chunk in
-        let points = (next_size / size_per_point) - (size / size_per_point) in
-        if points > 0 then consume_rate_limits "space-import" ~did ~points ;
-        Lwt.return (Lwt_seq.Cons (Bytes.unsafe_of_string chunk, from next_size))
-    | exception Lwt_unix.Timeout ->
-        too_slow ()
-    | exception Util.Http.Client_gone ->
-        Errors.invalid_request "the end of the archive is missing"
-  in
-  from 0
+  let size = ref 0 in
+  Util.Http.body_chunks ctx.req ~what:"archive"
+    ~max_stall:!Space.Archive.max_stall ~max_duration:!Space.Archive.max_duration
+  |> Lwt_seq.map (fun chunk ->
+      let previous = !size in
+      size := previous + Bytes.length chunk ;
+      let points = (!size / size_per_point) - (previous / size_per_point) in
+      if points > 0 then consume_rate_limits "space-import" ~did ~points ;
+      chunk )
 
 (* every request counts, whatever is in it. so apps can only make them if there's a space
    that they could be allowed to do this in, or any app could use up what their owner needs
@@ -359,7 +372,10 @@ let import_archive (ctx : Xrpc.context) ?authority ~ops ~error
                 |> Util.Turns.while_reading turn
                 |> Space.Spool.save file |> check
               in
-              Space.Changes.import actor ctx.db (save (Space.Spool.read file)) )
+              let save = save (Space.Spool.read file) in
+              Space.Changes.import actor ctx.db (fun tx ->
+                  let%lwt () = Auth.assert_sender_unchanged ctx.req in
+                  save tx ) )
         with Star.Parse_error reason ->
           Errors.invalid_request ~name:error ("invalid archive: " ^ reason)
       in

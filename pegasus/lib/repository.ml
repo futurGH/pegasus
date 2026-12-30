@@ -161,9 +161,6 @@ let get_record t path : record option Lwt.t = User_store.get_record t.db path
 
 let list_collections t : string list Lwt.t = User_store.list_collections t.db
 
-let list_records t ?limit ?cursor ?reverse collection =
-  User_store.list_records t.db ?limit ?cursor ?reverse collection
-
 let sign_commit t commit : signed_commit =
   let msg = commit |> commit_to_yojson |> Dag_cbor.encode_yojson in
   let signature = Kleidos.sign ~privkey:t.key ~msg in
@@ -1100,29 +1097,44 @@ let published_signing_keys did : signing_keys Lwt.t =
   in
   Lwt.return {current; earlier}
 
+let is_one_of (cids : Cid.t list) : Cid.t -> bool =
+  let known = Hashtbl.create (List.length cids) in
+  List.iter (fun (cid : Cid.t) -> Hashtbl.replace known cid.bytes ()) cids ;
+  fun cid -> Hashtbl.mem known cid.bytes
+
 (* some refs are to blobs that are only linked to, see User_store.backfill_blob_refs.
    adds the ones to any of [blobs], and returns the blobs that nothing links to *)
-let add_linked_blobs ~records blobs conn : Cid.Set.t Lwt.t =
+let add_linked_blobs blobs conn : Cid.t list Lwt.t =
   let open Util.Syntax in
-  if Cid.Set.is_empty blobs then Lwt.return blobs
+  if List.is_empty blobs then Lwt.return_nil
   else
-    let seen = ref 0 in
-    let%lwt links =
-      Lwt_list.fold_left_s
-        (fun links (path, _, data, _) ->
-          incr seen ;
-          let%lwt () =
-            if !seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
+    let find_links = User_store.find_links_to blobs in
+    let linked = Hashtbl.create 16 in
+    let pause = Util.make_pauses () in
+    let%lwt () =
+      User_store.iter_records_with_blobs conn ~f:(fun records ->
+          let%lwt links =
+            Lwt_list.map_s
+              (fun (path, data) ->
+                let%lwt () = pause () in
+                Lwt.return
+                  (List.map (fun cid -> (path, cid)) (find_links data)) )
+              records
+            |> Lwt.map List.concat
           in
-          User_store.find_raw_cids data
-          |> Cid.Set.inter blobs |> Cid.Set.elements
-          |> List.map (fun cid -> (path, cid))
-          |> Fun.flip List.rev_append links
-          |> Lwt.return )
-        [] records
+          List.iter
+            (fun (_, (cid : Cid.t)) -> Hashtbl.replace linked cid.bytes ())
+            links ;
+          let$! () =
+            User_store.Bulk.put_blob_refs ~only_uploaded:true links conn
+          in
+          Lwt.return_unit )
     in
-    let$! () = User_store.Bulk.put_blob_refs ~only_uploaded:true links conn in
-    Lwt.return (Cid.Set.diff blobs (Cid.Set.of_list (List.map snd links)))
+    List.filter (fun (cid : Cid.t) -> not (Hashtbl.mem linked cid.bytes)) blobs
+    |> Lwt.return
+
+(* only a disk that's very slow or stuck takes this long *)
+let max_replacing_duration = 6. *. 60. *. 60.
 
 (* [before_replacing] can refuse the new repo by raising. nothing else can write to
    the account's repo while it runs, or between that and replacing it *)
@@ -1133,9 +1145,12 @@ let import_car ?(signing_keys = published_signing_keys)
   try%lwt
     Util.Turns.(with_turn imports) ~owner:t.did
     @@ fun turn ->
+    Incoming_repo.with_new
+    @@ fun incoming ->
     let while_waiting f = Util.Turns.while_waiting turn f in
-    let%lwt roots, blocks_seq =
-      Util.Turns.while_reading turn stream |> Car.read_car_stream
+    let%lwt roots, blocks =
+      Util.Turns.while_reading turn stream
+      |> Car.read_car_stream ~max_section_size:Incoming_repo.max_section_size
     in
     let root =
       match roots with
@@ -1144,30 +1159,9 @@ let import_car ?(signing_keys = published_signing_keys)
       | _ ->
           failwith "invalid number of roots"
     in
-    (* collect all blocks into a map *)
-    let blocks_seen = ref 0 in
-    let%lwt all_blocks =
-      Lwt_seq.fold_left_s
-        (fun acc (cid, block) ->
-          incr blocks_seen ;
-          let%lwt () =
-            if !blocks_seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
-          in
-          let ({codec; _} : Cid.t) = cid in
-          let actual = Cid.create codec block in
-          if not (Cid.equal actual cid) then
-            failwith ("CAR block does not match cid " ^ Cid.to_string cid) ;
-          Lwt.return (Block_map.set cid block acc) )
-        Block_map.empty blocks_seq
-    in
+    let%lwt () = Incoming_repo.receive incoming blocks in
     (* parse commit block *)
-    let commit_bytes =
-      match Block_map.get root all_blocks with
-      | Some b ->
-          b
-      | None ->
-          failwith "commit block not found in CAR"
-    in
+    let%lwt commit_bytes = Incoming_repo.get_commit incoming root in
     let commit =
       match
         commit_bytes |> Dag_cbor.decode_to_yojson |> signed_commit_of_yojson
@@ -1197,34 +1191,8 @@ let import_car ?(signing_keys = published_signing_keys)
         |> Lwt.map (List.exists (fun key -> is_signed_with key commit))
     in
     if not is_valid then failwith "repository commit signature is invalid" ;
-    let mst_blocks, leaves =
-      Mist.Mst.blocks_and_leaves_from_blocks ~strict:true all_blocks commit.data
-    in
-    (* collect record data for insert *)
-    let records_seen = ref 0 in
-    let%lwt record_data, blob_refs =
-      Lwt_list.fold_left_s
-        (fun (acc_data, acc_refs) (path, cid) ->
-          incr records_seen ;
-          let%lwt () =
-            if !records_seen mod 256 = 0 then Lwt.pause () else Lwt.return_unit
-          in
-          match Block_map.get cid all_blocks with
-          | Some data ->
-              let since = Tid.now () in
-              let record = Lex.of_cbor data in
-              let record_refs =
-                Util.find_blob_refs record
-                |> List.map (fun (br : Mist.Blob_ref.t) -> (path, br.ref))
-              in
-              Lwt.return
-                ( (path, cid, data, since) :: acc_data
-                , List.rev_append record_refs acc_refs )
-          | None ->
-              failwith ("missing record block: " ^ Cid.to_string cid) )
-        ([], []) leaves
-    in
-    let record_data = List.rev record_data in
+    let%lwt () = Incoming_repo.read_tree incoming commit.data in
+    let%lwt record_count = Incoming_repo.count_records incoming in
     (* a copy from before the account moved here can only be missing what was written
        since. if the account lives somewhere else, what's here is the older one *)
     let lives_here =
@@ -1244,93 +1212,100 @@ let import_car ?(signing_keys = published_signing_keys)
       (not has_current_signature) && lives_here && compare_rev current_bytes < 0
     in
     let is_active = t.actor.deactivated_at = None in
-    let is_outdated = ref false in
-    let%lwt () =
-      User_store.with_write_lock t.db (fun () ->
-          let%lwt () =
-            before_replacing ~record_count:(List.length record_data) commit
-          in
-          let%lwt () =
-            Replaced_records.while_writing t.did
-            @@ fun ~keep:_ ->
-            Util.Sqlite.use_pool ~timeout:600. t.db.db (fun conn ->
-                Util.Sqlite.transact ~immediate:true conn (fun () ->
-                    (* reading the stream can take minutes, so what's here is
-                       only known now that nothing else can change it *)
-                    let$! current = User_store.Queries.get_commit conn in
-                    let$! record_count =
-                      User_store.Queries.count_records () conn
-                    in
-                    match current with
-                    (* a new account starts with an empty repo, which is fine to
-                       replace *)
-                    | Some (_, data) when record_count > 0 && is_older_than data
-                      ->
-                        is_outdated := true ;
-                        Lwt.return_ok ()
-                    | _ ->
-                        let$! old_blobs =
-                          User_store.Queries.list_referenced_blobs conn
-                        in
-                        let$! _ =
-                          User_store.Queries.put_commit root commit_bytes conn
-                        in
-                        Replaced_records.replace_all t.did ;
-                        let$! () = User_store.Queries.clear_mst conn in
-                        let$! () = User_store.Bulk.put_blocks mst_blocks conn in
-                        let$! () =
-                          [%rapper execute {sql| DELETE FROM records |sql}]
-                            () conn
-                        in
-                        let$! () =
-                          User_store.Bulk.put_records record_data conn
-                        in
-                        let$! () =
-                          User_store.Bulk.put_blob_refs blob_refs conn
-                        in
-                        let old_blobs = Cid.Set.of_list old_blobs in
-                        let dropped =
-                          Cid.Set.diff old_blobs
-                            (Cid.Set.of_list (List.map snd blob_refs))
-                        in
-                        let$! unused =
-                          User_store.Queries.list_unused_blobs conn
-                        in
-                        let%lwt unused =
-                          add_linked_blobs ~records:record_data
-                            (Cid.Set.union dropped (Cid.Set.of_list unused))
-                            conn
-                        in
-                        (* an older copy doesn't say that anything was deleted, and
-                           a newer one can still replace it. neither does one from
-                           a host that the account has left, unless it isn't active
-                           here yet *)
-                        let is_newer =
-                          ( has_current_signature || (not lives_here)
-                          || not is_active )
-                          && Option.fold current ~none:false
-                               ~some:(fun (_, data) -> compare_rev data > 0 )
-                        in
-                        let%lwt () =
-                          if is_newer then
-                            User_store.add_dropped_blobs
-                              (Cid.Set.elements (Cid.Set.inter dropped unused))
-                              conn
-                          else Lwt.return_unit
-                        in
-                        (* here already, so that nothing's left if the server
-                           stops right after this *)
-                        let%lwt () =
-                          if is_active then
-                            User_store.delete_dropped_blobs_in_transaction conn
-                          else Lwt.return_unit
-                        in
-                        Lwt.return_ok () ) )
-          in
-          if !is_outdated then
-            failwith "this repository is older than the one that's already here" ;
-          t.commit <- Some (root, commit) ;
+    let put_records records conn =
+      let rows =
+        List.map
+          (fun ({path; cid; data; _} : Incoming_repo.record) ->
+            (path, cid, data, Tid.now ()) )
+          records
+      in
+      let$! () = User_store.Bulk.put_records rows conn in
+      Incoming_repo.check_space_left () ;
+      (* they can take up a lot more than their records *)
+      Lwt_seq.of_list records
+      |> Lwt_seq.flat_map (fun ({path; blobs; _} : Incoming_repo.record) ->
+          Lwt_seq.of_list blobs |> Lwt_seq.map (fun cid -> (path, cid)) )
+      |> Util.in_batches ~max_length:User_store.Bulk.max_rows
+           ~max_size:User_store.Bulk.max_size ~size:(fun (path, _) ->
+             String.length path )
+      |> Lwt_seq.iter_s (fun refs ->
+          let$! () = User_store.Bulk.put_blob_refs refs conn in
+          Incoming_repo.check_space_left () ;
           Lwt.return_unit )
+    in
+    let replace conn =
+      (* reading the stream can take hours, so what's here is only known now that
+         nothing else can change it *)
+      let$! current = User_store.Queries.get_commit conn in
+      let$! current_count = User_store.Queries.count_records () conn in
+      Option.iter
+        (fun (_, data) ->
+          (* a new account starts with an empty repo, which is fine to replace *)
+          if current_count > 0 && is_older_than data then
+            failwith "this repository is older than the one that's already here" )
+        current ;
+      let$! old_blobs = User_store.Queries.list_referenced_blobs conn in
+      let$! _ = User_store.Queries.put_commit root commit_bytes conn in
+      Replaced_records.replace_all t.did ;
+      let$! () = User_store.Queries.clear_mst conn in
+      let%lwt () =
+        Incoming_repo.iter_nodes incoming (fun nodes ->
+            let$! () = User_store.Bulk.put_blocks nodes conn in
+            Incoming_repo.check_space_left () ;
+            Lwt.return_unit )
+      in
+      let$! () = User_store.Queries.clear_records conn in
+      let%lwt () =
+        Incoming_repo.iter_records incoming (fun records ->
+            put_records records conn )
+      in
+      let$! blobs = User_store.Queries.list_referenced_blobs conn in
+      let dropped = List.filter (Fun.negate (is_one_of blobs)) old_blobs in
+      let$! unused = User_store.Queries.list_unused_blobs conn in
+      let%lwt unused =
+        add_linked_blobs (List.rev_append dropped unused) conn
+      in
+      (* an older copy doesn't say that anything was deleted, and a newer one can
+         still replace it. neither does one from a host that the account has left,
+         unless it isn't active here yet *)
+      let is_newer =
+        (has_current_signature || (not lives_here) || not is_active)
+        && Option.fold current ~none:false ~some:(fun (_, data) ->
+            compare_rev data > 0 )
+      in
+      let%lwt () =
+        if is_newer then
+          User_store.add_dropped_blobs
+            (List.filter (is_one_of unused) dropped)
+            conn
+        else Lwt.return_unit
+      in
+      (* here already, so that nothing's left if the server stops right after
+         this *)
+      let%lwt () =
+        if is_active then User_store.delete_dropped_blobs_in_transaction conn
+        else Lwt.return_unit
+      in
+      Incoming_repo.check_space_left () ;
+      Lwt.return_unit
+    in
+    let%lwt () =
+      Incoming_repo.with_space incoming
+        ~db:(Util.Constants.user_db_filepath t.did)
+      @@ fun () ->
+      Lwt.finalize
+        (fun () ->
+          User_store.with_write_lock t.db (fun () ->
+              let%lwt () = before_replacing ~record_count commit in
+              let%lwt () =
+                Replaced_records.while_writing t.did
+                @@ fun ~keep:_ ->
+                Util.Sqlite.transaction ~timeout:max_replacing_duration
+                  ~immediate:true t.db.db replace
+              in
+              t.commit <- Some (root, commit) ;
+              Lwt.return_unit ) )
+        (fun () -> Util.Sqlite.truncate_wal t.db.db)
     in
     User_store.tidy_blobs ~all:true t.db ;
     Lwt.return_ok t

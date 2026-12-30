@@ -97,23 +97,37 @@ let post_handler =
               let new_password = List.assoc_opt "new_password" fields in
               let confirm_password = List.assoc_opt "confirm_password" fields in
               match (current_password, new_password, confirm_password) with
+              | Some _, Some new_pw, Some confirm
+                when new_pw = confirm && String.length new_pw < 8 ->
+                  Dream.redirect ctx.req
+                    "/account/security?error=Password+must+be+at+least+8+characters."
               | Some current, Some new_pw, Some confirm when new_pw = confirm
                 -> (
                 match%lwt Data_store.get_actor_by_identifier did ctx.db with
                 | None ->
                     Dream.redirect ctx.req
                       "/account/security?error=User+not+found."
-                | Some actor ->
-                    let hash = Bcrypt.hash_of_string actor.password_hash in
-                    if Bcrypt.verify current hash then
-                      let%lwt () =
-                        Data_store.update_password ~did ~password:new_pw ctx.db
-                      in
-                      Dream.redirect ctx.req
-                        "/account/security?success=Password+updated%21"
-                    else
-                      Dream.redirect ctx.req
-                        "/account/security?error=Incorrect+current+password." )
+                | Some actor -> (
+                    let current_hash = actor.password_hash in
+                    let%lwt since =
+                      if
+                        Bcrypt.verify current
+                          (Bcrypt.hash_of_string current_hash)
+                      then
+                        Data_store.change_password ~did ~current_hash
+                          ~password:new_pw ctx.db
+                      else Lwt.return_none
+                    in
+                    match since with
+                    | Some since ->
+                        (* everyone was signed out, but this browser can stay *)
+                        let%lwt () = Session.log_in_did ~since ctx.req did in
+                        Dream.redirect ctx.req
+                          "/account/security?success=Password+updated.+All+other+browsers+and+apps+were+signed+out."
+                    | None ->
+                        Dream.redirect ctx.req
+                          "/account/security?error=Incorrect+current+password."
+                    ) )
               | Some _, Some _, Some _ ->
                   Dream.redirect ctx.req
                     "/account/security?error=Passwords+do+not+match."

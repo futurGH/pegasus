@@ -121,75 +121,36 @@ let ( >>? ) lazy_opt_lwt f =
   let%lwt result = Lazy.force lazy_opt_lwt in
   f result
 
-type block_walk_item =
-  | Walk_node of Cid.t * string
-  | Walk_leaf of string * Cid.t
+type link =
+  | Subtree of {cid: Cid.t; previous: string}
+  | Record of {key: string; cid: Cid.t}
 
-(* walk an in-memory CAR block map once, yielding canonical key order while also
-   collecting the MST blocks *)
-let blocks_and_leaves_from_blocks ?(strict = false) (blocks : Block_map.t)
-    (root : Cid.t) : (Cid.t * bytes) list * (string * Cid.t) list =
-  let leaves_rev = ref [] in
-  let nodes_rev = ref [] in
-  let visited = Hashtbl.create 128 in
-  let stack = Stack.create () in
-  Stack.push (Walk_node (root, "")) stack ;
-  while not (Stack.is_empty stack) do
-    match Stack.pop stack with
-    | Walk_leaf (key, cid) ->
-        leaves_rev := (key, cid) :: !leaves_rev
-    | Walk_node (cid, prefix) ->
-        if not (Hashtbl.mem visited cid) then (
-          Hashtbl.add visited cid () ;
-          match Block_map.get cid blocks with
-          | None ->
-              if strict then
-                failwith ("missing mst node block: " ^ Cid.to_string cid)
-          | Some bytes -> (
-            try
-              let node = decode_block_raw bytes in
-              nodes_rev := (cid, bytes) :: !nodes_rev ;
-              (* build the reverse of [leaf; right subtree; ...]
-                 pushing it in list order makes the stack visit entries
-                 in ascending order *)
-              let last_key = ref prefix in
-              let entry_tasks_rev = ref [] in
-              List.iter
-                (fun (entry : entry_raw) ->
-                  let key_prefix =
-                    if entry.p = 0 then ""
-                    else if entry.p <= String.length !last_key then
-                      String.sub !last_key 0 entry.p
-                    else !last_key
-                  in
-                  let full_key = key_prefix ^ Bytes.to_string entry.k in
-                  last_key := full_key ;
-                  entry_tasks_rev :=
-                    match entry.t with
-                    | Some right_cid ->
-                        Walk_node (right_cid, full_key)
-                        :: Walk_leaf (full_key, entry.v)
-                        :: !entry_tasks_rev
-                    | None ->
-                        Walk_leaf (full_key, entry.v) :: !entry_tasks_rev )
-                node.e ;
-              List.iter (fun item -> Stack.push item stack) !entry_tasks_rev ;
-              Option.iter
-                (fun left_cid -> Stack.push (Walk_node (left_cid, prefix)) stack)
-                node.l
-            with Invalid_argument _ when not strict -> () ) )
-  done ;
-  (List.rev !nodes_rev, List.rev !leaves_rev)
-
-(* extracts leaves from a block map in canonical key order *)
-let leaves_from_blocks (blocks : Block_map.t) (root : Cid.t) :
-    (string * Cid.t) list =
-  snd (blocks_and_leaves_from_blocks blocks root)
-
-(* extracts just mst node cids (non-leaf blocks) from a block map *)
-let mst_node_cids_from_blocks (blocks : Block_map.t) (root : Cid.t) : Cid.t list
-    =
-  blocks_and_leaves_from_blocks blocks root |> fst |> List.map fst
+(* everything that a node from somewhere else links to, in the order of the keys.
+   [previous] is the key that comes before them, or empty. raises invalid_arg if there's
+   something wrong with the node *)
+let read_links ~previous (node : bytes) : link list =
+  let {l; e} =
+    try decode_block_raw node
+    with Not_found -> invalid_arg "mst entry is incomplete"
+  in
+  let subtree ~previous = function
+    | Some cid ->
+        [Subtree {cid; previous}]
+    | None ->
+        []
+  in
+  let _, links =
+    List.fold_left
+      (fun (previous, links) {p; k; v; t} ->
+        let shared = String.sub previous 0 (min p (String.length previous)) in
+        let key = shared ^ Bytes.to_string k in
+        Util.ensure_valid_key key ;
+        ( key
+        , List.rev_append (subtree ~previous:key t)
+            (Record {key; cid= v} :: links) ) )
+      (previous, []) e
+  in
+  subtree ~previous l @ List.rev links
 
 module type Intf = sig
   module Store : Writable_blockstore

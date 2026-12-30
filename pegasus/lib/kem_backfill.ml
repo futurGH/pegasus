@@ -410,7 +410,7 @@ let rec attempt ?endpoint ?(tries = 3) ~restore ~submitted ~did db :
       (* asking the directory again is the only way to tell whether it has our
          operation, except for when it says that it does *)
       let submit () =
-        match%lwt Plc.submit_after ?endpoint ~latest did operation with
+        match%lwt Plc.submit_after ?endpoint ~cid:latest.cid did operation with
         | Error (Unavailable _ as e) ->
             Lwt.return (postponed_by_directory e)
         | Error (Outdated _) ->

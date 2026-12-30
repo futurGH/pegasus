@@ -40,9 +40,43 @@ let test_truncated_stream () =
       Lwt.return_unit )
 
 let test_oversized_section () =
+  let root = Cid.create Raw Bytes.empty in
   let prefix = Car.Varint.encode ((64 * 1024 * 1024) + 1) in
   Alcotest.check_raises "oversized section is rejected"
     (Failure "CAR section exceeds 67108864 bytes") (fun () ->
+      run
+      @@ fun () ->
+      let* header = Car.blocks_to_car root Lwt_seq.empty in
+      let* _, blocks =
+        Car.read_car_stream (Lwt_seq.of_list [header; prefix])
+      in
+      Lwt_seq.to_list blocks >|= ignore )
+
+let test_max_section_size () =
+  let blocks =
+    List.map
+      (fun size ->
+        let data = Bytes.make size 'a' in
+        (Cid.create Raw data, data) )
+      [10; 1000]
+  in
+  let read max_section_size =
+    let car =
+      Car.blocks_to_stream (fst (List.hd blocks)) (Lwt_seq.of_list blocks)
+    in
+    let* _, blocks = Car.read_car_stream ~max_section_size car in
+    Lwt_seq.to_list blocks
+  in
+  Alcotest.(check int)
+    "just large enough" 2
+    (List.length (run (fun () -> read 1036))) ;
+  Alcotest.check_raises "a byte less" (Failure "CAR section exceeds 1035 bytes")
+    (fun () -> run (fun () -> read 1035 >|= ignore) )
+
+let test_oversized_header () =
+  let prefix = Car.Varint.encode ((64 * 1024) + 1) in
+  Alcotest.check_raises "oversized header is rejected"
+    (Failure "CAR header is too large") (fun () ->
       run (fun () -> Car.read_car_stream (Lwt_seq.of_list [prefix]) >|= ignore) )
 
 let test_invalid_header_version () =
@@ -69,5 +103,7 @@ let () =
       , [ ("chunked roundtrip", `Quick, test_chunked_roundtrip)
         ; ("truncated", `Quick, test_truncated_stream)
         ; ("oversized section", `Quick, test_oversized_section)
+        ; ("section size", `Quick, test_max_section_size)
+        ; ("oversized header", `Quick, test_oversized_header)
         ; ("invalid header", `Quick, test_invalid_header_version)
         ; ("source failure", `Quick, test_source_failure_propagates) ] ) ]
