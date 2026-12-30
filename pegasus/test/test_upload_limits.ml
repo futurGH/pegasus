@@ -605,16 +605,20 @@ let test_settings _port =
     | exception Failure e ->
         e
   in
-  let invalid = name ^ " has to be a number of bytes, like 1000" in
+  let refused value =
+    Printf.sprintf
+      "%s has to be a number of bytes, like 1000, but it's set to %s" name value
+  in
   List.iter
     (fun (value, expected) -> check string value expected (read value))
     [ ("", "1000")
     ; ("5000", "5000")
-    ; ("0", invalid)
-    ; ("-1", invalid)
-    ; ("1.5", invalid)
-    ; ("300MB", invalid)
-    ; ("unlimited", invalid) ] ;
+    ; ("0", refused "0")
+    ; ("-1", refused "-1")
+    ; ("1.5", refused "1.5")
+    ; ("300MB", refused "300MB")
+    ; ("\"5000\"", refused "\"5000\"" ^ ". leave out the quotes")
+    ; ("unlimited", refused "unlimited") ] ;
   Lwt.return_unit
 
 let start () =
