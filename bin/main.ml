@@ -376,6 +376,7 @@ let serve () =
   S3.Backup.start () ;
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
+  User_store.start_upload_checks db ;
   if Env.spaces_enabled then (
     Log.info (fun log ->
         log "spaces are on. to turn them off, set PDS_SPACES_ENABLED to false" ) ;

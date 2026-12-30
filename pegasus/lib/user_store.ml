@@ -856,10 +856,12 @@ module Queries = struct
         {sql| INSERT INTO new_upload (cid, uploads, uploaded_at)
               VALUES (%CID{cid}, 1, %int{now})
               ON CONFLICT (cid) DO UPDATE SET
-                uploads = uploads + 1, uploaded_at = excluded.uploaded_at
+                uploads =
+                  CASE WHEN uploaded_at <= %int{before} THEN 1 ELSE uploads + 1 END,
+                uploaded_at = excluded.uploaded_at
         |sql}]
 
-  (* [used] has the cids, and how many records started to use each of them *)
+  (* [used] has the cids, and how many more records use each of them *)
   let use_new_uploads =
     [%rapper
       execute
@@ -917,7 +919,11 @@ module Queries = struct
     [%rapper
       execute
         {sql| DELETE FROM new_upload
-              WHERE is_dropped = 0 AND uploaded_at <= %int{before}
+              WHERE cid IN (
+                SELECT cid FROM new_upload
+                WHERE is_dropped = 0 AND uploaded_at <= %int{before}
+                LIMIT %int{limit}
+              )
         |sql}]
 
   (* the earliest time that one was uploaded, or zero if that's in the future *)
@@ -935,14 +941,30 @@ module Queries = struct
     [%rapper
       execute
         {sql| UPDATE new_upload SET uploaded_at = %int{now}
-              WHERE uploaded_at > %int{now}
+              WHERE cid IN (
+                SELECT cid FROM new_upload
+                WHERE is_dropped = 1 AND uploaded_at > %int{now}
+                LIMIT %int{limit}
+              )
         |sql}]
 
   let forget_dropped_uploads =
     [%rapper
       get_many
         {sql| DELETE FROM new_upload
-              WHERE is_dropped = 1 AND uploaded_at <= %int{before}
+              WHERE cid IN (
+                SELECT cid FROM new_upload
+                WHERE is_dropped = 1 AND uploaded_at <= %int{before}
+                LIMIT %int{limit}
+              )
+              RETURNING @CID{cid}
+        |sql}]
+
+  let forget_dropped_upload =
+    [%rapper
+      get_many
+        {sql| DELETE FROM new_upload
+              WHERE cid = %CID{cid} AND is_dropped = 1
               RETURNING @CID{cid}
         |sql}]
 
@@ -1370,38 +1392,71 @@ let better_storage t cid : blob_usage -> Blob_store.storage option = function
    an app uploads a file first, and then makes the record that uses it. the same file can
    have been in use already, and whatever used it can be deleted in between, like when
    someone deletes a post to post it again. so the new_upload table has what was uploaded,
-   until as many records have started to use it, and a blob isn't deleted while it's in
+   until records use it that many more times, and a blob isn't deleted while it's in
    there. an app can also upload something and never use it. so once the last record is
-   gone, such a blob is only kept for a while *)
+   gone, such a blob is only kept for a while.
+
+   what counts is how many more times records use a blob after a change than before, all
+   records of the change together. so a record that's edited, or one that moves to another
+   path, doesn't use up an upload that's meant for a new record *)
 
 (* in milliseconds. the spec asks for several hours at least, because some apps wait that
    long *)
 let new_upload_age = 7 * Util.Time.day
 
+(* rows that are deleted at once *)
+let upload_batch = ref 1000
+
 let add_new_upload cid conn : unit Lwt.t =
   let now = Util.Time.now_ms () in
-  let$! () = Queries.forget_old_uploads ~before:(now - new_upload_age) conn in
-  let$! () = Queries.add_new_upload ~cid ~now conn in
+  let before = now - new_upload_age in
+  (* old ones don't count anymore. only a few at a time, so that an upload doesn't have to
+     wait *)
+  let$! () = Queries.forget_old_uploads ~before ~limit:100 conn in
+  let$! () = Queries.add_new_upload ~cid ~now ~before conn in
   Lwt.return_unit
 
-(* [cids] has one for every record that has started to use a blob. has to be before
-   delete_unused_blobs *)
-let use_new_uploads cids conn : unit Lwt.t =
-  let counts = Hashtbl.create 16 in
-  List.iter
-    (fun cid ->
-      let cid = Cid.to_string cid in
-      let count = Option.value (Hashtbl.find_opt counts cid) ~default:0 in
-      Hashtbl.replace counts cid (count + 1) )
-    cids ;
-  if Hashtbl.length counts = 0 then Lwt.return_unit
+(* how many more times records use each blob than before, or fewer, by its cid *)
+type ref_changes = (string, int) Hashtbl.t
+
+let new_ref_changes () : ref_changes = Hashtbl.create 16
+
+(* adds how often a record that changed uses each of [refs], its blobs: as often as it has
+   them, and at least once. [sign] is 1 for the record after the change, and -1 for the one
+   before *)
+let count_refs (changes : ref_changes) ~sign data (refs : Cid.t list) : unit =
+  if not (List.is_empty refs) then (
+    let found = Hashtbl.create 8 in
+    ( try
+        List.iter
+          (fun ({ref; _} : Mist.Blob_ref.t) ->
+            let cid = Cid.to_string ref in
+            Hashtbl.replace found cid
+              (1 + Option.value (Hashtbl.find_opt found cid) ~default:0) )
+          (find_blobs data)
+      with _ -> () ) ;
+    List.sort_uniq Cid.compare refs
+    |> List.iter (fun cid ->
+        let cid = Cid.to_string cid in
+        let count =
+          max 1 (Option.value (Hashtbl.find_opt found cid) ~default:0)
+        in
+        Hashtbl.replace changes cid
+          ( (sign * count)
+          + Option.value (Hashtbl.find_opt changes cid) ~default:0 ) ) )
+
+(* uses up uploads for the blobs that records use more often now. it's in the same
+   transaction as the changes *)
+let use_new_uploads (changes : ref_changes) conn : unit Lwt.t =
+  let used =
+    Hashtbl.fold
+      (fun cid count used ->
+        if count > 0 then `List [`String cid; `Int count] :: used else used )
+      changes []
+  in
+  if List.is_empty used then Lwt.return_unit
   else
-    let used =
-      Hashtbl.fold
-        (fun cid count used -> `List [`String cid; `Int count] :: used)
-        counts []
-      |> fun used -> Yojson.Safe.to_string (`List used)
-    in
+    let used = Yojson.Safe.to_string (`List used) in
     let$! () = Queries.use_new_uploads ~used conn in
     let$! () = Queries.forget_used_uploads ~used conn in
     Lwt.return_unit
@@ -1959,11 +2014,13 @@ let rec delete_old_uploads t : int option Lwt.t =
     Util.Sqlite.use_pool t.db @@ Queries.get_oldest_dropped_upload ~now
   with
   | Some time when time + new_upload_age <= now ->
+      let limit = !upload_batch in
       let%lwt () =
         write_transaction t (fun conn ->
-            let$! () = Queries.fix_upload_times ~now conn in
+            let$! () = Queries.fix_upload_times ~now ~limit conn in
             let$! cids =
-              Queries.forget_dropped_uploads ~before:(now - new_upload_age) conn
+              Queries.forget_dropped_uploads ~before:(now - new_upload_age)
+                ~limit conn
             in
             delete_unused_blobs cids conn )
       in
@@ -1974,6 +2031,9 @@ let rec delete_old_uploads t : int option Lwt.t =
 type tidying =
   { store: t
   ; mutable blobs: Cid.Set.t  (** might have to move *)
+  ; failed_moves: (string, int) Hashtbl.t
+        (** how often each of the blobs that are only kept for a new record couldn't be
+            moved, by cid *)
   ; mutable all_blobs: bool
   ; mutable is_requested: bool
   ; requested: unit Lwt_condition.t
@@ -1986,8 +2046,24 @@ let tidying : (string, tidying) Hashtbl.t = Hashtbl.create 64
 (* in seconds, doubles with every failure *)
 let tidy_retry_delay = ref 5.
 
+(* how often a blob that's only kept for a new record can fail to move away from where
+   the cdn has it. after that, it's deleted instead: nobody should be able to see it *)
+let max_failed_moves = 3
+
+(* deletes such a blob, unless something has used it meanwhile *)
+let forget_dropped_upload t cid : unit Lwt.t =
+  write_transaction t (fun conn ->
+      let$! cids = Queries.forget_dropped_upload ~cid conn in
+      if not (List.is_empty cids) then
+        Log.warn (fun log ->
+            log
+              "deleted %s, which was only kept for a new record, because it \
+               couldn't be moved away from where the cdn has it"
+              (describe_blob t cid) ) ;
+      delete_unused_blobs cids conn )
+
 (* moves the blobs that are in the wrong place, and returns the ones to try again *)
-let move_blobs t ~all cids : Cid.Set.t Lwt.t =
+let move_blobs t ~all ~failed cids : Cid.Set.t Lwt.t =
   let%lwt misplaced =
     if all && Blob_store.has_s3 () then
       Util.Sqlite.use_pool t.db
@@ -1995,14 +2071,48 @@ let move_blobs t ~all cids : Cid.Set.t Lwt.t =
     else Lwt.return []
   in
   let should_retry cid =
+    let key = Cid.to_string cid in
     let%lwt usage = get_blob_usage t cid in
-    if Option.is_none (better_storage t cid usage) then Lwt.return_false
-    else move_blob t cid (better_storage t cid) >|= ( = ) `Try_again
+    let%lwt result =
+      if Option.is_none (better_storage t cid usage) then Lwt.return `Not_needed
+      else move_blob t cid (better_storage t cid)
+    in
+    match (result, usage) with
+    | ( `Try_again
+      , { blob= Some {storage= S3; _}
+        ; is_public= false
+        ; is_in_space= false
+        ; is_new_upload= true } )
+      when Blob_store.has_cdn () ->
+        let failures =
+          1 + Option.value (Hashtbl.find_opt failed key) ~default:0
+        in
+        if failures < max_failed_moves then (
+          Hashtbl.replace failed key failures ;
+          Lwt.return_true )
+        else (
+          Hashtbl.remove failed key ;
+          let%lwt () = forget_dropped_upload t cid in
+          Lwt.return_false )
+    | `Try_again, _ ->
+        Lwt.return_true
+    | (`Moved | `Not_needed | `Missing), _ ->
+        Hashtbl.remove failed key ; Lwt.return_false
   in
+  (* a few at once. files that were moved are deleted at their old place in between,
+     because with a cdn that's where everybody can see them *)
   Cid.Set.union cids (Cid.Set.of_list misplaced)
-  |> Cid.Set.elements
-  |> Lwt_list.filter_s should_retry
-  >|= Cid.Set.of_list
+  |> Cid.Set.elements |> Bulk.chunk_list 4
+  |> Lwt_list.fold_left_s
+       (fun (retry, is_first) cids ->
+         let%lwt _ =
+           if is_first then Lwt.return_none
+           else delete_unused_files t ~is_backup:false
+         in
+         let%lwt failures = Lwt_list.filter_p should_retry cids in
+         Lwt.return (List.rev_append failures retry, false) )
+       ([], true)
+  >|= fun (retry, _) -> Cid.Set.of_list retry
 
 let rec tidy state ~retry ~failures : unit Lwt.t =
   let t = state.store in
@@ -2016,7 +2126,8 @@ let rec tidy state ~retry ~failures : unit Lwt.t =
       let%lwt next_old_upload = delete_old_uploads t in
       let%lwt is_backup = is_backup t in
       let%lwt retry =
-        if is_backup then Lwt.return Cid.Set.empty else move_blobs t ~all cids
+        if is_backup then Lwt.return Cid.Set.empty
+        else move_blobs t ~all ~failed:state.failed_moves cids
       in
       let%lwt next_unused_file = delete_unused_files t ~is_backup in
       let%lwt _ =
@@ -2085,6 +2196,7 @@ let tidy_blobs ?(all = false) ?(cids = []) t : unit =
         let state =
           { store= t
           ; blobs= Cid.Set.empty
+          ; failed_moves= Hashtbl.create 4
           ; all_blobs= false
           ; is_requested= false
           ; requested= Lwt_condition.create ()
@@ -2552,6 +2664,63 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
         skip_empty ()
 
 (* records *)
+
+(* the time at which blobs that were only kept for a new record are deleted is only known
+   while the account's database is open. they're hidden until then. so after a restart,
+   this looks for accounts where that time has passed: an hour after the start, and then
+   once a day *)
+let delete_old_uploads_of did : unit Lwt.t =
+  let now = Util.Time.now_ms () in
+  match%lwt
+    peek did (fun conn ->
+        let open Lwt_result.Syntax in
+        let* tables = Queries.count_tables ~name:"new_upload" conn in
+        if tables = 0 then Lwt.return_ok None
+        else Queries.get_oldest_dropped_upload ~now conn )
+  with
+  | Ok (Some time) when time + new_upload_age <= now ->
+      let%lwt t = connect did in
+      tidy_blobs t ; Lwt.return_unit
+  | Ok _ ->
+      Lwt.return_unit
+  | Error _ when not (has_file did) ->
+      Lwt.return_unit
+  | Error e ->
+      failwith e
+
+let delete_old_uploads_everywhere db : unit Lwt.t =
+  let%lwt dids = Data_store.list_dids db in
+  Lwt_list.iter_s
+    (fun did ->
+      let started = Unix.gettimeofday () in
+      let%lwt () =
+        try%lwt delete_old_uploads_of did
+        with exn ->
+          Log.warn (fun log ->
+              log "couldn't look for blobs of %s that can be deleted: %s" did
+                (Printexc.to_string exn) ) ;
+          Lwt.return_unit
+      in
+      (* so that this only takes up a small part of the time *)
+      Lwt_unix.sleep
+        (Float.min 1.
+           (Float.max 0.001 (10. *. (Unix.gettimeofday () -. started))) ) )
+    dids
+
+let start_upload_checks db : unit =
+  let rec loop delay =
+    let%lwt () = Lwt_unix.sleep delay in
+    let%lwt () =
+      try%lwt delete_old_uploads_everywhere db
+      with exn ->
+        Log.warn (fun log ->
+            log "couldn't look for blobs that can be deleted: %s"
+              (Printexc.to_string exn) ) ;
+        Lwt.return_unit
+    in
+    loop (24. *. 60. *. 60.)
+  in
+  Lwt.async (fun () -> loop (60. *. 60.))
 
 let get_record t path : record option Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.get_record ~path
@@ -3021,7 +3190,7 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
     ~commit:(commit_cid, commit_data) ~(blocks : (Cid.t * bytes) list)
     ~(records : (string * record_change) list) : bool Lwt.t =
   let committed = ref false in
-  let changed_blobs = ref [] and used_blobs = ref [] in
+  let changed_blobs = ref [] and ref_changes = new_ref_changes () in
   let%lwt () =
     Replaced_records.while_writing t.did
     @@ fun ~keep ->
@@ -3046,13 +3215,21 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                       Queries.delete_blob_refs_for_path path conn
                     in
                     let%lwt () =
+                      if List.is_empty old_blobs then Lwt.return_unit
+                      else
+                        let$! old = Queries.get_record ~path conn in
+                        let data =
+                          Option.fold old ~none:Bytes.empty
+                            ~some:(fun (_, data, _) -> data )
+                        in
+                        count_refs ref_changes ~sign:(-1) data old_blobs ;
+                        Lwt.return_unit
+                    in
+                    let%lwt () =
                       match change with
                       | Put {cid; data; since; blobs} ->
                           changed_blobs := List.rev_append blobs !changed_blobs ;
-                          let old = Cid.Set.of_list old_blobs in
-                          used_blobs :=
-                            Cid.Set.(diff (of_list blobs) old |> elements)
-                            @ !used_blobs ;
+                          count_refs ref_changes ~sign:1 data blobs ;
                           let$! () =
                             Queries.put_record ~path ~cid ~data ~since conn
                           in
@@ -3080,7 +3257,7 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
               in
               (* a blob can move from one record to another, so this has to wait
                  until all of the refs are up to date *)
-              let%lwt () = use_new_uploads !used_blobs conn in
+              let%lwt () = use_new_uploads ref_changes conn in
               let%lwt () = delete_unused_blobs unused conn in
               changed_blobs := List.rev_append unused !changed_blobs ;
               let$! () = Queries.put_commit commit_cid commit_data conn in
