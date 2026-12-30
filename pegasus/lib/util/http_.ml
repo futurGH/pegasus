@@ -317,9 +317,9 @@ let stream ?status ?headers handler =
        Stream.no_writer ) ;
   Lwt.return res
 
-(* sends the rest of a response from another service as it arrives, after [first]. raises
-   an exception if it isn't complete, or the client doesn't keep up *)
-let pass_on ?status ?headers ?(first = "") ({body; close; _} : exchange) =
+(* sends a response from another service as it arrives. raises an exception if it isn't
+   complete, or the client doesn't keep up *)
+let pass_on ?status ?headers ({body; close; _} : exchange) =
   stream ?status ?headers (fun stream ->
       let chunks = Cohttp_lwt.Body.to_stream body in
       let write chunk =
@@ -338,11 +338,7 @@ let pass_on ?status ?headers ?(first = "") ({body; close; _} : exchange) =
             let%lwt () = Lwt.pause () in
             forward ()
       in
-      Lwt.finalize
-        (fun () ->
-          let%lwt () = if first = "" then Lwt.return_unit else write first in
-          forward () )
-        close )
+      Lwt.finalize forward close )
 
 let max_body_size : int Dream.field = Dream.new_field ()
 
@@ -458,7 +454,8 @@ let body_chunks ~what ~max_stall ~max_duration req : bytes Lwt_seq.t =
     | exception Lwt_unix.Timeout ->
         too_slow ()
     | exception Client_gone ->
-        Errors.invalid_request (Printf.sprintf "the end of the %s is missing" what)
+        Errors.invalid_request
+          (Printf.sprintf "the end of the %s is missing" what)
   in
   next
 
@@ -558,10 +555,11 @@ let send_without_chunks reqd res =
   |> Dream__http.Adapt.forward_body res
 
 let can_be_without_chunks res =
-  (* decides if there will be chunks *)
-  Dream_pure.Message.set_content_length_headers res ;
-  Dream.header res "Transfer-Encoding" = Some "chunked"
-  && Dream.header res "Content-Type" = Some Dream.application_json
+  Dream.header res "Content-Type" = Some Dream.application_json
+  &&
+  ( (* decides if there will be chunks *)
+    Dream_pure.Message.set_content_length_headers res ;
+    Dream.header res "Transfer-Encoding" = Some "chunked" )
 
 (* what [Dream.serve] does with a connection, for http without tls *)
 let handle_connection handler =

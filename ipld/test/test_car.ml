@@ -47,9 +47,7 @@ let test_oversized_section () =
       run
       @@ fun () ->
       let* header = Car.blocks_to_car root Lwt_seq.empty in
-      let* _, blocks =
-        Car.read_car_stream (Lwt_seq.of_list [header; prefix])
-      in
+      let* _, blocks = Car.read_car_stream (Lwt_seq.of_list [header; prefix]) in
       Lwt_seq.to_list blocks >|= ignore )
 
 let test_max_section_size () =

@@ -2515,17 +2515,15 @@ let test_changes_while_sending db =
   no_turns_left () ;
   Lwt.return_unit
 
-(* a page ends together with the access that it was requested with *)
+(* a page ends together with the access that it was requested with, but it goes on if only
+   its token isn't the current one anymore *)
 let test_access_ends db =
+  let wait_until time = Lwt_unix.sleep (time -. Unix.gettimeofday ()) in
   let jti token =
     let _, payload = Result.get_ok (Jwt.decode_jwt token) in
     text "jti" payload
   in
-  let token headers =
-    List.assoc "Authorization" headers
-    |> String.split_on_char ' ' |> Mist.Util.last |> Option.get
-  in
-  let revoked =
+  let revoked () =
     let reader = get_credential lobby in
     let revoke () =
       Data_store.revoke_space_credentials ~space:lobby
@@ -2550,35 +2548,104 @@ let test_access_ends db =
            ; ("jti", `String "expires soon") ] )
     in
     ( Fun.const (sign {credential; key})
-    , fun () -> Lwt_unix.sleep (Float.of_int (now + 2) -. Unix.gettimeofday ())
-    )
+    , fun () -> wait_until (Float.of_int (now + 2)) )
   in
-  let signed_out =
-    let headers = my_headers () in
-    ( Fun.const headers
-    , fun () -> Data_store.revoke_token db ~did ~jti:(jti (token headers)) )
-  in
-  let new_password =
+  let new_password () =
     ( Fun.const (my_headers ())
     , fun () -> Data_store.update_password ~did ~password:"another one" db )
   in
-  let app_signed_out =
-    ( (fun target ->
-        auth_headers
-          (App
-             (Printf.sprintf "space:%s?authority=*&action=read_self" space_type)
-          )
-          ~method_:`GET ~target )
+  (* also takes back the token that a page was requested with *)
+  let refreshed () =
+    let access, refresh = Jwt.generate_jwt did in
+    let bearer token = [("Authorization", "Bearer " ^ token)] in
+    ( Fun.const (bearer access)
     , fun () ->
-        (* tokens only have whole seconds *)
-        let%lwt () = Lwt_unix.sleep 1.1 in
-        Oauth.Dpop.revoke_tokens_for_did did ;
+        let%lwt response =
+          Api.Server.RefreshSession.handler
+            {req= Dream.request ~headers:(bearer refresh) ""; db}
+        in
+        check int "refreshed" 200 (Dream.status_to_int (Dream.status response)) ;
         Lwt.return_unit )
+  in
+  let token_expired () =
+    let now = Util.Time.now_s () in
+    let token =
+      Jwt.sign_jwt ~typ:"at+jwt" ~signing_key:Env.jwt_key
+        (`Assoc
+           [ ("scope", `String "com.atproto.access")
+           ; ("aud", `String Env.did)
+           ; ("sub", `String did)
+           ; ("iat", `Int now)
+           ; ("exp", `Int (now + 2))
+           ; ("jti", `String "expires soon") ] )
+    in
+    ( Fun.const [("Authorization", "Bearer " ^ token)]
+    , fun () -> wait_until (Float.of_int (now + 3)) )
+  in
+  let scope =
+    Printf.sprintf "space:%s?authority=*&action=read_self" space_type
+  in
+  let app ?claims change =
+    ( (fun target -> auth_headers (App scope) ?claims ~method_:`GET ~target)
+    , change )
+  in
+  let sign_out_apps () =
+    (* tokens only have whole seconds *)
+    let%lwt () = Lwt_unix.sleep 1.1 in
+    Oauth.Dpop.revoke_tokens_for_did did ;
+    Lwt.return_unit
+  in
+  let app_with_session ?(claims = []) id change =
+    let now = Util.Time.now_ms () in
+    let later = now + Util.Time.hour in
+    let%lwt () =
+      Oauth.Queries.insert_oauth_token db
+        { session_id= id
+        ; refresh_token= id
+        ; client_id= id
+        ; did
+        ; dpop_jkt= jwk_thumbprint
+        ; client_auth= None
+        ; scope= "atproto " ^ scope
+        ; created_at= now
+        ; last_refreshed_at= now
+        ; session_expires_at= later
+        ; expires_at= later
+        ; last_ip= "127.0.0.1"
+        ; last_user_agent= None }
+    in
+    Lwt.return (app ~claims:(("sid", `String id) :: claims) change)
+  in
+  let change_session id change () =
+    Util.Sqlite.use_pool db (fun conn ->
+        Migrations.execute_raw conn
+          (Printf.sprintf "UPDATE oauth_tokens SET %s WHERE session_id = '%s'"
+             change id ) )
+  in
+  let app_token_expired () =
+    let now = Util.Time.now_s () in
+    app_with_session "expired"
+      ~claims:[("exp", `Int (now + 2))]
+      (fun () -> wait_until (Float.of_int (now + 3)))
+  in
+  let app_refreshed () =
+    app_with_session "refreshed"
+      (change_session "refreshed" "refresh_token = 'the next one'")
+  in
+  let other_app_signed_out () = app_with_session "other" sign_out_apps in
+  let app_signed_out () =
+    app_with_session "signed-out" (fun () ->
+        Oauth.Queries.delete_oauth_tokens_by_client db ~did
+          ~client_id:"signed-out" )
+  in
+  let less_scope () =
+    app_with_session "scope" (change_session "scope" "scope = 'atproto'")
   in
   let%lwt () = put_big db big >|= ignore in
   let%lwt () =
     Lwt_list.iter_s
-      (fun (name, (headers, end_access)) ->
+      (fun (name, goes_on, prepare) ->
+        let%lwt headers, change = prepare () in
         let start (method_, fields) =
           let%lwt mac =
             match profile_of method_ with
@@ -2622,14 +2689,22 @@ let test_access_ends db =
         let%lwt responses = Lwt_list.map_s start methods in
         let%lwt () = Lwt_unix.sleep 0.15 in
         no_turns_left () ;
-        let%lwt () = end_access () in
-        let%lwt () = Lwt_list.iter_s (finish false) responses in
+        let%lwt () = change () in
+        let%lwt () = Lwt_list.iter_s (finish goes_on) responses in
         no_turns_left () ; Lwt.return_unit )
-      [ ("revoked", revoked)
-      ; ("expired", expired ())
-      ; ("signed out", signed_out)
-      ; ("new password", new_password)
-      ; ("app", app_signed_out) ]
+      [ ("app's token expired", true, app_token_expired)
+      ; ("app refreshed", true, app_refreshed)
+      ; ("other app signed out", true, other_app_signed_out)
+      ; ("refreshed", true, fun () -> Lwt.return (refreshed ()))
+      ; ("token expired", true, fun () -> Lwt.return (token_expired ()))
+      ; ("revoked", false, fun () -> Lwt.return (revoked ()))
+      ; ("expired", false, fun () -> Lwt.return (expired ()))
+      ; ("app signed out", false, app_signed_out)
+      ; ("less scope", false, less_scope)
+      ; ( "app without a session"
+        , false
+        , fun () -> Lwt.return (app sign_out_apps) )
+      ; ("new password", false, fun () -> Lwt.return (new_password ())) ]
   in
   Hashtbl.remove Oauth.Dpop.revocation_cache did ;
   Lwt.return_unit

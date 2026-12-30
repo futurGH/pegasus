@@ -133,7 +133,8 @@ let car size =
     |> Bytes.to_string
   in
   let start =
-    String.make 1 (Char.chr (String.length header)) ^ header ^ "\x80\x80\x80\x01"
+    String.make 1 (Char.chr (String.length header))
+    ^ header ^ "\x80\x80\x80\x01"
   in
   start ^ String.make (size - String.length start) '\x00'
 

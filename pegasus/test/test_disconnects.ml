@@ -154,8 +154,8 @@ let request ?(meth = "GET") ?(version = "1.1") ?(headers = []) path =
     ( ((meth ^ " " ^ path ^ " HTTP/" ^ version) :: "Host: localhost" :: headers)
     @ ["\r\n"] )
 
-let upgrade =
-  request "/ws"
+let upgrade ?version () =
+  request "/ws" ?version
     ~headers:
       [ "Connection: Upgrade"
       ; "Upgrade: websocket"
@@ -285,7 +285,18 @@ let test_old_http () =
   let%lwt _, body, has = get "/small" ~version:"1.0" in
   Alcotest.(check bool) "has its length" true (has "content-length: 2") ;
   Alcotest.(check string) "small" "ok" body ;
-  Lwt.return_unit
+  let%lwt socket = connect () in
+  let%lwt () = write socket (upgrade () ~version:"1.0") in
+  let buffer = Bytes.create 1000 in
+  let%lwt length = Lwt_unix.read socket buffer 0 1000 in
+  let response = Bytes.sub_string buffer 0 length |> String.lowercase_ascii in
+  Alcotest.(check bool)
+    "websocket" true
+    (String.starts_with response ~prefix:"http/1.1 101") ;
+  Alcotest.(check bool)
+    "without chunks" false
+    (Util.str_contains response ~affix:"transfer-encoding") ;
+  close socket
 
 (* some systems refuse to end both sides of a connection if one was ended already *)
 let test_shut_down () =
@@ -318,7 +329,7 @@ let test_shut_down () =
 let test_close_frame () =
   told := 0 ;
   let%lwt socket = connect () in
-  let%lwt () = write socket upgrade in
+  let%lwt () = write socket (upgrade ()) in
   let%lwt _ = Lwt_unix.read socket (Bytes.create 1000) 0 1000 in
   let%lwt () = write socket "\x88\x82\x00\x00\x00\x00\x03\xe8" in
   let%lwt rest =
@@ -866,7 +877,7 @@ let () =
         ; test "nothing more after closing" (test_nothing_more close)
         ; test "nothing more after a reset" (test_nothing_more reset)
         ; test "repo" test_repo
-        ; test "websocket" (leaves upgrade ~expect_told:all)
+        ; test "websocket" (leaves (upgrade ()) ~expect_told:all)
         ; test "half an upload"
             (test_upload ["Content-Length: 10000"] (String.make 5000 'a'))
         ; test "half a chunked upload"

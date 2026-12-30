@@ -920,7 +920,8 @@ module Bulk = struct
       ~size:(fun (_, data) -> Bytes.length data)
       (fun blocks ->
         let blocks, data =
-          pack (List.map (fun (cid, data) -> ([Cid.to_string cid], data)) blocks)
+          pack
+            (List.map (fun (cid, data) -> ([Cid.to_string cid], data)) blocks)
         in
         Queries.put_blocks ~blocks ~data conn )
 
@@ -1033,7 +1034,9 @@ let find_raw_cids data : Cid.Set.t =
   let parse f text =
     match f text with Ok cid -> Some cid | Error _ | (exception _) -> None
   in
-  find_all raw_link (parse (fun link -> Cid.of_bytes (Bytes.of_string link))) data
+  find_all raw_link
+    (parse (fun link -> Cid.of_bytes (Bytes.of_string link)))
+    data
   @ find_all raw_text (parse Cid.of_string) data
   |> Cid.Set.of_list
 
@@ -1061,7 +1064,8 @@ let find_links_to (blobs : Cid.t list) : bytes -> Cid.t list =
     @ find_all raw_text
         (fun text -> Hashtbl.find_opt texts (without_last_bits text))
         data
-    |> List.sort_uniq (fun (a : Cid.t) (b : Cid.t) -> Bytes.compare a.bytes b.bytes)
+    |> List.sort_uniq (fun (a : Cid.t) (b : Cid.t) ->
+        Bytes.compare a.bytes b.bytes )
 
 (* calls [f] with a few of the records that could contain a blob at a time, until it had
    all of them *)
@@ -1070,7 +1074,8 @@ let iter_records_with_blobs conn ~(f : (string * bytes) list -> unit Lwt.t) :
   let max_limit = 200 in
   let rec go ~limit cursor =
     let$! records =
-      Queries.list_records_with_blobs ~cursor ~limit ~max_size:Bulk.max_size conn
+      Queries.list_records_with_blobs ~cursor ~limit ~max_size:Bulk.max_size
+        conn
     in
     match Mist.Util.last records with
     | None ->

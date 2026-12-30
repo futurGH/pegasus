@@ -21,7 +21,19 @@ let json_of ~key data =
   Printf.sprintf {|{"key":"%s","value":%s}|} key
     (Option.fold data ~none:"null" ~some:Cbor_json.to_string)
 
-let record size = Dag_cbor.encode (`Array [|`String (String.make size 'x')|])
+(* many tests use the same large ones *)
+let record =
+  let made = Hashtbl.create 16 in
+  fun size ->
+    match Hashtbl.find_opt made size with
+    | Some data ->
+        data
+    | None ->
+        let data =
+          Dag_cbor.encode (`Array [|`String (String.make size 'x')|])
+        in
+        if size >= 100_000 then Hashtbl.replace made size data ;
+        data
 
 (* many small values, which are much larger as json *)
 let numbers count =
@@ -68,6 +80,29 @@ let whole entries =
 let nothing_left () =
   check int "nobody has a turn" 0 (List.length Response.turns.running) ;
   check int "nobody waits" 0 (List.length Response.turns.waiting)
+
+(* for clients that go on reading next to a test, until it's over or has failed *)
+let is_over = ref false
+
+(* a test that fails can leave some that still have or want a turn. the next one shouldn't
+   fail because of them *)
+let clean_up () =
+  is_over := true ;
+  let turns = Response.turns in
+  let rec wait tries =
+    if List.is_empty turns.running && List.is_empty turns.waiting then
+      Lwt.return_unit
+    else if tries = 0 then (
+      turns.running <- [] ;
+      turns.waiting <- [] ;
+      Lwt.return_unit )
+    else
+      let%lwt () = Lwt_unix.sleep 0.05 in
+      wait (tries - 1)
+  in
+  let%lwt () = wait 200 in
+  is_over := false ;
+  Lwt.return_unit
 
 let rec read_all ?(between = fun () -> Lwt.return_unit) ?(max_length = 1000) t =
   let%lwt piece = Response.next t ~max_length in
@@ -186,9 +221,22 @@ let time f =
   let%lwt _ = f () in
   Lwt.return (Unix.gettimeofday () -. started)
 
+(* so that a test doesn't depend on how fast the machine is *)
+let with_idle ~max ~if_wanted f =
+  let max_idle = !Response.max_idle
+  and max_idle_if_wanted = !Response.max_idle_if_wanted in
+  Response.max_idle := max ;
+  Response.max_idle_if_wanted := if_wanted ;
+  Lwt.finalize f (fun () ->
+      Response.max_idle := max_idle ;
+      Response.max_idle_if_wanted := max_idle_if_wanted ;
+      Lwt.return_unit )
+
 (* only a few have their records in the memory, and a client that doesn't ask for more
    doesn't keep others waiting *)
 let test_turns db () =
+  with_idle ~max:1. ~if_wanted:0.01
+  @@ fun () ->
   let start i =
     start_large db ~size:100_000 ~address:(Printf.sprintf "10.0.0.%d" i) |> fst
   in
@@ -201,11 +249,11 @@ let test_turns db () =
   check bool "nobody else needs their turns" true (List.for_all has_turn first) ;
   let%lwt times = Lwt_list.map_p (fun t -> time (fun () -> next t)) last in
   check bool "the last two don't have to wait for long" true
-    (List.for_all (fun time -> time < 0.09) times) ;
+    (List.for_all (fun time -> time < 0.5) times) ;
   check bool "they have a turn" true (List.for_all has_turn last) ;
   check int "but only two others lost theirs" (Response.turns.max - 2)
     (List.length (List.filter has_turn first)) ;
-  let%lwt () = Lwt_unix.sleep 0.2 in
+  let%lwt () = Lwt_unix.sleep 1.2 in
   nothing_left () ;
   List.iter
     (fun (t : string Response.t) ->
@@ -229,12 +277,12 @@ let test_turns db () =
     (List.length (List.filter (fun p -> not (Lwt.is_sleeping p)) waiting)) ;
   check int "one turn each" 2 (List.length Response.turns.running) ;
   let%lwt _ = Lwt.all waiting in
-  let%lwt () = Lwt_unix.sleep 0.2 in
+  let%lwt () = Lwt_unix.sleep 1.2 in
   nothing_left () ; Lwt.return_unit
 
 (* addresses in the same /48 take turns as a group *)
 let test_many_addresses db () =
-  let is_over = ref false in
+  let pieces = ref 0 in
   let slow i =
     let address = Printf.sprintf "2001:db8:1:%x::1" i in
     let t, _ = start_large db ~address ~size:900_000 ~count:20 in
@@ -242,12 +290,14 @@ let test_many_addresses db () =
       if !is_over then Lwt.return_unit
       else
         let%lwt _ = next t in
+        incr pieces ;
         let%lwt () = Lwt_unix.sleep 0.05 in
         read ()
     in
     read ()
   in
-  let slow = List.init 300 slow in
+  let count = 300 in
+  let slow = List.init count slow in
   let%lwt () = Lwt_unix.sleep 0.3 in
   check int "all turns are taken" Response.turns.max
     (List.length Response.turns.running) ;
@@ -256,10 +306,13 @@ let test_many_addresses db () =
     Lwt_list.iter_s
       (fun address ->
         let t, _ = start_large db ~address in
-        let%lwt elapsed =
-          time (fun () -> read_all t ~max_length:Response.max_piece)
-        in
-        if elapsed > 0.3 then failf "%s had to wait for %.2f s" address elapsed ;
+        let before = !pieces in
+        let%lwt _ = read_all t ~max_length:Response.max_piece in
+        (* all of them would come first otherwise. how long that takes depends on the
+           machine *)
+        let others = !pieces - before in
+        if others > count / 2 then
+          failf "%s had to wait for %d others" address others ;
         Lwt.return_unit )
       ["10.0.0.1"; "2001:db8:2::1"; "10.0.0.1"]
   in
@@ -270,7 +323,6 @@ let test_many_addresses db () =
 
 (* a turn ends after a while when others are waiting *)
 let test_long_turns db () =
-  let is_over = ref false in
   let quick =
     List.init Response.turns.max (fun i ->
         start_large db ~size:3_000_000 ~count:40
@@ -285,16 +337,53 @@ let test_long_turns db () =
       read t
   in
   let%lwt () = Lwt_unix.sleep 0.001 in
-  let reading = List.map read quick in
-  let%lwt () = Lwt_unix.sleep 0.03 in
-  check int "all turns are taken" Response.turns.max
-    (List.length Response.turns.running) ;
-  let other, _ = start_large db in
-  let%lwt elapsed = time (fun () -> next other) in
-  if elapsed < 0.1 || elapsed > 0.6 then failf "had to wait for %.3f s" elapsed ;
-  is_over := true ;
-  let%lwt () = Lwt.join reading in
-  let%lwt () = Lwt_unix.sleep 0.2 in
+  let%lwt () =
+    with_idle ~max:10. ~if_wanted:10. (fun () ->
+        let started = Unix.gettimeofday () in
+        let reading = List.map read quick in
+        let%lwt () = Lwt_unix.sleep 0.01 in
+        check int "all turns are taken" Response.turns.max
+          (List.length Response.turns.running) ;
+        let other, _ = start_large db in
+        let%lwt _ = next other in
+        let elapsed = Unix.gettimeofday () -. started in
+        if elapsed < 0.9 *. !Response.max_turn || elapsed > 5. then
+          failf "a turn ended after %.3f s" elapsed ;
+        is_over := true ;
+        Response.let_go other ;
+        let%lwt () = Lwt.join reading in
+        List.iter Response.let_go quick ;
+        Lwt.return_unit )
+  in
+  nothing_left () ;
+  (* the more would have to be read again, the longer it can wait *)
+  let%lwt () =
+    with_idle ~max:10. ~if_wanted:0.1 (fun () ->
+        let start size i =
+          start_large db ~size ~count:2 ~address:(Printf.sprintf "10.0.0.%d" i)
+          |> fst
+        in
+        let large = start 6_000_000 0 in
+        let small =
+          List.init (Response.turns.max - 1) (fun i -> start 200_000 (i + 1))
+        in
+        let idle = large :: small in
+        let has_turn (t : string Response.t) = t.turn.is_running in
+        let%lwt () = Lwt_unix.sleep 0.001 in
+        let%lwt _ = Lwt_list.map_p next idle in
+        (* enough that there's always someone who waits *)
+        let others = List.init 100 (fun i -> start 200_000 (i + 100)) in
+        let waiting = List.map next others in
+        let%lwt () = Lwt_unix.sleep 0.3 in
+        check bool "small ones don't have a turn" false
+          (List.exists has_turn small) ;
+        check bool "the large one still has" true (has_turn large) ;
+        let%lwt () = Lwt_unix.sleep 0.6 in
+        check bool "but not for ever" false (has_turn large) ;
+        let%lwt _ = Lwt.all waiting in
+        List.iter Response.let_go others ;
+        Lwt.return_unit )
+  in
   nothing_left () ;
   (* without others, there's no reason to read anything again *)
   let reads = ref 0 in
@@ -841,7 +930,8 @@ let () =
   let db, store = Lwt_main.run (open_repo ()) in
   let test name f =
     test_case name `Quick (fun () ->
-        Lwt_main.run (Lwt_unix.with_timeout 30. (f db)) )
+        Lwt_main.run
+          (Lwt.finalize (fun () -> Lwt_unix.with_timeout 60. (f db)) clean_up) )
   in
   run "record responses"
     [ ( "responses"

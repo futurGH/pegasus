@@ -266,8 +266,7 @@ let read_records (ctx : Xrpc.context) space ~repo ~find ~view :
         read_records_with conn space ~find ~view ~always ~max_size keys )
   in
   match%lwt
-    Auth.Verifiers.space_read_again ~allow_deactivated:true
-      {req= ctx.req; db= ctx.db} ctx.auth
+    Auth.Verifiers.space_read_again {req= ctx.req; db= ctx.db} ctx.auth
   with
   | Ok auth ->
       let%lwt () = assert_can_read {ctx with auth} space ~repo in
@@ -320,7 +319,8 @@ let size_per_point = 1024 * 1024
 let receive_archive (ctx : Xrpc.context) ~did : Star.stream =
   let size = ref 0 in
   Util.Http.body_chunks ctx.req ~what:"archive"
-    ~max_stall:!Space.Archive.max_stall ~max_duration:!Space.Archive.max_duration
+    ~max_stall:!Space.Archive.max_stall
+    ~max_duration:!Space.Archive.max_duration
   |> Lwt_seq.map (fun chunk ->
       let previous = !size in
       size := previous + Bytes.length chunk ;
