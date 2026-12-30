@@ -713,6 +713,62 @@ let test_several_uploads =
       let%lwt () = public_create "one" [cid] in
       let%lwt () = public_delete "one" in
       let%lwt () = tidied "used later" false in
+      (* old records can link to a blob in their text, see backfill_blob_refs. that counts
+         like a use too *)
+      let linker = "linker" in
+      let text_record text =
+        Mist.Lex.repo_record_of_yojson (`Assoc [("text", `String text)])
+        |> Result.get_ok
+      in
+      let%lwt _ =
+        User_store.put_blob ~is_new_upload:false store cid "text/plain"
+          (Bytes.of_string text)
+      in
+      let%lwt () =
+        public_write
+          (Create
+             { type'= Repository.Write_op.create
+             ; collection
+             ; rkey= Some linker
+             ; value= text_record (Cid.to_string cid) } )
+      in
+      let%lwt () =
+        execute store.db
+          (Printf.sprintf
+             "INSERT INTO blobs_records (record_path, blob_cid) VALUES \
+              ('%s/%s', '%s')"
+             collection linker (Cid.to_string cid) )
+      in
+      let%lwt () = upload () in
+      let%lwt repo = Repository.load did in
+      let%lwt _ =
+        Repository.apply_writes repo
+          [ Update
+              { type'= Repository.Write_op.update
+              ; collection
+              ; rkey= linker
+              ; value= text_record ("still " ^ Cid.to_string cid)
+              ; swap_record= None }
+          ; Create
+              { type'= Repository.Write_op.create
+              ; collection
+              ; rkey= Some "user"
+              ; value= value [cid] } ]
+          None
+      in
+      let%lwt () = public_delete "user" in
+      let%lwt () = tidied "still linked" true in
+      let%lwt () =
+        public_write
+          (Update
+             { type'= Repository.Write_op.update
+             ; collection
+             ; rkey= linker
+             ; value= text_record "nothing"
+             ; swap_record= None } )
+      in
+      let%lwt () = tidied "not linked anymore" false in
+      let%lwt () = public_delete linker in
       (* a record that moves to another path doesn't use up an upload for a new one *)
       let move_tests =
         [ ( "public"
@@ -960,6 +1016,11 @@ let test_not_posted_again =
       let%lwt () = User_store.delete_old_uploads_everywhere db in
       let%lwt () = User_store.wait_for_tidying store in
       let%lwt () = has_blob (name "after the check") store text false in
+      let%lwt () = User_store.delete_old_uploads_of "did:plc:nodatabase" in
+      check bool
+        (name "no database for an account without one")
+        false
+        (User_store.has_file "did:plc:nodatabase") ;
       let%lwt () = check_files (name "after the check") store in
       (* with a cdn, it has to move away from where everybody can see it *)
       let%lwt () =
@@ -995,7 +1056,39 @@ let test_not_posted_again =
           let%lwt () = public_delete "one" in
           let%lwt () = User_store.wait_for_tidying store in
           let%lwt () = has_blob (name "used after failures") store text false in
-          (* or not at all. then it's deleted *)
+          (* s3 is slow for a moment, while the app uploads more for the new record.
+             that's another try each time *)
+          let%lwt () = upload () in
+          let%lwt () = public_create "one" [cid] in
+          let%lwt () = upload () in
+          let%lwt () = User_store.wait_for_tidying store in
+          (problem :=
+             fun request _ ->
+               if request = "get" then Some (Is_refused Before) else None ) ;
+          let%lwt () = public_delete "one" in
+          let%lwt () =
+            Lwt_list.iter_s
+              (fun i ->
+                let other = Printf.sprintf "other %d" i in
+                let%lwt _ =
+                  User_store.put_blob store (cid_of other) "text/plain"
+                    (Bytes.of_string other)
+                in
+                User_store.wait_for_tidying store )
+              (List.init 5 Fun.id)
+          in
+          (problem := fun _ _ -> None) ;
+          let%lwt () = public_create "two" [cid] in
+          let%lwt () = User_store.wait_for_tidying store in
+          let%lwt () = has_blob (name "s3 was slow") store text true in
+          let%lwt () = public_delete "two" in
+          let%lwt () = User_store.wait_for_tidying store in
+          let%lwt () =
+            has_blob (name "s3 was slow, deleted") store text false
+          in
+          (* or doesn't take it for a while. then it's deleted *)
+          let max_time = !User_store.max_failed_move_time in
+          User_store.max_failed_move_time := 0 ;
           let%lwt () = upload () in
           let%lwt () = public_create "one" [cid] in
           let%lwt () = upload () in
@@ -1044,6 +1137,36 @@ let test_not_posted_again =
           let%lwt () =
             is_hidden (name "an upload is still left") db store cid
           in
+          (* or if it has moved meanwhile *)
+          let%lwt () = User_store.forget_dropped_upload store cid in
+          let%lwt () = has_blob (name "moved meanwhile") store text true in
+          (* uploads that were never used stay, also if their file is somewhere it
+             shouldn't be *)
+          let never_used = "never used" in
+          let never_used_cid = cid_of never_used in
+          let%lwt _ =
+            User_store.put_blob store never_used_cid "text/plain"
+              (Bytes.of_string never_used)
+          in
+          let%lwt () = User_store.wait_for_tidying store in
+          let where = "WHERE cid = '" ^ Cid.to_string never_used_cid ^ "'" in
+          let%lwt keys = query store.db ("SELECT s3_key FROM blobs " ^ where) in
+          List.iter (Hashtbl.remove objects) keys ;
+          Hashtbl.replace objects (public_key never_used_cid) never_used ;
+          let%lwt () =
+            execute store.db
+              ("UPDATE blobs SET storage = 's3', s3_key = NULL " ^ where)
+          in
+          (problem :=
+             fun request _ ->
+               if request = "put" then Some (Is_refused Before) else None ) ;
+          User_store.tidy_blobs ~all:true store ;
+          let%lwt () = Lwt_unix.sleep 0.1 in
+          let%lwt () = User_store.wait_for_tidying store in
+          (problem := fun _ _ -> None) ;
+          let%lwt () = has_blob (name never_used) store never_used true in
+          let%lwt () = User_store.delete_blob store never_used_cid in
+          User_store.max_failed_move_time := max_time ;
           let%lwt () = User_store.delete_blob store cid in
           let%lwt () = settle store in
           check_files (name "deleted by an admin again") store
@@ -2346,8 +2469,9 @@ let test_backup_next_to_server =
       let%lwt () = settle store in
       let%lwt () = check_files "before" store in
       check int "two files" 2 (Hashtbl.length objects) ;
-      let%lwt copy = restart ~backup () in
+      (* the file is there before the server starts, which tidies right away *)
       let%lwt () = put_local local "local" in
+      let%lwt copy = restart ~backup () in
       let%lwt unused =
         query copy.db "SELECT cid FROM unused_file WHERE storage = 's3'"
       in

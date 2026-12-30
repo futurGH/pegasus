@@ -2031,9 +2031,9 @@ let rec delete_old_uploads t : int option Lwt.t =
 type tidying =
   { store: t
   ; mutable blobs: Cid.Set.t  (** might have to move *)
-  ; failed_moves: (string, int) Hashtbl.t
-        (** how often each of the blobs that are only kept for a new record couldn't be
-            moved, by cid *)
+  ; failed_moves: (string, int * int) Hashtbl.t
+        (** when the blobs that are only kept for a new record first couldn't be moved,
+            and how often since, by cid *)
   ; mutable all_blobs: bool
   ; mutable is_requested: bool
   ; requested: unit Lwt_condition.t
@@ -2046,21 +2046,39 @@ let tidying : (string, tidying) Hashtbl.t = Hashtbl.create 64
 (* in seconds, doubles with every failure *)
 let tidy_retry_delay = ref 5.
 
-(* how often a blob that's only kept for a new record can fail to move away from where
-   the cdn has it. after that, it's deleted instead: nobody should be able to see it *)
+(* whether a blob is only kept for a new record, at the place where the cdn has it *)
+let is_dropped_on_cdn : blob_usage -> bool = function
+  | { blob= Some {storage= S3; _}
+    ; is_public= false
+    ; is_in_space= false
+    ; is_new_upload= true } ->
+      Blob_store.has_cdn ()
+  | _ ->
+      false
+
+(* how long, in milliseconds, and how often such a blob can fail to move away from there.
+   after that, it's deleted instead: nobody should be able to see it. a tidy pass can come
+   right after another, and s3 can be slow for a moment *)
+let max_failed_move_time = ref (10 * 60 * 1000)
+
 let max_failed_moves = 3
 
-(* deletes such a blob, unless something has used it meanwhile *)
+(* deletes such a blob, unless something has used it or moved it meanwhile *)
 let forget_dropped_upload t cid : unit Lwt.t =
+  with_blob_lock t cid
+  @@ fun () ->
   write_transaction t (fun conn ->
-      let$! cids = Queries.forget_dropped_upload ~cid conn in
-      if not (List.is_empty cids) then
-        Log.warn (fun log ->
-            log
-              "deleted %s, which was only kept for a new record, because it \
-               couldn't be moved away from where the cdn has it"
-              (describe_blob t cid) ) ;
-      delete_unused_blobs cids conn )
+      let%lwt usage = blob_usage cid conn in
+      if not (is_dropped_on_cdn usage) then Lwt.return_unit
+      else
+        let$! cids = Queries.forget_dropped_upload ~cid conn in
+        if not (List.is_empty cids) then
+          Log.warn (fun log ->
+              log
+                "deleted %s, which was only kept for a new record, because it \
+                 couldn't be moved away from where the cdn has it"
+                (describe_blob t cid) ) ;
+        delete_unused_blobs cids conn )
 
 (* moves the blobs that are in the wrong place, and returns the ones to try again *)
 let move_blobs t ~all ~failed cids : Cid.Set.t Lwt.t =
@@ -2077,26 +2095,24 @@ let move_blobs t ~all ~failed cids : Cid.Set.t Lwt.t =
       if Option.is_none (better_storage t cid usage) then Lwt.return `Not_needed
       else move_blob t cid (better_storage t cid)
     in
-    match (result, usage) with
-    | ( `Try_again
-      , { blob= Some {storage= S3; _}
-        ; is_public= false
-        ; is_in_space= false
-        ; is_new_upload= true } )
-      when Blob_store.has_cdn () ->
-        let failures =
-          1 + Option.value (Hashtbl.find_opt failed key) ~default:0
+    match result with
+    | `Try_again when is_dropped_on_cdn usage ->
+        let now = Util.Time.now_ms () in
+        let since, failures =
+          Option.value (Hashtbl.find_opt failed key) ~default:(now, 0)
         in
-        if failures < max_failed_moves then (
-          Hashtbl.replace failed key failures ;
+        let failures = failures + 1 in
+        if failures < max_failed_moves || now - since < !max_failed_move_time
+        then (
+          Hashtbl.replace failed key (since, failures) ;
           Lwt.return_true )
         else (
           Hashtbl.remove failed key ;
           let%lwt () = forget_dropped_upload t cid in
           Lwt.return_false )
-    | `Try_again, _ ->
+    | `Try_again ->
         Lwt.return_true
-    | (`Moved | `Not_needed | `Missing), _ ->
+    | `Moved | `Not_needed | `Missing ->
         Hashtbl.remove failed key ; Lwt.return_false
   in
   (* a few at once. files that were moved are deleted at their old place in between,
@@ -2672,11 +2688,14 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
 let delete_old_uploads_of did : unit Lwt.t =
   let now = Util.Time.now_ms () in
   match%lwt
-    peek did (fun conn ->
-        let open Lwt_result.Syntax in
-        let* tables = Queries.count_tables ~name:"new_upload" conn in
-        if tables = 0 then Lwt.return_ok None
-        else Queries.get_oldest_dropped_upload ~now conn )
+    (* the file can be gone, or be deleted meanwhile *)
+    try%lwt
+      peek did (fun conn ->
+          let open Lwt_result.Syntax in
+          let* tables = Queries.count_tables ~name:"new_upload" conn in
+          if tables = 0 then Lwt.return_ok None
+          else Queries.get_oldest_dropped_upload ~now conn )
+    with _ when not (has_file did) -> Lwt.return_ok None
   with
   | Ok (Some time) when time + new_upload_age <= now ->
       let%lwt t = connect did in
@@ -3229,7 +3248,6 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                       match change with
                       | Put {cid; data; since; blobs} ->
                           changed_blobs := List.rev_append blobs !changed_blobs ;
-                          count_refs ref_changes ~sign:1 data blobs ;
                           let$! () =
                             Queries.put_record ~path ~cid ~data ~since conn
                           in
@@ -3243,6 +3261,8 @@ let commit_changes ?(replace_mst = false) ?event t ~(expected : Cid.t option)
                                 (fun blob -> Cid.Set.mem blob raw_cids)
                                 old_blobs
                           in
+                          (* like before, where they were counted too *)
+                          count_refs ref_changes ~sign:1 data (blobs @ linked) ;
                           Lwt_list.iter_s
                             (fun blob ->
                               let$! () = Queries.put_blob_ref blob path conn in
