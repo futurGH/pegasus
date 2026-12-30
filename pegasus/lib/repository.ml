@@ -161,9 +161,6 @@ let get_record t path : record option Lwt.t = User_store.get_record t.db path
 
 let list_collections t : string list Lwt.t = User_store.list_collections t.db
 
-let list_records t ?limit ?cursor ?reverse collection =
-  User_store.list_records t.db ?limit ?cursor ?reverse collection
-
 let sign_commit t commit : signed_commit =
   let msg = commit |> commit_to_yojson |> Dag_cbor.encode_yojson in
   let signature = Kleidos.sign ~privkey:t.key ~msg in
@@ -320,10 +317,11 @@ let prepare_writes t (writes : repo_write list) ~(previous : signed_commit) :
     let blobs =
       Util.find_blob_refs value |> List.map (fun (r : Mist.Blob_ref.t) -> r.ref)
     in
+    (* also later than the last commit if the clock has been set back since, or
+       listBlobs would leave it out *)
+    let since = Tid.next (Some previous.rev) in
     records :=
-      String_map.add path
-        (User_store.Put {cid; data; since= Tid.now (); blobs})
-        !records ;
+      String_map.add path (User_store.Put {cid; data; since; blobs}) !records ;
     leaves := Block_map.set cid data !leaves ;
     let%lwt new_mst = Cached_mst.add !mst path cid in
     mst := new_mst ;
@@ -675,128 +673,266 @@ let check_missing ?(log = true) t ~commit cid : unit Lwt.t =
   | _ ->
       Lwt.fail Commit_replaced
 
-(* also finds the ones that were replaced since the repo was loaded, if it's loaded for
-   a reader *)
-let get_records_by_cids t cids : Block_map.t Lwt.t =
-  let%lwt records = User_store.get_records_by_cids t.db cids in
-  let records =
-    List.fold_left
-      (fun records (cid, data) -> Block_map.set cid data records)
-      Block_map.empty records
-  in
-  let find_replaced records cid =
-    if Block_map.has cid records then records
-    else
-      match Option.bind t.reader (fun r -> Replaced_records.find r cid) with
-      | Some data ->
-          Block_map.set cid data records
-      | None ->
-          records
-  in
-  Lwt.return (List.fold_left find_replaced records cids)
-
-(* the repo of an active account as it is now, for reading all of it, however long that
-   takes and whatever is written to it meanwhile. it's read with a connection of its
-   own. the function that's returned as well has to be called at the end *)
-let open_for_export did : (t * (unit -> unit Lwt.t)) Lwt.t =
+(* loads an active account's repo so that all of it can be read as it is now, however long
+   that takes and whatever is written to it meanwhile. the function that's returned as
+   well has to be called at the end *)
+let load_for_reading ?user_db did : (t * (unit -> unit Lwt.t)) Lwt.t =
   let reader = Replaced_records.start_reading did in
-  let stop () = Replaced_records.stop_reading reader in
-  match%lwt User_store.open_reader did with
-  | user_db, close_db -> (
-      let close () = stop () ; close_db () in
-      match%lwt load did ~ensure_active:true ~user_db ~reader with
-      | t ->
-          Lwt.return (t, close)
-      | exception exn ->
-          let%lwt () = close () in
-          Lwt.reraise exn )
+  let stop () = Lwt.return (Replaced_records.stop_reading reader) in
+  match%lwt load did ~ensure_active:true ?user_db ~reader with
+  | t ->
+      Lwt.return (t, stop)
   | exception exn ->
-      stop () ; Lwt.reraise exn
+      let%lwt () = stop () in
+      Lwt.reraise exn
 
-(* the current commit of an active account's repo, and what proves that it has this
-   record at [path], or nothing at all: the commit, the nodes of the tree from the root
-   down, and the record *)
-let prove_record did path : (Cid.t * (Cid.t * bytes) list) Lwt.t =
-  let prove t =
-    let commit_cid, commit =
-      match t.commit with
-      | Some commit ->
-          commit
-      | None ->
-          failwith ("failed to retrieve commit for " ^ t.did)
-    in
-    let commit_block = get_commit_block (commit_cid, commit) in
-    let is_missing cid =
-      let%lwt () = check_missing t ~commit:commit_cid cid in
-      failwith (Cid.to_string cid ^ " is missing from the repo of " ^ t.did)
-    in
-    match%lwt Mst.find_with_path {blockstore= t.db; root= commit.data} path with
-    | None, nodes ->
-        Lwt.return (commit_cid, (commit_cid, commit_block) :: nodes)
-    | Some cid, nodes -> (
-        let%lwt records = get_records_by_cids t [cid] in
-        match Block_map.get cid records with
-        | Some data ->
-            Lwt.return
-              (commit_cid, ((commit_cid, commit_block) :: nodes) @ [(cid, data)])
-        | None ->
-            is_missing cid )
-    | exception Mist.Mst.Missing_node cid ->
-        is_missing cid
+(* like [load_for_reading], for reading the whole repo. that takes longer, so it's read
+   with a connection of its own *)
+let open_for_export did : (t * (unit -> unit Lwt.t)) Lwt.t =
+  let%lwt user_db, close_db = User_store.open_reader did in
+  match%lwt load_for_reading ~user_db did with
+  | t, stop ->
+      Lwt.return (t, fun () -> Lwt.finalize stop close_db)
+  | exception exn ->
+      let%lwt () = close_db () in
+      Lwt.reraise exn
+
+(* reading a repo to send it takes turns, but not sending it. queries in several threads
+   at once slow each other down, and everything else that needs the database. two at once
+   hardly do, and keep a slow disk busy enough.
+
+   that's how many one network can have. there's one more, so that others don't have to wait
+   for it *)
+let export_turns =
+  Util.Turns.create_with_limits ~max:3 ~max_of_owner:2 ~max_of_group:2
+
+(* single records and blocks don't have to wait for whole repos. they're read quickly, so
+   there can be more of them, but not as many as there are threads for databases. a slow
+   disk needs that many to keep up *)
+let lookup_turns =
+  Util.Turns.create_with_limits ~max:16 ~max_of_owner:12 ~max_of_group:12
+
+(* a turn of someone at [ip]. what needs longer than [max_time] seconds goes on without it.
+   otherwise a database that can't be read for a while would hold up all others *)
+let with_turn turns ~max_time ip f =
+  let turn =
+    Util.Turns.create_turn turns ~owner:(Util.network_of_ip ip)
+      ~group:(Util.network_of_ip ip ~bits:48)
   in
-  let rec go attempts =
-    let reader = Replaced_records.start_reading did in
-    match%lwt
-      Lwt.finalize
-        (fun () ->
-          let%lwt t = load did ~ensure_active:true ~reader in
-          prove t )
-        (fun () ->
-          Replaced_records.stop_reading reader ;
-          Lwt.return_unit )
-    with
-    | proof ->
-        Lwt.return proof
-    | exception Commit_replaced when attempts > 1 ->
-        go (attempts - 1)
+  let%lwt () = Util.Turns.start turn in
+  let result = Lwt.apply f () in
+  let is_done =
+    try%lwt Lwt.map ignore (Lwt.no_cancel result) with _ -> Lwt.return_unit
   in
-  go 3
+  let%lwt () = Lwt.pick [is_done; Lwt_unix.sleep max_time] in
+  Util.Turns.stop turn ; result
 
-(* exports take turns to read the next blocks, but not to send them. queries in
-   several threads at once slow each other down, and everything else that needs the
-   database. two at once hardly do, and keep a slow disk busy enough *)
-let export_turns = Lwt_pool.create 2 Lwt.return
+let with_export_turn ?(ip = "") f = with_turn export_turns ~max_time:1. ip f
 
-(* in seconds. an export that needs longer goes on without a turn. otherwise a file
-   that can't be read for a while would hold up all others *)
-let max_export_turn = 1.
+let with_lookup_turn ?(ip = "") f = with_turn lookup_turns ~max_time:0.25 ip f
 
-let with_export_turn f =
-  let%lwt result =
-    Lwt_pool.use export_turns (fun () ->
-        let result = f () in
-        let is_done =
-          try%lwt Lwt.map ignore (Lwt.no_cancel result)
-          with _ -> Lwt.return_unit
+(* a CAR file is read in parts, however large it is. each part has as many blocks as fit
+   into this many bytes, or a single one that's larger *)
+let max_part_size = ref (1024 * 1024)
+
+(* so that nobody has to wait long for a turn *)
+let max_part_blocks = ref 300
+
+(* how many blocks are looked up at once *)
+let batch_size = 100
+
+type car_item =
+  | Header of bytes
+  | Block of Cid.t * bytes
+  | Stored of Cid.t  (** has to be read from the database *)
+
+(* what's in a CAR file, in order. each item comes with the position after it, and with
+   about how many bytes it takes to keep the ones that follow *)
+type 'position car_items = (car_item * 'position * (unit -> int)) Lwt_seq.t
+
+type 'position next =
+  { items: 'position car_items
+  ; size: int  (** about how many bytes it takes to keep them *)
+  ; is_read: bool  (** none of them has to be read from the database *) }
+
+(* where to go on reading. what's [next] doesn't have to be kept, it can also be found
+   again with the position *)
+type 'position place = {position: 'position; mutable next: 'position next option}
+
+let size_of_place place =
+  Option.fold place.next ~none:0 ~some:(fun {size; _} -> size)
+
+type 'position part =
+  { chunks: bytes list
+  ; size: int  (** of all of them together *)
+  ; after: 'position place option  (** none if that's the end *) }
+
+(* a CAR file that can be read from any place in it. it's the same one every time *)
+type 'position car =
+  { start: 'position place
+  ; read: 'position place -> 'position part Lwt.t
+        (** the part that starts there. fails with [Commit_replaced] if it can't be read
+            anymore *)
+  }
+
+(* chunks are at least as large as this, except for the last one *)
+let min_chunk_size = 16 * 1024
+
+let size_of_item = function
+  | Header data | Block (_, data) ->
+      Bytes.length data
+  | Stored _ ->
+      0
+
+let commit_of t : Cid.t * signed_commit =
+  match t.commit with
+  | Some commit ->
+      commit
+  | None ->
+      failwith ("failed to retrieve commit for " ^ t.did)
+
+let find_replaced t cid : bytes option =
+  Option.bind t.reader (fun reader -> Replaced_records.find reader cid)
+
+(* takes up to [batch_size] items, but fewer if they're large, and returns them with the
+   ones that follow *)
+let take_batch (items : 'position car_items) =
+  let rec take taken count size items =
+    if count = batch_size || size > !max_part_size then
+      Lwt.return (List.rev taken, items)
+    else
+      match%lwt items () with
+      | Lwt_seq.Nil ->
+          Lwt.return (List.rev taken, Lwt_seq.empty)
+      | Cons (((item, _, _) as next), items) ->
+          take (next :: taken) (count + 1) (size + size_of_item item) items
+  in
+  take [] 0 0 items
+
+(* [t] has to be loaded for reading. blocks that aren't there are left out, once
+   [on_missing] has returned *)
+let read_part t ~in_turn ~on_missing
+    ~(items_after : 'position -> 'position car_items) (place : 'position place)
+    : 'position part Lwt.t =
+  let is_read =
+    Option.fold place.next ~none:false ~some:(fun {is_read; _} -> is_read)
+  in
+  let buffer = Buffer.create min_chunk_size and chunks = ref [] in
+  let size = ref 0 and blocks = ref 0 in
+  let end_chunk () =
+    if Buffer.length buffer > 0 then chunks := Buffer.to_bytes buffer :: !chunks ;
+    Buffer.clear buffer
+  in
+  let add_bytes data =
+    size := !size + Bytes.length data ;
+    if Bytes.length data < min_chunk_size then Buffer.add_bytes buffer data
+    else (
+      end_chunk () ;
+      chunks := data :: !chunks ) ;
+    if Buffer.length buffer >= min_chunk_size then end_chunk ()
+  in
+  let has_room (cid : Cid.t) data =
+    !blocks = 0
+    || !blocks < !max_part_blocks
+       && !size + Bytes.length cid.bytes + Bytes.length data <= !max_part_size
+  in
+  let add_block (cid : Cid.t) data =
+    add_bytes (Car.Varint.encode (Bytes.length cid.bytes + Bytes.length data)) ;
+    add_bytes cid.bytes ;
+    add_bytes data ;
+    incr blocks
+  in
+  let end_part after =
+    end_chunk () ;
+    {chunks= List.rev !chunks; size= !size; after}
+  in
+  let rec read_batches position items =
+    (* or those who are waiting for the connection would never get it *)
+    let%lwt () = Lwt.pause () in
+    match%lwt take_batch items with
+    | [], _ ->
+        Lwt.return (end_part None)
+    | batch, items ->
+        let%lwt stored =
+          List.filter_map
+            (function Stored cid, _, _ -> Some cid | _ -> None)
+            batch
+          |> User_store.get_blocks_that_fit t.db
+               ~max_size:(!max_part_size - !size)
         in
-        let%lwt () = Lwt.pick [is_done; Lwt_unix.sleep max_export_turn] in
-        Lwt.return (fun () -> result) )
+        add_batch position batch items stored
+  and add_batch position batch items stored =
+    (* the ones before the first of [batch] that doesn't fit are a part *)
+    let end_before position rest =
+      let _, _, held = List.nth batch (List.length batch - 1) in
+      let size =
+        List.fold_left
+          (fun size (item, _, _) -> size + size_of_item item)
+          (held ()) rest
+      in
+      let items = Lwt_seq.append (Lwt_seq.of_list rest) items in
+      (* 1,000 for what's needed even if there's nothing in it *)
+      let next = {items; size= size + 1000; is_read} in
+      end_part (Some {position; next= Some next})
+    in
+    let rec add position = function
+      | [] ->
+          read_batches position items
+      | (item, after, _) :: rest as batch -> (
+          let add_or_end cid data =
+            if has_room cid data then (add_block cid data ; add after rest)
+            else Lwt.return (end_before position batch)
+          in
+          match item with
+          | Header data ->
+              add_bytes data ; add after rest
+          | Block (cid, data) ->
+              add_or_end cid data
+          | Stored cid -> (
+            match Cid.Map.find_opt cid stored with
+            | Some (Some data) ->
+                add_or_end cid data
+            | Some None ->
+                (* the ones before it already are too much *)
+                assert (!blocks > 0) ;
+                Lwt.return (end_before position batch)
+            | None -> (
+              match find_replaced t cid with
+              | Some data ->
+                  add_or_end cid data
+              | None ->
+                  let%lwt () = on_missing cid in
+                  add after rest ) ) )
+    in
+    add position batch
   in
-  result ()
+  let read_all () =
+    (* not any earlier, so that it can still be dropped while this waits for a turn *)
+    let items =
+      match place.next with
+      | Some {items; _} ->
+          items
+      | None ->
+          items_after place.position
+    in
+    place.next <- None ;
+    read_batches place.position items
+  in
+  if is_read then read_all ()
+  else in_turn (fun () -> User_store.with_open_reader t.db read_all)
 
-(* the stream fails with [Commit_replaced] if it can't go on. that isn't possible for a
-   repo from [open_for_export], unless the account imports another one, or replaces so
-   much of it that not all of that can be kept *)
-let export_car t : Car.stream Lwt.t =
-  let%lwt root, commit =
-    match%lwt User_store.get_commit t.db with
-    | Some (r, c) ->
-        Lwt.return (r, c)
-    | None ->
-        failwith ("failed to retrieve commit for " ^ t.did)
-  in
-  let mst : Mst.t = {blockstore= t.db; root= commit.data} in
+type export_position =
+  | Start
+  | Commit
+  | Tree of Mist.Mst.position option  (** none if it's before the tree *)
+
+(* all of an active account's repo, for someone at [ip]. it can always be read to the end
+   if [t] is from [open_for_export], unless the account imports another repo, or replaces
+   so much of it that not all of that can be kept *)
+let export ?ip t : export_position car =
+  let root, commit = commit_of t in
   let commit_block = get_commit_block (root, commit) in
+  let mst : Mst.t = {blockstore= t.db; root= commit.data} in
   (* what's missing from a damaged repo is left out *)
   let on_missing =
     let is_first = ref true in
@@ -805,63 +941,126 @@ let export_car t : Car.stream Lwt.t =
       is_first := false ;
       check_missing t ~log ~commit:root cid
   in
-  (* the idea is to read ahead to collect record cids to reduce db calls to fetch records *)
-  let batch_size = ref 25 in
-  let ordered_stream = Mst.to_ordered_stream ~on_missing mst in
-  (* read up to n items from stream, returning (items, remaining_stream) *)
-  let rec read_ahead n stream acc =
-    if n = 0 then Lwt.return (List.rev acc, stream)
-    else
-      match%lwt stream () with
-      | Lwt_seq.Nil ->
-          Lwt.return (List.rev acc, Lwt_seq.empty)
-      | Lwt_seq.Cons (item, rest) ->
-          read_ahead (n - 1) rest (item :: acc)
+  let get_blocks =
+    User_store.get_nodes_that_fit t.db ~max_size:!max_part_size
   in
-  let leaf_cids_of items =
-    List.filter_map (function Mist.Mst.Leaf cid -> Some cid | _ -> None) items
+  let nothing_held () = 0 in
+  let rec items_after = function
+    | Start ->
+        Lwt_seq.cons
+          (Header (Car.header root), Commit, nothing_held)
+          (items_after Commit)
+    | Commit ->
+        Lwt_seq.cons
+          (Block (root, commit_block), Tree None, nothing_held)
+          (items_after (Tree None))
+    | Tree after ->
+        Mst.to_ordered_stream ~on_missing ~get_blocks ?after mst
+        |> Lwt_seq.map (fun ({item; after; held} : Mist.Mst.stream_item) ->
+            let item =
+              match item with
+              | Node (cid, data) ->
+                  Block (cid, data)
+              | Leaf cid ->
+                  Stored cid
+            in
+            (item, Tree (Some after), held) )
   in
-  (* up to 100, unless the records are large *)
-  let adjust_batch_size records =
-    let bytes = Block_map.byte_size records in
-    if bytes > 4_000_000 then batch_size := max 1 (!batch_size / 2)
-    else if bytes < 1_000_000 then batch_size := min 100 (!batch_size * 2)
-  in
-  (* state: (buffer of items to yield, cache of fetched records, remaining stream) *)
-  let blocks_stream : (Cid.t * bytes) Lwt_seq.t =
-    let rec step (buffer, cache, stream) =
-      match (buffer : Mist.Mst.ordered_item list) with
-      | [] -> (
-          (* buffer empty, try to read more *)
-          let%lwt items, stream', records =
-            with_export_turn (fun () ->
-                (* or those who are waiting for the connection would never get it *)
-                let%lwt () = Lwt.pause () in
-                let%lwt items, stream' = read_ahead !batch_size stream [] in
-                (* batch fetch all leaf records in this chunk *)
-                let%lwt records = get_records_by_cids t (leaf_cids_of items) in
-                Lwt.return (items, stream', records) )
-          in
-          match items with
-          | [] ->
-              Lwt.return_none
-          | _ ->
-              adjust_batch_size records ;
-              step (items, records, stream') )
-      | Node (cid, data) :: rest ->
-          Lwt.return_some ((cid, data), (rest, cache, stream))
-      | Leaf cid :: rest -> (
-        match Block_map.get cid cache with
-        | Some data ->
-            Lwt.return_some ((cid, data), (rest, cache, stream))
-        | None ->
-            let%lwt () = on_missing cid in
-            step (rest, cache, stream) )
+  { start= {position= Start; next= None}
+  ; read= read_part t ~in_turn:(with_export_turn ?ip) ~on_missing ~items_after
+  }
+
+let export_car ?ip t : Car.stream =
+  let {start; read} = export ?ip t in
+  Lwt_seq.unfold_lwt
+    (function
+      | Some place ->
+          let%lwt {chunks; after; _} = read place in
+          Lwt.return_some (chunks, after)
+      | None ->
+          Lwt.return_none )
+    (Some start)
+  |> Lwt_seq.flat_map Lwt_seq.of_list
+
+(* a CAR file with the commit and these blocks, for someone at [ip]. [known] has all of
+   them if they were read already. it's only kept until something else needs the memory *)
+let blocks_car ?ip ?known t (cids : Cid.t list) : int car =
+  let root, commit = commit_of t in
+  let commit_block = get_commit_block (root, commit) in
+  (* the whole cids take six times as much, and clients can be slow *)
+  let cids = Array.of_list (List.map (fun (cid : Cid.t) -> cid.bytes) cids) in
+  let items_after known position =
+    let item = function
+      | 0 ->
+          Header (Car.header root)
+      | 1 ->
+          Block (root, commit_block)
+      | n -> (
+          let cid = Cid.decode cids.(n - 2) in
+          match Option.bind known (Block_map.get cid) with
+          | Some data ->
+              Block (cid, data)
+          | None ->
+              Stored cid )
     in
-    Lwt_seq.unfold_lwt step ([], Block_map.empty, ordered_stream)
+    let held () = Option.fold known ~none:0 ~some:Block_map.byte_size in
+    Seq.init (Array.length cids + 2) Fun.id
+    |> Seq.drop position
+    |> Seq.map (fun n -> (item n, n + 1, held))
+    |> Lwt_seq.of_seq
   in
-  let all_blocks = Lwt_seq.cons (root, commit_block) blocks_stream in
-  Lwt.return @@ Car.blocks_to_stream root all_blocks
+  let next =
+    Option.map
+      (fun blocks ->
+        { items= items_after known 0
+        ; size= Block_map.byte_size blocks + 1000
+        ; is_read= true } )
+      known
+  in
+  { start= {position= 0; next}
+  ; read=
+      read_part t ~in_turn:(with_lookup_turn ?ip)
+        ~on_missing:(fun _ -> Lwt.fail Commit_replaced)
+        ~items_after:(items_after None) }
+
+(* which of these blocks an account doesn't have *)
+let find_missing_blocks t cids : Cid.t list Lwt.t =
+  let%lwt missing = User_store.list_missing_blocks t.db cids in
+  Lwt.return
+    (List.filter (fun cid -> Option.is_none (find_replaced t cid)) missing)
+
+(* a CAR file with what proves that an active account's repo has a certain record at
+   [path], or nothing at all: the commit, the nodes of the tree from the root down, and the
+   record. [t] has to be from [load_for_reading] *)
+let prove_record ?ip t path : int car Lwt.t =
+  let commit_cid, commit = commit_of t in
+  let is_missing cid =
+    let%lwt () = check_missing t ~commit:commit_cid cid in
+    failwith (Cid.to_string cid ^ " is missing from the repo of " ^ t.did)
+  in
+  let prove () =
+    match%lwt Mst.find_with_path {blockstore= t.db; root= commit.data} path with
+    | None, nodes ->
+        Lwt.return nodes
+    | Some cid, nodes -> (
+        let%lwt records =
+          User_store.get_blocks_that_fit t.db [cid] ~max_size:max_int
+        in
+        match Option.join (Cid.Map.find_opt cid records) with
+        | Some data ->
+            Lwt.return (nodes @ [(cid, data)])
+        | None -> (
+          match find_replaced t cid with
+          | Some data ->
+              Lwt.return (nodes @ [(cid, data)])
+          | None ->
+              is_missing cid ) )
+    | exception Mist.Mst.Missing_node cid ->
+        is_missing cid
+  in
+  let%lwt proof = with_lookup_turn ?ip prove in
+  let known = Block_map.of_seq (List.to_seq proof) in
+  Lwt.return (blocks_car t ?ip ~known (List.map fst proof))
 
 (* the keys that a repo that's being imported can be signed with *)
 type signing_keys =
@@ -1021,7 +1220,8 @@ let import_car ?(signing_keys = published_signing_keys)
       let rows =
         List.map
           (fun ({path; cid; data; _} : Incoming_repo.record) ->
-            (path, cid, data, Tid.now ()) )
+            (* the commit can be ahead of the clock *)
+            (path, cid, data, max (Tid.now ()) commit.rev) )
           records
       in
       let$! () = User_store.Bulk.put_records rows conn in

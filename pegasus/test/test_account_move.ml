@@ -85,7 +85,7 @@ let commit () =
 
 let export () =
   let%lwt repo = Repository.load did in
-  let%lwt stream = Repository.export_car repo in
+  let stream = Repository.export_car repo in
   let%lwt car = Car.collect_stream stream in
   let%lwt head, {rev; _} = commit () in
   Lwt.return (car, Cid.to_string head, rev)

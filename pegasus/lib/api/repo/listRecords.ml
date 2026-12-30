@@ -13,21 +13,40 @@ let handler =
       in
       let%lwt input_did = Xrpc.resolve_repo_did ctx input.repo in
       let%lwt {db; _} = Repository.load ~ensure_active:true input_did in
-      let%lwt results =
-        User_store.list_records db ~limit ?cursor:input.cursor
-          ?reverse:input.reverse input.collection
+      let view path : User_store.Types.stored_record -> _ = function
+        | Stored ({cid; _} as record) ->
+            let uri = "at://" ^ input_did ^ "/" ^ path in
+            record_to_yojson {uri; cid= Cid.to_string cid; value= `Null}
+            |> Record_response.entry_of_json ~record
+            |> Option.some
+        | Too_large ->
+            Record_response.log_too_large path ~did:input_did ;
+            None
+        | Not_found ->
+            None
       in
-      let cursor, results_rev =
-        List.fold_left
-          (fun (_cursor, results_rev) (record : User_store.Types.record) ->
-            let uri = "at://" ^ input_did ^ "/" ^ record.path in
-            ( record.since ^ record.path
-            , { uri
-              ; cid= Cid.to_string record.cid
-              ; value= Repository.Lex.repo_record_to_yojson record.value }
-              :: results_rev ) )
-          ("", []) results
+      (* all of the records are read here, unless they're large *)
+      let%lwt page, entries =
+        Util.Sqlite.use_pool db.db (fun conn ->
+            let open Lwt_result.Syntax in
+            let* page =
+              User_store.list_records input.collection conn ~limit
+                ?cursor:input.cursor ?reverse:input.reverse
+            in
+            let* entries =
+              Record_response.read_repo_with conn view (List.map fst page)
+                ~always:0 ~max_size:Record_response.max_small
+            in
+            Lwt.return_ok (page, entries) )
       in
-      let cursor = if List.length results = limit then Some cursor else None in
-      Dream.json @@ Yojson.Safe.to_string
-      @@ output_to_yojson {cursor; records= List.rev results_rev} )
+      let cursor =
+        match Mist.Util.last page with
+        | Some (path, since) when List.length page = limit ->
+            Some (since ^ path)
+        | _ ->
+            None
+      in
+      Record_response.create ctx (List.map fst page) ~entries
+        ~around:(output_to_yojson {cursor; records= []}, "records")
+        ~read:(Record_response.read_repo ctx db view)
+      |> Record_response.respond )

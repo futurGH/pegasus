@@ -53,6 +53,12 @@ module Types = struct
 
   type block = {cid: Cid.t; data: Blob.t}
 
+  (* what there is where a record was looked for *)
+  type stored_record =
+    | Stored of block
+    | Too_large  (** it's there, but it can't be read *)
+    | Not_found
+
   type record = {path: string; cid: Cid.t; value: Lex.repo_record; since: Tid.t}
 
   type blob = {cid: Cid.t; mimetype: string; storage: Blob_store.storage}
@@ -69,6 +75,10 @@ open Types
 let claim_duration = 2 * Util.Time.hour
 
 module Queries = struct
+  let json_of_cids cids =
+    Yojson.Safe.to_string
+      (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids))
+
   (* mst block storage *)
   let get_block cid =
     [%rapper
@@ -83,6 +93,15 @@ module Queries = struct
         {sql| SELECT @CID{cid}, @Blob{data} FROM mst WHERE cid IN (%list{%CID{cids}}) |sql}
         record_out]
       ~cids
+
+  (* the blocks that are there, with their places in a list of cids, and in that order.
+     sqlite follows the order of a CROSS JOIN *)
+  let get_blocks_in_order =
+    Caqti_request.Infix.(Caqti_type.(string ->* t2 int string))
+      {sql| SELECT wanted.key, mst.data
+            FROM json_each(?) AS wanted
+            CROSS JOIN mst ON mst.cid = wanted.value
+      |sql}
 
   let has_block cid =
     [%rapper
@@ -176,9 +195,27 @@ module Queries = struct
               )
         |sql}
         record_out]
-      ~cids:
-        (Yojson.Safe.to_string
-           (`List (List.map (fun cid -> `String (Cid.to_string cid)) cids)) )
+      ~cids:(json_of_cids cids)
+
+  (* like [get_blocks_in_order] *)
+  let get_records_in_order =
+    Caqti_request.Infix.(Caqti_type.(string ->* t2 int string))
+      {sql| SELECT wanted.key, records.data
+            FROM json_each(?) AS wanted
+            CROSS JOIN records ON records.rowid = (
+              SELECT rowid FROM records WHERE cid = wanted.value LIMIT 1
+            )
+      |sql}
+
+  let list_missing_blocks cids =
+    [%rapper
+      get_many
+        {sql| SELECT wanted.value AS @CID{cid}
+              FROM json_each(%string{cids}) AS wanted
+              WHERE NOT EXISTS (SELECT 1 FROM mst WHERE cid = wanted.value)
+              AND NOT EXISTS (SELECT 1 FROM records WHERE cid = wanted.value)
+        |sql}]
+      ~cids:(json_of_cids cids)
 
   (* in bytes. they're saved as text, so without the cast, it'd count characters, and
      only up to the first one that's zero *)
@@ -192,10 +229,11 @@ module Queries = struct
         (Yojson.Safe.to_string
            (`List (List.map (fun path -> `String path) paths)) )
 
+  (* what's on a page, without the records themselves. see read_records *)
   let list_records =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path < %string{cursor} OR %string{cursor} = '')
               ORDER BY since DESC, path DESC LIMIT %int{limit}
@@ -213,11 +251,26 @@ module Queries = struct
   let list_records_reverse =
     [%rapper
       get_many
-        {sql| SELECT @string{path}, @CID{cid}, @Blob{data}, @string{since} FROM records
+        {sql| SELECT @string{path}, @string{since} FROM records
               WHERE path LIKE %string{collection} || '/' || '%'
               AND (since || path > %string{cursor} OR %string{cursor} = '')
               ORDER BY since ASC, path ASC LIMIT %int{limit}
         |sql}]
+
+  (* the records at the paths in a list, in the same order. if there's none at one of
+     them, its cid is null. the data is null if it's too large, which has another limit
+     for the first few. see [read_until_full] *)
+  let read_records =
+    let open Caqti_request.Infix in
+    let open Caqti_type in
+    (t2 (t3 int int int) string ->* t2 (option CID.t) (option Blob.t))
+      {sql| SELECT record.cid,
+              CASE WHEN length(CAST(record.data AS BLOB))
+                  <= CASE WHEN wanted.key < ? THEN ? ELSE ? END
+                THEN record.data END
+            FROM json_each(?) AS wanted
+            LEFT JOIN records AS record ON record.path = wanted.value
+      |sql}
 
   let put_record =
     [%rapper
@@ -1985,11 +2038,11 @@ let delete_files did =
     (fun file -> try Sys.remove file with Sys_error _ -> ())
     [db_file; db_file ^ "-wal"; db_file ^ "-shm"]
 
-let connect_readonly ?create did =
+let connect_readonly ?group ?create did =
   (* runs the migrations, which can't be done without writing *)
   let%lwt t = connect ?create did in
   let%lwt db =
-    Util.Sqlite.connect ~on_unusable:(unusable did) ~write:false
+    Util.Sqlite.connect ?group ~on_unusable:(unusable did) ~write:false
       (db_location did)
   in
   try%lwt
@@ -2003,6 +2056,11 @@ let connect_readonly ?create did =
     Lwt.reraise exn
 
 type reader = {store: t; reads_from: t; mutable users: int}
+
+(* downloads can take as long as their clients want them to, so their connections are
+   closed while nobody needs them. a connection takes two files *)
+let open_readers =
+  Util.Closable.create_group ~max_open:(max_open_databases / 2) ~max_idle:10. ()
 
 let readers : (string, reader) Hashtbl.t = Hashtbl.create 64
 
@@ -2035,10 +2093,23 @@ let open_reader did : (t * (unit -> unit Lwt.t)) Lwt.t =
           reader.users <- reader.users + 1 ;
           Lwt.return (reader.store, close reader)
       | _ ->
-          let%lwt store = connect_readonly did in
+          let%lwt store = connect_readonly ~group:open_readers did in
           let reader = {store; reads_from= current; users= 1} in
           Hashtbl.replace readers did reader ;
           Lwt.return (store, close reader) )
+
+(* [f] can read from [store], also if that's from [open_reader] and its connection was
+   closed since. after the account was deleted, that isn't possible anymore, and it
+   raises RepoNotFound *)
+let with_open_reader store (f : unit -> 'a Lwt.t) : 'a Lwt.t =
+  let f () = Util.Sqlite.keep_open store.db f in
+  match Hashtbl.find_opt readers store.did with
+  | Some reader when reader.store == store && not (Util.Sqlite.is_open store.db)
+    ->
+      (* like in connect_readonly *)
+      Util.Sqlite.keep_open reader.reads_from.db f
+  | _ ->
+      f ()
 
 (* a connection that keeps seeing the database as it is now, and what closes it. while
    it's open, sqlite can't start its wal over, which grows with every write *)
@@ -2235,40 +2306,6 @@ let peek_commit did : (Cid.t * signed_commit) option Lwt.t =
     | exception _ when not (has_file ()) ->
         skip_empty ()
 
-(* like get_blocks, but also finds the current signed commit, which lives in
-   repo_commit rather than the mst block table; used to serve sync.getBlocks *)
-let get_repo_blocks t cids : Block_map.with_missing Lwt.t =
-  let%lwt ({blocks; missing} : Block_map.with_missing) =
-    match%lwt Util.Sqlite.use_pool t.db Queries.get_commit with
-    | Some (commit_cid, commit_data)
-      when List.exists (Cid.equal commit_cid) cids ->
-        let%lwt ({blocks; missing} : Block_map.with_missing) =
-          get_blocks t
-            (List.filter (fun cid -> not (Cid.equal cid commit_cid)) cids)
-        in
-        Lwt.return
-          ( {blocks= Block_map.set commit_cid commit_data blocks; missing}
-            : Block_map.with_missing )
-    | _ ->
-        get_blocks t cids
-  in
-  if List.is_empty missing then
-    Lwt.return ({blocks; missing} : Block_map.with_missing)
-  else
-    let%lwt records =
-      Util.Sqlite.use_pool t.db @@ Queries.get_records_by_cids missing
-    in
-    let blocks =
-      List.fold_left
-        (fun acc ({cid; data} : block) -> Block_map.set cid data acc)
-        blocks records
-    in
-    Lwt.return
-      ( { blocks
-        ; missing=
-            List.filter (fun cid -> not (Block_map.has cid blocks)) missing }
-        : Block_map.with_missing )
-
 (* records *)
 
 let get_record t path : record option Lwt.t =
@@ -2288,14 +2325,139 @@ let get_records_by_cids t cids : (Cid.t * Blob.t) list Lwt.t =
     Util.Sqlite.use_pool t.db @@ Queries.get_records_by_cids cids
     >|= List.map (fun ({cid; data} : block) -> (cid, data))
 
-let list_records t ?(limit = 100) ?(cursor = "") ?(reverse = false) collection :
-    record list Lwt.t =
-  let fn =
+exception Enough
+
+(* reads as many of the blocks of [cids], in their order, as fit into [max_size] bytes, but
+   always the first one that's there. ones that it didn't get to have no data, and ones that
+   aren't there are left out *)
+let get_that_fit query cids ~max_size conn :
+    (Blob.t option Cid.Map.t, Caqti_error.t) Lwt_result.t =
+  let size = ref 0 and next = ref 0 and found = ref [] in
+  (* called in another thread, for one row after the other *)
+  let add (place, data) () =
+    if place < !next then failwith "blocks aren't in order" ;
+    next := place ;
+    size := !size + String.length data ;
+    if !size > max_size && not (List.is_empty !found) then raise Enough ;
+    found := (place, data) :: !found ;
+    next := place + 1 ;
+    if !size >= max_size then raise Enough
+  in
+  let read () =
+    let module C = (val conn : Caqti_lwt.CONNECTION) in
+    match%lwt C.fold query add (Queries.json_of_cids cids) () with
+    | Ok () ->
+        next := max_int ;
+        Lwt.return_ok ()
+    | Error e ->
+        Lwt.return_error e
+    | exception Enough ->
+        Lwt.return_ok ()
+  in
+  if List.is_empty cids then Lwt.return_ok Cid.Map.empty
+  else
+    let$! () = read () in
+    let cids = Array.of_list cids in
+    let blocks =
+      List.fold_left
+        (fun blocks (place, data) ->
+          Cid.Map.add cids.(place) (Some (Bytes.unsafe_of_string data)) blocks )
+        Cid.Map.empty !found
+    in
+    let add_unread blocks place cid =
+      if place < !next || Cid.Map.mem cid blocks then blocks
+      else Cid.Map.add cid None blocks
+    in
+    Lwt.return_ok (Seq.fold_lefti add_unread blocks (Array.to_seq cids))
+
+let get_nodes_that_fit t cids ~max_size : Block_map.with_missing Lwt.t =
+  let%lwt found =
+    Util.Sqlite.use_pool t.db
+    @@ get_that_fit Queries.get_blocks_in_order cids ~max_size
+  in
+  let blocks =
+    Cid.Map.fold
+      (fun cid data blocks ->
+        match data with
+        | Some data ->
+            Block_map.set cid data blocks
+        | None ->
+            blocks )
+      found Block_map.empty
+  in
+  let missing = List.filter (fun cid -> not (Cid.Map.mem cid found)) cids in
+  Lwt.return ({blocks; missing} : Block_map.with_missing)
+
+(* records, and also nodes, with a limit of [max_size] for each of both *)
+let get_blocks_that_fit t cids ~max_size : Blob.t option Cid.Map.t Lwt.t =
+  (* both at once, so that it only has to wait once for the connection *)
+  Util.Sqlite.use_pool t.db (fun conn ->
+      let$! records =
+        get_that_fit Queries.get_records_in_order cids ~max_size conn
+      in
+      let$! nodes =
+        let cids =
+          List.filter (fun cid -> not (Cid.Map.mem cid records)) cids
+        in
+        get_that_fit Queries.get_blocks_in_order cids ~max_size conn
+      in
+      Lwt.return_ok (Cid.Map.union (fun _ data _ -> Some data) records nodes) )
+
+let list_missing_blocks t cids : Cid.t list Lwt.t =
+  Util.Sqlite.use_pool t.db @@ Queries.list_missing_blocks cids
+
+(* the paths of the records on a page, and since when each has been there *)
+let list_records ?(limit = 100) ?(cursor = "") ?(reverse = false) collection
+    conn : ((string * Tid.t) list, Caqti_error.t) Lwt_result.t =
+  let list =
     if reverse then Queries.list_records_reverse else Queries.list_records
   in
-  Util.Sqlite.use_pool t.db @@ fn ~collection ~limit ~cursor
-  >|= List.map (fun (path, cid, data, since) ->
-      {path; cid; value= Lex.of_cbor data; since} )
+  list ~collection ~limit ~cursor conn
+
+(* in bytes. records can be up to 1 MB now, but could be larger in repos that were imported
+   from elsewhere *)
+let max_record_size = 10 * 1024 * 1024
+
+(* the first of the records that [query] is for: as many as fit into [max_size] bytes
+   together, and the first [always] of them even if they don't, though never one with
+   more than [max_record_size] bytes *)
+let read_until_full conn query parameters ~always ~max_size :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  let rows = ref 0 and size = ref 0 in
+  let fits : Cid.t option * bytes option -> bool = function
+    | Some _, None when !rows >= always ->
+        false
+    | _, data ->
+        incr rows ;
+        size := !size + Option.fold data ~none:0 ~some:Bytes.length ;
+        !rows <= always || !size <= max_size
+  in
+  Util.Sqlite.take_while conn query
+    ((always, max_record_size, max_size), parameters)
+    ~f:fits
+  |> Lwt_result.map
+       (List.map (function
+         | Some cid, Some data ->
+             Stored {cid; data}
+         | Some _, None ->
+             Too_large
+         | None, _ ->
+             Not_found ))
+
+(* the first of the records at [paths], as they're stored *)
+let read_records ?(always = 0) ~max_size paths conn :
+    (stored_record list, Caqti_error.t) Lwt_result.t =
+  List.map (fun path -> `String path) paths
+  |> (fun paths -> Yojson.Safe.to_string (`List paths))
+  |> read_until_full conn Queries.read_records ~always ~max_size
+
+(* a record as it's stored. none if it's more than [max_size] bytes, or isn't there *)
+let get_small_record t path ~max_size : bytes option Lwt.t =
+  match%lwt Util.Sqlite.use_pool t.db (read_records [path] ~max_size) with
+  | [Stored {data; _}] ->
+      Lwt.return_some data
+  | _ ->
+      Lwt.return_none
 
 let count_records t : int Lwt.t =
   Util.Sqlite.use_pool t.db @@ Queries.count_records ()

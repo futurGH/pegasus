@@ -23,6 +23,8 @@ let jwk =
     ; x= Jwt.b64_encode (Bytes.sub_string raw 0 32)
     ; y= Jwt.b64_encode (Bytes.sub_string raw 32 32) }
 
+let jwk_thumbprint = Oauth.Dpop.compute_jwk_thumbprint jwk
+
 let limiters, exclusion_limiters, import_limiters =
   let register =
     List.map (fun name ->
@@ -45,7 +47,8 @@ type auth =
 
 let me = Session did
 
-let auth_headers auth ~method_ ~target =
+(* [claims] are more of them for the app's token, or replace the usual ones *)
+let auth_headers ?(claims = []) auth ~method_ ~target =
   match auth with
   | Anonymous | Website _ ->
       []
@@ -58,14 +61,14 @@ let auth_headers auth ~method_ ~target =
       let token =
         Jwt.sign_jwt ~typ:"at+jwt" ~signing_key:Env.jwt_key
           (`Assoc
-             [ ("sub", `String did)
-             ; ("iat", `Int now)
-             ; ("exp", `Int (now + 60))
-             ; ("scope", `String ("atproto " ^ scope))
-             ; ( "cnf"
-               , `Assoc
-                   [("jkt", `String (Oauth.Dpop.compute_jwk_thumbprint jwk))] )
-             ] )
+             ( claims
+             @ List.filter
+                 (fun (name, _) -> not (List.mem_assoc name claims))
+                 [ ("sub", `String did)
+                 ; ("iat", `Int now)
+                 ; ("exp", `Int (now + 60))
+                 ; ("scope", `String ("atproto " ^ scope))
+                 ; ("cnf", `Assoc [("jkt", `String jwk_thumbprint)]) ] ) )
       in
       let encode json = Jwt.b64_encode (Json.to_string json) in
       let input =

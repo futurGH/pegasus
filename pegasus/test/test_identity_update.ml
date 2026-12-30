@@ -338,7 +338,7 @@ let test_import () =
          in
          let export () =
            let%lwt repo = Repository.load did in
-           let%lwt stream = Repository.export_car repo in
+           let stream = Repository.export_car repo in
            Car.collect_stream stream
          in
          let import ?(earlier = [multikey old_public]) ~current car =
