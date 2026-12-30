@@ -41,19 +41,21 @@ let rec in_batches (f : 'a -> 'a option Lwt.t) (from : 'a) : unit Lwt.t =
   let%lwt () = pause started in
   match next with None -> Lwt.return_unit | Some next -> in_batches f next
 
-(* the log is only needed from here on. tids can't be from before 1970 *)
-let log_start ~now =
-  Mist.Tid.of_timestamp_ms ~clockid:0
-    (Int64.of_int (Int.max 0 (now - !log_age)))
+(* the log is only needed from here on *)
+let log_start ~now = Store.rev_at (now - !log_age)
 
-(* [is_active] is whether the account is. nobody can find out that a space was deleted while
-   it isn't *)
+(* what was done, for the log *)
+type counts = {mutable logs: int; mutable writers: int; mutable spaces: int}
+
+(* [is_active] is whether the account is. nobody can find out that a space was deleted, or
+   read its list of writers, while it isn't *)
 let clean_space (store : User_store.t) (space : Space_uri.space) ~is_active ~now
-    db : Store.outdated -> unit Lwt.t =
+    counts db : Store.outdated -> unit Lwt.t =
   let limit = !batch_size in
   function
   | Log ->
       let before = log_start ~now in
+      counts.logs <- counts.logs + 1 ;
       in_batches
         (fun () ->
           let%lwt has_more =
@@ -62,7 +64,10 @@ let clean_space (store : User_store.t) (space : Space_uri.space) ~is_active ~now
           in
           Lwt.return (if has_more then Some () else None) )
         ()
+  | Removed_writers when not is_active ->
+      Lwt.return_unit
   | Removed_writers ->
+      counts.writers <- counts.writers + 1 ;
       in_batches
         (fun cursor ->
           Store.transact store (fun tx ->
@@ -76,13 +81,15 @@ let clean_space (store : User_store.t) (space : Space_uri.space) ~is_active ~now
         else Lwt.return_false
       in
       if is_told then
-        Store.transact store (fun tx ->
-            Store.forget_deleted_space tx space
-              ~deleted_by:(now - !deleted_space_age) )
-        |> Lwt.map ignore
+        let%lwt is_forgotten =
+          Store.transact store (fun tx ->
+              Store.forget_deleted_space tx space
+                ~deleted_by:(now - !deleted_space_age) )
+        in
+        Lwt.return (if is_forgotten then counts.spaces <- counts.spaces + 1)
       else Lwt.return_unit
 
-let clean_account did db : unit Lwt.t =
+let clean_account did counts db : unit Lwt.t =
   let now = !Clock.now () in
   match%lwt
     User_store.peek did
@@ -105,31 +112,42 @@ let clean_account did db : unit Lwt.t =
             match Space_uri.parse_space uri with
             | Some space ->
                 clean_space store space ~is_active:(deactivated_at = None) ~now
-                  db kind
+                  counts db kind
             | None ->
                 Lwt.return_unit )
           outdated )
 
 let clean_all db : unit Lwt.t =
+  let counts = {logs= 0; writers= 0; spaces= 0} in
   let%lwt () = Data_store.delete_expired_space_tokens db in
   let%lwt dids = Data_store.list_dids db in
-  Lwt_list.iter_s
-    (fun did ->
-      let started = Unix.gettimeofday () in
-      let%lwt () =
-        try%lwt clean_account did db with
-        (* it has nothing here, or was deleted meanwhile *)
-        | _ when not (User_store.has_file did) ->
-            Lwt.return_unit
-        | exn ->
-            Log.err (fun log ->
-                log
-                  "couldn't delete what %s doesn't need for spaces anymore: %s"
-                  did (Printexc.to_string exn) ) ;
-            Lwt.return_unit
-      in
-      pause started )
-    dids
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun did ->
+        let started = Unix.gettimeofday () in
+        let%lwt () =
+          try%lwt clean_account did counts db with
+          (* it has nothing here, or was deleted meanwhile *)
+          | _ when not (User_store.has_file did) ->
+              Lwt.return_unit
+          | exn ->
+              Log.err (fun log ->
+                  log
+                    "couldn't delete what %s doesn't need for spaces anymore: \
+                     %s"
+                    did (Printexc.to_string exn) ) ;
+              Lwt.return_unit
+        in
+        pause started )
+      dids
+  in
+  Log.info (fun log ->
+      log
+        "finished the daily clean-up for spaces. logs that were shortened: %d, \
+         spaces with writers who were removed: %d, deleted spaces that were \
+         forgotten: %d"
+        counts.logs counts.writers counts.spaces ) ;
+  Lwt.return_unit
 
 (* if the server wasn't running for a long time, apps are only told now that a space was
    deleted, and then ask about it. that has to be over before it's forgotten *)

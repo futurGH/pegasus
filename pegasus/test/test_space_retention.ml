@@ -340,31 +340,139 @@ let test_writers db =
 (* only the ones that have been gone for long enough *)
 let test_writer_ages db =
   let%lwt space = create_space db "one" in
-  let%lwt () = add_writers space (List.init 9 succ) in
-  let%lwt () = remove_writers space [1; 2; 3; 4; 5; 6; 7] in
+  let%lwt () =
+    ago (200 * day) (fun () -> add_writers space (List.init 9 succ))
+  in
   let now = Util.Time.now_ms () in
+  (* [rev_age] is only another one if the clock was wrong, or changed since *)
+  let remove ?rev_age n age =
+    let rev_age = Option.value rev_age ~default:age in
+    let%lwt () = ago rev_age (fun () -> remove_writers space [n]) in
+    execute
+      (Printf.sprintf "UPDATE space_writer SET removed_at = %d WHERE did = '%s'"
+         (now - age) (writer n) )
+  in
+  let%lwt () = remove 1 (100 * day) in
+  let%lwt () = remove 2 (5 * day) in
+  let%lwt () = remove 3 ((4 * day) + 1000) in
+  let%lwt () = remove 4 ((4 * day) - 60_000) in
+  let%lwt () = remove 5 (-10 * day) ~rev_age:(3 * day) in
+  let%lwt () = remove 6 (100 * day) ~rev_age:(3 * day) in
+  let%lwt () = remove 7 (100 * day) ~rev_age:(-10 * day) in
+  let%lwt () = ago (-20 * day) (fun () -> add_writers space [10]) in
   let%lwt () =
     Lwt_list.iter_s
-      (fun (n, age) ->
-        execute
-          (Printf.sprintf
-             "UPDATE space_writer SET removed_at = %d WHERE did = '%s'"
-             (now - age) (writer n) ) )
-      [ (1, 100 * day)
-      ; (2, 5 * day)
-      ; (3, (4 * day) + 1000)
-      ; (4, (4 * day) - 60_000)
-      ; (5, 3 * day)
-      ; (6, 0)
-      ; (* the clock was wrong *)
-        (7, -10 * day) ]
+      (fun size ->
+        Retention.batch_size := size ;
+        let%lwt () = clean db in
+        check_writers (string_of_int size) space ~here:[8; 9; 10]
+          ~removed:[4; 5; 6; 7] )
+      [1; 1000]
   in
-  Lwt_list.iter_s
-    (fun size ->
-      Retention.batch_size := size ;
-      let%lwt () = clean db in
-      check_writers (string_of_int size) space ~here:[8; 9] ~removed:[4; 5; 6; 7] )
-    [1; 1000]
+  let%lwt () = check_done () in
+  let%lwt () = clean db ~ms:((14 * day) - 60_000) in
+  let%lwt () = check_writers "later" space ~here:[8; 9; 10] ~removed:[5; 7] in
+  let%lwt () = clean db ~ms:((14 * day) + 1000) in
+  check_writers "all" space ~here:[8; 9; 10] ~removed:[]
+
+module Dids = Set.Make (String)
+
+(* apps ask for what's new since the last rev that they saw, or for the whole list if that's
+   more than three days ago. whatever the clock did when the space was changed, they always
+   know who's in it *)
+let test_apps_and_clocks db =
+  let hour = Util.Time.hour in
+  let try_seed seed =
+    let random = Random.State.make [|seed|] in
+    let int n = Random.State.int random n in
+    let%lwt space = create_space db (Printf.sprintf "seed-%d" seed) in
+    let%lwt store = User_store.connect did in
+    let now = ref (Util.Time.now_ms () - (900 * day)) and wrong_by = ref 0 in
+    let apps = Array.make 3 ("", Dids.empty) in
+    let changed ?(since = "") () =
+      query
+        (Printf.sprintf
+           "SELECT did, (removed_at IS NOT NULL) || '' FROM space_writer WHERE \
+            space = '%s' AND space_rev > '%s'"
+           space since )
+    in
+    let here rows =
+      List.filter_map
+        (fun (did, gone) -> if gone = "0" then Some did else None)
+        rows
+      |> Dids.of_list
+    in
+    let write f =
+      Atomic.set Tid.last_timestamp 0 ;
+      (Tid.clock := fun () -> Float.of_int (!now + !wrong_by) /. 1000.) ;
+      let real = Util.Time.now_ms () in
+      let%lwt () = f () in
+      execute
+        (Printf.sprintf
+           "UPDATE space_writer SET removed_at = %d WHERE removed_at >= %d"
+           (!now + !wrong_by) real )
+    in
+    let someone () = List.init (1 + int 3) (fun _ -> int 6) in
+    let ask n =
+      let seen, known = apps.(n) in
+      let is_recent =
+        seen <> ""
+        && !now - Int64.to_int (fst (Tid.to_timestamp_ms seen)) < 72 * hour
+      in
+      let%lwt known =
+        if is_recent then
+          changed ~since:seen ()
+          >|= List.fold_left
+                (fun known (did, gone) ->
+                  if gone = "0" then Dids.add did known
+                  else Dids.remove did known )
+                known
+        else changed () >|= here
+      in
+      let%lwt expected = changed () >|= here in
+      check (list string)
+        (Printf.sprintf "seed %d, app %d" seed n)
+        (Dids.elements expected) (Dids.elements known) ;
+      let%lwt rev = get_rev space in
+      apps.(n) <- (Option.value rev ~default:"", known) ;
+      Lwt.return_unit
+    in
+    let step () =
+      now := !now + int (30 * hour) ;
+      match int 10 with
+      | 0 | 1 ->
+          write (fun () -> add_writers space (someone ()))
+      | 2 | 3 ->
+          write (fun () -> remove_writers space (someone ()))
+      | 4 ->
+          (wrong_by :=
+             match int 3 with
+             | 0 ->
+                 int (10 * day)
+             | 1 ->
+                 -int (10 * day)
+             | _ ->
+                 0 ) ;
+          Lwt.return_unit
+      | 5 ->
+          write (fun () ->
+              Store.transact store (fun tx ->
+                  Store.renew_writers tx (parsed space) ~latest:None ) )
+      | 6 | 7 ->
+          (Clock.now := fun () -> !now) ;
+          Retention.clean_all db
+      | _ ->
+          ask (int 3)
+    in
+    let rec go n =
+      if n = 0 then Lwt.return_unit
+      else
+        let%lwt () = step () in
+        go (n - 1)
+    in
+    go 120
+  in
+  Lwt_list.iter_s try_seed (List.init 12 succ)
 
 let test_writer_batches db =
   Lwt_list.iter_s
@@ -415,6 +523,31 @@ let test_deleted_spaces db =
   let%lwt () = check_paths db space [] in
   Lwt.return_unit
 
+(* if the clock was ahead, one with the same name still can't start with an earlier rev,
+   because apps would ignore everything in it *)
+let test_deleted_with_wrong_clock db =
+  let%lwt space = create_space db "one" in
+  let%lwt () = ago (-10 * day) (fun () -> add_writers space [1; 2]) in
+  let%lwt () = delete db space in
+  let%lwt rev = get_rev space in
+  let%lwt () = clean db ~ms:(39 * day) in
+  let%lwt () = ask db space deleted in
+  let%lwt () = check_done ~ms:(39 * day) () in
+  let%lwt store = User_store.connect did in
+  let%lwt is_forgotten =
+    Store.transact store (fun tx ->
+        Store.forget_deleted_space tx (parsed space)
+          ~deleted_by:(Util.Time.now_ms ()) )
+  in
+  check bool "not in any way" false is_forgotten ;
+  let%lwt _ = create_space db "one" in
+  let%lwt () = add_writers space [3] in
+  let%lwt later = get_rev space in
+  check bool "goes on" true (rev <> None && later > rev) ;
+  let%lwt () = delete db space in
+  let%lwt () = clean db ~ms:(41 * day) in
+  ask db space not_found
+
 (* until all apps were told, however long that takes *)
 let test_untold_apps db =
   let%lwt space = create_space db "one" in
@@ -452,14 +585,21 @@ let test_deactivated db =
   let%lwt space = create_space db "one" in
   let%lwt () = ago (50 * day) (fun () -> put db foreign (path 1) >|= ignore) in
   let%lwt () = delete db space in
+  let%lwt other = create_space db "two" in
+  let%lwt () = add_writers other [1; 2; 3] in
+  let%lwt () = remove_writers other [1; 2] in
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt () = clean db ~ms:(90 * day) in
   let%lwt () = Data_store.activate_actor did db in
   let%lwt () = ask db space deleted in
   let%lwt () =
+    check_writers "nobody could read the list" other ~here:[3] ~removed:[1; 2]
+  in
+  let%lwt () =
     paths_in_log foreign >|= check (list string) "the log isn't needed" []
   in
   let%lwt () = clean db ~ms:(90 * day) in
+  let%lwt () = check_writers "now it's gone" other ~here:[3] ~removed:[2] in
   ask db space not_found
 
 (* it was created again after somebody has looked for deleted ones *)
@@ -470,7 +610,9 @@ let test_created_again db =
   let clean_space ms =
     set_time ms ;
     Retention.clean_space store (parsed space) ~is_active:true
-      ~now:(!Clock.now ()) db Deleted_space
+      ~now:(!Clock.now ())
+      {logs= 0; writers= 0; spaces= 0}
+      db Deleted_space
   in
   let%lwt _ = create_space db "one" in
   let%lwt () = put db space (path 1) >|= ignore in
@@ -727,6 +869,51 @@ let test_schedule db =
   check (list (float 0.)) "then daily" [86400.; 86400.; 86400.; 3600.] !slept ;
   Lwt.return_unit
 
+(* there's one line for each time, so that an admin can see that it works *)
+let test_log_line db =
+  let logged = ref [] in
+  let report src _level ~over k msgf =
+    msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.kasprintf
+          (fun message ->
+            if Logs.Src.name src = "pegasus" then logged := message :: !logged ;
+            over () ;
+            k () )
+          fmt )
+  in
+  let reporter = Logs.reporter () and level = Logs.level () in
+  Lwt.finalize
+    (fun () ->
+      let%lwt one = create_space db "one" in
+      let%lwt two = create_space db "two" in
+      let%lwt () = delete db one in
+      let%lwt () = add_writers two [1; 2; 3] in
+      let%lwt () = remove_writers two [1; 2] in
+      let%lwt () = put db two (path 1) >|= ignore in
+      let%lwt () = put db foreign (path 1) >|= ignore in
+      Logs.set_reporter {report} ;
+      Logs.set_level ~all:true (Some Info) ;
+      let line logs writers spaces =
+        Printf.sprintf
+          "finished the daily clean-up for spaces. logs that were shortened: \
+           %d, spaces with writers who were removed: %d, deleted spaces that \
+           were forgotten: %d"
+          logs writers spaces
+      in
+      let expect ~ms expected =
+        logged := [] ;
+        let%lwt () = clean db ~ms in
+        Lwt.return (check (list string) "logged" [expected] !logged)
+      in
+      let%lwt () = expect ~ms:0 (line 0 0 0) in
+      let%lwt () = expect ~ms:(5 * day) (line 0 1 0) in
+      let%lwt () = expect ~ms:(31 * day) (line 2 0 1) in
+      expect ~ms:(31 * day) (line 0 0 0) )
+    (fun () ->
+      Logs.set_reporter reporter ;
+      Logs.set_level ~all:true level ;
+      Lwt.return_unit )
+
 (* settings *)
 
 let test_settings () =
@@ -735,8 +922,14 @@ let test_settings () =
   let refused f =
     match f () with
     | exception Failure message ->
+        let value = Unix.getenv name in
+        let has affix = Util.str_contains ~affix message in
         check bool "says which one" true
-          (String.starts_with ~prefix:(name ^ " has to be ") message)
+          (String.starts_with ~prefix:(name ^ " has to be ") message) ;
+        check bool "and how it's set" true (has ("set to " ^ value)) ;
+        check bool "that quotes are wrong"
+          (String.contains value '"')
+          (has "leave out the quotes")
     | _ ->
         fail "it isn't refused"
   in
@@ -757,6 +950,11 @@ let test_settings () =
   List.iter
     (fun value -> with_value value (fun () -> refused (flag ~default:true)))
     ["1"; "0"; "yes"; "no"; "on"; "off"; "\"false\""; "fals"; "true false"] ;
+  let size () = Env.size name ~default:5 in
+  with_value "7" (fun () -> check int "size" 7 (size ())) ;
+  List.iter
+    (fun value -> with_value value (fun () -> refused size))
+    ["0"; "-1"; "\"300\""; "300 MB"] ;
   let days () = Env.days name ~default:30 in
   List.iter
     (fun (value, expected) ->
@@ -788,9 +986,12 @@ let () =
     ; ( "writers"
       , [ test "removed ones go" test_writers
         ; test "only after a while" test_writer_ages
+        ; test "apps know who's left, whatever the clock did"
+            test_apps_and_clocks
         ; test "a few at a time" test_writer_batches ] )
     ; ( "deleted spaces"
       , [ test "are forgotten" test_deleted_spaces
+        ; test "not if their rev is ahead" test_deleted_with_wrong_clock
         ; test "not before apps know" test_untold_apps
         ; test "not while it's deactivated" test_deactivated
         ; test "not if they're created again" test_created_again
@@ -803,4 +1004,5 @@ let () =
     ; ( "server"
       , [ test "tokens" test_tokens
         ; test "daily" test_schedule
+        ; test "log" test_log_line
         ; test_case "settings" `Quick test_settings ] ) ]

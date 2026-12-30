@@ -822,9 +822,11 @@ module Queries = struct
               ) AS totals
         |sql}]
 
-  (* what's only kept for a while. see retention.ml *)
+  (* what's only kept for a while. see retention.ml.
 
-  (* the newest writer of a space stays, since the space's rev comes from it *)
+     others go by revs, and not by when something was removed here. these can be from
+     another time, if the clock was wrong or the space is from another server. so both have
+     to be old. the newest writer of a space stays, since the space's rev comes from it *)
   let list_outdated =
     [%rapper
       get_many
@@ -838,6 +840,7 @@ module Queries = struct
                 UNION ALL
                 SELECT DISTINCT space, 'writers' FROM space_writer
                 WHERE removed_at <= %int{removed_by}
+                AND space_rev < %string{removed_by_rev}
                 AND space_rev < (
                   SELECT max(space_rev) FROM space_writer AS other
                   WHERE other.space = space_writer.space
@@ -845,6 +848,11 @@ module Queries = struct
                 UNION ALL
                 SELECT uri, 'space' FROM space
                 WHERE deleted_at <= %int{deleted_by}
+                AND NOT EXISTS (
+                  SELECT 1 FROM space_writer
+                  WHERE space_writer.space = space.uri
+                  AND space_rev >= %string{deleted_by_rev}
+                )
               ) AS outdated
         |sql}]
 
@@ -878,6 +886,7 @@ module Queries = struct
         {sql| SELECT @string{did} FROM space_writer
               WHERE space = %string{space} AND did > %string{after}
               AND removed_at <= %int{removed_by}
+              AND space_rev < %string{removed_by_rev}
               AND space_rev < (
                 SELECT max(space_rev) FROM space_writer AS other
                 WHERE other.space = %string{space}
@@ -899,6 +908,11 @@ module Queries = struct
       get_opt
         {sql| DELETE FROM space
               WHERE uri = %string{uri} AND deleted_at <= %int{deleted_by}
+              AND NOT EXISTS (
+                SELECT 1 FROM space_writer
+                WHERE space_writer.space = space.uri
+                AND space_rev >= %string{deleted_by_rev}
+              )
               RETURNING @string{uri}
         |sql}]
 end
@@ -2325,6 +2339,10 @@ type outdated =
   | Removed_writers
   | Deleted_space
 
+(* everything with a rev before this is from before [ms]. tids can't be from before 1970 *)
+let rev_at ms =
+  Mist.Tid.of_timestamp_ms ~clockid:0 (Int64.of_int (Int.max 0 ms))
+
 (* the spaces that have something in them which isn't needed anymore: operations with a rev
    before [log_start], writers that were removed by [removed_by], and spaces that were
    deleted by [deleted_by]. this is also for databases that aren't up to date *)
@@ -2334,7 +2352,11 @@ let list_outdated ~log_start ~removed_by ~deleted_by conn :
   let* tables = User_store.Queries.count_tables ~name:"space_op" conn in
   if tables = 0 then Lwt.return_ok []
   else
-    let* rows = Queries.list_outdated ~log_start ~removed_by ~deleted_by conn in
+    let* rows =
+      Queries.list_outdated ~log_start ~removed_by
+        ~removed_by_rev:(rev_at removed_by) ~deleted_by
+        ~deleted_by_rev:(rev_at deleted_by) conn
+    in
     Lwt.return_ok
       (List.map
          (fun (space, kind) ->
@@ -2369,7 +2391,8 @@ let forget_removed_writers ?(cursor = "") tx space ~removed_by ~limit :
   assert_authority tx space ;
   let space = Space_uri.space_to_string space in
   let$! dids =
-    Queries.list_removed_writers ~space ~after:cursor ~removed_by ~limit tx.conn
+    Queries.list_removed_writers ~space ~after:cursor ~removed_by
+      ~removed_by_rev:(rev_at removed_by) ~limit tx.conn
   in
   let$! () = Queries.delete_writers ~space ~dids:(json_strings dids) tx.conn in
   Lwt.return
@@ -2384,6 +2407,6 @@ let forget_deleted_space tx space ~deleted_by : bool Lwt.t =
   let$! deleted =
     Queries.delete_deleted_space
       ~uri:(Space_uri.space_to_string space)
-      ~deleted_by tx.conn
+      ~deleted_by ~deleted_by_rev:(rev_at deleted_by) tx.conn
   in
   Lwt.return (Option.is_some deleted)

@@ -9,40 +9,42 @@ let getenv_opt name ~default =
   | _ ->
       default
 
+let refuse name value ~expected =
+  (* docker keeps the ones in a file for --env-file *)
+  let has_quotes = String.exists (fun c -> c = '"' || c = '\'') value in
+  failwith
+    (Printf.sprintf "%s has to be %s, but it's set to %s%s" name expected value
+       (if has_quotes then ". leave out the quotes" else "") )
+
 (* a size in bytes *)
 let size name ~default =
-  match
-    int_of_string_opt (getenv_opt name ~default:(string_of_int default))
-  with
+  let value = getenv_opt name ~default:(string_of_int default) in
+  match int_of_string_opt value with
   | Some size when size > 0 ->
       size
   | _ ->
-      failwith
-        (Printf.sprintf "%s has to be a number of bytes, like %d" name default)
+      refuse name value
+        ~expected:(Printf.sprintf "a number of bytes, like %d" default)
 
 let flag name ~default =
-  match
-    getenv_opt name ~default:(string_of_bool default)
-    |> String.trim |> String.lowercase_ascii
-  with
+  let value = getenv_opt name ~default:(string_of_bool default) in
+  match String.lowercase_ascii (String.trim value) with
   | "true" ->
       true
   | "false" ->
       false
   | _ ->
-      failwith (name ^ " has to be true or false")
+      refuse name value ~expected:"true or false"
 
 (* a number of days *)
 let days name ~default =
-  match
-    int_of_string_opt
-      (String.trim (getenv_opt name ~default:(string_of_int default)))
-  with
+  let value = getenv_opt name ~default:(string_of_int default) in
+  match int_of_string_opt (String.trim value) with
   | Some days when days > 0 && days <= 36_500 ->
       days
   | _ ->
-      failwith
-        (Printf.sprintf "%s has to be a number of days, like %d" name default)
+      refuse name value
+        ~expected:(Printf.sprintf "a number of days, like %d" default)
 
 let log_level =
   match getenv_opt "PDS_LOG_LEVEL" ~default:"info" with

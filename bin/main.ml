@@ -377,9 +377,12 @@ let serve () =
   Lwt.async (fun () -> Repository.announce_all_pending db) ;
   Kem_backfill.start db ;
   if Env.spaces_enabled then (
+    Log.info (fun log ->
+        log "spaces are on. to turn them off, set PDS_SPACES_ENABLED to false" ) ;
     Space.Restored.start db ;
     Space.Notifier.start_worker db ;
-    Space.Retention.start db ) ;
+    Space.Retention.start db )
+  else Log.info (fun log -> log "spaces are off") ;
   Util.Http.serve ~interface:"0.0.0.0" ~port:Env.port
   @@ Dream.pipeline
        [ Dream.logger
