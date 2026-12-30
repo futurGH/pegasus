@@ -146,10 +146,6 @@ let error_to_string : error -> string = function
 (* in seconds, for the start of an answer *)
 let answer_timeout = ref 60.
 
-(* a connection to s3 isn't kept for longer than this if nobody reads what arrives. the
-   rest is requested once someone does *)
-let unread_timeout = ref 30
-
 (* aws-s3 only returns a file once all of it is in memory. so this sends the request by
    itself, and only lets aws-s3 sign it. [first] is where in the file to start *)
 let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
@@ -197,8 +193,8 @@ let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
   in
   match%lwt
     Lwt_unix.with_timeout !answer_timeout (fun () ->
-        Hermes.Http_backend.start ~unread_timeout:!unread_timeout ~headers meth
-          uri )
+        Hermes.Http_backend.start ~unread_timeout:!Contents.unread_timeout
+          ~headers meth uri )
   with
   | exception exn ->
       Lwt.return_error (Failed exn)
@@ -209,6 +205,7 @@ let start ~credentials ~(endpoint : Aws_s3.Region.endpoint) ~bucket ~key
       in
       let starts_at_first () =
         Cohttp.Header.get (Cohttp.Response.headers response) "Content-Range"
+        |> Option.map String.lowercase_ascii
         |> Option.fold ~none:false
              ~some:
                (String.starts_with ~prefix:(Printf.sprintf "bytes %d-" first))
@@ -248,17 +245,34 @@ let get_size ~credentials ~endpoint ~bucket ~key () : (int, error) Lwt_result.t
   start ~credentials ~endpoint ~bucket ~key `HEAD
   |> Lwt.map (fun answer -> Result.bind answer content_length)
 
-(* everything that's in a response's body *)
-let read_all ({body; close; _} : Hermes.Http_backend.exchange) : string Lwt.t =
-  Lwt.finalize
-    (fun () ->
-      let data = Buffer.create 65_536 in
-      let%lwt () =
-        Lwt_stream.iter (Buffer.add_string data)
-          (Cohttp_lwt.Body.to_stream body)
-      in
-      Lwt.return (Buffer.contents data) )
-    close
+(* everything that's in a response's body, for which there has to be enough memory *)
+let receive_all ~max_size ({body; close; _} : Hermes.Http_backend.exchange) :
+    Contents.t Lwt.t =
+  let size = ref 0 and parts = Queue.create () in
+  let buffer = Buffer.create Contents.chunk_size in
+  let finish_part () =
+    if Buffer.length buffer > 0 then Queue.add (Buffer.contents buffer) parts ;
+    Buffer.clear buffer
+  in
+  let receive part =
+    size := !size + String.length part ;
+    if !size > max_size then failwith "the file is too large" ;
+    Buffer.add_string buffer part ;
+    if Buffer.length buffer >= Contents.chunk_size then finish_part ()
+  in
+  let%lwt () =
+    Lwt.finalize
+      (fun () -> Lwt_stream.iter receive (Cohttp_lwt.Body.to_stream body))
+      close
+  in
+  finish_part () ;
+  Lwt.return
+    Contents.
+      { size= !size
+      ; read= (fun () -> Lwt.return (Queue.take_opt parts))
+      ; close= (fun () -> Queue.clear parts ; Lwt.return_unit) }
+
+let etag_syntax = Re.(compile (alt [seq [bos; str "W/"]; char '"']))
 
 (* whether two responses are about the same file. [size] is what the first one said *)
 let is_same_file ~size (first : Hermes.Http_backend.exchange)
@@ -279,7 +293,9 @@ let is_same_file ~size (first : Hermes.Http_backend.exchange)
   &&
   match (header "ETag" first, header "ETag" next) with
   | Some first, Some next ->
-      first = next
+      (* a proxy can have changed how it's written *)
+      let hash_of etag = Re.replace_string etag_syntax ~by:"" etag in
+      hash_of first = hash_of next
   | _ ->
       (* s3 always sends it, but others may only do that for whole files *)
       true
@@ -288,19 +304,24 @@ let is_same_file ~size (first : Hermes.Http_backend.exchange)
    at least a part of the file, it's not worth it to go on *)
 let max_interruptions = 5
 
+(* in seconds. it's twice as long each time after the first one *)
+let first_pause = ref 0.2
+
 (* whether it could work a moment later *)
 let can_try_again = function
-  | Failed Lwt_unix.Timeout ->
-      (* that was long enough *)
+  | Failed (Lwt_unix.Timeout | Lwt.Canceled) ->
+      (* that was long enough, or for whoever waits for it *)
       false
   | Throttled | Failed _ ->
       true
-  | _ ->
+  | Unknown (status, _) ->
+      status >= 500 || status = 408 || status = 429
+  | Redirect _ | Forbidden | Not_found ->
       false
 
-(* a file whose size isn't known is read completely first, which can take [timeout]
-   seconds *)
-let get_contents ~credentials ~endpoint ~bucket ~key ~timeout () :
+(* a file whose size isn't known is read completely first. it can take [timeout] seconds,
+   and have [max_size] bytes *)
+let get_contents ~credentials ~endpoint ~bucket ~key ~timeout ~max_size () :
     (Contents.t, error) Lwt_result.t =
   let get first = start ~credentials ~endpoint ~bucket ~key ~first `GET in
   let fail reason = Lwt.fail_with ("S3: " ^ reason) in
@@ -309,9 +330,11 @@ let get_contents ~credentials ~endpoint ~bucket ~key ~timeout () :
       Lwt.return_error e
   | Ok ({response; _} as exchange)
     when Cohttp.Response.encoding response = Chunked -> (
-    match%lwt Lwt_unix.with_timeout timeout (fun () -> read_all exchange) with
-    | data ->
-        Lwt.return_ok (Contents.of_string data)
+    match%lwt
+      Lwt_unix.with_timeout timeout (fun () -> receive_all ~max_size exchange)
+    with
+    | contents ->
+        Lwt.return_ok contents
     | exception exn ->
         Lwt.return_error (Failed exn) )
   | Ok exchange -> (
@@ -338,7 +361,8 @@ let get_contents ~credentials ~endpoint ~bucket ~key ~timeout () :
               Lwt.return_unit )
             else (
               incr interruptions ;
-              Lwt_unix.sleep (0.1 *. float_of_int !interruptions) )
+              Lwt_unix.sleep
+                (!first_pause *. (2. ** float_of_int (!interruptions - 1))) )
           in
           let fail_closed () = fail "nobody needs the file anymore" in
           started_at := !received ;
@@ -366,20 +390,28 @@ let get_contents ~credentials ~endpoint ~bucket ~key ~timeout () :
               Lwt_result.catch (fun () ->
                   Lwt_stream.get (Cohttp_lwt.Body.to_stream !current.body) )
             in
+            let ended_early exn =
+              let is_worth_it =
+                can_try_again (Failed exn)
+                || (!received > !started_at && exn <> Lwt.Canceled)
+              in
+              if
+                !received > 0 && is_worth_it
+                && !interruptions < max_interruptions
+              then
+                let%lwt () = go_on () in
+                fill buffer
+              else Lwt.reraise exn
+            in
             match part with
             | Ok (Some part) ->
                 Buffer.add_string buffer part ;
                 received := !received + String.length part ;
                 fill buffer
-            | (Ok None | Error _)
-              when !received > !started_at && !interruptions < max_interruptions
-              ->
-                let%lwt () = go_on () in
-                fill buffer
             | Ok None ->
-                Lwt.fail Contents.Wrong_size
+                ended_early Contents.Wrong_size
             | Error exn ->
-                Lwt.reraise exn
+                ended_early exn
         in
         let read () =
           let buffer = Buffer.create (min Contents.chunk_size size) in

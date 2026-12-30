@@ -80,18 +80,23 @@ let send_endless_file _ =
 (* more than what the systems of both sides keep *)
 let large_size = 40_000_000
 
+(* a file that only has one part *)
+let single_part ?(close = fun () -> Lwt.return_unit) data : Util.Contents.t =
+  let left = ref [data] in
+  { size= String.length data
+  ; read=
+      (fun () ->
+        let part = List.nth_opt !left 0 in
+        left := [] ;
+        Lwt.return part )
+  ; close }
+
 (* the last part isn't something that a client has to read any faster *)
 let send_single_part _ =
   incr running ;
-  let left = ref [String.make large_size 'x'] in
+  let close () = decr running ; Lwt.return_unit in
   Util.Http.send_contents ~what:"a single part" ~headers:[]
-    { size= large_size
-    ; read=
-        (fun () ->
-          let part = List.nth_opt !left 0 in
-          left := [] ;
-          Lwt.return part )
-    ; close= (fun () -> decr running ; Lwt.return_unit) }
+    (single_part (String.make large_size 'x') ~close)
 
 let routes =
   Dream.router
@@ -394,7 +399,7 @@ let test_end_not_read () =
   with_max_unread 0.05 (fun () ->
       let%lwt response =
         Util.Http.send_contents ~what:"a small file" ~headers:[]
-          (Util.Contents.of_string "abc")
+          (single_part "abc")
       in
       let received = Buffer.create 3 in
       (* like dream, but nothing that's flushed gets sent *)
@@ -557,6 +562,95 @@ let test_close_at_end () =
   Alcotest.(check (option string)) "nothing more" None part ;
   let%lwt () = contents.close () in
   write_file big ; Lwt.return_unit
+
+let with_unread_timeout seconds f =
+  let before = !Util.Contents.unread_timeout in
+  Util.Contents.unread_timeout := seconds ;
+  Lwt.finalize f (fun () ->
+      Util.Contents.unread_timeout := before ;
+      Lwt.return_unit )
+
+(* it isn't kept open for someone who takes a break, but they still get the rest of it, if
+   it's still the same *)
+let test_break () =
+  let before = open_files () in
+  let data = String.init 300_000 (fun i -> Char.chr (i * i / 7 mod 256)) in
+  let write ?(changed_at = 1000.) path data =
+    Out_channel.with_open_bin path (fun oc ->
+        Out_channel.output_string oc data ) ;
+    Unix.utimes path changed_at changed_at
+  in
+  let start () =
+    let path = Filename.temp_file "pegasus-disconnects-test" ".file" in
+    write path data ;
+    let%lwt contents = Util.Contents.of_path path in
+    let%lwt part = contents.read () in
+    Lwt.return (path, contents, Option.get part)
+  in
+  let take_a_break () =
+    eventually
+      (fun () -> Printf.sprintf "%d files open" (open_files ()))
+      (fun () -> open_files () = before)
+  in
+  let check_failed name reading =
+    let%lwt result = Lwt_result.catch (fun () -> reading) in
+    Alcotest.(check bool) name true (Result.is_error result) ;
+    Alcotest.(check int) (name ^ ": closed") before (open_files ()) ;
+    Lwt.return_unit
+  in
+  let check_change (name, change) (path, (contents : Util.Contents.t), _) =
+    change path ;
+    let%lwt () = check_failed name (contents.read ()) in
+    contents.close ()
+  in
+  let changes =
+    [ ("longer", fun path -> write path (data ^ "a"))
+    ; ( "other contents"
+      , fun path ->
+          write path ~changed_at:2000. (String.make (String.length data) 'x') )
+    ; ("deleted", Sys.remove) ]
+  in
+  with_unread_timeout 1 (fun () ->
+      let%lwt ((_, contents, first) as unchanged) = start () in
+      let%lwt changed = Lwt_list.map_s (fun _ -> start ()) changes in
+      let%lwt ((_, closed, _) as closed_file) = start () in
+      let%lwt ((_, cancelled, _) as cancelled_file) = start () in
+      let files = [unchanged; closed_file; cancelled_file] @ changed in
+      (* this one isn't read at all *)
+      let%lwt _ =
+        Util.Contents.of_path (match unchanged with path, _, _ -> path)
+      in
+      let%lwt () = take_a_break () in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun (change, file) -> check_change change file)
+          (List.combine changes changed)
+      in
+      (* closed while they're opened again *)
+      let reading = closed.read () in
+      let%lwt () = closed.close () in
+      let%lwt () = check_failed "closed meanwhile" reading in
+      let%lwt () = check_failed "closed before" (closed.read ()) in
+      let reading = cancelled.read () in
+      Lwt.cancel reading ;
+      let%lwt () = cancelled.close () in
+      let%lwt () = take_a_break () in
+      let%lwt () = check_failed "cancelled" reading in
+      let%lwt second = contents.read () >|= Option.get in
+      let%lwt () = take_a_break () in
+      let read = first ^ second in
+      let%lwt rest =
+        Util.Contents.to_bytes
+          {contents with size= contents.size - String.length read}
+      in
+      Alcotest.(check bool)
+        "the same file" true
+        (read ^ Bytes.to_string rest = data) ;
+      Alcotest.(check int) "closed at the end" before (open_files ()) ;
+      List.iter
+        (fun (path, _, _) -> if Sys.file_exists path then Sys.remove path)
+        files ;
+      Lwt.return_unit )
 
 (* even if there's nothing to wait for, others get their turn after each part *)
 let test_file_takes_turns () =
@@ -1006,6 +1100,7 @@ let () =
         ; test "read slowly" test_read_slowly
         ; test "started" test_start_reading
         ; test "closed at the end" test_close_at_end
+        ; test "opened again" test_break
         ; test "closed while it's used" test_close_while_in_use
         ; test "take turns" test_file_takes_turns ] )
     ; ( "simultaneous downloads"

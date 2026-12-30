@@ -390,6 +390,8 @@ let test_blob_store () =
 
 (* files *)
 
+let () = S3.first_pause := 0.01
+
 let file = String.init 300_000 (fun i -> Char.chr (i * i / 7 mod 256))
 
 let head ?(headers = []) status length =
@@ -409,7 +411,7 @@ let requested_part request =
   | None ->
       0
 
-let answer_with_file ?(etag = ["ETag: \"1\""])
+let answer_with_file ?(etag = ["ETag: \"1\""]) ?(bytes = "bytes")
     ?(size = string_of_int (String.length file)) request =
   let first = requested_part request in
   let rest = String.sub file first (String.length file - first) in
@@ -417,7 +419,7 @@ let answer_with_file ?(etag = ["ETag: \"1\""])
   else
     head "206 Partial Content" (String.length rest)
       ~headers:
-        ( Printf.sprintf "Content-Range: bytes %d-%d/%s" first
+        ( Printf.sprintf "Content-Range: %s %d-%d/%s" bytes first
             (String.length file - 1)
             size
         :: etag )
@@ -466,7 +468,7 @@ let with_file ?(hangs_up = fun _ -> true) answer f =
       in
       let get () =
         S3.get_contents ~credentials ~endpoint ~bucket:"test" ~key:"a"
-          ~timeout:0.5 ()
+          ~timeout:0.5 ~max_size:1_000_000 ()
         |> error_to_string
       in
       f get requests )
@@ -552,15 +554,50 @@ let test_interrupted_file () =
       check_file "goes on many times" actual ;
       Lwt.return_unit )
     () ;
-  (* one that doesn't say as much about it *)
+  let goes_on name answer =
+    with_file
+      (fun n request ->
+        if n = 1 then String.sub (answer_with_file request) 0 100_000
+        else answer n request )
+      (fun get _ ->
+        let%lwt contents = open_file get in
+        let%lwt actual = read_all contents in
+        check_file name actual ; Lwt.return_unit )
+      ()
+  in
+  goes_on "the same as far as it says" (fun _ request ->
+      answer_with_file request ~etag:[] ~size:"*" ) ;
+  (* a proxy can write these differently *)
+  goes_on "weak etag" (fun _ request ->
+      answer_with_file request ~etag:["ETag: W/\"1\""] ) ;
+  goes_on "etag without quotes" (fun _ request ->
+      answer_with_file request ~etag:["ETag: 1"] ) ;
+  goes_on "other case" (fun _ request ->
+      answer_with_file request ~bytes:"Bytes" ) ;
+  List.iter
+    (fun status ->
+      goes_on status (fun n request ->
+          if n = 2 then answer status else answer_with_file request ) )
+    [ "408 Request Timeout"
+    ; "429 Too Many Requests"
+    ; "500 Internal Server Error"
+    ; "502 Bad Gateway"
+    ; "504 Gateway Timeout"
+    ; "520 Unknown" ] ;
+  goes_on "nothing after the start" (fun n request ->
+      let answer = answer_with_file request in
+      if n = 2 then
+        String.sub answer 0
+          (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 4)
+      else answer ) ;
   with_file
-    (fun n request ->
-      if n = 1 then String.sub (answer_with_file request) 0 100_000
-      else answer_with_file request ~etag:[] ~size:"*" )
-    (fun get _ ->
+    (fun _ _ -> head "200 OK" 10)
+    (fun get requests ->
       let%lwt contents = open_file get in
-      let%lwt actual = read_all contents in
-      check_file "the same as far as it says" actual ;
+      let%lwt result = Lwt_result.catch contents.read in
+      check bool "nothing at all: fails" true (Result.is_error result) ;
+      let%lwt requests = requests () in
+      check int "nothing at all: requests" 1 (List.length requests) ;
       Lwt.return_unit )
     () ;
   let fails ?hangs_up name ~requests:expected answer =
@@ -580,6 +617,7 @@ let test_interrupted_file () =
   fails "no answer" ~requests:7 (fun _ -> "") ;
   fails "busy" ~requests:7 (fun _ -> answer "503 Slow Down") ;
   fails "not allowed anymore" ~requests:2 (fun _ -> answer "403 Forbidden") ;
+  fails "shorter now" ~requests:2 (fun _ -> answer "416 Range Not Satisfiable") ;
   let before = !S3.answer_timeout in
   S3.answer_timeout := 0.2 ;
   fails "takes too long" ~requests:2 ~hangs_up:(fun n -> n = 1) (fun _ -> "") ;
@@ -597,7 +635,7 @@ let test_interrupted_file () =
       head "206 Partial Content" left
         ~headers:[Printf.sprintf "Content-Range: bytes 1-%d/%d" left left]
       ^ String.sub file 1 left ) ;
-  fails "sends nothing more" ~requests:2 (fun request ->
+  fails "sends nothing more" ~requests:7 (fun request ->
       let answer = answer_with_file request in
       String.sub answer 0
         (Str.search_forward (Str.regexp_string "\r\n\r\n") answer 0 + 4) )
@@ -639,6 +677,8 @@ let test_unknown_size () =
   check bool "empty" true (get_all (chunked [""]) = Ok "") ;
   check bool "the end is missing" true
     (Result.is_error (get_all (chunked [file]))) ;
+  check bool "too large" true
+    (Result.is_error (get_all (chunked [String.make 1_000_001 'a'; ""]))) ;
   check bool "it isn't clear where it ends" true
     (Result.is_error (get_all "HTTP/1.1 200 OK\r\n\r\nabc"))
 
@@ -647,14 +687,14 @@ let test_break =
   with_file ~hangs_up:never
     (fun _ request -> answer_with_file request)
     (fun get requests ->
-      let before = !S3.unread_timeout in
-      S3.unread_timeout := 1 ;
+      let before = !Util.Contents.unread_timeout in
+      Util.Contents.unread_timeout := 1 ;
       let%lwt contents = open_file get in
       let%lwt first = contents.read () >|= Option.get in
       (* returns once the connection is closed *)
       let%lwt first_requests = requests () in
       check int "requests" 1 (List.length first_requests) ;
-      S3.unread_timeout := before ;
+      Util.Contents.unread_timeout := before ;
       let%lwt rest =
         read_all {contents with size= contents.size - String.length first}
       in
@@ -664,6 +704,8 @@ let test_break =
 (* nothing is requested after that, whether more of the file is still arriving, or the
    connection has ended and it's about to go on *)
 let test_closed_early () =
+  let first_pause = !S3.first_pause in
+  S3.first_pause := 0.2 ;
   List.iter
     (fun hangs_up ->
       with_file ~hangs_up
@@ -677,12 +719,31 @@ let test_closed_early () =
           let%lwt () = contents.close () in
           let%lwt result = reading in
           check bool "fails" true (Result.is_error result) ;
-          let%lwt () = Lwt_unix.sleep 0.1 in
+          let%lwt () = Lwt_unix.sleep 0.3 in
           let%lwt requests = requests () in
           check int "requests" 1 (List.length requests) ;
           Lwt.return_unit )
         () )
     [never; (fun _ -> true)] ;
+  (* or whoever reads it can't wait any longer, and only closes it after that *)
+  with_file ~hangs_up:never
+    (fun n request ->
+      let answer = answer_with_file request in
+      if n = 1 then String.sub answer 0 1000 else answer )
+    (fun get requests ->
+      let%lwt contents = open_file get in
+      let%lwt result =
+        Lwt_result.catch (fun () ->
+            Lwt_unix.with_timeout 0.05 (fun () ->
+                Util.Contents.start_reading contents ) )
+      in
+      check bool "gives up" true (Result.is_error result) ;
+      let%lwt () = Lwt_unix.sleep 0.3 in
+      let%lwt requests = requests () in
+      check int "requests" 1 (List.length requests) ;
+      Lwt.return_unit )
+    () ;
+  S3.first_pause := first_pause ;
   (* or the rest has just been requested *)
   let close = ref (fun () -> Lwt.return_unit) in
   with_file

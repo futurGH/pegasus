@@ -93,7 +93,7 @@ let connect_s3
   ; get=
       (fun ~key ->
         S3.get_contents ~credentials ~endpoint ~bucket ~key
-          ~timeout:s3_transfer_timeout ()
+          ~timeout:s3_transfer_timeout ~max_size:Env.blob_upload_limit ()
         |> Lwt_result.map Option.some |> check_answer ~missing:None )
   ; size=
       (fun ~key ->
@@ -251,7 +251,10 @@ let fetch ~did ~cid ~storage : (Util.Contents.t option, error) Lwt_result.t =
   let get_s3 key =
     match%lwt with_s3 (fun s3 -> s3.get ~key) with
     | Ok (Some contents) -> (
-      match%lwt Util.Contents.start_reading contents with
+      match%lwt
+        Lwt_unix.with_timeout s3_transfer_timeout (fun () ->
+            Util.Contents.start_reading contents )
+      with
       | contents ->
           Lwt.return_ok (Some contents)
       | exception exn ->

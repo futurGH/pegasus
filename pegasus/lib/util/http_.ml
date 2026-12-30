@@ -312,8 +312,10 @@ let stream ?status ?headers handler =
   Lwt.return res
 
 (* in seconds, how long a client may take to make room for the next part of a file. a
-   video can be paused before all of it has arrived, for example *)
-let max_unread = ref 600.
+   video can be paused before all of it has arrived, for example. a slow client can also
+   seem to do nothing for a long time, because linux only says that there's room again once
+   it's 1 MB or more *)
+let max_unread = ref 3600.
 
 (* a response with something that can be too large for the memory. closes it at the end.
    [what] it is goes into the log *)

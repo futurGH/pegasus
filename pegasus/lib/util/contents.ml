@@ -33,46 +33,77 @@ module Open_file = struct
         else Lwt_unix.close fd )
 end
 
-(* raises Unix_error if it can't be opened *)
-let of_path path : t Lwt.t =
-  let%lwt fd = Lwt_unix.openfile path [O_RDONLY; O_CLOEXEC] 0 in
-  let file = Open_file.of_fd fd in
-  let close () = Open_file.close file in
-  match%lwt Open_file.use file Lwt_unix.fstat with
-  | exception exn ->
-      let%lwt () = close () in
-      Lwt.reraise exn
-  | {st_size= size; _} ->
-      let left = ref size in
-      let read () =
-        if !left = 0 then Lwt.return_none
-        else
-          let buffer = Bytes.create (min chunk_size !left) in
-          match%lwt
-            Open_file.use file (fun fd ->
-                Lwt_unix.read fd buffer 0 (Bytes.length buffer) )
-          with
-          | 0 ->
-              Lwt.return_none
-          | length ->
-              left := !left - length ;
-              (* whoever gets it can take a while with the last part *)
-              let%lwt () = if !left = 0 then close () else Lwt.return_unit in
-              Lwt.return_some (Bytes.sub_string buffer 0 length)
-      in
-      Lwt.return {size; read; close}
+(* in seconds. nothing stays open for longer than this for someone who doesn't go on
+   reading. it's opened again once they do *)
+let unread_timeout = ref 30
 
-let of_string data : t =
+(* raises Unix_error if it can't be opened. if the file is replaced or deleted before all of
+   it was read, reading the rest can fail *)
+let of_path path : t Lwt.t =
+  let open_file () =
+    let%lwt fd = Lwt_unix.openfile path [O_RDONLY; O_CLOEXEC] 0 in
+    let file = Open_file.of_fd fd in
+    match%lwt Open_file.use file Lwt_unix.fstat with
+    | {st_size; st_mtime; _} ->
+        Lwt.return (file, (st_size, st_mtime))
+    | exception exn ->
+        let%lwt () = Open_file.close file in
+        Lwt.reraise exn
+  in
+  let%lwt file, ((size, _) as version) = open_file () in
+  let current = ref (Some file) and is_closed = ref false in
+  let pause () =
+    match !current with
+    | Some file ->
+        current := None ;
+        Open_file.close file
+    | None ->
+        Lwt.return_unit
+  in
+  let timer = Lwt_timeout.create !unread_timeout (fun () -> Lwt.async pause) in
+  Lwt_timeout.start timer ;
+  let close () =
+    is_closed := true ;
+    Lwt_timeout.stop timer ;
+    pause ()
+  in
+  let go_on () =
+    let%lwt file, now = open_file () in
+    if now = version && not !is_closed then (
+      current := Some file ;
+      Lwt.return file )
+    else
+      let%lwt () = Open_file.close file in
+      Lwt.fail_with "the file was closed, or isn't the same anymore"
+  in
   let offset = ref 0 in
   let read () =
-    let length = min chunk_size (String.length data - !offset) in
-    if length = 0 then Lwt.return_none
-    else
-      let part = String.sub data !offset length in
-      offset := !offset + length ;
-      Lwt.return_some part
+    if !offset = size then Lwt.return_none
+    else (
+      Lwt_timeout.stop timer ;
+      let%lwt file =
+        match !current with Some file -> Lwt.return file | None -> go_on ()
+      in
+      let buffer = Bytes.create (min chunk_size (size - !offset)) in
+      match%lwt
+        Open_file.use file (fun fd ->
+            Lwt_unix.pread fd buffer ~file_offset:!offset 0
+              (Bytes.length buffer) )
+      with
+      | 0 ->
+          Lwt.return_none
+      | length ->
+          offset := !offset + length ;
+          (* whoever gets it can take a while with the last part *)
+          let%lwt () =
+            if !offset = size then close ()
+            else (
+              if not !is_closed then Lwt_timeout.start timer ;
+              Lwt.return_unit )
+          in
+          Lwt.return_some (Bytes.sub_string buffer 0 length) )
   in
-  {size= String.length data; read; close= (fun () -> Lwt.return_unit)}
+  Lwt.return {size; read; close}
 
 (* reads the first part already. if that fails, they're closed, and it's still possible to
    do something else *)
