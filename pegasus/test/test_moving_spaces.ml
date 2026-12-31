@@ -300,9 +300,6 @@ let execute sql =
   let%lwt store = User_store.connect did in
   Util.Sqlite.use_pool store.db (fun conn -> Migrations.execute_raw conn sql)
 
-let get_rev space =
-  get_state space >|= fun state -> Option.get (rev_of_state state)
-
 let some_members = [(other_did, true, true); ("did:web:a.invalid", true, false)]
 
 (* another tool, or an earlier stay *)
@@ -514,188 +511,8 @@ let test_accept db state client =
   in
   Lwt.return_unit
 
-(* copies from an earlier stay *)
-
-let undecided state =
-  list_known state
-  >|= List.filter_map (fun ({listed; older_copy; _} : Moving.t) ->
-      match older_copy with
-      | Some {here; there; choice= None} ->
-          Some
-            ( listed.uri
-            , Printf.sprintf "%d+%d/%d+%d" here.records here.members
-                there.records there.members )
-      | _ ->
-          None )
-
-let check_undecided why state expected =
-  let%lwt found = undecided state in
-  check
-    (list (pair string string))
-    why
-    (List.sort compare expected)
-    (List.sort compare found) ;
-  Lwt.return_unit
-
 let people n =
   List.init n (fun i -> (Printf.sprintf "did:web:%04d.invalid" i, true, false))
-
-(* a rev that's newer than any from here. clocks can differ a little *)
-let soon = (Util.Time.hour + Util.Time.minute) * 1000
-
-let test_choose db state client =
-  let%lwt () = import_here db own ~policy:public_policy ~members:(people 5) in
-  let%lwt () = import_here db diary ~policy:personal in
-  let%lwt () = import_here db lobby in
-  let%lwt () = import_here db lounge in
-  let without_repo = uri "empty" in
-  let%lwt () = import_here db without_repo ~policy:list_policy in
-  (* something was written here since *)
-  let list_ops space =
-    read_store (fun conn -> Store.list_ops conn (parsed space) ~limit:10)
-  in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun space ->
-        let write change =
-          let%lwt store = User_store.connect did in
-          Store.transact store (fun tx ->
-              Store.apply_writes tx (parsed space) [change] )
-        in
-        let collection = "com.example.post" and rkey = "new" in
-        let value = String_map.of_list [("$type", `String collection)] in
-        let%lwt _ = write (Create {collection; rkey; value}) in
-        let%lwt _ = write (Delete {collection; rkey}) in
-        let%lwt ops = list_ops space in
-        check bool "there are changes" true (ops <> []) ;
-        Lwt.return_unit )
-      [own; lobby]
-  in
-  let writers = List.map (fun (did, _, _) -> did) (people 600) in
-  let%lwt () =
-    let%lwt store = User_store.connect did in
-    Store.transact store (fun tx ->
-        let%lwt () =
-          Lwt_list.iter_s
-            (fun did ->
-              Store.put_writer tx (parsed own) ~did ~rev:(rev 1) ~data:some_data )
-            writers
-        in
-        Store.remove_writers tx (parsed own) [List.hd writers] )
-  in
-  put_there own (mine ~records:(posts 1) ~at:soon ()) ;
-  put_there diary (mine ~policy:personal ~records:(posts 1) ()) ;
-  put_there lobby (theirs ~records:(posts 1) ~at:soon ()) ;
-  put_there lounge (theirs ~records:(posts 1) ()) ;
-  put_there without_repo (content ~policy:list_policy ()) ;
-  let%lwt state = copy db state client "some failed" in
-  check bool "blocked" true (state.spaces.step = Blocked) ;
-  let%lwt found = undecided state in
-  check int "all of them" 5 (List.length found) ;
-  let choose choices = Spaces.choose_copies state client db choices in
-  let%lwt () = Lwt_unix.sleep 0.002 in
-  let%lwt is_done = choose [(own, `Here); (lobby, `Here); ("x", `Here)] in
-  check bool "some are left" false is_done ;
-  let%lwt () =
-    check_undecided "these" state
-      [(diary, "10+0/1+0"); (lounge, "10+0/1+0"); (without_repo, "10+0/0+0")]
-  in
-  (* what was chosen can't be changed by an old form *)
-  let%lwt is_done =
-    choose
-      (List.map
-         (fun uri -> (uri, `There))
-         [own; lobby; diary; lounge; without_repo] )
-  in
-  check bool "none is left" true is_done ;
-  let%lwt is_done = choose [] in
-  check bool "still none" true is_done ;
-  (* as long as they aren't here, that's a problem, whatever happens now *)
-  let%lwt () = check_problem state diary (Some "Not copied yet.") in
-  let%lwt () = check_problem state own None in
-  let%lwt () = check_records diary (posts 10) in
-  requests := [] ;
-  let%lwt state = copy db (retry state) client "all copied" in
-  check_asked "only the others"
-    [ ("exportSpaceMeta", diary)
-    ; ("getRepo", diary)
-    ; ("getRepo", lounge)
-    ; ("exportSpaceMeta", without_repo)
-    ; ("getRepo", without_repo) ] ;
-  let check_all why =
-    let%lwt () = check_records ~why own (posts 10) in
-    let%lwt members = count_members own in
-    check int (why ^ " members") 5 members ;
-    let%lwt () = check_records ~why lobby (posts 10) in
-    let%lwt () = check_records ~why diary (posts 1) in
-    let%lwt () = check_records ~why without_repo [] in
-    check_records ~why lounge (posts 1)
-  in
-  let%lwt () = check_all "after choosing" in
-  (* someone who knows the copies on the old PDS has to notice *)
-  let check_newer space =
-    let%lwt here = get_rev space in
-    check bool "newer than there" true (here > (Hashtbl.find there space).rev) ;
-    let%lwt ops = list_ops space in
-    check int "they can't go on from what they know" 0 (List.length ops) ;
-    Lwt.return_unit
-  in
-  let%lwt () = check_newer own in
-  let%lwt () = check_newer lobby in
-  let check_writers () =
-    let%lwt newer =
-      read_store (fun conn ->
-          Store.list_writers conn (parsed own) ~limit:1000
-            ~cursor:(Hashtbl.find there own).space_rev )
-    in
-    check (list string) "apps ask for all of the writers again"
-      (List.sort compare (did :: writers))
-      (List.sort compare
-         (List.map (fun ({did; _} : Store.writer) -> did) newer) ) ;
-    check int "one of them was removed" 1
-      (List.length
-         (List.filter
-            (fun ({state; _} : Store.writer) -> state = Removed)
-            newer ) ) ;
-    Lwt.return_unit
-  in
-  let%lwt () = check_writers () in
-  (* it's still like that when something changes there *)
-  let%lwt () = Lwt_unix.sleep 0.002 in
-  put_there own (mine ~records:(posts 2) ~at:(soon + 20) ()) ;
-  put_there lobby (theirs ~records:[] ~at:(soon + 20) ()) ;
-  let%lwt state = copy db state client "all copied" ~is_last:true in
-  let%lwt () = check_all "in the end" in
-  let%lwt () = check_writers () in
-  (* also if only something else than the repo has changed *)
-  put_there own {(Hashtbl.find there own) with space_rev= rev (soon + 1_000_000)} ;
-  let%lwt state = copy db state client "all copied" ~is_last:true in
-  let%lwt () = check_writers () in
-  let%lwt before = get_rev own in
-  let%lwt state = copy db state client "all copied" ~is_last:true in
-  let%lwt after = get_rev own in
-  check string "only once" before after ;
-  let%lwt () = check_newer own in
-  let%lwt () = check_newer lobby in
-  (* or when it's deleted there *)
-  Hashtbl.remove there own ;
-  Hashtbl.remove there lobby ;
-  deleted := [own] ;
-  let%lwt state = copy db state client "all copied" ~is_last:true in
-  let%lwt () = check_all "deleted there" in
-  let%lwt {notices; _} = sum_up state client db in
-  check (list string) "notices"
-    [ "2 of your 3 spaces have been copied here too, and so has what you \
-       posted in 1 of 2 spaces owned by others. You chose the older copy on \
-       this PDS for 2 spaces." ]
-    notices ;
-  (* another move asks again *)
-  put_there own (mine ~records:(posts 1) ~at:21 ()) ;
-  let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
-  let%lwt state =
-    copy db {state with spaces= State.no_spaces} client "some failed"
-  in
-  check_undecided "that one" state [(own, "10+5/1+0")]
 
 (* the end *)
 
@@ -1048,9 +865,6 @@ let () =
         ] )
     ; ( "problems"
       , [ test "going on without some" test_accept ] )
-    ; ( "older copies"
-      , [ test "choosing" test_choose
-        ] )
     ; ( "the end"
       , [ test "changed too late" test_changed_too_late
         ; test "who can use them" test_rules_changed

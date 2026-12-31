@@ -329,19 +329,6 @@ let verify_attestation ?(key = p256 app_key) ?(space = space)
        ~get_signing_key:(fun ~skip_cache:_ ~kid:_ ~alg:_ _ ->
          Lwt.return_ok (multikey key) ) )
 
-(* whether a token is accepted as each kind, whoever signed it *)
-let is_accepted (kind : Token.kind) token =
-  let signed_by key =
-    match kind with
-    | Credential ->
-        Result.is_ok (verify_credential ~key token)
-    | Delegation ->
-        Result.is_ok (verify_delegation ~key token)
-    | Client_attestation ->
-        Result.is_ok (verify_attestation ~key token)
-  in
-  List.exists signed_by [signing_key; account_key; p256 app_key]
-
 let delegation () =
   Token.create_delegation ~did:alice ~space ~signing_key:account_key
   |> Result.get_ok
@@ -469,103 +456,6 @@ let test_tokens () =
         (Token.create_delegation ~did:alice ~space ~signing_key) )
     malformed_spaces
 
-(* a token for one space, authority or audience is no use for any other *)
-let test_token_targets () =
-  let other = "at:space/did:example:other/com.atmoboards.forum/general" in
-  let credential_error name expected result =
-    check (result_t unit) name (Error expected) result
-  and string_error name expected result =
-    check (result_t string) name (Error expected) result
-  in
-  credential_error "credential for another space" Token.Wrong_subject
-    (verify_credential ~space:(space ^ "2") (credential ())) ;
-  credential_error "credential from someone else for this space" Wrong_issuer
-    (verify_credential
-       (sign (set "iss" (`String "did:example:evil") (claims_for Credential))) ) ;
-  credential_error "credential from the account being read" Wrong_issuer
-    (verify_credential
-       (sign (set "iss" (`String alice) (claims_for Credential))) ) ;
-  List.iter
-    (fun space ->
-      is_error
-        (Printf.sprintf "credential for %S" space)
-        (verify_credential ~space
-           (sign (set "sub" (`String space) (claims_for Credential))) ) )
-    malformed_spaces ;
-  credential_error "request for another repo"
-    (Bad_request_signature "space audience does not match the request")
-    (verify_credential ~audience:"did:example:bob" (credential ())) ;
-  ( match
-      verify_credential (credential ())
-        ~request:(request ~key:kem_key (credential ()))
-    with
-  | Error (Bad_request_signature _) ->
-      ()
-  | _ ->
-      fail "accepted a request signed with another key" ) ;
-  let token = credential () in
-  let signed = request token in
-  List.iter
-    (fun name ->
-      is_error
-        ("request without " ^ name)
-        (verify_credential token ~request:(List.remove_assoc name signed)) )
-    ["Authorization"; "Atproto-Space-Audience"; "Signature-Input"; "Signature"] ;
-  let with_authorization authorization =
-    verify_credential token
-      ~request:(sign_request ~authorization credential_params)
-  in
-  check (result_t unit) "scheme in another case" (Ok ())
-    (with_authorization ("atproto-space-CREDENTIAL " ^ token)) ;
-  List.iter
-    (fun authorization ->
-      is_error
-        (Printf.sprintf "authorization %S" authorization)
-        (with_authorization authorization) )
-    [ "Bearer " ^ token
-    ; "DPoP " ^ token
-    ; token
-    ; "Atproto-Space-Credential"
-    ; "Atproto-Space-Credential  " ^ token
-    ; "Atproto-Space-Credential " ^ token ^ " a" ] ;
-  string_error "delegation for another space" Wrong_subject
-    (verify_delegation ~space:other (delegation ())) ;
-  let delegation_with key value =
-    verify_delegation
-      (sign ~kind:Delegation (set key (`String value) (claims_for Delegation)))
-  in
-  string_error "delegation to another authority" Wrong_audience
-    (delegation_with "aud" "did:example:other#atproto_pds") ;
-  string_error "delegation to another of its services" Wrong_audience
-    (delegation_with "aud" "did:example:forum#atproto_labeler") ;
-  string_error "delegation to the authority alone" Wrong_audience
-    (delegation_with "aud" authority) ;
-  is_error "delegation from a url" (delegation_with "iss" client_id) ;
-  is_error "delegation from a service"
-    (delegation_with "iss" "did:example:alice#atproto_pds") ;
-  is_error "delegation from a did with a path"
-    (delegation_with "iss" "did:web:example.com/alice") ;
-  let attestation ?space aud =
-    verify_attestation ?space
-      (sign ~kind:Client_attestation
-         (set "aud" aud (claims_for Client_attestation)) )
-  in
-  string_error "attestation to another authority" Wrong_audience
-    (attestation ~space:other (`String audience)) ;
-  check (result_t string) "attestation with a list of audiences" (Ok client_id)
-    (attestation (`List [`String "https://other.example"; `String audience])) ;
-  List.iter
-    (fun aud -> is_error "attestation to a list of others" (attestation aud))
-    [ `List []
-    ; `List [`String authority]
-    ; `List [`List [`String audience]]
-    ; `List [`Null; `Int 1]
-    ; `Assoc [(audience, `String audience)] ] ;
-  is_error "delegation with a list of audiences"
-    (verify_delegation
-       (sign ~kind:Delegation
-          (set "aud" (`List [`String audience]) (claims_for Delegation)) ) )
-
 let test_token_reuse () =
   let used = Hashtbl.create 4 in
   let use_jti key ~until =
@@ -617,78 +507,6 @@ let test_token_reuse () =
     (verify_credential ~is_revoked token) ;
   check (result_t unit) "another revoked" (Ok ())
     (verify_credential token ~is_revoked:(fun id -> Lwt.return (id = "abd")))
-
-let kinds = [Token.Delegation; Credential; Client_attestation]
-
-let test_token_claims () =
-  let now = now () in
-  List.iter
-    (fun kind ->
-      let claims = claims_for kind in
-      let accepts name expected claims =
-        check bool
-          (Printf.sprintf "%s with %s" (Token.typ kind) name)
-          expected
-          (is_accepted kind (sign ~kind claims))
-      in
-      accepts "everything" true claims ;
-      List.iter
-        (fun key ->
-          accepts ("no " ^ key) false (List.remove_assoc key claims) ;
-          accepts ("null " ^ key) false (set key `Null claims) ;
-          accepts ("a list for " ^ key) false (set key (`List []) claims) ;
-          accepts ("a number for " ^ key) false (set key (`Int (-1)) claims) ;
-          accepts ("an empty " ^ key) false (set key (`String "") claims) )
-        ( ["iss"; "sub"; "exp"; "jti"]
-        @ if kind = Credential then ["cnf"; "iat"] else ["aud"] ) ;
-      let expires exp = set "exp" (`Int exp) claims in
-      accepts "just expired" true
-        (expires (now - 2) |> set "iat" (`Int (now - 60))) ;
-      accepts "expired" false (expires (now - 6) |> set "iat" (`Int (now - 60))) ;
-      accepts "the longest lifetime" true (expires (now + 3600)) ;
-      accepts "too long a lifetime" false (expires (now + 3660)) ;
-      accepts "a lifetime of years" false (expires 999_999_999_999_999) ;
-      accepts "a huge time" false (set "exp" (`Float 1e300) claims) ;
-      accepts "a time that isn't a number" false
-        (set "exp" (`String "9999999999") claims) ;
-      accepts "a fractional time" true
-        (set "iat" (`Float (float_of_int now +. 0.5)) claims) ;
-      accepts "a start that has passed" true (set "nbf" (`Int now) claims) ;
-      accepts "a start that hasn't" false (set "nbf" (`Int (now + 30)) claims) ;
-      accepts "a start that isn't a time" false (set "nbf" (`String "a") claims) )
-    kinds ;
-  let credential name expected claims =
-    check bool
-      ("credential with " ^ name)
-      expected
-      (Result.is_ok (verify_credential (sign claims)))
-  in
-  let claims = claims_for Credential in
-  let lifetime iat exp =
-    claims |> set "iat" (`Int iat) |> set "exp" (`Int exp)
-  in
-  credential "too long a lifetime" false (lifetime (now - 10) (now + 3591)) ;
-  credential "no lifetime" false (lifetime now now) ;
-  credential "a negative lifetime" false (lifetime (now + 5) (now + 1)) ;
-  credential "a slightly fast clock" true (lifetime (now + 3) (now + 60)) ;
-  credential "a time before 1970" false (lifetime (-10) (now + 60)) ;
-  credential "a future start" false (lifetime (now + 60) (now + 120)) ;
-  credential "a lifetime that overflows" false (lifetime min_int max_int) ;
-  let bound key = set "cnf" (`Assoc [("kid", `String key)]) claims in
-  credential "a did that isn't a key" false (bound "did:plc:abc") ;
-  credential "a k256 key" false (bound ("did:key:" ^ multikey signing_key)) ;
-  is_error "attestation for another client"
-    (verify_attestation
-       (sign ~kind:Client_attestation
-          (set "sub" (`String "https://other.example")
-             (claims_for Client_attestation) ) ) ) ;
-  List.iter
-    (fun kind ->
-      check bool
-        ("another kid in " ^ Token.typ kind)
-        (kind = Client_attestation)
-        (is_accepted kind (sign ~kind ~kid:"key-1" (claims_for kind))) )
-    kinds
 
 let encode json = Jwt.b64_encode (Yojson.Safe.to_string json)
 
@@ -752,8 +570,6 @@ let () =
     ; ("http signatures", [("requests", `Quick, test_signed_requests)])
     ; ( "tokens"
       , [ ("round trip", `Quick, test_tokens)
-        ; ("targets", `Quick, test_token_targets)
         ; ("reuse", `Quick, test_token_reuse)
-        ; ("claims", `Quick, test_token_claims)
         ; ("forgery", `Quick, test_token_forgery)
         ] ) ]

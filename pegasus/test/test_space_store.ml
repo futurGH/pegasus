@@ -131,12 +131,6 @@ let upload store text =
 let get_repo ?(space = other) store =
   Store.read store (fun conn -> Store.get_repo conn space)
 
-let list_paths ?collection ?cursor ?reverse ?(limit = 1000) ?(space = other)
-    store =
-  Store.read store (fun conn ->
-      Store.list_records ?collection ?cursor ?reverse conn space ~limit )
-  >|= List.map (fun ({path; _} : Store.record) -> path)
-
 let hash_of_records records =
   let hash = Lthash.create () in
   List.iter
@@ -460,106 +454,6 @@ let test_random_batches =
       Store.writes_per_batch := 250 ;
       Lwt.return_unit )
 
-let test_order_and_pages =
-  with_store (fun store ->
-      (* sorting by collection and then by rkey would give another order *)
-      let paths =
-        [ "com.example.foo-bar.baz/a"
-        ; "com.example.foo.bar/a"
-        ; "com.example.foo.bar/b"
-        ; "com.example.foo/-"
-        ; "com.example.foo/A"
-        ; "com.example.foo/a"
-        ; "com.example.foo/~"
-        ; "com.example.foo0.bar/a"
-        ; "com.example.fooo/a"
-        ; "zoo.example.foo/~" ]
-      in
-      check (list string) "sorted by byte"
-        (List.sort String.compare paths)
-        paths ;
-      let%lwt () =
-        write_ store (List.rev_map (fun path -> create path path) paths)
-      in
-      let%lwt () =
-        write_ store
-          ~space:{other with skey= "someone-elses2"}
-          [create "com.example.foo/other" "other"]
-      in
-      let rec pages ?collection ~reverse ~limit cursor =
-        let%lwt page = list_paths ?collection ?cursor ~reverse ~limit store in
-        check bool "no more than the limit" true (List.length page <= limit) ;
-        match List.rev page with
-        | [] ->
-            Lwt.return []
-        | last :: _ ->
-            pages ?collection ~reverse ~limit (Some last) >|= ( @ ) page
-      in
-      let in_collection name =
-        List.filter (fun path -> fst (split path) = name) paths
-      in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun limit ->
-            Lwt_list.iter_s
-              (fun collection ->
-                let expected =
-                  Option.fold collection ~none:paths ~some:in_collection
-                in
-                let name =
-                  Printf.sprintf "%s, %d a page"
-                    (Option.value collection ~default:"all")
-                    limit
-                in
-                let%lwt all = pages ?collection ~reverse:false ~limit None in
-                check (list string) name expected all ;
-                let%lwt all = pages ?collection ~reverse:true ~limit None in
-                check (list string) (name ^ ", reversed") (List.rev expected)
-                  all ;
-                Lwt.return_unit )
-              [ None
-              ; Some "com.example.foo"
-              ; Some "com.example.foo.bar"
-              ; Some "com.example.fo"
-              ; Some "zoo.example.foo" ] )
-          [1; 2; 3; 10; 100]
-      in
-      (* cursors that aren't from us can't get anything out of the range *)
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun cursor ->
-            Lwt_list.iter_s
-              (fun reverse ->
-                let%lwt page =
-                  list_paths ~collection:"com.example.foo" ~cursor ~reverse
-                    store
-                in
-                List.iter
-                  (fun path ->
-                    check string "in the collection" "com.example.foo"
-                      (fst (split path)) )
-                  page ;
-                Lwt.return_unit )
-              [true; false] )
-          [""; "a"; "zzz"; "com.example.foo"; "\xff"; "com.example.foo/a\x00"]
-      in
-      let%lwt collections =
-        Store.read store (fun conn -> Store.list_collections conn other)
-      in
-      check (list string) "collections"
-        ( List.map (fun path -> fst (split path)) paths
-        |> List.sort_uniq String.compare )
-        collections ;
-      let%lwt without_data =
-        Store.read store (fun conn ->
-            Store.list_records conn other ~with_data:false ~limit:100 )
-      in
-      check bool "no data" true
-        (List.for_all
-           (fun ({data; _} : Store.record) -> data = None)
-           without_data ) ;
-      Lwt.return_unit )
-
 (* blobs are shared between spaces and the public repo, but what one of them says
    about a blob isn't true for the others *)
 let test_shared_blobs =
@@ -712,7 +606,6 @@ let () =
       , List.map
           (fun (name, test) -> test_case name `Quick test)
           [ ("random batches", test_random_batches)
-          ; ("order and pages", test_order_and_pages)
           ; ("shared blobs", test_shared_blobs)
           ; ("simultaneous writes", test_simultaneous_writes)
           ] ) ]

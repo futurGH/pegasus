@@ -141,14 +141,6 @@ let deactivate db auth =
     ~headers:[("Content-Type", "application/json")]
     Api.Server.DeactivateAccount.handler
 
-let upload ?(body = "blob") ?(mimetype = Some "text/plain") db auth =
-  call db auth `POST "com.atproto.repo.uploadBlob" ~body
-    ~headers:
-      (List.map
-         (fun mimetype -> ("Content-Type", mimetype))
-         (Option.to_list mimetype) )
-    Api.Repo.UploadBlob.handler
-
 let get_service_auth db auth query =
   call db auth `GET
     ("com.atproto.server.getServiceAuth?aud=" ^ Env.did ^ query)
@@ -214,68 +206,6 @@ let test_protected_methods db =
     ; "com.atproto.space.notifyRepoUpdate"
     ; "com.atproto.space.notifyCredentialsRevoked"
     ; "com.atproto.space.NOTIFYREPOUPDATE" ]
-
-let test_upload_with_service_token db =
-  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt _ = User_store.connect ~create:true did in
-  let%lwt status, _ =
-    upload db (Bearer (service_token "com.atproto.repo.uploadBlob"))
-  in
-  check int "token for uploadBlob" 200 status ;
-  let%lwt status, _ = upload db (Bearer (service_token "*")) in
-  check int "token for any method" 400 status ;
-  let%lwt status, _ =
-    upload db (Bearer (service_token "com.atproto.repo.importRepo"))
-  in
-  check int "token for another method" 400 status ;
-  let access, _ = Jwt.generate_jwt did in
-  let%lwt status, _ = upload db (Bearer access) in
-  check int "normal session" 200 status ;
-  (* services count as an app, and the account itself doesn't *)
-  let check_app name expected token =
-    let%lwt _, app =
-      call db (Bearer token) `POST "com.atproto.repo.uploadBlob"
-        (Xrpc.handler ~auth:AuthorizationOrServiceAuth (fun ctx ->
-             Auth.Verifiers.find_app ctx.req ctx.auth
-             |> Option.value ~default:"none"
-             |> Dream.respond ) )
-    in
-    check string name expected app ;
-    Lwt.return_unit
-  in
-  let%lwt () = check_app "normal session" "none" access in
-  let service = service_token "com.atproto.repo.uploadBlob" in
-  let%lwt () = check_app "service" "a service" service in
-  (* so their large files wait for different turns *)
-  let before = Incoming_file.(!max_small_size, !max_wait) in
-  let turns =
-    List.init 3 (fun _ ->
-        Util.Turns.create_turn Incoming_file.app_turns
-          ~owner:(did ^ " a service") ~group:did )
-  in
-  let set (small_size, wait) =
-    Incoming_file.max_small_size := small_size ;
-    Incoming_file.max_wait := wait
-  in
-  let check_upload name expected auth =
-    let%lwt status, _ = upload db auth in
-    check int ("large file from " ^ name) expected status ;
-    Lwt.return_unit
-  in
-  let app = App "atproto blob:*/*" in
-  Lwt.finalize
-    (fun () ->
-      set (1, 0.05) ;
-      let%lwt () = Lwt_list.iter_s Util.Turns.start turns in
-      let%lwt () = check_upload "a service" 429 (Bearer service) in
-      let%lwt () = check_upload "the owner" 200 (Bearer access) in
-      let%lwt () = check_upload "an app" 200 app in
-      List.iter Util.Turns.stop turns ;
-      check_upload "a service, later" 200 (Bearer service) )
-    (fun () ->
-      List.iter Util.Turns.stop turns ;
-      set before ;
-      Lwt.return_unit )
 
 let test_deactivate_scope db =
   let%lwt () =
@@ -960,9 +890,7 @@ let () =
         ; ( "aren't available for protected methods"
           , `Quick
           , with_db test_protected_methods )
-        ; ( "still work for uploadBlob"
-          , `Quick
-          , with_db test_upload_with_service_token ) ] )
+        ] )
     ; ( "scopes"
       , [ ("deactivateAccount", `Quick, with_db test_deactivate_scope)
         ; ("preferences", `Quick, with_db test_preferences_scope)

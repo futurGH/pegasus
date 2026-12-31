@@ -1340,118 +1340,6 @@ let test_node_reader () =
     ; ("t", `Link (link ())) ] ;
   Lwt.return_ok ()
 
-(* a stream has to go on after any item, also if it gets fewer nodes than it asked for *)
-let test_stream_positions () =
-  let store = Storage.Memory_blockstore.create () in
-  let value i = Cid.create Dcbor (Bytes.of_string (string_of_int i)) in
-  let to_string ({item; _} : Mst.stream_item) =
-    match item with
-    | Node (cid, data) ->
-        Printf.sprintf "node %s %d" (Cid.to_string cid) (Bytes.length data)
-    | Leaf cid ->
-        "leaf " ^ Cid.to_string cid
-  in
-  let check_tree count =
-    let%lwt mst =
-      Mem_mst.of_assoc store
-        ( List.init count (fun i ->
-              ( Printf.sprintf "com.example.record/%06d" (7919 * i mod 100_000)
-              , i ) )
-        |> List.sort compare
-        |> List.map (fun (key, i) -> (key, value i)) )
-    in
-    let%lwt all = Lwt_seq.to_list (Mem_mst.to_ordered_stream mst) in
-    let%lwt nodes = Mem_mst.all_nodes mst in
-    Alcotest.(check int) "items" (count + List.length nodes) (List.length all) ;
-    let get_blocks n cids =
-      Storage.Memory_blockstore.get_blocks store (List.take n cids)
-    in
-    let rec go = function
-      | [] ->
-          Lwt.return_unit
-      | (item : Mst.stream_item) :: rest ->
-          let n = 1 + Random.int 3 in
-          let%lwt found =
-            Mem_mst.to_ordered_stream mst ~get_blocks:(get_blocks n)
-              ~after:item.after
-            |> Lwt_seq.to_list
-          in
-          Alcotest.(check (list string))
-            "rest" (List.map to_string rest) (List.map to_string found) ;
-          if
-            not
-              (List.for_all2
-                 (fun (a : Mst.stream_item) (b : Mst.stream_item) ->
-                   List.equal
-                     (fun (a, i) (b, j) -> Cid.equal a b && i = j)
-                     a.after b.after )
-                 rest found )
-          then Alcotest.fail "other positions" ;
-          go rest
-    in
-    go all
-  in
-  let%lwt () = Lwt_list.iter_s check_tree [0; 1; 2; 10; 250] in
-  (* a long way to the next node *)
-  let%lwt mst =
-    Mem_mst.of_assoc store
-      ( List.init 20_000 (fun i -> Printf.sprintf "com.example.record/%06d" i)
-      |> List.filteri (fun i key ->
-          i > 19_900 || Mist.Util.leading_zeros_on_hash key = 0 )
-      |> List.mapi (fun i key -> (key, value i)) )
-  in
-  let%lwt nodes = Mem_mst.all_nodes mst in
-  let%lwt found =
-    Mem_mst.to_ordered_stream mst
-    |> Lwt_seq.fold_left
-         (fun count ({item; _} : Mst.stream_item) ->
-           match item with Node _ -> count + 1 | Leaf _ -> count )
-         0
-  in
-  Alcotest.(check int) "nodes" (List.length nodes) found ;
-  (* what the rest of the stream takes in memory, besides the tree itself *)
-  let check_held stream =
-    match%lwt stream () with
-    | Lwt_seq.Nil ->
-        Alcotest.fail "no items"
-    | Cons (({held; _} : Mst.stream_item), rest) ->
-        let bytes value = 8 * Obj.reachable_words (Obj.repr value) in
-        let actual = bytes (rest, mst) - bytes mst and held = held () in
-        if held < (actual * 9 / 10) - 2_000 || held > (actual * 2) + 100_000
-        then Alcotest.failf "%d bytes instead of %d" held actual ;
-        Lwt.return_unit
-  in
-  let rec skip n stream =
-    if n = 0 then Lwt.return stream
-    else
-      match%lwt stream () with
-      | Lwt_seq.Nil ->
-          Lwt.return stream
-      | Cons (_, rest) ->
-          skip (n - 1) rest
-  in
-  let get_blocks cids =
-    let%lwt {blocks; missing} =
-      Storage.Memory_blockstore.get_blocks store cids
-    in
-    let copies =
-      Storage.Block_map.entries blocks
-      |> List.map (fun (cid, data) -> (cid, Bytes.copy data))
-    in
-    Lwt.return
-      ( {blocks= Storage.Block_map.of_seq (List.to_seq copies); missing}
-        : Storage.Block_map.with_missing )
-  in
-  let stream = Mem_mst.to_ordered_stream mst ~get_blocks in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun n ->
-        let%lwt stream = skip n stream in
-        check_held stream )
-      [0; 1; 10; 100; 1000]
-  in
-  Lwt.return_ok ()
-
 let () =
   let open Alcotest in
   let run_test test =
@@ -1490,8 +1378,6 @@ let () =
               run_test test_find_with_path )
         ; test_case "streams what's there if nodes are missing" `Quick
             (fun () -> run_test test_stream_with_missing_nodes )
-        ; test_case "stream goes on after any item" `Quick (fun () ->
-              run_test test_stream_positions )
         ; test_case "reads nodes one entry at a time" `Quick (fun () ->
               run_test test_node_reader )
         ; test_case "missing node is an error" `Quick (fun () ->

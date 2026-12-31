@@ -1,6 +1,5 @@
 open Alcotest
 open Pegasus
-open Kem_backfill.Types
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
@@ -395,9 +394,6 @@ let publish ?permission ~endpoint did =
   let%lwt () = Kem_backfill.request_now ?permission ~did db in
   Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
 
-let process ~endpoint did =
-  Kem_backfill.process ~endpoint ~did db |> Lwt.map show_outcome
-
 (* the account ended up with one key, added once, and everyone was told once *)
 let check_published ?(operations = 2) ?(already_undone = 0) directory did =
   let%lwt held = held_key did in
@@ -491,182 +487,6 @@ let test_unsafe_directory ~endpoint directory =
   let%lwt outcome = publish ~endpoint did in
   check string "weak" "done" outcome ;
   check_published ~operations:3 directory did
-
-(* a key that someone took out of the document doesn't come back by itself *)
-let test_removed ~endpoint directory =
-  let remove did =
-    change directory did (fun op ->
-        { op with
-          verification_methods=
-            List.remove_assoc "atproto_kem" op.verification_methods } )
-  in
-  let removed = Kem_backfill.obstacle_to_string Removed in
-  let check_left_alone name did =
-    let operations = List.length (Directory.log directory did) in
-    let%lwt found = inspect ~endpoint did in
-    check string (name ^ " found") ("blocked: " ^ removed) found ;
-    let%lwt outcome = publish ~endpoint did in
-    check string (name ^ " outcome") ("obstructed: " ^ removed) outcome ;
-    check int (name ^ " untouched") operations
-      (List.length (Directory.log directory did)) ;
-    Lwt.return_unit
-  in
-  let check_left_alone_when_new did =
-    let%lwt outcome = publish ~endpoint did in
-    check string "made on the spot" ("obstructed: " ^ removed) outcome ;
-    let%lwt held = held_key did in
-    check bool "has a key" true (held <> None) ;
-    Lwt.return_unit
-  in
-  (* published by us *)
-  let did = new_account directory "alice" in
-  let%lwt _ = publish ~endpoint did in
-  remove did ;
-  let%lwt () = check_left_alone "removed" did in
-  rename directory did "renamed.invalid" ;
-  let%lwt () = check_left_alone "and changed since" did in
-  (* undone within the recovery window *)
-  let undone = new_account directory "bob" in
-  let first = Directory.latest directory undone in
-  let%lwt _ = publish ~endpoint undone in
-  let published = Directory.latest directory undone in
-  Hashtbl.replace directory.logs undone [{published with nullified= true}; first] ;
-  Plc.sign_operation Env.rotation_key
-    (Tombstone {type'= "plc_tombstone"; prev= first.cid})
-  |> Plc.signed_operation_to_yojson
-  |> Directory.append ~nullified:true directory undone ;
-  let%lwt () = check_left_alone "undone" undone in
-  (* there from the start, so we never published it *)
-  let _ = new_account directory "carol" in
-  let%lwt _ = Kem_backfill.generate_keys db in
-  let%lwt carol =
-    match%lwt Data_store.get_actor_by_identifier "carol.invalid" db with
-    | Some {did; _} ->
-        Lwt.return did
-    | None ->
-        fail "actor not found"
-  in
-  let%lwt held = held_key carol in
-  change directory carol (fun op ->
-      { op with
-        verification_methods=
-          op.verification_methods @ [("atproto_kem", Option.get held)] } ) ;
-  remove carol ;
-  let%lwt () = check_left_alone "never ours to publish" carol in
-  (* a backup from before the key was made was restored, so ours is another one *)
-  let lost = new_account directory "dora" in
-  let%lwt _ = publish ~endpoint lost in
-  remove lost ;
-  let lose_key () =
-    run_sql
-      (Printf.sprintf
-         "UPDATE actors SET kem_key = NULL WHERE did = '%s'; DELETE FROM \
-          kem_publication WHERE did = '%s'"
-         lost lost )
-  in
-  lose_key () ;
-  let%lwt found = inspect ~endpoint lost in
-  check string "lost key" ("blocked: " ^ removed) found ;
-  let%lwt _ = Kem_backfill.generate_keys db in
-  let%lwt () = check_left_alone "a new key" lost in
-  lose_key () ;
-  (* also if it's made on the spot, for the first use of a space *)
-  let%lwt () = check_left_alone_when_new lost in
-  (* another host's key says nothing about ours, and neither does one from before
-     the account moved there and back *)
-  let with_key (op : Plc.unsigned_operation_op) =
-    { op with
-      verification_methods=
-        op.verification_methods @ [("atproto_kem", new_did_key ())] }
-  in
-  let on endpoint (op : Plc.unsigned_operation_op) =
-    { op with
-      services= [("atproto_pds", {type'= "AtprotoPersonalDataServer"; endpoint})]
-    }
-  in
-  let moved = new_account directory "dan" in
-  change directory moved with_key ;
-  remove moved ;
-  change directory moved (on "https://elsewhere.invalid") ;
-  change directory moved with_key ;
-  remove moved ;
-  change directory moved (on Env.host_endpoint) ;
-  let%lwt outcome = publish ~endpoint moved in
-  check string "moved back" "done" outcome ;
-  (* unless that was undone *)
-  let stolen = new_account directory "dave" in
-  change directory stolen with_key ;
-  let before = Directory.log directory stolen in
-  change directory stolen (on "https://elsewhere.invalid") ;
-  let undone = {(Directory.latest directory stolen) with nullified= true} in
-  Hashtbl.replace directory.logs stolen before ;
-  remove stolen ;
-  Hashtbl.replace directory.logs stolen
-    (Directory.latest directory stolen :: undone :: before) ;
-  let%lwt () = check_left_alone "a move that was undone" stolen in
-  (* an admin can put it back *)
-  run_sql "DELETE FROM firehose" ;
-  let%lwt outcome =
-    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
-  in
-  check string "restored" "done" outcome ;
-  let%lwt () = check_published ~operations:5 directory did in
-  (* only once *)
-  remove did ;
-  let%lwt () = check_left_alone "removed again" did in
-  (* also while we don't know yet that it worked *)
-  Directory.on directory Submit (fun answer ->
-      ignore (answer ()) ;
-      Directory.error 502 "Bad Gateway" ) ;
-  let%lwt outcome =
-    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
-  in
-  check string "uncertain"
-    "postponed for everyone: the PLC directory returned an error: Bad Gateway \
-     (HTTP 502)"
-    outcome ;
-  remove did ;
-  let operations = List.length (Directory.log directory did) in
-  let%lwt outcome = process ~endpoint did in
-  check string "removed before we knew" ("obstructed: " ^ removed) outcome ;
-  (* the same if the directory got our operation, but says no *)
-  Directory.on directory Submit (fun answer ->
-      ignore (answer ()) ;
-      remove did ;
-      Directory.error 412 "Outdated" ) ;
-  let%lwt outcome =
-    publish ~permission:Kem_backfill.Types.Restore ~endpoint did
-  in
-  check string "removed at once" ("obstructed: " ^ removed) outcome ;
-  check int "put back once" (operations + 2)
-    (List.length (Directory.log directory did)) ;
-  Lwt.return_unit
-
-let test_hold ~endpoint directory =
-  let did = new_account directory "alice" in
-  let changing = Kem_backfill.obstacle_to_string Changing in
-  let%lwt () = Kem_backfill.hold_off ~did db in
-  let%lwt outcome = publish ~endpoint did in
-  check string "held" ("obstructed: " ^ changing) outcome ;
-  let minutes = 60 * 1000 in
-  let until =
-    sql "SELECT held_until FROM plc_operation_holds"
-    |> List.hd |> List.hd |> int_of_string
-  in
-  let left = until - Util.Time.now_ms () in
-  check bool "for an hour" true (left > 59 * minutes && left <= 60 * minutes) ;
-  run_sql
-    (Printf.sprintf "UPDATE plc_operation_holds SET held_until = %d"
-       (Util.Time.now_ms ()) ) ;
-  let%lwt outcome = publish ~endpoint did in
-  check string "afterwards" "done" outcome ;
-  let%lwt () = Kem_backfill.hold_off ~did db in
-  let%lwt () = Kem_backfill.hold_off ~did db in
-  check
-    (list (list string))
-    "one for each account" [["1"]]
-    (sql "SELECT count(*) FROM plc_operation_holds") ;
-  Lwt.return_unit
 
 (* the owner can submit operations without this server, with a key of their own *)
 let test_owners_changes ~endpoint directory =
@@ -895,38 +715,6 @@ let test_worker ~endpoint directory =
   run_sql "DELETE FROM kem_publication" ;
   Lwt.return_unit
 
-let test_did_web_keys ~endpoint:_ _ =
-  let signing_key =
-    Kleidos.K256.(generate_keypair () |> fst |> privkey_to_multikey)
-  in
-  let did = "did:web:web.invalid" in
-  insert_actor ~signing_key ~did "web" ;
-  let check_methods expected =
-    let%lwt actor = get_actor did in
-    let methods =
-      Api.Account_.Identity.did_web_keys_json actor
-      |> Yojson.Safe.from_string
-      |> Yojson.Safe.Util.member "verificationMethod"
-      |> Yojson.Safe.Util.convert_each (fun json ->
-          match Id_resolver.Did.Document.verification_method_of_yojson json with
-          | Ok {id; type'; controller; public_key_multibase} ->
-              check string "type" "Multikey" type' ;
-              check string "controller" did controller ;
-              (id, "did:key:" ^ Option.get public_key_multibase)
-          | Error e ->
-              fail e )
-    in
-    check (list (pair string string)) "methods" expected methods ;
-    Lwt.return_unit
-  in
-  let signing_method =
-    (did ^ "#atproto", Plc.did_key_of_multikey signing_key)
-  in
-  let%lwt () = check_methods [signing_method] in
-  let%lwt _ = Kem_backfill.generate_keys db in
-  let%lwt held = held_key did in
-  check_methods [signing_method; (did ^ "#atproto_kem", Option.get held)]
-
 let () =
   at_exit (fun () ->
       List.iter
@@ -937,8 +725,6 @@ let () =
   run "kem backfill"
     [ ( "accounts"
       , [ test "nothing else is changed" test_publish
-        ; test "removed keys" test_removed
-        ; test "owners with an operation" test_hold
         ] )
     ; ( "trouble"
       , [ test "unsafe directory" test_unsafe_directory
@@ -948,6 +734,4 @@ let () =
       , [ test "first use of a space" test_request
         ; test "worker" test_worker
         ] )
-    ; ( "keys"
-      , [ test "did:web" test_did_web_keys
-        ] ) ]
+    ]

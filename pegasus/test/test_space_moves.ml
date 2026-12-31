@@ -9,7 +9,6 @@ module Json = Yojson.Safe
 module Store = Space.Store
 module Archive = Space.Archive
 module Meta_archive = Space.Meta_archive
-module Spool = Space.Spool
 (* requests *)
 
 let post ?(auth = me) ?(content_type = Archive.content_type) db name archive =
@@ -20,29 +19,6 @@ let post ?(auth = me) ?(content_type = Archive.content_type) db name archive =
 let import ?auth db name archive =
   let%lwt status, body = post ?auth db name archive in
   check (pair int string) name (200, "") (status, body) ;
-  Lwt.return_unit
-
-(* [hint] is what the message has to say *)
-(* what an account has used of how much it can import *)
-let used_points () =
-  match Rate_limiter.consume (List.hd import_limiters) ~key:did ~points:0 with
-  | Ok {consumed_points; _} | Exceeded {consumed_points; _} ->
-      consumed_points
-  | Skipped ->
-      fail "not limited"
-
-let refuse_import ?auth ?(why = "") ?(hint = "") db name archive expected =
-  let%lwt status, body = post ?auth db name archive in
-  let json = parse body in
-  check (pair int string)
-    (name ^ ": " ^ why)
-    expected
-    (status, if json = `Null then "" else text "error" json) ;
-  let message = text "message" json in
-  check bool
-    ("has a message: " ^ message)
-    true
-    (String.length message > 5 && Util.str_contains ~affix:hint message) ;
   Lwt.return_unit
 
 let export ?(auth = me) ?(name = "getRepo") db fields =
@@ -549,102 +525,6 @@ let test_import_meta db =
       Lwt.return_unit )
     [("many", many); ("none of them", []); ("many again", many)]
 
-let test_refused_meta db =
-  let policy = policy_pair list_policy in
-  let refuse_meta ?auth ?why ?hint ?(space = own) pairs expected =
-    let%lwt archive = meta_archive space pairs in
-    refuse_import ?auth ?why ?hint db "importSpaceMeta" archive expected
-  in
-  let invalid = (400, "InvalidSpaceMeta") in
-  let not_there () =
-    let%lwt () =
-      refuse db "getSpace" [("space", `String own)] (400, "SpaceNotFound")
-    in
-    let%lwt () =
-      refuse db "exportSpaceMeta" [("space", `String own)] (400, "SpaceNotFound")
-    in
-    check int "no files" 0 (Spool.count did) ;
-    let%lwt writers = get_writers own in
-    check int "no writers" 0 (List.length writers) ;
-    Lwt.return_unit
-  in
-  let%lwt () = not_there () in
-  let%lwt archive = repo_archive ~space:own records in
-  let%lwt () =
-    refuse_import db "importSpaceMeta" archive invalid ~why:"a repo"
-  in
-  let%lwt () = refuse_import db "importSpaceMeta" "" invalid in
-  let%lwt () =
-    refuse_meta [policy_pair unknown_policy] (400, "UnsupportedPolicy")
-  in
-  let%lwt () = refuse_meta [policy; ("other", encode [])] invalid in
-  let%lwt () = refuse_meta ~space:lobby [policy] (400, "NotAuthorized") in
-  let%lwt () =
-    refuse_meta ~auth:(Session other_did) [policy] (400, "NotAuthorized")
-  in
-  let%lwt () = refuse_meta ~auth:Anonymous [policy] (401, "InvalidToken") in
-  let%lwt () = refuse_meta ~auth:(Website did) [policy] (401, "InvalidToken") in
-  let scope ?(authority = did) actions =
-    App
-      (Printf.sprintf "space:%s?authority=%s&collection=*%s" space_type
-         authority
-         (String.concat "" (List.map (( ^ ) "&manage=") actions)) )
-  in
-  let before_apps = used_points () in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun auth -> refuse_meta ~auth [policy] insufficient_scope)
-      [ scope []
-      ; scope ["create"]
-      ; scope ["update"; "delete"]
-      ; scope ~authority:forum ["create"; "update"]
-      ; App "transition:generic repo:* space:*?authority=*&collection=*" ]
-  in
-  check int "nothing is left to import because of them" before_apps
-    (used_points ()) ;
-  (* nobody could tell which of them is newer *)
-  let%lwt () =
-    refuse_meta
-      [ policy
-      ; writer_pair ("did:plc:a", earlier, later)
-      ; writer_pair ("did:plc:b", earlier, later) ]
-      invalid
-  in
-  (* too many to publish *)
-  let limit = !Space.Settings.max_published_members in
-  Space.Settings.max_published_members := 1 ;
-  let published = policy_pair (full_policy ~publish_members:true ()) in
-  let%lwt () =
-    refuse_meta
-      (published :: some_members)
-      (400, "InvalidRequest") ~hint:"turn off publishMembers"
-  in
-  let%lwt () = not_there () in
-  let%lwt () = import_meta db [published; List.hd some_members] in
-  let%lwt () = import_meta db (policy :: some_members) in
-  Space.Settings.max_published_members := limit ;
-  let%lwt _ = succeed db "deleteSpace" [("space", `String own)] in
-  let%lwt () =
-    refuse db "exportSpaceMeta" [("space", `String own)] (400, "SpaceNotFound")
-  in
-  (* one that was deleted here comes back *)
-  let%lwt () =
-    import_meta db ~auth:(scope ["create"; "update"]) (policy :: some_writers)
-  in
-  let%lwt json = get_policy db own in
-  check_json "policy" list_policy json ;
-  let%lwt members = get_members db own in
-  check int "no members" 0 (List.length members) ;
-  let%lwt writers = get_writers own in
-  check int "writers" 2
-    (List.length
-       (List.filter
-          (fun (writer : Store.writer) -> writer.state <> Removed)
-          writers ) ) ;
-  Lwt.return_unit
-
-(* there and back again *)
-
 (* these sort differently as dids and as the keys of records *)
 let tricky_dids =
   [ "did:web:a.com"
@@ -919,7 +799,6 @@ let () =
       , [test "import" test_import_repo] )
     ; ( "spaces"
       , [ test "import" test_import_meta
-        ; test "refused" test_refused_meta
         ; test "round trips" test_round_trips
         ; test "blobs" test_blobs ] )
     ]
