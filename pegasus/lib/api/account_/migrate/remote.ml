@@ -121,11 +121,11 @@ let resolve_identity identifier =
             log "migration: could not resolve DID document %s: %s" did e ) ;
         Lwt.return_error
           ( if String.starts_with ~prefix:"did:" identifier then
-              "We couldn't load the DID document for that DID. Check it and \
-               try again."
+              "Failed to load the DID document for that DID. Check it and try \
+               again."
             else
-              "We couldn't load the DID document for that handle. Try again in \
-               a few minutes." )
+              "Failed to load the DID document for that handle. Try again in a \
+               few minutes." )
     | Ok doc -> (
       match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
       | None ->

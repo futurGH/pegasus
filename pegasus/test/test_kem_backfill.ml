@@ -676,10 +676,14 @@ let test_unreadable ~endpoint directory =
     Lwt.return_unit
   in
   let refused reason =
-    "refused: the account's history in the PLC directory can't be read: "
+    "refused: the account's audit log in the PLC directory can't be read: "
     ^ reason
   in
-  let unknown = refused "the latest operation has something unknown in it" in
+  let unknown =
+    refused
+      "the latest operation has fields this PDS doesn't support, or doesn't \
+       match its CID"
+  in
   let%lwt () =
     try_operation "unknown field" unknown (with_field "new" (`String "x"))
   in
@@ -704,7 +708,7 @@ let test_unreadable ~endpoint directory =
     try_answer "no operations" (refused "there are no operations") (200, "[]")
   in
   let%lwt () =
-    try_answer "not json" "unavailable: its answer isn't json"
+    try_answer "not json" "unavailable: the PLC directory returned invalid JSON"
       (200, "<html></html>")
   in
   let%lwt () =
@@ -1363,9 +1367,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Failed to submit operation. Your identity was updated elsewhere at the \
-        same time, and this operation would replace that update. Check it in \
-        the PLC directory before you try again." )
+       "Failed to submit operation. Another operation was submitted to the PLC \
+        directory at the same time, and this one would replace it. Check the \
+        latest operation in the PLC directory before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

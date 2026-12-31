@@ -337,9 +337,7 @@ let it_or_them n = if n = 1 then "it" else "them"
 let count_media n =
   if n = 1 then "1 media file" else Printf.sprintf "%d media files" n
 
-let spaces_definition =
-  "Spaces are where some apps keep what you post for certain people instead of \
-   everyone."
+let spaces_definition = "Spaces are where non-public data is stored."
 
 (* what continuing without something means. [what] is what's left out, and [where] is
    "there" or "on your current PDS" *)
@@ -349,7 +347,8 @@ let keeps_active ~what ~where =
 
 (* after keeps_active and ", but " *)
 let without_spaces =
-  "after the migration, apps won't show anyone what wasn't copied."
+  "after the migration, apps won't show you or other members the data that \
+   wasn't copied."
 
 let without_own_spaces =
   without_spaces
@@ -444,7 +443,7 @@ module ImportProgress = struct
     let where = "on your current PDS" in
     let skip =
       if is_listing then
-        "If you've never used an app with spaces, there's nothing to copy. "
+        "If you've never used an app with spaces, your account has none. "
         ^ keeps_active ~what:"checking for spaces" ~where
         ^ ". " ^ without_unknown_spaces
       else if is_only_looking then
@@ -606,8 +605,8 @@ module SpaceFailuresView = struct
           , [ (* some reasons quote the old PDS *)
               ( if String.ends_with ~suffix:"." reason then reason
                 else reason ^ "." )
-              ^ " If you've never used an app with spaces, there's nothing to \
-                 copy." ]
+              ^ " If you've never used an app with spaces, your account has \
+                 none." ]
           , 0 )
       | None when is_off ->
           ( ( if total = 1 then "Your space can't be copied to this PDS"
@@ -649,15 +648,16 @@ module SpaceFailuresView = struct
     let choices =
       if is_off then
         Printf.sprintf
-          "Everything is still on your current PDS. %s, but %s To copy %s, ask \
-           the administrator of this PDS to turn spaces on, then try again."
+          "All your data is still on your current PDS. %s, but %s To copy %s, \
+           ask the administrator of this PDS to turn spaces on, then try \
+           again."
           keeps_active without_own_spaces
           (if total = 1 then "your space" else "your spaces")
       else if is_unknown then
-        "Nothing has been removed from your current PDS. " ^ keeps_active ^ ". "
+        "No data has been removed from your current PDS. " ^ keeps_active ^ ". "
         ^ without_unknown_spaces
       else
-        "Nothing has been removed from your current PDS. " ^ keeps_active
+        "No data has been removed from your current PDS. " ^ keeps_active
         ^ ", but "
         ^ if is_only_looking then without_spaces else without_own_spaces
     in
@@ -793,8 +793,15 @@ module ChooseSpacesForm = struct
           <h2 className="font-medium text-phoenix-100 mb-2">
             (string
                ( if List.for_all is_mostly_missing copies then
-                   Printf.sprintf
-                     "Most of what was in %s isn't on your current PDS" which
+                   if has_members then
+                     Printf.sprintf
+                       "Most of the records or members of %s aren't on your \
+                        current PDS"
+                       which
+                   else
+                     Printf.sprintf
+                       "Most of your records in %s aren't on your current PDS"
+                       which
                  else
                    Printf.sprintf
                      "This PDS and your current PDS have different copies of %s"
@@ -804,7 +811,7 @@ module ChooseSpacesForm = struct
             (string
                (Printf.sprintf
                   "%s This PDS still has %s from when your account was here \
-                   before. Records are what you've posted in a space."
+                   before. Only your own records are counted."
                   spaces_definition
                   ( if count = 1 then "an older copy of this space"
                     else "older copies of these spaces" ) ) )
@@ -841,16 +848,17 @@ module ChooseSpacesForm = struct
                    "Choose the older copy of a space if you didn't delete the \
                     missing records or remove the missing members. The space \
                     will go back to how it was when your account left this \
-                    PDS, for everyone in it. Anything newer will stay only on \
-                    your current PDS, where your account will be deactivated \
-                    after the migration unless something else wasn't copied."
+                    PDS, for all its members. Changes made since then will \
+                    stay only on your current PDS, where your account will be \
+                    deactivated after the migration if all other data was \
+                    copied."
                  else
                    "Choose the older copy of a space if you didn't delete the \
                     missing records. The space will go back to how it was when \
-                    your account left this PDS. Anything newer will stay only \
-                    on your current PDS, where your account will be \
-                    deactivated after the migration unless something else \
-                    wasn't copied." ) )
+                    your account left this PDS. Changes made since then will \
+                    stay only on your current PDS, where your account will be \
+                    deactivated after the migration if all other data was \
+                    copied." ) )
           </p>
           <Button type_="submit" formMethod="post" className="w-full">
             (string
@@ -866,9 +874,13 @@ end
 let count_files n =
   if n = 1 then "1 media file is" else Printf.sprintf "%d media files are" n
 
-let describe_untried = function
+(* [failed] is how many are missing in all *)
+let describe_untried ~failed = function
   | 0 ->
       "."
+  | n when n = failed ->
+      if n = 1 then ", and it hasn't been tried yet."
+      else ", and none of them have been tried yet."
   | 1 ->
       ", and 1 of them hasn't been tried yet."
   | n ->
@@ -936,7 +948,7 @@ module BlobFailuresView = struct
                    count_files blobs_failed ^ " larger than this PDS allows."
                  else
                    count_files blobs_failed ^ " still missing"
-                   ^ describe_untried blobs_untried
+                   ^ describe_untried ~failed:blobs_failed blobs_untried
                    ^ ( match blob_problem with
                      | Some "too_many_requests" ->
                          " Your current PDS returned HTTP 429 (too many \
@@ -951,14 +963,14 @@ module BlobFailuresView = struct
             (string
                ( if all_too_large then
                    Printf.sprintf
-                     "Everything is still on your current PDS. %s, but %s To \
-                      copy %s, ask the administrator of this PDS to raise the \
-                      limit, then try again."
+                     "All your data is still on your current PDS. %s, but %s \
+                      To copy %s, ask the administrator of this PDS to raise \
+                      the limit, then try again."
                      (keeps_active ~what:it ~where:"there")
                      without_media it
                  else
                    (* it can be that the old PDS doesn't have them either *)
-                   "Nothing has been removed from your current PDS. "
+                   "No data has been removed from your current PDS. "
                    ^ keeps_active ~what:it ~where:"there"
                    ^ ", but " ^ without_media ) )
           </p>
@@ -1019,9 +1031,9 @@ module ChooseRepoForm = struct
                "Choose this if you didn't delete the missing records. Your \
                 records and preferences, like muted words and saved feeds, \
                 will go back to how they were when your account left this PDS. \
-                Anything newer will stay only on your current PDS, where your \
-                account will be deactivated after the migration unless \
-                something else wasn't copied." )
+                Changes made since then will stay only on your current PDS, \
+                where your account will be deactivated after the migration if \
+                all other data was copied." )
           </p>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
@@ -1043,8 +1055,8 @@ module PlcTokenForm = struct
         <p className="text-mist-100 mb-4">
           (string
              "Your data has been copied to this PDS. To complete the \
-              migration, enter the confirmation code from your email. Anything \
-              that changes on your current PDS before then will be copied too." )
+              migration, enter the confirmation code from your email. Changes \
+              made on your current PDS before then will be copied too." )
         </p>
         <form className="w-full flex flex-col gap-y-3" onSubmit=handle_submit>
           <FormFields csrf_token action="submit_plc_token" ?did />
@@ -1115,8 +1127,8 @@ module UpdateDidView = struct
              (Printf.sprintf
                 "Your data has been copied to this PDS. To complete the \
                  migration, set these %s values in your DID document at \
-                 https://%s/.well-known/did.json. Anything that changes on \
-                 your current PDS before then will be copied too."
+                 https://%s/.well-known/did.json. Changes made on your current \
+                 PDS before then will be copied too."
                 (if kem_key = None then "two" else "three")
                 domain ) )
         </p>
@@ -1220,17 +1232,18 @@ module CompleteView = struct
                 (string
                    ( if blobs_failed > 0 then
                        Printf.sprintf
-                         "%s still missing here, so apps may show some of your \
-                          posts, or your profile, without %s. Your old PDS may \
-                          still have %s, so your account there was left \
-                          active. Once you no longer need %s, sign in there \
-                          and deactivate your account."
+                         "%s still missing on this PDS, so apps may show some \
+                          of your posts, or your profile, without %s. Your old \
+                          PDS may still have %s, so your account there was \
+                          left active. Once you no longer need %s, sign in to \
+                          your old PDS and deactivate your account there."
                          (count_files blobs_failed) (it_or_them blobs_failed)
                          (it_or_them blobs_failed) (it_or_them blobs_failed)
                      else if old_account_kept then
                        "Your account on your old PDS was left active, since it \
-                        may have something that isn't here. Once you no longer \
-                        need it, sign in there and deactivate it."
+                        may contain data that isn't on this PDS. Once you no \
+                        longer need that data, sign in to your old PDS and \
+                        deactivate your account there."
                      else
                        "If your account on your old PDS is still active, sign \
                         in there to deactivate it." ) )
@@ -1272,9 +1285,8 @@ module ErrorView = struct
                   cancelling the migration won't help. If trying again doesn't \
                   work, contact the administrator of this PDS."
                else
-                 "Everything is still on the PDS you're migrating from. If \
-                  this keeps happening, contact the administrator of this PDS."
-             ) )
+                 "All your data is still on your current PDS. If this keeps \
+                  happening, contact the administrator of this PDS." ) )
         </p>
         <div className="flex gap-3">
           <form onSubmit=handle_submit>

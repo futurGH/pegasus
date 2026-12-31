@@ -271,8 +271,8 @@ let check_unfinished (state : State.t) db =
                   log "migration %s: failed to create the database: %s"
                     state.did (Printexc.to_string exn) ) ;
               Lwt.return_error
-                "This PDS can't save your data right now. Try again later, or \
-                 contact its administrator." ) )
+                "Failed to create the database for your account on this PDS. \
+                 Try again later, or contact its administrator." ) )
 
 (* makes the repo that's here the same as the one on the old PDS, unless the person
    chose to keep it. [pds] is what the person calls the old PDS at this point, and

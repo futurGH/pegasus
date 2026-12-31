@@ -161,8 +161,8 @@ let describe_scope (scope : Scopes.scope) : Page.permission list =
   | Account {attr= Repo; actions} ->
       [ Other
           ( if List.mem Scopes.Manage actions then
-              "Replace everything in your repository, including your Bluesky \
-               posts, with a file it uploads"
+              "Replace all records in your repository, including your Bluesky \
+               posts, with a CAR file it uploads"
             else "See how many records and files your repository has" ) ]
   | Account {attr= Status; actions} ->
       [ Other
@@ -257,10 +257,11 @@ let merge_space_permissions ~did (perms : Scopes.space_permission list) =
            {space_type; owner= owner'; skey; reads= []; writes= []; manage= []}
       |> fun access -> {access with writes= List.sort compare access.writes} )
 
-(* e.g. every space of this kind that you're in. [posting] is for what the app
-   adds to spaces, which can also be ones that the user isn't in, if they let
-   anyone post. the name of the type is only used as a heading. its author could
-   choose one that changes the meaning of a sentence that has it in the middle *)
+(* e.g. every space of this kind that you own or are a member of. [posting] is
+   for what the app writes to spaces, which can also be ones that the user isn't
+   a member of, if they take writes from anyone. the name of the type is only
+   used as a heading. its author could choose one that changes the meaning of a
+   sentence that has it in the middle *)
 let describe_spaces ?(posting = false) ~names {space_type; owner; skey; _} =
   let kind =
     match space_type with
@@ -274,9 +275,10 @@ let describe_spaces ?(posting = false) ~names {space_type; owner; skey; _} =
     | SelfAuthority ->
         "that you own"
     | AnyAuthority when posting ->
-        "that you're in or that anyone can post to"
+        "that you can write to"
     | AnyAuthority ->
-        "that you're in"
+        (* owners aren't on the member list, and can always read their spaces *)
+        "that you own or are a member of"
     | Authority did ->
         "owned by " ^ names.authority did
   in
@@ -306,26 +308,25 @@ let describe_space_access ~names access : Page.space_access list =
   let read =
     if List.mem Scopes.SpaceRead access.reads then
       [ line
-          (Printf.sprintf
-             "See everything in %s, including what other members post" where )
-      ]
+          (Printf.sprintf "See all data in %s, including other members' records"
+             where ) ]
     else if access.reads <> [] then
-      (* it can also see who is in the spaces that the user owns *)
+      (* it can also see the members of the spaces that the user owns *)
       let members =
         match (access.owner, access.space_type, access.skey) with
         | SelfAuthority, SpaceType _, SpaceKey _ ->
-            ", and who is in it"
+            ", and its member list"
         | SelfAuthority, _, _ ->
-            ", and who is in them"
+            ", and their member lists"
         | AnyAuthority, _, _ ->
-            ", and who is in the ones you own"
+            ", and the member lists of the ones you own"
         | Authority _, _, _ ->
             ""
       in
       [ line
           (Printf.sprintf
-             "See what you've posted in %s%s, but not what other members post"
-             where members ) ]
+             "See your records in %s%s, but not other members' records" where
+             members ) ]
     else []
   in
   let write =
@@ -378,8 +379,8 @@ let describe_space_access ~names access : Page.space_access list =
                     ~note:
                       (Printf.sprintf
                          "This kind of space has no collections yet, so this \
-                          allows nothing. If %s adds some, the app will get \
-                          access to them."
+                          permission has no effect. If %s adds collections, \
+                          the app will get access to them."
                          domain )
               | Some collections ->
                   line
@@ -428,7 +429,7 @@ let describe_space_access ~names access : Page.space_access list =
         | Update ->
             line ("Change the settings and members of " ^ where)
         | Delete ->
-            line (Printf.sprintf "Delete %s, with everything in it" where) )
+            line (Printf.sprintf "Delete %s, with all its data" where) )
       access.manage
   in
   read @ write @ manage
@@ -471,7 +472,7 @@ let warn_about_space_access accesses =
       [ ( is_broad
         , "Its access covers every kind of space, including kinds that don't \
            exist yet." )
-      ; (sees_all, "It can see what other members post in all of them.")
+      ; (sees_all, "It can see other members' records in all of them.")
       ; (deletes, "Deleted spaces can't be recovered.") ]
   in
   if sentences = [] then None

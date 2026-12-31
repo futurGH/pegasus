@@ -377,7 +377,7 @@ let test_active_account db old_pds client =
     check_sync "used since" state
       "Your account on this PDS changed after you started migrating it in this \
        browser. If you started the migration again in another browser, \
-       continue there; otherwise, start over here."
+       continue in that browser; otherwise, start over in this one."
   in
   check_records "nothing is replaced" ["one"; "two"]
 
@@ -1227,10 +1227,9 @@ let test_unknown_spaces db =
       "only says so"
       ( true
       , [ "Failed to check whether your account has spaces on your old PDS. \
-           Spaces are where some apps keep what you post for certain people \
-           instead of everyone. If you've never used an app with spaces, \
-           nothing of yours is in one. If your account has spaces, they aren't \
-           here, because this PDS doesn't have them turned on." ] )
+           Spaces are where non-public data is stored. If you've never used an \
+           app with spaces, your account has none. If it has any, they weren't \
+           copied, because this PDS doesn't have spaces turned on." ] )
       (is_complete, notices) ;
     (* some of them are known from when this server had spaces *)
     let uri = "at:space/" ^ did ^ "/com.example.forum/one" in

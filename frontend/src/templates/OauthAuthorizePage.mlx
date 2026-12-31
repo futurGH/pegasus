@@ -971,8 +971,7 @@ let[@react.component] make
                   Some
                     ( if message = "" then
                         failed
-                        ^ " This PDS, which hosts your account, returned an \
-                           error; try again in a moment."
+                        ^ " This PDS returned an error; try again in a moment."
                       else message ) ) )
         end]
   in
@@ -1015,7 +1014,7 @@ let[@react.component] make
       />
       ( match request with
       | Asks_for {permissions= []; permission_sets= []; spaces= []} ->
-          string ". The app won't be able to change anything."
+          string ". The app won't be able to change any data."
       | Asks_for _ ->
           string " and granting it the following permissions:"
       | Refused _ ->
@@ -1039,9 +1038,7 @@ let[@react.component] make
           ( if spaces = [] then null
             else
               <p className="px-3 pt-2 text-sm text-mist-100">
-                (string
-                   "Spaces are where some apps keep what you share with \
-                    certain people instead of everyone." )
+                (string "Spaces are where non-public data is stored.")
               </p> )
           ( spaces
           |> List.mapi (fun i space -> <Space key=(string_of_int i) space />)

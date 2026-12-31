@@ -136,7 +136,7 @@ let check_unfinished (state : t) db :
       Lwt.return_error
         "Your account on this PDS changed after you started migrating it in \
          this browser. If you started the migration again in another browser, \
-         continue there; otherwise, start over here."
+         continue in that browser; otherwise, start over in this one."
   | Some actor ->
       Lwt.return_ok actor
 

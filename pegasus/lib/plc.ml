@@ -251,8 +251,8 @@ let validate_kem_key ~kem_key ~published_methods (op : signed_operation) =
       match List.assoc_opt kem_method op.verification_methods with
       | Some _ when held = None ->
           Error
-            "this server has no KEM key for the account, so the operation \
-             can't include atproto_kem"
+            "this PDS has no KEM key for the account, so the operation can't \
+             include atproto_kem"
       | Some _ as key when key <> held ->
           Error "incorrect KEM key"
       | None
@@ -470,7 +470,7 @@ let fetch_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
     | exception (Yojson.Json_error _ | Yojson.Safe.Util.Type_error _) ->
         Lwt.return_error
           (Unreadable
-             "the PLC directory returned something other than an audit log" ) )
+             "the PLC directory returned a response that isn't an audit log" ) )
   | status, body ->
       let status = Http.Status.to_int status in
       let reason =
@@ -600,7 +600,9 @@ let latest_of_audit_log json =
           in
           Ok {cid; operation= parsed; past}
       | Ok _ ->
-          Error "the latest operation has something unknown in it"
+          Error
+            "the latest operation has fields this PDS doesn't support, or \
+             doesn't match its CID"
       | Error e ->
           Error e )
 
@@ -620,10 +622,11 @@ let fetch_latest_operation ?(endpoint = default_endpoint) did :
     | Error e | (exception (Failure e | Yojson.Safe.Util.Type_error (e, _))) ->
         Lwt.return_error
           (Refused
-             ("the account's history in the PLC directory can't be read: " ^ e)
+             ("the account's audit log in the PLC directory can't be read: " ^ e)
           )
     | exception Yojson.Json_error _ ->
-        Lwt.return_error (Unavailable "its answer isn't json") )
+        Lwt.return_error (Unavailable "the PLC directory returned invalid JSON")
+    )
   | `Not_found, _ ->
       Lwt.return_ok None
   | status, body ->
@@ -664,7 +667,10 @@ let honours_if_match ?(endpoint = default_endpoint) ~(latest : latest_operation)
         | _ ->
             Lwt.return_ok false
         | exception _ ->
-            Lwt.return_error (Unavailable "its answer isn't an operation") )
+            Lwt.return_error
+              (Unavailable
+                 "the PLC directory returned a response that isn't a PLC \
+                  operation" ) )
       | status ->
           Lwt.return_error
             (directory_error_of_response (Http.Status.to_int status) body) )

@@ -373,71 +373,70 @@ let test_describe_space () =
   in
   shows "defaults"
     [ ( "Forum"
-      , [ "See everything in every space of this kind that you own, including \
-           what other members post"
+      , [ "See all data in every space of this kind that you own, including \
+           other members' records"
         ; "Create, update, and delete your records in every space of this kind \
            that you own, in these collections: | com.atmoboards.reply | \
            com.atmoboards.thread" ] ) ]
     "space:com.atmoboards.forum" ;
   shows "a type that can't be loaded"
     [ ( "com.example.bookmarks"
-      , [ "See everything in every space of this kind that you're in, \
-           including what other members post"
-        ; "Create your records in every space of this kind that you're in or \
-           that anyone can post to" ] ) ]
+      , [ "See all data in every space of this kind that you own or are a \
+           member of, including other members' records"
+        ; "Create your records in every space of this kind that you can write \
+           to" ] ) ]
     "space:com.example.bookmarks?authority=*&action=read&action=create" ;
   (* managing someone else's space is always refused, so it isn't listed *)
   shows "one space"
     [ ( "Forum"
-      , [ "See what you've posted in the space of this kind named \"main\" \
-           owned by @a.test, but not what other members post" ] ) ]
+      , [ "See your records in the space of this kind named \"main\" owned by \
+           @a.test, but not other members' records" ] ) ]
     "space:com.atmoboards.forum?authority=did:plc:a&skey=main&action=read_self&manage=update&manage=delete" ;
   shows "managing someone else's space, with the default actions"
     [ ( "Forum"
-      , [ "See everything in the space of this kind named \"main\" owned by \
-           @a.test, including what other members post"
+      , [ "See all data in the space of this kind named \"main\" owned by \
+           @a.test, including other members' records"
         ; "Create, update, and delete your records in the space of this kind \
            named \"main\" owned by @a.test, in these collections: | \
            com.atmoboards.reply | com.atmoboards.thread" ] ) ]
     "space:com.atmoboards.forum?authority=did:plc:a&skey=main&manage=update&manage=delete" ;
   shows "the user's own did, and one space of theirs"
     [ ( "Forum"
-      , [ "See everything in the space of this kind named \"main\" that you \
-           own, including what other members post" ] ) ]
+      , [ "See all data in the space of this kind named \"main\" that you own, \
+           including other members' records" ] ) ]
     ("space:com.atmoboards.forum?skey=main&action=read&authority=" ^ did) ;
   shows "separate scopes for the same spaces"
     [ ( "Forum"
-      , [ "See everything in every space of this kind that you're in, \
-           including what other members post"
-        ; "Create and delete your records in every space of this kind that \
-           you're in or that anyone can post to, in these collections: | \
-           com.example.x" ] ) ]
+      , [ "See all data in every space of this kind that you own or are a \
+           member of, including other members' records"
+        ; "Create and delete your records in every space of this kind that you \
+           can write to, in these collections: | com.example.x" ] ) ]
     "space:com.atmoboards.forum?authority=*&action=read \
      space:com.atmoboards.forum?authority=*&action=read_self \
      space:com.atmoboards.forum?authority=*&action=create&collection=com.example.x \
      space:com.atmoboards.forum?authority=*&action=delete&collection=com.example.x" ;
   shows "everything"
     [ ( "spaces of any kind"
-      , [ "See everything in every space that you're in, including what other \
-           members post"
-        ; "Create, update, and delete your records in every space that you're \
-           in or that anyone can post to, in any collection"
+      , [ "See all data in every space that you own or are a member of, \
+           including other members' records"
+        ; "Create, update, and delete your records in every space that you can \
+           write to, in any collection"
         ; "Create spaces"
         ; "Change the settings and members of every space that you own"
-        ; "Delete every space that you own, with everything in it" ] ) ]
+        ; "Delete every space that you own, with all its data" ] ) ]
     ~warning:
       "Only authorize this app if you fully trust it. Its access covers every \
-       kind of space, including kinds that don't exist yet. It can see what \
-       other members post in all of them. Deleted spaces can't be recovered."
+       kind of space, including kinds that don't exist yet. It can see other \
+       members' records in all of them. Deleted spaces can't be recovered."
     "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete" ;
   shows "managing, with two scopes"
     [ ( "Forum"
-      , [ "See what you've posted in every space of this kind that you own, \
-           and who is in them, but not what other members post"
-        ; "Delete every space of this kind that you own, with everything in it"
-        ; "See what you've posted in every space of this kind that you're in, \
-           and who is in the ones you own, but not what other members post" ] )
-    ]
+      , [ "See your records in every space of this kind that you own, and \
+           their member lists, but not other members' records"
+        ; "Delete every space of this kind that you own, with all its data"
+        ; "See your records in every space of this kind that you own or are a \
+           member of, and the member lists of the ones you own, but not other \
+           members' records" ] ) ]
     ~warning:
       "Only authorize this app if you fully trust it. Deleted spaces can't be \
        recovered."
