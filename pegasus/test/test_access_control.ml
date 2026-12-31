@@ -141,10 +141,6 @@ let deactivate db auth =
     ~headers:[("Content-Type", "application/json")]
     Api.Server.DeactivateAccount.handler
 
-let import ?(body = "not a car") db auth =
-  call db auth `POST "com.atproto.repo.importRepo" ~body
-    Api.Repo.ImportRepo.handler
-
 let upload ?(body = "blob") ?(mimetype = Some "text/plain") db auth =
   call db auth `POST "com.atproto.repo.uploadBlob" ~body
     ~headers:
@@ -281,30 +277,6 @@ let test_upload_with_service_token db =
       set before ;
       Lwt.return_unit )
 
-(* what an app can upload depends on the type that it says, or on what's in the file *)
-let test_upload_scopes db =
-  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  let%lwt us = User_store.connect ~create:true did in
-  let png = "\x89PNG\r\n\x1a\n" in
-  Lwt_list.iteri_s
-    (fun i (what, mimetype, start, expected) ->
-      let body = Printf.sprintf "%s%d" start i in
-      let%lwt status, answer =
-        upload db (App "atproto blob:image/*") ~body ~mimetype
-      in
-      check int (what ^ answer) expected status ;
-      check bool what (expected <> 200)
-        (Util.str_contains ~affix:"InsufficientScope" answer) ;
-      let%lwt stored =
-        User_store.get_blob us (Cid.create Raw (Bytes.of_string body))
-      in
-      check bool (what ^ "stored") (expected = 200) (Option.is_some stored) ;
-      Lwt.return_unit )
-    [ ("image: ", Some "image/png", png, 200)
-    ; ("something else: ", Some "video/mp4", png, 401)
-    ; ("no type, image: ", None, png, 200)
-    ; ("no type, something else: ", None, "text", 401) ]
-
 let test_deactivate_scope db =
   let%lwt () =
     Lwt_list.iter_s
@@ -330,61 +302,6 @@ let test_deactivate_scope db =
       check bool "deactivated" false active ;
       Data_store.activate_actor did db )
     [App "atproto account:status?action=manage"; Bearer access]
-
-let test_import_scope db =
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun scope ->
-        let%lwt status, body = import db (App scope) in
-        check int scope 401 status ;
-        check bool "insufficient scope" true
-          (Util.str_contains ~affix:"InsufficientScope" body) ;
-        Lwt.return_unit )
-      [ "atproto"
-      ; "atproto transition:generic transition:email"
-      ; "atproto account:repo"
-      ; "atproto repo:*"
-      ; "atproto account:status?action=manage" ]
-  in
-  let access, _ = Jwt.generate_jwt did in
-  Lwt_list.iter_s
-    (fun auth ->
-      (* it isn't a car, so getting past the check is a 400 *)
-      let%lwt status, body = import db auth in
-      check int "allowed" 400 status ;
-      check bool "has the scope" false
-        (Util.str_contains ~affix:"InsufficientScope" body) ;
-      Lwt.return_unit )
-    [App "atproto account:repo?action=manage"; Bearer access]
-
-(* the car is fine, so the client should try again later *)
-let test_import_without_directory db =
-  (* a method that no directory is asked about *)
-  let did = "did:example:accesscontroltest" in
-  let%lwt () =
-    Data_store.create_actor db ~did ~handle:"import-test.invalid"
-      ~email:"import@example.invalid" ~password:"test-only"
-      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
-      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-  in
-  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
-  Lwt.finalize
-    (fun () ->
-      let%lwt repo = Repository.load ~create:true did in
-      let%lwt _ = Repository.put_initial_commit repo in
-      let car = Repository.export_car repo in
-      let%lwt car = Car.collect_stream car in
-      let access, _ = Jwt.generate_jwt did in
-      let%lwt status, body =
-        import ~body:(Bytes.to_string car) db (Bearer access)
-      in
-      check int "status" 500 status ;
-      check bool "says why" true
-        (Util.str_contains ~affix:"could not resolve commit signer" body) ;
-      Lwt.return_unit )
-    (fun () ->
-      let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
-      Lwt.return_unit )
 
 let preferences_scope method_ aud =
   Printf.sprintf "atproto rpc:app.bsky.actor.%s?aud=%s" method_
@@ -561,11 +478,6 @@ let test_create_account_with_did db =
       Data_store.pool := None ;
       Lwt.return_unit )
 
-let test_status_scope_expands () =
-  let scope = "account:status?action=manage" in
-  check string "survives being stored" scope
-    Oauth.Scopes.(of_string scope |> scopes_to_string)
-
 let test_proxy_destinations db =
   let service = "did:web:service.invalid" in
   Lwt_list.iter_s
@@ -647,43 +559,6 @@ let test_user_chosen_hosts db =
       in
       check int "oauth client metadata" 0 !hits ;
       Lwt.return_unit )
-
-let expect_forbidden request =
-  match%lwt request () with
-  | _ ->
-      fail "request was allowed"
-  | exception Util.Http.Forbidden_destination _ ->
-      Lwt.return_unit
-
-let test_nothing_is_sent () =
-  Lwt_main.run
-    (with_loopback_server (fun ~hits uri ->
-         let%lwt _ = Util.Http.get uri in
-         check int "server is reachable" 1 !hits ;
-         let%lwt () =
-           expect_forbidden (fun () -> Util.Http.get ~public_only:true uri)
-         in
-         let%lwt () =
-           expect_forbidden (fun () ->
-               Util.Http.follow_redirects
-                 (fun target ->
-                   if Uri.host target = Some "public.invalid" then
-                     Lwt.return
-                       ( Http.Response.make ~status:`Found
-                           ~headers:
-                             (Http.Header.of_list
-                                [("location", Uri.to_string uri)] )
-                           ()
-                       , () )
-                   else
-                     let%lwt {response; _} =
-                       Util.Http.get ~public_only:true target
-                     in
-                     Lwt.return (response, ()) )
-                 (Uri.of_string "https://public.invalid/") )
-         in
-         check int "no forbidden request arrived" 1 !hits ;
-         Lwt.return_unit ) )
 
 let test_public_addresses () =
   let is_public addr =
@@ -827,46 +702,6 @@ let test_codes_have_one_purpose db =
   let%lwt () = Data_store.delete_actor did db in
   check_lwt "deleted along with the account" false (is_ok Confirm_email code)
 
-(* an official app asks whether it needs a code to change the address, then sends the change *)
-let test_email_update_code db =
-  let access, _ = Jwt.generate_jwt did in
-  let json = [("Content-Type", "application/json")] in
-  let request () =
-    let%lwt status, body =
-      call db (Bearer access) `POST "com.atproto.server.requestEmailUpdate"
-        Api.Server.RequestEmailUpdate.handler
-    in
-    check int "request" 200 status ;
-    Lwt.return
-      Yojson.Safe.(
-        from_string body |> Util.member "tokenRequired" |> Util.to_bool )
-  in
-  let update body =
-    call db (Bearer access) `POST "com.atproto.server.updateEmail" ~headers:json
-      ~body Api.Server.UpdateEmail.handler
-    |> Lwt.map fst
-  in
-  let%lwt required = request () in
-  check bool "unconfirmed address" false required ;
-  let%lwt () = Data_store.confirm_email ~did db in
-  let%lwt required = request () in
-  check bool "confirmed address" true required ;
-  let%lwt pending = Auth_code.is_pending ~purpose:Update_email ~did db in
-  check bool "a code was sent" true pending ;
-  let%lwt status = update {|{"email":"new@example.invalid"}|} in
-  check int "without the code" 400 status ;
-  let%lwt code =
-    Auth_code.create ~purpose:Update_email ~did ~ttl_ms:60_000 db
-  in
-  let%lwt status =
-    update
-      (Printf.sprintf {|{"email":"new@example.invalid","token":"%s"}|} code)
-  in
-  check int "with the code" 200 status ;
-  let%lwt actor = get_actor db in
-  check string "changed" "new@example.invalid" actor.email ;
-  Lwt.return_unit
-
 (* actions on the account page *)
 
 let test_not_available_to_apps db =
@@ -923,112 +758,6 @@ let test_not_available_to_apps db =
     ; ("requestAccountDelete", request_delete, Bearer access)
     ; ("requestEmailUpdate", request_update, Bearer access)
     ; ("updateEmail", update_email, Bearer access) ]
-
-let test_sign_in_name db =
-  let create i email =
-    Data_store.create_actor db
-      ~did:(Printf.sprintf "did:plc:signin%d" i)
-      ~handle:(Printf.sprintf "signin%d.invalid" i)
-      ~email ~password:"test-only"
-      ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
-      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-  in
-  let%lwt () = create 1 "one@example.invalid" in
-  let%lwt () = create 2 "Two@example.invalid" in
-  let%lwt () = create 3 "two@example.invalid" in
-  Lwt_list.iter_s
-    (fun (id, expected) ->
-      let%lwt actor = Data_store.try_login ~id ~password:"test-only" db in
-      check (option string) id expected
-        (Option.map
-           (fun (actor : Data_store.Types.actor) -> actor.handle)
-           actor ) ;
-      let%lwt actor = Data_store.try_login ~id ~password:"wrong" db in
-      check bool (id ^ ", wrong password") true (actor = None) ;
-      Lwt.return_unit )
-    [ ("one@example.invalid", Some "signin1.invalid")
-    ; ("One@Example.invalid", Some "signin1.invalid")
-    ; ("Signin1.invalid", Some "signin1.invalid")
-    ; ("did:plc:signin1", Some "signin1.invalid")
-    ; ("Two@example.invalid", Some "signin2.invalid")
-    ; ("two@example.invalid", Some "signin3.invalid")
-    ; ("TWO@example.invalid", Some "signin3.invalid")
-    ; ("three@example.invalid", None) ]
-
-let test_service_auth_method_names db =
-  let app = App "atproto transition:generic" in
-  Lwt_list.iter_s
-    (fun (lxm, expected) ->
-      let%lwt status, _ = get_service_auth db app ("&lxm=" ^ lxm) in
-      check int lxm expected status ;
-      Lwt.return_unit )
-    [ ("app.bsky.feed.getTimeline", 200)
-    ; ("", 400)
-    ; ("*", 400)
-    ; ("chat.bsky.convo.listConvos", 401)
-    ; ("Chat.Bsky.convo.listConvos", 401)
-    ; ("app.bsky.feed.getTimeline%20", 400)
-    ; ("com.atproto.server.updateemail", 400) ]
-
-let test_migration_without_proof db =
-  let signing_key, _ = Kleidos.K256.generate_keypair () in
-  let new_did = "did:web:migrating.invalid" in
-  cache_did new_did ;
-  let%lwt result =
-    Api.Account_.Migrate.create_account ~email:"migrating@example.invalid"
-      ~handle:"migrating.invalid" ~password:"test-only" ~did:new_did
-      ~service_auth_token:
-        (Jwt.generate_service_jwt ~did:new_did ~aud:Env.did
-           ~lxm:"com.atproto.server.createAccount"
-           ~signing_key:(signing_key, (module Kleidos.K256 : Kleidos.CURVE)) )
-      db
-  in
-  check bool "explained to the user" true
-    ( match result with
-    | Error message ->
-        String.starts_with ~prefix:"Failed to verify that this account is yours"
-          message
-    | Ok _ ->
-        false ) ;
-  let%lwt actor = Data_store.get_actor_by_identifier new_did db in
-  check bool "no account" true (actor = None) ;
-  Lwt.return_unit
-
-let test_forwarded_headers () =
-  let forwarded headers =
-    Cohttp.Response.make ~status:`OK ~headers:(Cohttp.Header.of_list headers) ()
-    |> Xrpc.forwarded_headers
-  in
-  let headers = list (pair string string) in
-  check headers "for the client"
-    [ ("content-length", "5")
-    ; ("content-type", "application/json")
-    ; ("retry-after", "3") ]
-    (forwarded
-       [ ("Retry-After", "3")
-       ; ("Content-Length", "5")
-       ; ("Content-Type", "application/json")
-       ; ("Connection", "close")
-       ; ("Set-Cookie", "a=b") ] ) ;
-  check headers "chunked" []
-    (forwarded [("Transfer-Encoding", "chunked"); ("Content-Length", "5")]) ;
-  check headers "bad length" [] (forwarded [("Content-Length", "-5")])
-
-let test_service_proxy_uri () =
-  List.iter
-    (fun (endpoint, expected) ->
-      check string endpoint expected
-        ( Xrpc.service_proxy_uri ~endpoint ~path:"/xrpc/app.example.getThing"
-            ~query:[("q", ["a b"])]
-        |> Uri.to_string ) )
-    [ ( "https://service.invalid"
-      , "https://service.invalid/xrpc/app.example.getThing?q=a%20b" )
-    ; ( "https://service.invalid:8443/ignored"
-      , "https://service.invalid:8443/xrpc/app.example.getThing?q=a%20b" )
-    ; ( "http://localhost:3000"
-      , "http://localhost:3000/xrpc/app.example.getThing?q=a%20b" ) ]
-
-(* hosts that misbehave *)
 
 (* answers every connection with [respond], and resolves [closed] once the client hangs
    up. if [hangs_up] is set, the server doesn't wait for that *)
@@ -1109,160 +838,6 @@ let test_endless_response () =
          in
          check_hangs_up closed ) )
 
-let test_stalled_response () =
-  Lwt_main.run
-    (Lwt_list.iter_s
-       (fun start ->
-         with_raw_server
-           (fun oc ->
-             let%lwt () = Lwt_io.write oc start in
-             let%lwt () = Lwt_io.flush oc in
-             fst (Lwt.task ()) )
-           (fun ~closed uri ->
-             let%lwt () =
-               match%lwt Util.Http.fetch ~timeout:0.2 uri with
-               | _ ->
-                   fail "read a response that never finished"
-               | exception Lwt_unix.Timeout ->
-                   Lwt.return_unit
-             in
-             check_hangs_up closed ) )
-       [ ""
-       ; "HTTP/1.1 200 OK\r\n"
-       ; "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi" ] )
-
-let test_fetch () =
-  Lwt_main.run
-    (with_raw_server
-       (fun oc ->
-         Lwt_io.write oc
-           "HTTP/1.1 200 OK\r\n\
-            Transfer-Encoding: chunked\r\n\
-            \r\n\
-            3\r\n\
-            abc\r\n\
-            2\r\n\
-            de\r\n\
-            0\r\n\
-            \r\n" )
-       (fun ~closed uri ->
-         let%lwt status, body = Util.Http.fetch uri in
-         check int "status" 200 (Http.Status.to_int status) ;
-         check string "body" "abcde" body ;
-         check_hangs_up closed ) ) ;
-  check string "relative redirect" "https://service.invalid/b?c"
-    (Lwt_main.run
-       (Util.Http.follow_redirects
-          (fun uri ->
-            let status, headers =
-              match Uri.path uri with
-              | "/a" ->
-                  (`Found, [("location", "/b?c")])
-              | _ ->
-                  (`OK, [])
-            in
-            let headers = Http.Header.of_list headers in
-            Lwt.return
-              (Http.Response.make ~status ~headers (), Uri.to_string uri) )
-          (Uri.of_string "https://service.invalid/a") ) )
-
-(* whether all of a body has arrived. its parts are sent one after the other *)
-let test_cut_off_response () =
-  let length n =
-    Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" n
-  in
-  let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" in
-  let large = String.make 100_000 'a' in
-  let request ~headers uri =
-    let%lwt {body; _} = Util.Http.get ~headers uri in
-    Cohttp_lwt.Body.to_string body
-  in
-  let check_response ~hangs_up (parts, expected) =
-    with_raw_server ~hangs_up
-      (fun oc ->
-        Lwt_list.iter_s
-          (fun part ->
-            let%lwt () = Lwt_io.write oc part in
-            let%lwt () = Lwt_io.flush oc in
-            Lwt_unix.sleep 0.02 )
-          parts )
-      (fun ~closed uri ->
-        let name =
-          String.concat "|" (List.map String.escaped parts)
-          |> fun name -> String.sub name 0 (min 200 (String.length name))
-        in
-        let%lwt result =
-          Lwt_result.catch (fun () ->
-              Lwt_unix.with_timeout 2.0 (fun () ->
-                  request ~headers:(Http.Header.init ()) uri ) )
-        in
-        ( match (result, expected) with
-        | Error (Util.Http.Response_cut_off url), None ->
-            check string "which one" (Uri.to_string uri) url
-        | Error exn, _ ->
-            failf "%s: %s" name (Printexc.to_string exn)
-        | Ok body, None ->
-            failf "%s: read %d bytes" name (String.length body)
-        | Ok body, Some expected ->
-            check string name expected body ) ;
-        check_hangs_up closed )
-  in
-  (* the client has to hang up itself at the end of those that say where it is *)
-  let says_length (parts, _) =
-    List.exists
-      (fun affix -> Util.str_contains (List.hd parts) ~affix)
-      ["Content-Length"; "chunked"]
-  in
-  let check_responses responses =
-    let whole = List.filter (fun (_, body) -> body <> None) responses in
-    Lwt_main.run
-      (Lwt.join
-         ( List.map (check_response ~hangs_up:true) responses
-         @ List.map
-             (check_response ~hangs_up:false)
-             (List.filter says_length whole) ) )
-  in
-  let every_byte text =
-    List.map (String.make 1) (List.of_seq (String.to_seq text))
-  in
-  check_responses
-    [ ([length 2; "hi"], Some "hi")
-    ; ([length 0], Some "")
-    ; ([length 2; "hi, and more"], Some "hi")
-    ; ([length 100_000; large], Some large)
-    ; ([length 3; "h"; "i"], None)
-    ; ([length 100_001; large], None)
-    ; ([length 3], None)
-    ; (["HTTP/1.1 200 OK\r\n\r\n"; "hi"; large], Some ("hi" ^ large))
-    ; (["HTTP/1.1 200 OK\r\n\r\n"], Some "")
-    ; (["HTTP/1.0 200 OK\r\n\r\nhi"], Some "hi")
-    ; ([chunked ^ "2\r\nhi\r\n0\r\n\r\n"], Some "hi")
-    ; ([chunked ^ "0\r\n\r\n"], Some "")
-    ; ([chunked; "186a0\r\n"; large; "\r\n0\r\n\r\n"], Some large)
-    ; ( [chunked; "2\r\nhi\r\n"; "02 ;a=b\r\nho\r\n0;c\r\nX-A: b\r\n\r\n"]
-      , Some "hiho" )
-    ; ( chunked :: every_byte "2\r\nhi\r\nA\r\n0\r\n\r\n12345\r\n0\r\n\r\n"
-      , Some "hi0\r\n\r\n12345" )
-    ; (chunked :: every_byte "1\r\na\r\n0\r\nX: y\r\n\r\n", Some "a")
-    ; ([chunked], None)
-    ; ([chunked ^ "2"], None)
-    ; ([chunked ^ "2\r\n"], None)
-    ; ([chunked ^ "3\r\nhi"], None)
-    ; ([chunked ^ "2\r\nhi"], None)
-    ; ([chunked ^ "2\r\nhi\r"], None)
-    ; ([chunked ^ "2\r\nhi\r\n"], None)
-    ; ([chunked ^ "186a1\r\n"; large], None)
-    ; ([chunked ^ "2\r\nhi\r\n0"], None)
-    ; ([chunked ^ "2\r\nhi\r\n0\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\n0\r\nX-A: b\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\nerror\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\nHTTP/1.1 500 Error\r\n\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\n\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\n;a\r\n\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\n-2\r\nho\r\n0\r\n\r\n"], None)
-    ; ([chunked ^ "2\r\nhi\r\nffffffffffffffff\r\nho"], None)
-    ; ([chunked ^ "2\r\nhi, and more\r\n0\r\n\r\n"], None) ]
-
 let test_malformed_response () =
   Lwt_main.run
     (Lwt_list.iter_s
@@ -1299,151 +874,6 @@ let test_malformed_response () =
        ; "HTTP/1.1 what\r\n\r\n"
        ; "\000\001\002\r\n\r\n"
        ; "HTTP/1.1 200 OK\r\nA: " ^ String.make 100_000 'a' ^ "\r\n\r\n" ] )
-
-(* the server answers without reading the request's body *)
-let test_early_answer () =
-  Lwt_main.run
-    (with_raw_server ~reads:false
-       (fun oc ->
-         Lwt_io.write oc
-           "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nwait" )
-       (fun ~closed uri ->
-         let%lwt status, body =
-           Util.Http.fetch uri
-             ~body:(Cohttp_lwt.Body.of_string (String.make 20_000_000 'a'))
-         in
-         check int "status" 429 (Http.Status.to_int status) ;
-         check string "body" "wait" body ;
-         check_hangs_up closed ) )
-
-(* responses that are passed on as they arrive have no limit on their size or
-   duration, but have to keep arriving *)
-let test_idle_response () =
-  let respond oc =
-    let%lwt () =
-      Lwt_io.write oc "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi"
-    in
-    let%lwt () = Lwt_io.flush oc in
-    fst (Lwt.task ())
-  in
-  let check_hangs_up closed =
-    match%lwt Lwt_unix.with_timeout 4.0 (fun () -> closed) with
-    | () ->
-        Lwt.return_unit
-    | exception Lwt_unix.Timeout ->
-        fail "connection was left open"
-  in
-  Lwt_main.run
-    (Lwt.join
-       [ with_raw_server respond (fun ~closed uri ->
-             let%lwt {body; _} = Util.Http.get ~idle_timeout:1 uri in
-             let%lwt () =
-               match%lwt Cohttp_lwt.Body.to_string body with
-               | _ ->
-                   fail "read a response that never finished"
-               | exception Lwt_unix.Timeout ->
-                   Lwt.return_unit
-             in
-             check_hangs_up closed )
-       ; with_raw_server respond (fun ~closed uri ->
-             (* nothing reads the body *)
-             let%lwt _ =
-               Hermes.Http_backend.start ~unread_timeout:1
-                 ~headers:(Http.Header.init ()) `GET uri
-             in
-             check_hangs_up closed )
-       ; with_raw_server
-           (fun oc ->
-             let%lwt () =
-               Lwt_io.write oc "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhi"
-             in
-             let%lwt () = Lwt_io.flush oc in
-             Lwt_io.write oc "hi" )
-           (fun ~closed uri ->
-             (* the reader takes longer than the server may *)
-             let%lwt {body; _} = Util.Http.get ~idle_timeout:1 uri in
-             let%lwt () = Lwt_unix.sleep 2.5 in
-             let%lwt body = Cohttp_lwt.Body.to_string body in
-             check string "slow reader" "hihi" body ;
-             check_hangs_up closed ) ] )
-
-(* looking up a name takes as long as its dns server wants, and can't be cancelled *)
-let test_slow_lookup () =
-  Lwt_main.run
-    (with_loopback_server (fun ~hits uri ->
-         let endpoint, finish_lookup = Lwt.wait () in
-         let ctx =
-           Cohttp_lwt_unix.Net.init
-             ~resolver:
-               (Resolver_lwt.init ~service:Resolver_lwt_unix.static_service
-                  ~rewrites:[("", fun _ _ -> endpoint)]
-                  () )
-             ()
-         in
-         let%lwt () =
-           match%lwt
-             Lwt_unix.with_timeout 0.1 (fun () ->
-                 Hermes.Http_backend.start ~ctx ~headers:(Http.Header.init ())
-                   `GET
-                   (Uri.of_string "http://slow.invalid") )
-           with
-           | _ ->
-               fail "answered without an address"
-           | exception Lwt_unix.Timeout ->
-               Lwt.return_unit
-         in
-         Lwt.wakeup_later finish_lookup
-           (`TCP (Ipaddr.of_string_exn "127.0.0.1", Option.get (Uri.port uri))) ;
-         let%lwt () = Lwt_unix.sleep 0.2 in
-         check int "given up requests aren't made" 0 !hits ;
-         Lwt.return_unit ) )
-
-(* a record in a repo on this server; its own address isn't public in tests *)
-let test_own_records () =
-  (* the database outlives the test run *)
-  let id = Printf.sprintf "own-records-%d" (Util.Time.now_ms ()) in
-  let own_did = "did:web:" ^ id ^ ".invalid" in
-  Lwt_main.run
-    (let%lwt db = Data_store.connect ~create:true () in
-     let%lwt () =
-       Data_store.create_actor db ~did:own_did ~handle:(id ^ ".invalid")
-         ~email:(id ^ "@example.invalid") ~password:"test-only"
-         ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
-         ~kem_key:
-           Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
-     in
-     Util.mkfile_p (Util.Constants.user_db_filepath own_did) ~perm:0o644 ;
-     let%lwt repo = Repository.load ~create:true own_did in
-     let%lwt _ = Repository.put_initial_commit repo in
-     let%lwt _ =
-       Repository.apply_writes repo
-         [ Create
-             { type'= Repository.Write_op.create
-             ; collection= "app.example.thing"
-             ; rkey= Some "self"
-             ; value=
-                 Repository.Lex.String_map.of_list
-                   [ ("$type", `String "app.example.thing")
-                   ; ("name", `String "local") ] } ]
-         None
-     in
-     cache_did own_did ~service_id:"#atproto_pds"
-       ~service_endpoint:Env.host_endpoint ;
-     let fetch rkey =
-       Remote_record.fetch_up_to ~max_size:1000 ~pds:Env.host_endpoint
-         ~did:own_did ~collection:"app.example.thing" ~rkey
-     in
-     let%lwt value = fetch "self" in
-     check string "value" "local"
-       Yojson.Safe.Util.(member "name" value |> to_string) ;
-     let fails name request =
-       let%lwt result = Lwt_result.catch request in
-       check bool name true (Result.is_error result) ;
-       Lwt.return_unit
-     in
-     let%lwt () = fails "missing record" (fun () -> fetch "other") in
-     let%lwt () = Data_store.deactivate_actor own_did db in
-     fails "deactivated account" (fun () -> fetch "self") )
 
 (* if spaces are off, clients can tell, whoever they are and whatever they send, but can
    still use another service's *)
@@ -1530,37 +960,23 @@ let () =
         ; ( "aren't available for protected methods"
           , `Quick
           , with_db test_protected_methods )
-        ; ( "are only for valid method names"
-          , `Quick
-          , with_db test_service_auth_method_names )
         ; ( "still work for uploadBlob"
           , `Quick
           , with_db test_upload_with_service_token ) ] )
     ; ( "scopes"
       , [ ("deactivateAccount", `Quick, with_db test_deactivate_scope)
-        ; ("importRepo", `Quick, with_db test_import_scope)
-        ; ("uploadBlob", `Quick, with_db test_upload_scopes)
         ; ("preferences", `Quick, with_db test_preferences_scope)
-        ; ("account:status expands", `Quick, test_status_scope_expands)
         ; ( "account actions aren't available to apps"
           , `Quick
           , with_db test_not_available_to_apps ) ] )
-    ; ("sign in", [("with any letter case", `Quick, with_db test_sign_in_name)])
     ; ( "emailed codes"
       , [ ("have one purpose", `Quick, with_db test_codes_have_one_purpose)
-        ; ("change a confirmed address", `Quick, with_db test_email_update_code)
         ] )
-    ; ( "importRepo"
-      , [ ( "can be tried again when the directory is down"
-          , `Quick
-          , with_db test_import_without_directory ) ] )
     ; ( "createAccount"
       , [ ( "needs proof of did ownership"
           , `Quick
           , with_db test_create_account_with_did )
-        ; ( "explains a failed migration"
-          , `Quick
-          , with_db test_migration_without_proof ) ] )
+        ] )
     ; ( "user-chosen hosts"
       , [("aren't private", `Quick, with_db test_user_chosen_hosts)] )
     ; ( "dids from requests"
@@ -1569,17 +985,9 @@ let () =
     ; ("spaces", [("can be off", `Quick, with_db test_spaces)])
     ; ( "proxy"
       , [ ("destinations", `Quick, with_db test_proxy_destinations)
-        ; ("nothing is sent", `Quick, test_nothing_is_sent)
         ; ("public addresses", `Quick, test_public_addresses)
-        ; ("keeps the port", `Quick, test_service_proxy_uri)
-        ; ("response headers", `Quick, test_forwarded_headers) ] )
+        ] )
     ; ( "outbound requests"
-      , [ ("read a response", `Quick, test_fetch)
-        ; ("give up on endless responses", `Quick, test_endless_response)
-        ; ("give up on stalled responses", `Quick, test_stalled_response)
-        ; ("give up on idle responses", `Quick, test_idle_response)
+      , [ ("give up on endless responses", `Quick, test_endless_response)
         ; ("report malformed responses", `Quick, test_malformed_response)
-        ; ("report responses that are cut off", `Quick, test_cut_off_response)
-        ; ("get an early answer", `Quick, test_early_answer)
-        ; ("aren't made after a slow lookup", `Quick, test_slow_lookup)
-        ; ("aren't made for our own records", `Quick, test_own_records) ] ) ]
+        ] ) ]

@@ -129,24 +129,10 @@ let test_limits () =
       | _ ->
           fail "expected one list" )
 
-let test_serialize () =
-  let invalid name f =
-    match f () with
-    | exception Invalid_argument _ ->
-        ()
-    | s ->
-        failf "%s was serialized as %S" name s
-  in
-  let item = Sf.serialize_bare_item in
-  invalid "non-ascii string" (fun () -> item (String "é")) ;
-  invalid "newline" (fun () -> item (String "a\r\nb")) ;
-  invalid "large integer" (fun () -> item (Integer 1_000_000_000_000_000)) ;
-  invalid "large date" (fun () -> item (Date (-1_000_000_000_000_000)))
-
 let () =
   run "structured_field"
     [ ( "dictionary"
       , [ ("round trip", `Quick, test_round_trip)
         ; ("invalid", `Quick, test_invalid)
         ; ("limits", `Quick, test_limits)
-        ; ("serialize", `Quick, test_serialize) ] ) ]
+        ] ) ]

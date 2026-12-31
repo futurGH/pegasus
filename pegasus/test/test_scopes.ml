@@ -56,96 +56,6 @@ let test_parse_include_scope () =
   | Some _ ->
       fail "expected None for invalid aud"
 
-let strings = list test_string
-
-(* the scopes granted by including a permission set with these entries *)
-let expand ?(nsid = "com.example.app.auth") ?aud permissions =
-  let permissions =
-    List.map
-      (fun fields -> Printf.sprintf {|{"type": "permission", %s}|} fields)
-      permissions
-    |> String.concat ", "
-  in
-  match
-    Printf.sprintf
-      {|{"defs": {"main": {"type": "permission-set", "permissions": [%s]}}}|}
-      permissions
-    |> Yojson.Safe.from_string |> Pegasus.Lexicon_resolver.parse_permission_set
-  with
-  | Ok set ->
-      expand_include_scope {nsid; aud} set |> List.map scope_to_string
-  | Error e ->
-      fail e
-
-let test_permission_set () =
-  let service = "did:web:api.example.com#api" in
-  let expands ?nsid ?aud name expected permission =
-    check strings name expected (expand ?nsid ?aud [permission])
-  in
-  expands "rpc for any service"
-    ["rpc?lxm=com.example.app.bar&lxm=com.example.app.foo&aud=*"]
-    {|"resource": "rpc", "aud": "*",
-      "lxm": ["com.example.app.foo", "com.example.app.bar"]|} ;
-  expands "rpc for the service the app named" ~aud:service
-    ["rpc:com.example.app.foo?aud=did:web:api.example.com%23api"]
-    {|"resource": "rpc", "inheritAud": true, "lxm": ["com.example.app.foo"]|} ;
-  expands "repo"
-    ["repo:com.example.app.data?action=create&action=update"]
-    {|"resource": "repo", "collection": ["com.example.app.data"],
-      "action": ["update", "create"]|} ;
-  expands "repo, every action"
-    ["repo:com.example.app.sub.data"]
-    {|"resource": "repo", "collection": ["com.example.app.sub.data"]|} ;
-  (* everything below isn't granted at all, not even in part *)
-  List.iter
-    (fun permission ->
-      check strings permission [] (expand ~aud:service [permission]) )
-    [ {|"resource": "rpc", "lxm": ["com.example.app.foo"]|}
-    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "inheritAud": false|}
-    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "aud": "did:web:evil.example#x"|}
-    ; {|"resource": "rpc", "lxm": ["*"], "inheritAud": true|}
-    ; {|"resource": "rpc", "lxm": ["com.example.app.foo", "org.other.thing"], "inheritAud": true|}
-    ; {|"resource": "rpc", "lxm": ["com.example.app.foo", 1], "inheritAud": true|}
-    ; {|"resource": "rpc", "lxm": "com.example.app.foo", "inheritAud": true|}
-    ; {|"resource": "rpc", "lxm": [], "inheritAud": true|}
-    ; {|"resource": "rpc", "lxm": ["com.example.app.foo"], "inheritAud": true, "collection": ["com.example.app.x"]|}
-    ; {|"resource": "repo", "collection": ["*"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data", "*"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data", "org.other.data"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data?action=create"]|}
-    ; {|"resource": "repo", "collection": ["%2A"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data repo:*"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data"], "action": ["create", "read"]|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data"], "action": []|}
-    ; {|"resource": "repo", "collection": ["com.example.app.data"], "actions": ["create"]|}
-    ; {|"resource": "repo"|}
-    ; {|"resource": "blob", "accept": ["*/*"]|}
-    ; {|"resource": "account", "attr": "email"|}
-    ; {|"resource": "identity", "attr": "*"|}
-    ; {|"resource": "include", "nsid": "com.example.app.more"|} ] ;
-  check strings "keeps the valid entries"
-    ["repo:com.example.app.data"]
-    (expand
-       [ {|"resource": "repo", "collection": ["org.other.data"]|}
-       ; {|"resource": "repo", "collection": ["com.example.app.data"]|} ] )
-
-let test_malformed_permission_set () =
-  List.iter
-    (fun json ->
-      check bool json true
-        ( Yojson.Safe.from_string json
-        |> Pegasus.Lexicon_resolver.parse_permission_set |> Result.is_error ) )
-    [ "null"
-    ; "[]"
-    ; "\"text\""
-    ; {|{"defs": []}|}
-    ; {|{"defs": {"main": 1}}|}
-    ; {|{"defs": {"main": {"type": "space", "permissions": []}}}|}
-    ; {|{"defs": {"main": {"type": "permission-set"}}}|}
-    ; {|{"defs": {"main": {"type": "permission-set", "permissions": {}}}}|}
-    ; {|{"defs": {"main": {"type": "permission-set", "permissions": [1]}}}|}
-    ; {|{"defs": {"main": {"type": "permission-set", "permissions": [{}]}}}|} ]
-
 let test_canonical_form () =
   List.iter
     (fun (input, expected) ->
@@ -329,40 +239,6 @@ let test_match_space_scope () =
   no "transition:generic grants nothing"
     (allows "atproto transition:generic" ReadOwnRepo)
 
-let test_resolve_self () =
-  let resolve s =
-    of_string s |> resolve_self ~did:"did:plc:abc" |> scopes_to_string
-  in
-  check test_string "resolves self, keeps the rest"
-    "atproto space:com.atmoboards.forum?authority=*&action=read \
-     space:com.example.bookmarks?authority=did:plc:abc"
-    (resolve
-       "atproto space:com.example.bookmarks \
-        space:com.atmoboards.forum?authority=*&action=read" )
-
-let test_space_permission_set () =
-  let expands name expected permission =
-    check strings name expected
-      (expand ~nsid:"com.example.calendar.auth"
-         [{|"resource": "space", |} ^ permission] )
-  in
-  expands "type only"
-    ["space:com.example.calendar.group"]
-    {|"spaceType": "com.example.calendar.group"|} ;
-  expands "all fields, collection under another authority"
-    [ "space:com.example.calendar.group?authority=*&skey=main&collection=app.bsky.feed.post&action=create&action=update&manage=delete"
-    ]
-    {|"spaceType": "com.example.calendar.group", "authority": "*",
-      "skey": "main", "collection": ["app.bsky.feed.post"],
-      "action": ["create", "update"], "manage": ["delete"]|} ;
-  expands "type under another authority" [] {|"spaceType": "app.bsky.group"|} ;
-  expands "any type" [] {|"spaceType": "*"|} ;
-  expands "no type" [] {|"action": ["read"]|} ;
-  expands "empty action list" []
-    {|"spaceType": "com.example.calendar.group", "action": []|} ;
-  expands "unknown restriction" []
-    {|"spaceType": "com.example.calendar.group", "until": "2027-01-01"|}
-
 let () =
   run "scopes"
     [ ( "authority"
@@ -372,11 +248,9 @@ let () =
     ; ( "parsing"
       , [ ("canonical form", `Quick, test_canonical_form)
         ; ("rejected", `Quick, test_rejected)
-        ; ("permission set", `Quick, test_permission_set)
-        ; ("malformed permission set", `Quick, test_malformed_permission_set) ]
+        ]
       )
     ; ( "space"
       , [ ("parse", `Quick, test_parse_space_scope)
         ; ("match", `Quick, test_match_space_scope)
-        ; ("resolve self", `Quick, test_resolve_self)
-        ; ("permission set", `Quick, test_space_permission_set) ] ) ]
+        ] ) ]

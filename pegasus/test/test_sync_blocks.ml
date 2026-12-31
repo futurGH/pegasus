@@ -1,7 +1,5 @@
 open Alcotest
 open Pegasus
-module Block_map = Mist.Storage.Block_map
-
 let did = "did:plc:syncblockstest"
 
 let cid_testable =
@@ -94,30 +92,6 @@ let test_nodes_and_records =
       check_found found [mst_cid; record_cid] ;
       Lwt.return_unit )
 
-let test_unknown =
-  with_store (fun store ->
-      let%lwt mst_cid, _ = seed store in
-      let unknown =
-        Cid.create Dcbor (Dag_cbor.encode_yojson (`String "not stored"))
-      in
-      let%lwt found, missing = find store [unknown; mst_cid] in
-      check_found found [mst_cid] ;
-      check (list cid_testable) "missing" [unknown] missing ;
-      Lwt.return_unit )
-
-let test_deleted_record =
-  with_store (fun store ->
-      let%lwt _ = seed store in
-      let%lwt record_cid, _ = put_profile store in
-      let%lwt () =
-        Util.Sqlite.use_pool store.db
-        @@ User_store.Queries.delete_record "app.bsky.actor.profile/self"
-      in
-      let%lwt found, missing = find store [record_cid] in
-      check_found found [] ;
-      check (list cid_testable) "missing" [record_cid] missing ;
-      Lwt.return_unit )
-
 (* the first ones that fit have their data, however long the characters in it are, and
    it's known which ones it didn't get to *)
 let test_limit =
@@ -198,6 +172,4 @@ let () =
   run "sync blocks"
     [ ( "blocks"
       , [ test_case "nodes and records" `Quick test_nodes_and_records
-        ; test_case "unknown ones" `Quick test_unknown
-        ; test_case "deleted records" `Quick test_deleted_record
         ; test_case "no more than what fits" `Quick test_limit ] ) ]

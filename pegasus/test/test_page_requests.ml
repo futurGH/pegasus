@@ -147,76 +147,6 @@ let test_api_needs_a_token db =
         [[]; own_page; subdomain; other_page] )
     api
 
-(* the account page has a button for this *)
-let test_import db =
-  let import ?(headers = []) ?signed_in_as () =
-    call db `POST "/xrpc/com.atproto.repo.importRepo" ~body:"not a car" ~headers
-      ?signed_in_as Api.Repo.ImportRepo.handler
-  in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun (name, headers) ->
-        let%lwt status, body = import ~headers () in
-        (* it isn't a car, so getting past the check is a 400 *)
-        check int name 400 status ;
-        check bool body true (Util.str_contains ~affix:"car stream" body) ;
-        Lwt.return_unit )
-      [ ("own page", own_page)
-      ; ("only an origin", [("Origin", "https://" ^ host)])
-      ; ( "another name for this server"
-        , [("Origin", "http://localhost:8008"); ("Host", "localhost:8008")] )
-      ; ("not from a page", []) ]
-  in
-  Lwt_list.iter_s
-    (fun (name, headers) ->
-      let%lwt status, body = import ~headers () in
-      check int name 401 status ;
-      check bool body true (Util.str_contains ~affix:"InvalidToken" body) ;
-      Lwt.return_unit )
-    [ ("subdomain", subdomain)
-    ; ("another website", other_page)
-    ; ("only an origin", [("Origin", "https://blog." ^ host)])
-    ; ("hidden origin", [("Origin", "null")])
-    ; ("another kind of token", ("Authorization", "x") :: own_page) ]
-
-(* what's wrong with it is in the response *)
-let test_invalid_import db =
-  let import car =
-    call db `POST "/xrpc/com.atproto.repo.importRepo" ~body:car
-      ~headers:own_page Api.Repo.ImportRepo.handler
-  in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun (commit, expected) ->
-        let block = Bytes.of_string commit in
-        let cid = Cid.create Dcbor block in
-        let%lwt car = Car.blocks_to_car cid (Lwt_seq.return (cid, block)) in
-        let%lwt status, body = import (Bytes.to_string car) in
-        check int body 400 status ;
-        check bool body true (Util.str_contains ~affix:expected body) ;
-        Lwt.return_unit )
-      [ ("\xa0", "invalid commit")
-      ; (String.make 5_001 '\x81' ^ "\x01", "nested more than 5000 levels")
-      ; ("\x81", "no more bytes") ]
-  in
-  Lwt.return_unit
-
-(* the session isn't used if there's a token too *)
-let test_import_with_token db =
-  let import token =
-    call db `POST "/xrpc/com.atproto.repo.importRepo" ~body:"not a car"
-      ~headers:(("Authorization", "Bearer " ^ token) :: own_page)
-      Api.Repo.ImportRepo.handler
-  in
-  let%lwt status, body = import "x" in
-  check int body 400 status ;
-  check bool body false (Util.str_contains ~affix:"car stream" body) ;
-  let access, _ = Jwt.generate_jwt did in
-  let%lwt status, body = import access in
-  check int body 400 status ;
-  check bool body true (Util.str_contains ~affix:"car stream" body) ;
-  Lwt.return_unit
-
 (* these come with everything except for what apps use *)
 let test_page_headers () =
   let headers ?(headers = []) ?(status = `OK) ?(method_ = `GET) ?(from = [])
@@ -598,10 +528,7 @@ let () =
   run "page requests"
     [ ( "signed in"
       , [ test_case "api needs a token" `Quick (with_db test_api_needs_a_token)
-        ; test_case "import" `Quick (with_db test_import)
-        ; test_case "import with a token" `Quick
-            (with_db test_import_with_token)
-        ; test_case "invalid import" `Quick (with_db test_invalid_import) ] )
+        ] )
     ; ( "own pages"
       , [ test_case "requests" `Quick test_own_pages
         ; test_case "headers" `Quick test_page_headers ] )

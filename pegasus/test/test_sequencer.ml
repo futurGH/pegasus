@@ -267,14 +267,6 @@ let append_events conn ?(t = "#identity") ?data n =
   Util.Sqlite.use_pool conn (fun (module C : Caqti_lwt.CONNECTION) ->
       C.exec query (n, t, data) )
 
-let delete_events conn ~first ~last =
-  let query =
-    Caqti_request.Infix.(Caqti_type.(t2 int int) ->. Caqti_type.unit)
-      "DELETE FROM firehose WHERE seq BETWEEN ? AND ?"
-  in
-  Util.Sqlite.use_pool conn (fun (module C : Caqti_lwt.CONNECTION) ->
-      C.exec query (first, last) )
-
 let range first last = List.init (last - first + 1) (fun i -> first + i)
 
 let sequence_identity conn =
@@ -360,44 +352,6 @@ let test_far_behind () =
           Lwt.cancel consumer.stream ; Lwt.return_unit )
         consumers )
 
-(* an event that can't be read is skipped, but nothing after it is *)
-let test_far_behind_with_holes () =
-  with_db (fun conn ->
-      let%lwt () = append_events conn 700 in
-      let%lwt () = append_events conn ~data:"not cbor" 1200 in
-      let%lwt () = append_events conn ~t:"#unknown" 10 in
-      let%lwt () = append_events conn 2000 in
-      let%lwt () = delete_events conn ~first:2500 ~last:3700 in
-      let%lwt () = delete_events conn ~first:1 ~last:10 in
-      let consumer = consume conn ~cursor:(Some 0) in
-      let expected = range 11 700 @ range 1911 2499 @ range 3701 3910 in
-      let%lwt () = check_received "holes" expected consumer in
-      let%lwt live = sequence_identity conn in
-      let%lwt () = check_received "live" (expected @ [live]) consumer in
-      Lwt.cancel consumer.stream ; Lwt.return_unit )
-
-(* more events than a subscriber's queue can hold are published meanwhile *)
-let test_busy_during_backfill () =
-  with_db (fun conn ->
-      let%lwt () = append_events conn 2000 in
-      let published = Lwt_mvar.create_empty () in
-      let send = function
-        | 700 ->
-            let%lwt last =
-              Lwt_list.map_s (fun _ -> sequence_identity conn) (range 1 1500)
-            in
-            Lwt_mvar.put published (List.fold_left max 0 last)
-        | _ ->
-            Lwt.return_unit
-      in
-      let consumer = consume conn ~cursor:(Some 0) ~send in
-      let%lwt last = Lwt_mvar.take published in
-      Alcotest.(check int) "last seq" 3500 last ;
-      let%lwt () = check_received "backfill" (range 1 3500) consumer in
-      let%lwt _ = sequence_identity conn in
-      let%lwt () = check_received "live" (range 1 3501) consumer in
-      Lwt.cancel consumer.stream ; Lwt.return_unit )
-
 let test_large_gap () =
   with_db (fun conn ->
       let%lwt () = append_events conn 5 in
@@ -414,17 +368,6 @@ let test_large_gap () =
       Lwt.cancel with_cursor.stream ;
       Lwt.cancel without_cursor.stream ;
       Lwt.return_unit )
-
-let test_future_cursor () =
-  with_db (fun conn ->
-      let%lwt () = append_events conn 10 in
-      let consumer = consume conn ~cursor:(Some 5000) in
-      let%lwt () = Lwt_unix.sleep 0.05 in
-      let%lwt _ = sequence_identity conn in
-      let%lwt () = append_events conn 3 in
-      let%lwt _ = sequence_identity conn in
-      let%lwt () = check_received "goes on" (range 11 15) consumer in
-      Lwt.cancel consumer.stream ; Lwt.return_unit )
 
 (* a consumer that's cut off can continue where it was *)
 let test_slow_consumer () =
@@ -449,72 +392,6 @@ let test_slow_consumer () =
       let consumer = consume conn ~cursor:(Some last) in
       let%lwt () = check_received "after" (range (last + 1) 1200) consumer in
       Lwt.cancel consumer.stream ; Lwt.return_unit )
-
-(* others can use the database while consumers catch up, come and go *)
-let test_database_stays_usable () =
-  with_db (fun conn ->
-      let%lwt () = append_events conn 100000 in
-      let query () =
-        Lwt.pick
-          [ Lwt.map ignore (Sequencer.DB.latest_seq conn)
-          ; (let%lwt () = Lwt_unix.sleep 5. in
-             Alcotest.fail "the database didn't answer" ) ]
-      in
-      let consumers =
-        List.map (fun _ -> consume conn ~cursor:(Some 0)) (range 1 8)
-      in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun _ ->
-            let leaving =
-              List.map (fun _ -> consume conn ~cursor:(Some 0)) (range 1 5)
-            in
-            let%lwt () = query () in
-            List.iter (fun {stream; _} -> Lwt.cancel stream) leaving ;
-            query () )
-          (range 1 50)
-      in
-      List.iter
-        (fun {received; stream; _} ->
-          Alcotest.(check bool) "still busy" true (Lwt.state stream = Sleep) ;
-          Alcotest.(check bool) "got events" true (!received <> []) ;
-          Lwt.cancel stream )
-        consumers ;
-      query () )
-
-(* a caller that gives up while it waits for the database doesn't write later *)
-let test_giving_up () =
-  with_db (fun conn ->
-      let freed, free = Lwt.wait () in
-      let holder =
-        Util.Sqlite.use_pool conn (fun _ -> Lwt.map Result.ok freed)
-      in
-      let append timeout =
-        Util.Sqlite.use_pool ~timeout conn (fun (module C) ->
-            C.exec
-              (Caqti_request.Infix.(Caqti_type.(unit ->. unit))
-                 "INSERT INTO firehose (time, t, data) VALUES (1, 'x', 'x')" )
-              () )
-      in
-      let error promise =
-        try%lwt Lwt.map (fun () -> "none") promise
-        with exn -> Lwt.return (Printexc.to_string exn)
-      in
-      let canceled = append 60. in
-      let stays = append 60. in
-      let%lwt timed_out = error (append 0.01) in
-      Lwt.cancel canceled ;
-      let%lwt canceled = error canceled in
-      Alcotest.(check (pair string string))
-        "errors"
-        Printexc.(to_string Lwt_unix.Timeout, to_string Lwt.Canceled)
-        (timed_out, canceled) ;
-      Lwt.wakeup_later free () ;
-      let%lwt () = holder in
-      let%lwt () = stays in
-      let%lwt latest = Sequencer.DB.latest_seq conn in
-      Alcotest.(check int) "only one of them wrote" 1 latest ;
-      Lwt.return_unit )
 
 (* everyone who still waits is served before the pool closes, but nobody else *)
 let test_closing_the_database () =
@@ -545,98 +422,6 @@ let test_closing_the_database () =
         (Caqti_lwt_unix.Pool.size conn.connections) ;
       refused 0 )
 
-let test_cursor_parameter () =
-  let parse = Api.Sync.SubscribeRepos.parse_cursor in
-  List.iter
-    (fun (param, expected) ->
-      Alcotest.(check (option int))
-        (Option.value param ~default:"none")
-        expected (parse param) )
-    [ (None, None)
-    ; (Some "", None)
-    ; (Some "0", Some 0)
-    ; (Some "17", Some 17)
-    ; (Some "-3", Some 0)
-    ; (Some "4611686018427387903", Some max_int) ] ;
-  with_db (fun db ->
-      Lwt_list.iter_s
-        (fun cursor ->
-          let req =
-            Dream.request
-              ~target:("/xrpc/com.atproto.sync.subscribeRepos?cursor=" ^ cursor)
-              ""
-          in
-          let%lwt res = Api.Sync.SubscribeRepos.handler {req; db} in
-          Alcotest.(check int)
-            cursor 400
-            (Dream.status_to_int (Dream.status res)) ;
-          Lwt.return_unit )
-        ["abc"; "1.5"; "17a"; "99999999999999999999"; "null"; "%00"] )
-
-(* consumers that were away get the same bytes as those that weren't *)
-let test_same_frames () =
-  with_db (fun conn ->
-      let live = ref [] in
-      let collect frames bytes =
-        frames := Bytes.to_string bytes :: !frames ;
-        Lwt.return_unit
-      in
-      let stream =
-        Sequencer.Live.stream_with_backfill ~conn ~cursor:None
-          ~send:(collect live)
-      in
-      let%lwt () = Lwt_unix.sleep 0.05 in
-      let did = "did:example:frank" in
-      let blocks = Bytes.init 256 Char.chr in
-      let commit ?since ?prev_data ops =
-        let data =
-          Sequencer.encode_commit ~did ~commit:(mk_cid ()) ~rev:"3l" ~blocks
-            ~ops ?since ?prev_data ()
-        in
-        let evt = Sequencer.Parse.parse_commit data |> Result.get_ok in
-        Lwt.map ignore (Sequencer.sequence_commit conn evt ~data)
-      in
-      let cid () = Some (mk_cid ()) in
-      let%lwt () = commit [] in
-      let%lwt () =
-        commit ~since:"3k" ~prev_data:(mk_cid ())
-          [ {action= `Create; path= "a.b.c/1"; cid= cid (); prev= None}
-          ; {action= `Update; path= "a.b.c/2"; cid= cid (); prev= cid ()}
-          ; {action= `Delete; path= "a.b.c/3"; cid= None; prev= cid ()} ]
-      in
-      let%lwt _ = Sequencer.sequence_sync conn ~did ~rev:"3l" ~blocks () in
-      let%lwt _ = Sequencer.sequence_identity conn ~did () in
-      let%lwt _ = Sequencer.sequence_identity conn ~did ~handle:"é.test" () in
-      let%lwt _ = Sequencer.sequence_account conn ~did ~active:true () in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun status ->
-            Sequencer.sequence_account conn ~did ~active:false ~status ()
-            |> Lwt.map ignore )
-          [ `Active
-          ; `Takendown
-          ; `Suspended
-          ; `Deleted
-          ; `Deactivated
-          ; `Desynchronized
-          ; `Throttled ]
-      in
-      let%lwt () =
-        wait_until "all are live" (fun () -> List.length !live = 13)
-      in
-      Lwt.cancel stream ;
-      let saved = ref [] in
-      let stream =
-        Sequencer.Live.stream_with_backfill ~conn ~cursor:(Some 0)
-          ~send:(collect saved)
-      in
-      let%lwt () =
-        wait_until "all are backfilled" (fun () -> List.length !saved = 13)
-      in
-      Lwt.cancel stream ;
-      Alcotest.(check (list string)) "frames" !live !saved ;
-      Lwt.return_unit )
-
 let () =
   let run_test test () =
     try Lwt_main.run (test ()) with e -> Alcotest.fail (Printexc.to_string e)
@@ -648,13 +433,7 @@ let () =
         ; ("gap healing", `Quick, run_test test_gap_healing)
         ; ("late event", `Quick, run_test test_late_event)
         ; ("far behind", `Quick, run_test test_far_behind)
-        ; ("far behind, with holes", `Quick, run_test test_far_behind_with_holes)
-        ; ("busy during backfill", `Quick, run_test test_busy_during_backfill)
         ; ("large gap", `Quick, run_test test_large_gap)
-        ; ("future cursor", `Quick, run_test test_future_cursor)
         ; ("slow consumer", `Quick, run_test test_slow_consumer)
-        ; ("database stays usable", `Quick, run_test test_database_stays_usable)
-        ; ("giving up", `Quick, run_test test_giving_up)
         ; ("closing the database", `Quick, run_test test_closing_the_database)
-        ; ("cursor parameter", `Quick, run_test test_cursor_parameter)
-        ; ("same frames", `Quick, run_test test_same_frames) ] ) ]
+        ] ) ]

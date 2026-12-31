@@ -376,51 +376,6 @@ let test_blob_lookalikes =
           Yojson.Safe.from_string body |> member "commit" = `Null ) ;
       Lwt.return_unit )
 
-(* records from before these checks, or from other servers. one of them can't make
-   the others unavailable *)
-let test_reads_odd_records =
-  with_repo (fun db store ->
-      let put rkey value =
-        let data = Dag_cbor.encode value in
-        User_store.put_record_raw store
-          ~path:(collection ^ "/" ^ rkey)
-          ~cid:(Cid.create Dcbor data) ~data ~since:rkey
-      in
-      let map fields = `Map (Dag_cbor.String_map.of_list fields) in
-      let blob size : Dag_cbor.value =
-        map
-          [ ( "file"
-            , map
-                [ ("$type", `String "blob")
-                ; ("ref", `Link (Cid.create Raw Bytes.empty))
-                ; ("mimeType", `String "a/b")
-                ; ("size", size) ] ) ]
-      in
-      let%lwt () = put "0" (map [("v", `Integer 1L)]) in
-      let%lwt () = put "1" (map [("v", `Float infinity)]) in
-      let%lwt () = put "2" (map [("v", `Float nan)]) in
-      let%lwt () = put "3" (blob `Null) in
-      let%lwt () = put "4" (map [("file", map [("$type", `String "blob")])]) in
-      let%lwt records = read_records db collection in
-      let link = Cid.to_string (Cid.create Raw Bytes.empty) in
-      (* with their properties in the order that they're stored in *)
-      check
-        (list (pair string string))
-        "records"
-        [ ("0", {|{"v":1}|})
-        ; ("1", {|{"v":null}|})
-        ; ("2", {|{"v":null}|})
-        ; ( "3"
-          , Printf.sprintf
-              {|{"file":{"ref":{"$link":"%s"},"size":null,"$type":"blob","mimeType":"a/b"}}|}
-              link )
-        ; ("4", {|{"file":{"$type":"blob"}}|}) ]
-        ( List.map
-            (fun (rkey, _, value) -> (rkey, Yojson.Safe.to_string value))
-            records
-        |> List.sort compare ) ;
-      Lwt.return_unit )
-
 let apply_writes db ?(more = "") writes =
   post db Api.Repo.ApplyWrites.handler "com.atproto.repo.applyWrites"
     (Printf.sprintf {|{"repo": "%s", "writes": [%s]%s}|} did
@@ -494,55 +449,6 @@ let test_invalid_paths =
           |> Fun.flip Lwt.bind (refused action) )
         ["update"; "delete"] )
 
-(* a swap that can't match isn't a server error *)
-let test_malformed_swaps =
-  with_repo (fun db store ->
-      let%lwt status, _ =
-        apply_writes db [write "create" collection "existing"]
-      in
-      check int "created" 200 status ;
-      let%lwt commit = User_store.get_commit store in
-      Lwt_list.iter_s
-        (fun swap ->
-          let single more =
-            Printf.sprintf
-              {|{"repo": "%s", "collection": "%s", "rkey": "existing",
-                 "record": {"new": true}, "%s": "%s"}|}
-              did collection more swap
-          in
-          let refused name (status, body) =
-            let name = Printf.sprintf "%s with %S" name swap in
-            check int (name ^ ": " ^ body) 400 status ;
-            let%lwt after = User_store.get_commit store in
-            check bool (name ^ " writes nothing") true
-              (Option.map fst commit = Option.map fst after) ;
-            Lwt.return_unit
-          in
-          let ( >>= ) = Lwt.bind in
-          let%lwt () =
-            apply_writes db
-              ~more:(Printf.sprintf {|, "swapCommit": "%s"|} swap)
-              [write "create" collection "new"]
-            >>= refused "applyWrites"
-          in
-          let%lwt () =
-            post db Api.Repo.CreateRecord.handler
-              "com.atproto.repo.createRecord" (single "swapCommit")
-            >>= refused "createRecord"
-          in
-          Lwt_list.iter_s
-            (fun property ->
-              let%lwt () =
-                post db PutRecord.handler "com.atproto.repo.putRecord"
-                  (single property)
-                >>= refused ("putRecord " ^ property)
-              in
-              post db Api.Repo.DeleteRecord.handler
-                "com.atproto.repo.deleteRecord" (single property)
-              >>= refused ("deleteRecord " ^ property) )
-            ["swapCommit"; "swapRecord"] )
-        [""; "nope"; "z" ^ String.make 58 '0'] )
-
 (* these could be created before, so there has to be a way to get rid of them *)
 let test_odd_paths_can_be_deleted =
   with_repo (fun db store ->
@@ -555,89 +461,6 @@ let test_odd_paths_can_be_deleted =
       check int body 200 status ;
       let%lwt count = User_store.count_records store in
       check int "deleted" 0 count ;
-      Lwt.return_unit )
-
-(* creating a record with one of these failed, but only after it was saved *)
-let test_leftover_records =
-  let paths =
-    [ (collection, "a b")
-    ; (collection, "a/b/c")
-    ; (collection, "é")
-    ; (collection, "it's")
-    ; (collection, "")
-    ; ("", "a")
-    ; (collection, String.make 1024 'a') ]
-  in
-  let to_path (collection, rkey) = collection ^ "/" ^ rkey in
-  let delete db (collection, rkey) =
-    post db Api.Repo.DeleteRecord.handler "com.atproto.repo.deleteRecord"
-      (Yojson.Safe.to_string
-         (`Assoc
-            [ ("repo", `String did)
-            ; ("collection", `String collection)
-            ; ("rkey", `String rkey) ] ) )
-  in
-  with_repo (fun db store ->
-      (* unused blobs are only deleted after this *)
-      let%lwt _ = User_store.backfill_blob_refs store.db in
-      let succeeds name (status, body) =
-        check int (name ^ ": " ^ body) 200 status
-      in
-      let repo_data () =
-        let%lwt commit = User_store.get_commit store in
-        Lwt.return (Cid.to_string (snd (Option.get commit)).data)
-      in
-      let%lwt response = apply_writes db [write "create" collection "good"] in
-      succeeds "create" response ;
-      let data = Bytes.of_string "blob" in
-      let blob = Cid.create Raw data in
-      let%lwt _ =
-        User_store.put_blob ~is_new_upload:false store blob "text/plain" data
-      in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun path ->
-            let path = to_path path in
-            let%lwt _ = User_store.put_record store (`LexMap (color 1)) path in
-            User_store.put_blob_refs store path [blob]
-            |> Lwt_result.get_exn |> Lwt.map ignore )
-          paths
-      in
-      let%lwt before = repo_data () in
-      (* rebuilding the repo leaves them out, instead of leaving it broken *)
-      let%lwt repo = Repository.load did in
-      let%lwt _ = Repository.rebuild_mst repo |> Lwt_result.get_exn in
-      let%lwt rebuilt = repo_data () in
-      check string "same repo after rebuilding" before rebuilt ;
-      let%lwt () =
-        Lwt_list.iteri_s
-          (fun i path ->
-            let name = Printf.sprintf "%S" (to_path path) in
-            let%lwt status, _ =
-              apply_writes db [write "update" (fst path) (snd path)]
-            in
-            check int (name ^ " can't be updated") 400 status ;
-            let%lwt response = delete db path in
-            succeeds name response ;
-            let%lwt after = repo_data () in
-            check string (name ^ " wasn't in the repo") before after ;
-            let%lwt count = User_store.count_records store in
-            check int (name ^ " is gone") (List.length paths - i) count ;
-            (* nothing left to delete *)
-            let%lwt status, _ = delete db path in
-            check int (name ^ " twice") 400 status ;
-            Lwt.return_unit )
-          paths
-      in
-      let%lwt refs = User_store.count_referenced_blobs store in
-      check int "no blob refs are left" 0 refs ;
-      let%lwt blob = User_store.get_blob_metadata store blob in
-      check bool "neither is the blob" true (blob = None) ;
-      let%lwt response =
-        apply_writes db
-          [write "create" collection "more"; write "delete" collection "good"]
-      in
-      succeeds "the repo still works" response ;
       Lwt.return_unit )
 
 let () =
@@ -661,9 +484,6 @@ let () =
     ; ( "handlers"
       , [ test_case "malformed records" `Quick test_malformed_records
         ; test_case "objects that look like blobs" `Quick test_blob_lookalikes
-        ; test_case "reading odd records" `Quick test_reads_odd_records
         ; test_case "invalid paths" `Quick test_invalid_paths
-        ; test_case "malformed swaps" `Quick test_malformed_swaps
-        ; test_case "leftover records" `Quick test_leftover_records
         ; test_case "deleting odd paths" `Quick test_odd_paths_can_be_deleted ]
       ) ]

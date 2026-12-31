@@ -58,26 +58,3 @@ let start path ~uses request =
         ; go_on=
             (fun () ->
               with_pool db (fun () -> Lwt.wakeup_later go_on () ; answer) ) } )
-
-(* one for every time that it uses the database, and one that's answered. [prepare] makes
-   a new request each time *)
-let start_all path ~prepare =
-  let rec go uses =
-    let%lwt request = prepare uses in
-    let%lwt started = start path ~uses request in
-    if started.is_answered then Lwt.return [started]
-    else go (uses + 1) |> Lwt.map (List.cons started)
-  in
-  go 0
-
-(* until the next second begins, which this returns in milliseconds *)
-let wait_for_second () =
-  let next = ((Util.Time.now_ms () / 1000) + 1) * 1000 in
-  let rec wait () =
-    let left = next - Util.Time.now_ms () in
-    if left <= 0 then Lwt.return next
-    else
-      let%lwt () = Lwt_unix.sleep (float_of_int left /. 1000.) in
-      wait ()
-  in
-  wait ()

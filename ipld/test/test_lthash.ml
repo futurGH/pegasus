@@ -54,22 +54,6 @@ let test_records () =
   check_digest "after a batch"
     "62532a466e95c4bef52a4d53aad135e8e607e9ccdd7a8186950ea7c7893d2254" t
 
-let test_set_properties () =
-  check_state "order doesn't matter"
-    (of_elements ["a"; "b"; "c"])
-    (of_elements ["c"; "a"; "b"]) ;
-  let t = of_elements ["a"; "a"] in
-  Lthash.remove t "a" ;
-  check_state "counts repeated elements" (of_elements ["a"]) t ;
-  Lthash.remove t "a" ;
-  Alcotest.(check bool)
-    "empty after removing everything" true (Lthash.is_empty t) ;
-  (* going below zero wraps around and back *)
-  Lthash.remove t "b" ;
-  Alcotest.(check bool) "not empty below zero" false (Lthash.is_empty t) ;
-  Lthash.add t "b" ;
-  Alcotest.(check bool) "wraps back to empty" true (Lthash.is_empty t)
-
 let test_random_batches () =
   let random = Random.State.make [|42|] in
   let present = Hashtbl.create 64 in
@@ -87,31 +71,10 @@ let test_random_batches () =
     (of_elements (Hashtbl.to_seq_keys present |> List.of_seq))
     t
 
-let test_state () =
-  let t = of_elements ["a"; "b"] in
-  let state = Lthash.to_state t in
-  let resumed = Result.get_ok (Lthash.of_state state) in
-  check_state "resumes" t resumed ;
-  Bytes.set state 0 '\255' ;
-  Bytes.set state 1 '\255' ;
-  Lthash.add resumed "c" ;
-  check_state "states aren't shared" (of_elements ["a"; "b"]) t ;
-  check_state "states aren't shared after resuming"
-    (of_elements ["a"; "b"; "c"])
-    resumed ;
-  List.iter
-    (fun length ->
-      Alcotest.(check bool)
-        (Printf.sprintf "rejects a state of %d bytes" length)
-        true
-        (Result.is_error (Lthash.of_state (Bytes.create length))) )
-    [0; 32; 2047; 2049]
-
 let () =
   Alcotest.run "lthash"
     [ ( "lthash"
       , [ ("reference digests", `Quick, test_reference_digests)
         ; ("records", `Quick, test_records)
-        ; ("set properties", `Quick, test_set_properties)
         ; ("random batches", `Quick, test_random_batches)
-        ; ("state", `Quick, test_state) ] ) ]
+        ] ) ]

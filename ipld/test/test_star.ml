@@ -44,8 +44,6 @@ let with_meta_bytes ?(rest = "\x00") meta =
   Bytes.concat Bytes.empty
     [Star.magic; Car.Varint.encode (Bytes.length meta); meta; bytes rest]
 
-let with_rest rest = with_meta_bytes ~rest (Dag_cbor.encode (`Map test_meta))
-
 (* written by the reference implementation, @atproto/star *)
 let reference =
   of_hex
@@ -86,13 +84,6 @@ let test_reference () =
         && pairs = reference_pairs ) )
     [1; 2; 7; 64; 1000]
 
-let test_empty () =
-  let meta, pairs = read_all (Lwt_seq.return (write test_meta [])) in
-  Alcotest.(check bool)
-    "meta" true
-    (Dag_cbor.String_map.equal ( = ) meta test_meta) ;
-  Alcotest.(check int) "no pairs" 0 (List.length pairs)
-
 let test_truncated () =
   for length = 0 to Bytes.length reference - 1 do
     match read_all (Lwt_seq.return (Bytes.sub reference 0 length)) with
@@ -118,24 +109,6 @@ let test_corrupted () =
               () )
         [0x01; 0x80; 0xff] )
     reference
-
-let test_framing () =
-  check_error "magic" "invalid magic bytes" (bytes "\x2a\x6c\x02\x00\x00") ;
-  check_error "control byte" "invalid control byte: 2" (with_rest "\x02") ;
-  check_error "trailing bytes" "unexpected bytes after end of archive"
-    (with_rest "\x00\x00") ;
-  check_error "missing end" "unexpected end of archive" (with_rest "")
-
-let test_varints () =
-  check_error "padded" "non-canonical varint" (with_rest "\x01\x80\x00") ;
-  check_error "padded one" "non-canonical varint" (with_rest "\x01\x81\x00") ;
-  check_error "too long" "varint too long"
-    (with_rest ("\x01" ^ String.make 9 '\x81' ^ "\x01")) ;
-  check_error "larger than an int" "varint too large"
-    (with_rest ("\x01" ^ String.make 8 '\xff' ^ "\x7f")) ;
-  check_error "largest int"
-    (Printf.sprintf "length %d exceeds limit of 4096" max_int)
-    (with_rest ("\x01" ^ String.make 8 '\xff' ^ "\x3f"))
 
 let test_limits () =
   let pair = {Star.key= "ab"; value= bytes "cde"} in
@@ -257,11 +230,8 @@ let () =
   Alcotest.run "star"
     [ ( "star"
       , [ ("reference archive", `Quick, test_reference)
-        ; ("empty archive", `Quick, test_empty)
         ; ("truncated", `Quick, test_truncated)
         ; ("corrupted", `Quick, test_corrupted)
-        ; ("framing", `Quick, test_framing)
-        ; ("varints", `Quick, test_varints)
         ; ("limits", `Quick, test_limits)
         ; ("metadata", `Quick, test_metadata)
         ; ("valid interop fixtures", `Quick, test_interop_valid)

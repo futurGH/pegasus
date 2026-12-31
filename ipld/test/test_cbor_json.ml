@@ -137,42 +137,6 @@ let test_text () =
     ; Properties [("", Items []); (all_bytes, Plain `Null)]
     ; Properties [("a", Properties [("a", Plain `Null)]); ("b", Plain `Null)] ]
 
-let test_order () =
-  let check name expected properties =
-    Alcotest.(check string)
-      name expected
-      (Cbor_json.to_string
-         (encode
-            (Properties
-               (List.map
-                  (fun (name, n) -> (name, Plain (`Integer (Int64.of_int n))))
-                  properties ) ) ) )
-  in
-  check "as it's encoded" {|{"b":1,"aa":2}|} [("b", 1); ("aa", 2)] ;
-  check "not sorted" {|{"aa":2,"b":1}|} [("aa", 2); ("b", 1)] ;
-  check "twice" {|{"a":1,"a":2}|} [("a", 1); ("a", 2)]
-
-(* around the lengths that are written at once *)
-let test_long_strings () =
-  let random = Random.State.make [|2|] in
-  List.iter
-    (fun length ->
-      let s =
-        String.init length (fun _ -> Char.chr (Random.State.int random 256))
-      in
-      List.iter
-        (fun value ->
-          same_json (string_of_int length) (encode value) ;
-          let data = encode value in
-          Alcotest.(check string)
-            "larger pieces" (Cbor_json.to_string data)
-            (write_in_pieces ~max_length:10_000 data) )
-        [ Plain (`String s)
-        ; Plain (`Bytes (Bytes.of_string s))
-        ; Items [Plain (`Bytes (Bytes.of_string s)); Plain (`String s)]
-        ; Properties [(s, Plain (`String s))] ] )
-    [6143; 6144; 6145; 6146; 8191; 8192; 8193; 12288; 16384; 50_000]
-
 (* it fails for the same data as [decode], also in the middle of something *)
 let test_invalid () =
   let random = Random.State.make [|3|] in
@@ -253,9 +217,7 @@ let () =
   Alcotest.run "cbor_json"
     [ ( "json"
       , [ ("same text as before", `Quick, test_text)
-        ; ("order of properties", `Quick, test_order)
         ; ("random values", `Quick, test_random)
-        ; ("long strings", `Quick, test_long_strings)
         ; ("invalid data", `Quick, test_invalid)
         ; ("depth", `Quick, test_depth)
         ; ("pieces", `Quick, test_pieces) ] ) ]

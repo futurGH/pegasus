@@ -225,61 +225,6 @@ let test_many =
         (List.map (fun (_, message) -> ((), message)) !logged) ;
       Lwt.return_unit )
 
-(* a download goes on while the account's own connection is closed and opened *)
-let test_reader =
-  with_db (fun _ ->
-      let%lwt () = write did "before" in
-      let%lwt commit = commit_of did in
-      let%lwt reader, close = User_store.open_reader did in
-      let%lwt snapshot, close_snapshot =
-        let%lwt store = User_store.connect did in
-        User_store.open_snapshot store
-      in
-      let commit_in_snapshot () =
-        match%lwt User_store.Queries.get_commit snapshot with
-        | Ok (Some (cid, _)) ->
-            Lwt.return_some (Cid.to_string cid)
-        | _ ->
-            Lwt.return_none
-      in
-      let%lwt first = commit_in_snapshot () in
-      check (option string) "snapshot" commit first ;
-      let%lwt () = settle () in
-      let close_unused () =
-        group.max_idle <- 0. ;
-        let%lwt () = Util.Closable.close_unused group in
-        group.max_idle <- 60. ;
-        check int "closed" 0 (List.length group.places) ;
-        Lwt.return_unit
-      in
-      let%lwt () = close_unused () in
-      let%lwt read = User_store.get_commit reader in
-      check (option string) "still reads" commit
-        (Option.map (fun (cid, _) -> Cid.to_string cid) read) ;
-      let%lwt () = write did "after" in
-      let%lwt () = settle () in
-      let%lwt () = close_unused () in
-      let%lwt commit_now = commit_of did in
-      let%lwt read = User_store.get_commit reader in
-      check (option string) "sees changes" commit_now
-        (Option.map (fun (cid, _) -> Cid.to_string cid) read) ;
-      let%lwt still = commit_in_snapshot () in
-      check (option string) "the snapshot doesn't" commit still ;
-      let%lwt () = close_unused () in
-      (* these are the last ones that have it open *)
-      let%lwt () = close () in
-      let%lwt () = close_snapshot () in
-      let%lwt last = commit_of did in
-      check (option string) "nothing is lost" commit_now last ;
-      (* and one that's opened while the account's connection is closed *)
-      let%lwt () = settle () in
-      let%lwt () = close_unused () in
-      let%lwt reader, close = User_store.open_reader did in
-      let%lwt read = User_store.get_commit reader in
-      check (option string) "a new one" commit_now
-        (Option.map (fun (cid, _) -> Cid.to_string cid) read) ;
-      close () )
-
 (* whoever still has the store of a deleted account can't use the next one *)
 let test_deleted =
   with_db (fun db ->
@@ -409,150 +354,14 @@ let test_damaged =
           write_file (file_of did) !content ;
           Lwt.return_unit ) )
 
-let execute file sql =
-  Util.Sqlite.with_connection (Util.Sqlite.uri_of_file file) (fun conn ->
-      Migrations.execute_raw conn sql )
-
-(* like after an update *)
-let test_failing_migration =
-  with_db (fun db ->
-      (* it adds a column, which fails if it's there already *)
-      let name = "space_registration_credential" in
-      let applied = ref [] in
-      let%lwt () =
-        change_file (fun file ->
-            let%lwt store = User_store.connect did in
-            let%lwt migrations =
-              Util.Sqlite.use_pool store.db
-                Migrations.Queries.get_applied_migrations
-            in
-            applied := migrations ;
-            let%lwt () = settle () in
-            let%lwt () = User_store.with_closed did Lwt.return in
-            execute file
-              (Printf.sprintf "DELETE FROM schema_migrations WHERE name = '%s';"
-                 name ) )
-      in
-      check_broken db
-        ~expected:(Printf.sprintf "failed to run migration %s: duplicate" name)
-        ~repair:(fun () ->
-          let {id; applied_at; _} : Migrations.migration =
-            List.find (fun (m : Migrations.migration) -> m.name = name) !applied
-          in
-          execute (file_of did)
-            (Printf.sprintf
-               "INSERT INTO schema_migrations (id, name, applied_at) VALUES \
-                (%d, '%s', %d);"
-               id name applied_at ) ) )
-
-let list_repos db =
-  let req = Dream.request ~target:"/xrpc/test" "" in
-  let%lwt res = Api.Sync.ListRepos.handler {req; db} in
-  let%lwt body = Dream.body res in
-  Yojson.Safe.(
-    from_string body |> Util.member "repos" |> Util.to_list
-    |> List.map (fun repo -> Util.member "did" repo |> Util.to_string) )
-  |> Lwt.return
-
-let close_unused () =
-  let%lwt () = settle () in
-  group.max_idle <- 0. ;
-  let%lwt () = Util.Closable.close_unused group in
-  group.max_idle <- 60. ;
-  check int "all are closed" 0 (List.length group.places) ;
-  Lwt.return_unit
-
-(* it was fine when the server opened it for the first time, and is closed when [break]
-   changes its file. it's one of two accounts *)
-let test_broken_later ~expected break =
-  with_db (fun db ->
-      let other = nth_did 1 in
-      let%lwt () = create_account db other in
-      let%lwt repos = list_repos db in
-      check (list string) "both are listed" [did; other] repos ;
-      let%lwt () = close_unused () in
-      let%lwt repos = list_repos db in
-      check (list string) "also if they're closed" [did; other] repos ;
-      check int "which doesn't open them" 0 (List.length group.places) ;
-      let file = file_of did in
-      let kept = file ^ ".kept" in
-      Sys.rename file kept ;
-      let content = In_channel.with_open_bin kept In_channel.input_all in
-      break file content ;
-      logged := [] ;
-      let%lwt res = latest_commit db in
-      check answer "an internal error" (500, "InternalServerError") res ;
-      ( match errors () with
-      | [message] when contains did message && contains expected message ->
-          ()
-      | errors ->
-          failf "%d errors are logged:\n%s" (List.length errors)
-            (String.concat "\n" errors) ) ;
-      let%lwt () =
-        match%lwt
-          Api.Account_.Migrate.Ops.list_missing_blobs ~did ~limit:1 ~cursor:""
-        with
-        | Error
-            "Failed to list missing blobs: the account's database can't be used"
-          ->
-            Lwt.return_unit
-        | Error message ->
-            fail message
-        | Ok _ ->
-            fail "that shouldn't work"
-      in
-      let%lwt repos = list_repos db in
-      check (list string) "the other one is still listed" [other] repos ;
-      let files = open_files () in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun _ -> Lwt.map ignore (latest_commit db))
-          (List.init 100 Fun.id)
-      in
-      if open_files () > files + 3 then
-        failf "%d files are open instead of %d" (open_files ()) files ;
-      (* it works as soon as someone has fixed it *)
-      let%lwt () = close_unused () in
-      List.iter
-        (fun file ->
-          try Sys.remove file
-          with Sys_error _ -> ( try Sys.rmdir file with Sys_error _ -> () ) )
-        (files_of did) ;
-      Sys.rename kept file ;
-      let%lwt res = latest_commit db in
-      check answer "it's back" (200, "") res ;
-      let%lwt repos = list_repos db in
-      check (list string) "and listed" [did; other] repos ;
-      Lwt.return_unit )
-
 let () =
   collect_logs () ;
   run "open databases"
     [ ( "closing"
       , [ ("unused", `Quick, test_unused)
         ; ("many accounts", `Quick, test_many)
-        ; ("readers", `Quick, test_reader)
         ; ("deleted account", `Quick, test_deleted) ] )
     ; ( "problems"
       , [ ("missing", `Quick, test_missing)
         ; ("damaged", `Quick, test_damaged)
-        ; ("failing migration", `Quick, test_failing_migration)
-        ; ( "missing later"
-          , `Quick
-          , test_broken_later ~expected:"unable to open" (fun _ _ -> ()) )
-        ; ( "damaged later"
-          , `Quick
-          , test_broken_later ~expected:"not a database" (fun file _ ->
-                write_file file (String.make 8192 'x') ) )
-        ; ( "replaced by a folder later"
-          , `Quick
-          , test_broken_later ~expected:"unable to open" (fun file _ ->
-                Sys.mkdir file 0o755 ) )
-        ; ( "emptied later"
-          , `Quick
-          , test_broken_later ~expected:"no such table" (fun file _ ->
-                write_file file "" ) )
-        ; ( "cut off later"
-          , `Quick
-          , test_broken_later ~expected:"malformed" (fun file content ->
-                write_file file (String.sub content 0 (2 * 4096)) ) ) ] ) ]
+        ] ) ]

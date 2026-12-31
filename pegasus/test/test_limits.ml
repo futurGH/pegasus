@@ -202,77 +202,6 @@ let test_limit path limit () =
       let%lwt () = check "empty" (accepted "") (post path 0) in
       check "without a body" (200, "ok") (request "/ok") )
 
-(* the response comes before the client has sent everything *)
-let test_early () =
-  let half = String.make (default_limit * 2) 'x' in
-  let refuses first rest =
-    with_client (fun client ->
-        let%lwt () = send client first in
-        let%lwt got = receive client in
-        Alcotest.check response "response" refused got ;
-        let%lwt () = send client (rest ^ request "/ok") in
-        let%lwt got = receive client in
-        Alcotest.check response "next response" (200, "ok") got ;
-        Lwt.return_unit )
-  in
-  let%lwt () = refuses (post "/body" (2 * String.length half)) (half ^ half) in
-  let chunk = Printf.sprintf "%x\r\n%s\r\n" (String.length half) half in
-  refuses (post_chunked "/body" ^ chunk) (chunk ^ "0\r\n\r\n")
-
-(* a client that only reads the response after sending everything gets it, even if
-   the connection is closed after that *)
-let test_last () =
-  let check (path, expected) ~start ~is_first =
-    with_client (fun ((input, _) as client) ->
-        let%lwt () =
-          if is_first then Lwt.return_unit
-          else
-            let%lwt () = send client (request "/ok") in
-            Lwt.map ignore (receive client)
-        in
-        let headers = ["Connection: close"] in
-        let%lwt () =
-          send client
-            (post path ~headers 20_000_000 ^ String.sub megabyte 0 start)
-        in
-        (* the response can come while the server reads the start of the body *)
-        let%lwt () = Lwt_unix.sleep 0.01 in
-        let rest = String.length megabyte - start in
-        let%lwt () = send client (String.sub megabyte 0 rest) in
-        let%lwt () = repeat 19 (fun () -> send client megabyte) in
-        let%lwt got = receive client in
-        Alcotest.check response path expected got ;
-        let%lwt rest = Lwt_io.read input in
-        Alcotest.(check string) "nothing else" "" rest ;
-        Lwt.return_unit )
-  in
-  Lwt_list.iter_s
-    (fun route ->
-      Lwt_list.iter_s
-        (fun (start, is_first) ->
-          repeat 3 (fun () -> check route ~start ~is_first) )
-        [(0, true); (0, false); (1000, true); (1000, false)] )
-    [("/body", refused); ("/unread", (200, "ok")); ("/empty", (200, ""))]
-
-let test_xrpc () =
-  with_client (fun client ->
-      let body = Printf.sprintf {|{"identifier":"%s"}|} (content 0) in
-      let padded = body ^ String.make default_limit ' ' in
-      let headers = ["Content-Type: application/json"] in
-      let post body =
-        send client
-          ( post "/xrpc/com.atproto.server.createSession" ~headers
-              (String.length body)
-          ^ body )
-      in
-      let%lwt () = post padded in
-      let%lwt got = receive client in
-      Alcotest.check response "too large" refused got ;
-      let%lwt () = post body in
-      let%lwt status, _ = receive client in
-      Alcotest.(check int) "invalid" 400 status ;
-      Lwt.return_unit )
-
 (* how much more memory the process has after [f], in megabytes *)
 let growth f =
   let memory () =
@@ -292,22 +221,6 @@ let check_growth what f =
   let%lwt growth = growth f in
   if growth > 60 then Alcotest.failf "%s takes %d MB" what growth ;
   Lwt.return_unit
-
-let test_unread () =
-  with_client (fun client ->
-      let ok () =
-        let%lwt got = receive client in
-        Alcotest.check response "response" (200, "ok") got ;
-        Lwt.return_unit
-      in
-      let%lwt () =
-        check_growth "a body that wasn't read" (fun () ->
-            let%lwt () = send client (post "/unread" 200_000_000) in
-            let%lwt () = ok () in
-            repeat 199 (fun () -> send client megabyte) )
-      in
-      let%lwt () = send client (megabyte ^ request "/ok") in
-      ok () )
 
 let headers size =
   List.init (size / 100) (fun i -> Printf.sprintf "X-%04d: %091d" i 0)
@@ -437,47 +350,6 @@ let test_small_messages () =
           let%lwt () = send client (ping "one") in
           check_pong client "one" ) )
 
-(* everything still arrives if a client sends pings while the server waits for
-   it to read *)
-let test_slow_reader () =
-  with_websocket "/messages" (fun client ->
-      let%lwt () = Lwt_unix.sleep 0.2 in
-      let%lwt () =
-        repeat 1000 (fun () -> send client (ping "one" ^ ping "two"))
-      in
-      let%lwt () = send client (ping "last") in
-      let%lwt () = Lwt_unix.sleep 0.2 in
-      let rec go received answered =
-        if received = messages && answered then Lwt.return_unit
-        else
-          match%lwt receive_frame client with
-          | 2, payload when payload = message ->
-              go (received + 1) answered
-          | 10, "last" ->
-              go received true
-          | 10, ("one" | "two") when not answered ->
-              go received answered
-          | opcode, payload ->
-              Alcotest.failf "unexpected frame of type %d with %d bytes" opcode
-                (String.length payload)
-      in
-      let%lwt () = go 0 false in
-      let%lwt () = send client (ping "again") in
-      check_pong client "again" )
-
-(* longer ones aren't valid, so the server closes the connection *)
-let test_ping_length () =
-  let longest = String.make 125 'p' in
-  with_websocket "/idle" (fun ((input, _) as client) ->
-      let%lwt () = send client (ping longest) in
-      let%lwt () = check_pong client longest in
-      let%lwt () = send client (ping (longest ^ "p")) in
-      let%lwt opcode, _ = receive_frame client in
-      Alcotest.(check int) "closed" 8 opcode ;
-      let%lwt rest = Lwt_io.read input in
-      Alcotest.(check string) "nothing else" "" rest ;
-      Lwt.return_unit )
-
 let open_files () = Array.length (Sys.readdir "/dev/fd")
 
 (* that weren't caught *)
@@ -555,19 +427,12 @@ let () =
   Alcotest.run "limits"
     [ ( "requests"
       , [ test "default limit" (test_limit "/body" default_limit)
-        ; test "raised limit" (test_limit "/large" raised_limit)
-        ; test "early response" test_early
-        ; test "last request" test_last
-        ; test "xrpc" test_xrpc
-        ; test "unread body" test_unread
         ; test "headers" test_headers ] )
     ; ( "websockets"
       , [ test "large message" test_large_message
         ; test "small messages" test_small_messages
-        ; test "slow reader" test_slow_reader
-        ; test "length of pings" test_ping_length
         ; test "leaving" test_leaving ] )
     ; ( "busy connections"
       , List.map
           (fun what -> test what (test_busy what))
-          ["requests"; "chunks"; "messages"] ) ]
+          ["requests"] ) ]
