@@ -134,10 +134,9 @@ let check_unfinished (state : t) db :
     when state.deactivated_at <> None && state.deactivated_at <> deactivated_at
     ->
       Lwt.return_error
-        "Your account on this PDS has changed since you started migrating it \
-         in this browser, for example because the migration was started again \
-         in another browser. If it was, please continue there. Otherwise, \
-         start over here."
+        "Your account on this PDS changed after you started migrating it in \
+         this browser. If you started the migration again in another browser, \
+         continue there; otherwise, start over here."
   | Some actor ->
       Lwt.return_ok actor
 

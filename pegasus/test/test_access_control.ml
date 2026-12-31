@@ -986,7 +986,8 @@ let test_migration_without_proof db =
   check bool "explained to the user" true
     ( match result with
     | Error message ->
-        String.starts_with ~prefix:"We couldn't confirm" message
+        String.starts_with ~prefix:"Failed to verify that this account is yours"
+          message
     | Ok _ ->
         false ) ;
   let%lwt actor = Data_store.get_actor_by_identifier new_did db in

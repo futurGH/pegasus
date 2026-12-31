@@ -384,7 +384,7 @@ let test_describe_space () =
       , [ "See everything in every space of this kind that you're in, \
            including what other members post"
         ; "Create your records in every space of this kind that you're in or \
-           that lets anyone post" ] ) ]
+           that anyone can post to" ] ) ]
     "space:com.example.bookmarks?authority=*&action=read&action=create" ;
   (* managing someone else's space is always refused, so it isn't listed *)
   shows "one space"
@@ -410,7 +410,7 @@ let test_describe_space () =
       , [ "See everything in every space of this kind that you're in, \
            including what other members post"
         ; "Create and delete your records in every space of this kind that \
-           you're in or that lets anyone post, in these collections: | \
+           you're in or that anyone can post to, in these collections: | \
            com.example.x" ] ) ]
     "space:com.atmoboards.forum?authority=*&action=read \
      space:com.atmoboards.forum?authority=*&action=read_self \
@@ -421,29 +421,26 @@ let test_describe_space () =
       , [ "See everything in every space that you're in, including what other \
            members post"
         ; "Create, update, and delete your records in every space that you're \
-           in or that lets anyone post, in any collection"
-        ; "Create new spaces"
+           in or that anyone can post to, in any collection"
+        ; "Create spaces"
         ; "Change the settings and members of every space that you own"
-        ; "Permanently delete every space that you own, with everything in it"
-        ] ) ]
+        ; "Delete every space that you own, with everything in it" ] ) ]
     ~warning:
-      "Only authorize this app if you fully trust it. It will have this access \
-       to every kind of space, including kinds that don't exist yet. It will \
-       be able to see what other members post in all of them. Spaces that it \
-       deletes can't be recovered."
+      "Only authorize this app if you fully trust it. Its access covers every \
+       kind of space, including kinds that don't exist yet. It can see what \
+       other members post in all of them. Deleted spaces can't be recovered."
     "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete" ;
   shows "managing, with two scopes"
     [ ( "Forum"
       , [ "See what you've posted in every space of this kind that you own, \
            and who is in them, but not what other members post"
-        ; "Permanently delete every space of this kind that you own, with \
-           everything in it"
+        ; "Delete every space of this kind that you own, with everything in it"
         ; "See what you've posted in every space of this kind that you're in, \
            and who is in the ones you own, but not what other members post" ] )
     ]
     ~warning:
-      "Only authorize this app if you fully trust it. Spaces that it deletes \
-       can't be recovered."
+      "Only authorize this app if you fully trust it. Deleted spaces can't be \
+       recovered."
     "space:com.atmoboards.forum?authority=*&action=read_self&manage=delete \
      space:com.atmoboards.forum?action=read_self&manage=delete" ;
   shows "only adding"
@@ -451,8 +448,8 @@ let test_describe_space () =
       , ["Create your records in every space that you own, in any collection"]
       ) ]
     ~warning:
-      "Only authorize this app if you fully trust it. It will have this access \
-       to every kind of space, including kinds that don't exist yet."
+      "Only authorize this app if you fully trust it. Its access covers every \
+       kind of space, including kinds that don't exist yet."
     "space:*?collection=*&action=create" ;
   shows "any type grants no writes by default" []
     "space:*?authority=*&action=create"
@@ -488,9 +485,8 @@ let test_space_limits () =
       check (list string) "not listed" [] collections ;
       check (option string) "counted"
         (Some
-           "This covers 101 collections, which are too many to list. \
-            atmoboards.com can change them, and the app's access will change \
-            with them." )
+           "This covers 101 collections, too many to list. atmoboards.com can \
+            change them, and the app's access will change with them." )
         note
   | _ ->
       fail "expected one space" ) ;

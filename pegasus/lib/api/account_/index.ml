@@ -5,6 +5,25 @@ let has_valid_email_change_code (actor : Data_store.Types.actor) db =
   | None ->
       Lwt.return_false
 
+(* what someone tried to do on this page when it was for another account, for the
+   message about that. [name] is that account's *)
+let describe_action action name =
+  match action with
+  | "save" ->
+      "update " ^ name ^ "'s handle"
+  | "reactivate" ->
+      "reactivate " ^ name
+  | "deactivate" ->
+      "deactivate " ^ name
+  | "request_delete" | "confirm_delete" ->
+      "delete " ^ name
+  | "request_email_change" | "confirm_email_change" ->
+      "change " ^ name ^ "'s email address"
+  | "request_email_confirmation" | "confirm_email_confirmation" ->
+      "confirm " ^ name ^ "'s email address"
+  | _ ->
+      "make this change for " ^ name
+
 let get_handler =
   Xrpc.handler (fun ctx ->
       match%lwt Session.Raw.get_current_did ctx.req with
@@ -38,6 +57,10 @@ let get_handler =
                 Auth_code.is_pending ~purpose:Delete_account ~did ctx.db
               in
               let%lwt spaces = Space.Store.count_own_spaces did in
+              let%lwt error =
+                Session.get_page_error ~describe_action ~current:current_user
+                  ~logged_in:logged_in_users ctx.req ctx.db
+              in
               Util.Html.render_page ~title:"Account"
                 (module Frontend.AccountPage)
                 ~props:
@@ -54,7 +77,7 @@ let get_handler =
                   ; pending_email
                   ; delete_pending
                   ; spaces
-                  ; error= Session.get_page_error ctx.req
+                  ; error
                   ; success= None } ) )
 
 (* the page's dialogs show this as their error *)
@@ -152,9 +175,21 @@ let post_handler =
               in
               match Session.check_form ~did form with
               | `Wrong_page ->
-                  (* the page's scripts only look at the status *)
-                  render_page ~status:`Conflict ~error:Session.wrong_page_error
-                    ()
+                  let page_did = Session.find_in_form "did" form in
+                  let%lwt error =
+                    Session.find_wrong_page_error ~describe_action ?action
+                      ?page_did ~current:current_user ~logged_in:logged_in_users
+                      ctx.db
+                  in
+                  (* the dialogs' scripts only look at the status, and load the
+                     page again, which shows this *)
+                  let%lwt () =
+                    if is_from_dialog action then
+                      Session.remember_wrong_page ?action ?did:page_did ctx.req
+                        ctx.db
+                    else Lwt.return_unit
+                  in
+                  render_page ~status:`Conflict ~error ()
               | `Ok fields -> (
                 match action with
                 | Some "save" -> (
@@ -194,10 +229,9 @@ let post_handler =
                       render_page
                         ~error:
                           (Printf.sprintf
-                             "Your account wasn't reactivated, because it has \
-                              no repository on this PDS yet. To migrate it \
-                              here from another PDS, use the migration page: \
-                              %s/account/migrate"
+                             "Failed to reactivate account. It has no \
+                              repository on this PDS yet. To migrate it here, \
+                              go to %s/account/migrate"
                              Env.host_endpoint )
                         () )
                 | Some "deactivate" ->
@@ -332,6 +366,6 @@ let post_handler =
               | _ ->
                   render_page
                     ~error:
-                      "That page was out of date, so nothing was changed. \
+                      "This page was out of date, so nothing was changed. \
                        Please try again."
                     () ) ) )

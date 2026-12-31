@@ -25,8 +25,8 @@ let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
         Log.warn (fun log ->
             log "migration %s: failed to look up its keys: %s" did e ) ;
         Lwt.return_error
-          "We couldn't look up your account in the PLC directory. Try again in \
-           a few minutes." )
+          "Failed to look up your account in the PLC directory. Try again in a \
+           few minutes." )
 
 (* whether an active account is only waiting for its move. tools can activate one before its
    identity points here, and the owner might not have a way to sign in to it. a did:web can
@@ -59,8 +59,7 @@ let create_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
           log "migration: could not verify ownership of %s: %s" did
             (Printexc.to_string exn) ) ;
       Lwt.return_error
-        "We couldn't confirm with your current PDS that this account is yours. \
-         Please try again in a moment."
+        "Failed to verify that this account is yours. Try again in a moment."
   in
   match verified with
   | Error e ->
@@ -81,9 +80,9 @@ let create_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
             Lwt.return_error resumable
         | Ok false ->
             Lwt.return_error
-              "Your account is still active on this PDS from when it was here \
-               before. Sign in here, deactivate it on your account page, and \
-               then start the migration again."
+              "Your account from before is still active on this PDS. Sign in, \
+               deactivate it on your account page, and start the migration \
+               again."
         | Error e ->
             Lwt.return_error e )
       | None -> (
@@ -129,7 +128,7 @@ let create_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
                 | Error _ ->
                     Lwt.return_error
                       "Another account with this handle or email address was \
-                       just created. Please try again."
+                       just created. Try again."
                 | Ok signing_key ->
                     let%lwt _ =
                       Sequencer.sequence_identity db ~did ~handle ()
@@ -272,12 +271,13 @@ let check_unfinished (state : State.t) db =
                   log "migration %s: failed to create the database: %s"
                     state.did (Printexc.to_string exn) ) ;
               Lwt.return_error
-                "This PDS can't save your data right now. Please try again \
-                 later, or contact its administrator." ) )
+                "This PDS can't save your data right now. Try again later, or \
+                 contact its administrator." ) )
 
 (* makes the repo that's here the same as the one on the old PDS, unless the person
-   chose to keep it. [pds] is what the person calls the old PDS at this point *)
-let sync_repo ?signing_keys:keys ?(pds = "current PDS") ~address
+   chose to keep it. [pds] is what the person calls the old PDS at this point, and
+   [what] is for Remote.fetch_repo *)
+let sync_repo ?signing_keys:keys ?(pds = "current PDS") ?what ~address
     (state : State.t) client db : (sync_result, sync_error) Lwt_result.t =
   let did = state.did in
   let signing_keys =
@@ -298,8 +298,7 @@ let sync_repo ?signing_keys:keys ?(pds = "current PDS") ~address
     | Some imported when commit.rev < imported ->
         failwith
           (Printf.sprintf
-             "your %s sent an older copy than it did before. Please try again \
-              in a moment."
+             "your %s sent an older copy than before. Try again in a moment."
              pds )
     | _ ->
         () ) ;
@@ -315,7 +314,7 @@ let sync_repo ?signing_keys:keys ?(pds = "current PDS") ~address
   let import () =
     Turns.take repo_imports ~address
     @@ fun () ->
-    match%lwt Remote.fetch_repo ~pds ~did client with
+    match%lwt Remote.fetch_repo ~pds ?what ~did client with
     | Error e ->
         Lwt.return_error (Failed e)
     | Ok (car_stream, close) -> (
@@ -659,7 +658,7 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
         else
           Lwt.return_error
             "Your account is also being migrated in another tab or browser. \
-             Please close this page everywhere else, and try again."
+             Close this page everywhere else and try again."
       in
       let%lwt renewed =
         if has_lived_here then

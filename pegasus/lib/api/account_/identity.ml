@@ -80,7 +80,7 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
     when not (Plc.can_sign_next ~rotation_keys) ->
       Lwt.return_error
         ( `Bad_Request
-        , "Nothing was changed. "
+        , "Failed to submit operation. "
           ^ String.capitalize_ascii Plc.cannot_sign_next
           ^ "." )
   | Ok latest -> (
@@ -110,10 +110,10 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
             (* it could have been published after they opened the page *)
             Lwt.return_error
               ( `Bad_Request
-              , "Nothing was changed, because the operation leaves out the key \
-                 for spaces (atproto_kem), which is in your DID document now. \
-                 This PDS needs that key, so it can't be removed. Reload this \
-                 page to get the key back, then make your changes again." )
+              , "Failed to submit operation. It leaves out the key for spaces \
+                 (atproto_kem), which is now in your DID document and can't be \
+                 removed. Reload this page to get the key back, then make your \
+                 changes again." )
         | Error e ->
             Lwt.return_error (`Bad_Request, e)
         | Ok () -> (
@@ -125,10 +125,10 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
           | Error ((409 | 412), _) ->
               Lwt.return_error
                 ( `Conflict
-                , "Nothing was changed, because your identity was updated \
-                   somewhere else at the same time. This operation would \
-                   replace that update, so check it in the PLC directory \
-                   before you try again." )
+                , "Failed to submit operation. Your identity was updated \
+                   elsewhere at the same time, and this operation would \
+                   replace that update. Check it in the PLC directory before \
+                   you try again." )
           | Error (_status, msg) ->
               Lwt.return_error
                 (`Bad_Request, "The PLC directory returned an error: " ^ msg) )
@@ -154,19 +154,34 @@ let post_handler =
           else
             match Session.check_form ~did form with
             | `Wrong_page ->
+                (* this page stays open, with what they wrote. its switcher has
+                   this page's account selected, so they can't switch back here *)
+                let%lwt current_user, logged_in =
+                  Session.list_logged_in_actors ctx.req ctx.db
+                in
+                let%lwt other =
+                  match Session.find_in_form "did" form with
+                  | Some page_did when page_did <> did ->
+                      Session.find_other_account ~logged_in page_did ctx.db
+                      |> Lwt.map Option.some
+                  | _ ->
+                      Lwt.return_none
+                in
+                let error =
+                  Session.describe_wrong_page ?other
+                    ~action:(fun name -> "submit this operation for " ^ name)
+                    ~rest:
+                      " in another tab, then try again here. Reloading this \
+                       page will lose your changes"
+                    ?current:
+                      (Option.map
+                         (fun (user : Session.actor) -> user.handle)
+                         current_user )
+                    ()
+                in
                 Dream.json ~status:`Conflict
                   (Yojson.Safe.to_string
-                     (post_response_to_yojson
-                        { error=
-                            Some
-                              "Nothing was changed, because this page is for \
-                               another account, not the one you're using now. \
-                               In another tab, switch back to this page's \
-                               account, or sign in to it again if it isn't \
-                               listed, then submit again here. If you reload \
-                               this page instead, it will show the account \
-                               you're using now, and your changes here will be \
-                               lost." } ) )
+                     (post_response_to_yojson {error= Some error}) )
             | `Ok fields -> (
                 let action = List.assoc_opt "action" fields in
                 match action with

@@ -21,9 +21,9 @@ exception Interrupted of exn
 let failed ?(is_temporary = false) reason = Failed {reason; is_temporary}
 
 let signed_out =
-  "Your current PDS has signed you out. To sign in again, use \"Cancel \
-   migration\" and start the migration again. Nothing on either PDS will be \
-   undone, and the migration will continue from where it stopped."
+  "You've been signed out of your current PDS. To sign in again, cancel the \
+   migration and start it again. Cancelling undoes nothing, and the migration \
+   will continue where it stopped."
 
 let describe client (exn : exn) : error =
   let log_warning () =
@@ -53,33 +53,34 @@ let describe client (exn : exn) : error =
       in
       match said with
       | Some said ->
-          failed (Printf.sprintf "Your current PDS says: \"%s\"" said)
+          let said =
+            if String.ends_with ~suffix:"." said then
+              String.sub said 0 (String.length said - 1)
+            else said
+          in
+          failed (Printf.sprintf "Your current PDS returned: \"%s\"." said)
       | None ->
           failed ~is_temporary
-            (Printf.sprintf "Your current PDS answered with an error (%d)."
-               status ) )
+            (Printf.sprintf "Your current PDS returned HTTP %d." status) )
   | Hermes.Xrpc_error _ | Interrupted _ | Lwt_unix.Timeout ->
       log_warning () ;
-      failed ~is_temporary:true "We couldn't reach your current PDS."
+      failed ~is_temporary:true "Your current PDS couldn't be reached."
   | Refused reason ->
       failed reason
   | Too_slow ->
-      failed "Your current PDS took too long to send the space."
+      failed "Your current PDS sent the space too slowly."
   | Star.Parse_error _ ->
       log_warning () ;
       (* the connection can have been cut *)
       failed ~is_temporary:true
-        "Your current PDS sent an incomplete copy, or one that this PDS \
-         doesn't understand."
+        "Your current PDS sent an incomplete or unreadable copy."
   | Errors.InvalidRequestError ("UnsupportedPolicy", _) ->
       failed "This PDS doesn't support the space's settings for who can use it."
   | Errors.InvalidRequestError (_, reason) ->
       log_warning () ;
-      failed (Printf.sprintf "This PDS can't accept the space: %s." reason)
+      failed (Printf.sprintf "This PDS can't save the space: %s." reason)
   | Errors.InternalServerError ("NotReady", _) ->
-      failed
-        "This PDS is still updating your account's data, and can't save spaces \
-         until that's done. Try again later."
+      failed "This PDS is still updating your account's data. Try again later."
   | Rate_limiter.Rate_limit_exceeded _ ->
       failed ~is_temporary:true "This PDS is busy. Try again in a few minutes."
   | exn ->
@@ -143,7 +144,7 @@ let parse_listed
 let list_spaces ?(max_duration = !max_listing_duration) ~is_late client :
     (listing, error) Lwt_result.t =
   let not_understood () =
-    failed "Your current PDS sent something that we don't understand."
+    failed "Your current PDS returned an unexpected response."
   in
   let get_page cursor () =
     match%lwt
@@ -186,7 +187,7 @@ let list_spaces ?(max_duration = !max_listing_duration) ~is_late client :
               (failed
                  (Printf.sprintf
                     "Your current PDS lists more than %d spaces for your \
-                     account, and this PDS can't copy that many."
+                     account, more than this PDS can copy."
                     !max_spaces ) )
         | Some next when Hashtbl.mem cursors next || empty_pages >= 10 ->
             Lwt.return_error (not_understood ())
@@ -200,7 +201,7 @@ let list_spaces ?(max_duration = !max_listing_duration) ~is_late client :
   in
   try%lwt Lwt_unix.with_timeout max_duration (fun () -> go None)
   with Lwt_unix.Timeout ->
-    Lwt.return_error (failed "Your current PDS took too long to answer.")
+    Lwt.return_error (failed "Requests to your current PDS took too long.")
 
 (* in seconds, for the start of an answer *)
 let max_delay = ref 30.

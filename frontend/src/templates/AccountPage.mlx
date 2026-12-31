@@ -131,7 +131,7 @@ let[@react.component] make
       <p className>
         (string
            ( ( if deactivated then
-                 "Unless your account has migrated to another PDS, deleting it \
+                 "Unless you've migrated to another PDS, deleting your account \
                   will also delete "
                else "Deleting your account will also delete " )
            ^ owned ^ ", for everyone." ) )
@@ -333,9 +333,9 @@ let[@react.component] make
               </h2>
               <p className="text-mist-100 mb-4">
                 (string
-                   "If you delete your account, all of its data on this PDS \
-                    will be gone for good. If it has migrated to another PDS, \
-                    nothing there will change." )
+                   "Deleting your account will remove all its data for good. \
+                    If you've migrated to another PDS, this will not affect \
+                    data there." )
               </p>
               <div className="flex flex-row mt-2">deleteDialog</div>
             </section>
@@ -790,9 +790,9 @@ let[@react.component] make
                                 else begin
                                   let error =
                                     if Fetch.Response.status response = 413 then
-                                      "This backup is larger than this PDS \
-                                       allows for an import. The administrator \
-                                       of this PDS can raise the limit."
+                                      "Import failed. The backup is larger \
+                                       than this PDS allows; its administrator \
+                                       can raise the limit."
                                     else "Import failed. Please try again."
                                   in
                                   setImportError (fun _ -> Some error) ;

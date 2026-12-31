@@ -326,8 +326,8 @@ let test_sync db old_pds client =
   old_pds.failing <- ["com.atproto.sync.getRepo"] ;
   let%lwt _ =
     check_sync "unavailable" state
-      "We couldn't copy your repository. Your current PDS answered with an \
-       error (503). Try again in a few minutes."
+      "Failed to copy your repository. Your current PDS returned HTTP 503. Try \
+       again in a few minutes."
   in
   old_pds.failing <- [] ;
   let other_key, _ = Kleidos.K256.generate_keypair () in
@@ -355,7 +355,7 @@ let test_sync db old_pds client =
     check_sync "older than before" ~downloads:1
       {state with imported_rev= Some (Mist.Tid.now ())}
       "Failed to import repository: your current PDS sent an older copy than \
-       it did before. Please try again in a moment."
+       before. Try again in a moment."
   in
   let%lwt state = new_state db in
   let%lwt _ =
@@ -375,10 +375,9 @@ let test_active_account db old_pds client =
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt _ =
     check_sync "used since" state
-      "Your account on this PDS has changed since you started migrating it in \
-       this browser, for example because the migration was started again in \
-       another browser. If it was, please continue there. Otherwise, start \
-       over here."
+      "Your account on this PDS changed after you started migrating it in this \
+       browser. If you started the migration again in another browser, \
+       continue there; otherwise, start over here."
   in
   check_records "nothing is replaced" ["one"; "two"]
 
@@ -935,8 +934,8 @@ let test_never_lived_here db =
   Lwt.return_unit
 
 let another_browser =
-  "Your account is also being migrated in another tab or browser. Please close \
-   this page everywhere else, and try again."
+  "Your account is also being migrated in another tab or browser. Close this \
+   page everywhere else and try again."
 
 (* who has lived here is found out in between *)
 let test_continue_meanwhile db =
@@ -1140,17 +1139,16 @@ let test_activated_early db =
       in
       check "nobody knows" ("no answer", Some true) found ;
       let in_use =
-        ( "Your account is still active on this PDS from when it was here \
-           before. Sign in here, deactivate it on your account page, and then \
-           start the migration again."
+        ( "Your account from before is still active on this PDS. Sign in, \
+           deactivate it on your account page, and start the migration again."
         , Some true )
       in
       let%lwt found = start ~has_lived_here:yes () in
       check "is in use" in_use found ;
       let%lwt found = start ~ask:ask_directory () in
       check "the directory doesn't answer"
-        ( "We couldn't look up your account in the PLC directory. Try again in \
-           a few minutes."
+        ( "Failed to look up your account in the PLC directory. Try again in a \
+           few minutes."
         , Some true )
         found ;
       (* the operation that moved it here can have been undone, or not everyone knows
@@ -1174,8 +1172,7 @@ let test_activated_early db =
         start ~signing_key:(other, (module Kleidos.K256)) ~has_lived_here:no ()
       in
       check "somebody else"
-        ( "We couldn't confirm with your current PDS that this account is \
-           yours. Please try again in a moment."
+        ( "Failed to verify that this account is yours. Try again in a moment."
         , Some true )
         found ;
       let%lwt found = start ~has_lived_here:no () in
@@ -1229,9 +1226,9 @@ let test_unknown_spaces db =
       (pair bool (list string))
       "only says so"
       ( true
-      , [ "We couldn't find out if your account has spaces on your old PDS. \
+      , [ "Failed to check whether your account has spaces on your old PDS. \
            Spaces are where some apps keep what you post for certain people \
-           instead of everyone. If you've never used an app that uses spaces, \
+           instead of everyone. If you've never used an app with spaces, \
            nothing of yours is in one. If your account has spaces, they aren't \
            here, because this PDS doesn't have them turned on." ] )
       (is_complete, notices) ;
@@ -1266,8 +1263,8 @@ let test_unknown_spaces db =
       (pair bool (list string))
       "names it"
       ( false
-      , [ "1 space couldn't be copied completely from your old PDS: \
-           com.example.forum/one." ] )
+      , ["1 space wasn't fully copied from your old PDS: com.example.forum/one."]
+      )
       (is_complete, notices) ;
     Lwt.return_unit )
 

@@ -164,26 +164,165 @@ let check_form ~did = function
   | _ ->
       `Invalid
 
-(* shown on the page for the account that the browser uses now *)
+(* the first sentence of what's shown after something was sent from a page for another
+   account. it's on the page for the account that the browser uses now, or on the page
+   itself if that stays open *)
 let wrong_page_error =
-  "That page was for another account, so nothing was changed. This page is for \
-   the account you're using now. To make the change for the other account, \
-   switch to it first, or sign in to it again if it isn't listed."
+  "This page was signed in to a different account, so nothing was changed."
+
+(* the account that a page was for *)
+type other_account =
+  | Listed of string  (** its handle. it's still signed in to this browser *)
+  | Unlisted of string
+      (** its handle. it's no longer signed in to this browser *)
+  | Gone  (** it's no longer on this PDS *)
+
+(* [current] is the handle of the account that the browser uses now. [action] is what
+   someone tried to do, given the other account's name. [rest] goes after how to get
+   back to it *)
+let describe_wrong_page ?other
+    ?(action = fun name -> "make this change for " ^ name) ?(rest = "") ?current
+    () =
+  let current =
+    Option.fold current ~none:"" ~some:(fun handle ->
+        " You're now signed in to @" ^ handle ^ "." )
+  in
+  match other with
+  | Some Gone ->
+      Printf.sprintf "%s%s The other account is no longer on this PDS."
+        wrong_page_error current
+  | Some (Listed _ | Unlisted _) | None ->
+      let name, return =
+        match other with
+        | Some (Listed handle) ->
+            ("@" ^ handle, "switch back to it")
+        | Some (Unlisted handle) ->
+            ("@" ^ handle, "sign in to it again")
+        | Some Gone | None ->
+            ("the other account", "switch back to it")
+      in
+      Printf.sprintf "%s%s To %s, %s%s." wrong_page_error current (action name)
+        return rest
+
+(* the account that a page was for, if it's still here: its handle, and whether it's
+   still signed in to this browser *)
+let find_other_account ~(logged_in : actor list) did db =
+  match List.find_opt (fun (user : actor) -> user.did = did) logged_in with
+  | Some user ->
+      Lwt.return (Listed user.handle)
+  | None -> (
+    match%lwt Data_store.get_actor_by_identifier did db with
+    | Some ({did= found; handle; _} : Data_store.Types.actor) when found = did
+      ->
+        Lwt.return (Unlisted handle)
+    | _ ->
+        Lwt.return Gone )
+
+(* kept in place of the account that a page was for, when that's no longer here *)
+let gone_did = "-"
+
+(* the message, with the accounts in it. [describe_action] is the page's, for the
+   action that its form sent. [page_did] is the account that the page was for *)
+let find_wrong_page_error ?describe_action ?(action = "") ?page_did
+    ~(current : actor) ~logged_in db =
+  let%lwt other =
+    match page_did with
+    | Some did when did = gone_did ->
+        Lwt.return_some Gone
+    | Some did when did <> current.did ->
+        find_other_account ~logged_in did db |> Lwt.map Option.some
+    | _ ->
+        Lwt.return_none
+  in
+  Lwt.return
+    (describe_wrong_page ?other
+       ?action:(Option.map (fun describe -> describe action) describe_action)
+       ~current:current.handle () )
+
+(* what a page's form sent, for that message *)
+let find_in_form name = function
+  | `Ok fields ->
+      List.assoc_opt name fields
+  | _ ->
+      None
+
+(* what someone tried to do on a page for another account, kept for the page that's
+   loaded after it: the form's action, a space, and the account that the page was for *)
+let wrong_page_key = "pegasus.wrong_page"
+
+(* only an account that's here is kept, or [gone_did], and an action that's a name *)
+let remember_wrong_page ?action ?did req db =
+  let%lwt did =
+    match did with
+    | Some did -> (
+      match%lwt Data_store.get_actor_by_identifier did db with
+      | Some ({did= found; _} : Data_store.Types.actor) when found = did ->
+          Lwt.return found
+      | _ ->
+          Lwt.return gone_did )
+    | None ->
+        Lwt.return ""
+  in
+  let action =
+    match action with
+    | Some action
+      when String.length action <= 64
+           && String.for_all
+                (function 'a' .. 'z' | '_' -> true | _ -> false)
+                action ->
+        action
+    | _ ->
+        ""
+  in
+  Dream.set_session_field req wrong_page_key (action ^ " " ^ did)
+
+(* and forgets it *)
+let take_wrong_page req =
+  match Dream.session_field req wrong_page_key with
+  | None ->
+      Lwt.return ("", None)
+  | Some kept -> (
+      let%lwt () = Dream.drop_session_field req wrong_page_key in
+      match String.index_opt kept ' ' with
+      | Some i ->
+          let did = String.sub kept (i + 1) (String.length kept - i - 1) in
+          Lwt.return (String.sub kept 0 i, if did = "" then None else Some did)
+      | None ->
+          Lwt.return ("", None) )
 
 (* loads the page for the account that the browser uses now. the pages' scripts also
    do this *)
-let redirect_from_wrong_page req path =
+let redirect_from_wrong_page ?action ?did req db path =
+  let%lwt () = remember_wrong_page ?action ?did req db in
   Dream.redirect req (path ^ "?wrong_page=1")
 
-let get_page_error req =
-  Dream.query req "wrong_page" |> Option.map (fun _ -> wrong_page_error)
+(* for that page *)
+let get_page_error ?describe_action ~current ~logged_in req db =
+  match Dream.query req "wrong_page" with
+  | None ->
+      Lwt.return_none
+  | Some _ ->
+      let%lwt action, page_did = take_wrong_page req in
+      find_wrong_page_error ?describe_action ~action ?page_did ~current
+        ~logged_in db
+      |> Lwt.map Option.some
 
 (* for the requests that a page's scripts send, with its account in the query *)
 let get_current_did_exn req =
   match%lwt get_current_did req with
   | Some did when Dream.query req "did" = Some did ->
       Lwt.return did
-  | _ ->
+  | current ->
+      (* the script then loads the page for the account that the browser uses now,
+         which says what happened *)
+      let%lwt () =
+        match (current, Dream.query req "did") with
+        | Some _, Some page_did ->
+            let%lwt db = Data_store.connect () in
+            remember_wrong_page ~did:page_did req db
+        | _ ->
+            Lwt.return_unit
+      in
       Errors.auth_required "not authorized"
 
 (* [since] is the account's [sessions_since] from before it was clear that they may sign

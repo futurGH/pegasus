@@ -17,6 +17,20 @@ let with_current_did (ctx : Xrpc.context) f =
   | Some did ->
       f did
 
+(* what someone tried to do on this page when it was for another account, for the
+   message about that. [name] is that account's *)
+let describe_action action name =
+  match action with
+  | "change_password" ->
+      "update " ^ name ^ "'s password"
+  | "enable_email_2fa" ->
+      "enable email verification for " ^ name
+  | "disable_email_2fa" ->
+      "disable email verification for " ^ name
+  (* and what the page's scripts do *)
+  | _ ->
+      "change " ^ name ^ "'s security settings"
+
 let get_handler =
   Xrpc.handler (fun ctx ->
       with_current_did ctx
@@ -59,8 +73,12 @@ let get_handler =
               security_keys
           in
           let%lwt two_fa_status = Two_factor.get_status ~did ctx.db in
+          let%lwt page_error =
+            Session.get_page_error ~describe_action ~current:current_user
+              ~logged_in:logged_in_users ctx.req ctx.db
+          in
           let error =
-            match Session.get_page_error ctx.req with
+            match page_error with
             | None ->
                 Dream.query ctx.req "error"
             | error ->
@@ -88,7 +106,10 @@ let post_handler =
       @@ fun did ->
       match Session.check_form ~did form with
       | `Wrong_page ->
-          Session.redirect_from_wrong_page ctx.req "/account/security"
+          Session.redirect_from_wrong_page
+            ?action:(Session.find_in_form "action" form)
+            ?did:(Session.find_in_form "did" form)
+            ctx.req ctx.db "/account/security"
       | `Ok fields -> (
           let action = List.assoc_opt "action" fields in
           match action with

@@ -179,7 +179,7 @@ let[@react.component] make ~current_user ~logged_in_users ~add_account_url
           ( if failed then
               <span role="alert" className="block text-sm text-phoenix-200">
                 (string
-                   "Couldn't switch accounts. Reload the page and try again." )
+                   "Failed to switch accounts. Reload the page and try again." )
               </span>
             else null )
         </React.Fragment>]

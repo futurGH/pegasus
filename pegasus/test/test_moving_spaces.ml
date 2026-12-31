@@ -457,9 +457,7 @@ let flip archive =
   Bytes.set_uint8 bytes i (Bytes.get_uint8 bytes i lxor 1) ;
   Bytes.to_string bytes
 
-let incomplete =
-  "Your current PDS sent an incomplete copy, or one that this PDS doesn't \
-   understand."
+let incomplete = "Your current PDS sent an incomplete or unreadable copy."
 
 (* returns what's wrong with each of these answers, and whether it's worth it to ask for
    the same again right away *)
@@ -475,15 +473,15 @@ let bad_repos () =
     [ ( "an error"
       , xrpc_error ~status:`Internal_Server_Error "InternalServerError"
       , 3
-      , "Your current PDS answered with an error (500)." )
+      , "Your current PDS returned HTTP 500." )
     ; ( "a message"
       , xrpc_error ~message:"ask  the \u{202e}admin\n" "InvalidRequest"
       , 1
-      , "Your current PDS says: \"ask the admin\"" )
+      , "Your current PDS returned: \"ask the admin\"." )
     ; ( "a page"
       , respond ~status:`Bad_Request ~content_type:"text/html" "<h1>no</h1>"
       , 1
-      , "Your current PDS answered with an error (400)." )
+      , "Your current PDS returned HTTP 400." )
     ; ( "a page that looks fine"
       , respond ~content_type:"text/html" "<h1>hello</h1>"
       , 3
@@ -507,12 +505,11 @@ let bad_repos () =
     ; ( "a redirect"
       , redirect_to "http://127.0.0.1:1/"
       , 1
-      , "Your current PDS answered with an error (302)." )
+      , "Your current PDS returned HTTP 302." )
     ; ( "it's not there"
       , xrpc_error "RepoNotFound"
       , 2
-      , "Your current PDS lists the space, but then says that it isn't there."
-      )
+      , "The space is listed on your current PDS, but not found there." )
     ; ( "signed out"
       , xrpc_error ~status:`Unauthorized "AuthMissing"
       , 1
@@ -675,7 +672,7 @@ let list_there_as why answer client expected =
   check string why expected (show_listing listing) ;
   Lwt.return_unit
 
-let not_understood = "Your current PDS sent something that we don't understand."
+let not_understood = "Your current PDS returned an unexpected response."
 
 let test_list _db _state client =
   let page ?cursor spaces =
@@ -704,7 +701,7 @@ let test_list _db _state client =
   let%lwt () =
     check "it's down"
       (fun _ -> Dream.empty `Service_Unavailable)
-      "Your current PDS answered with an error (503)."
+      "Your current PDS returned HTTP 503."
   in
   let%lwt () =
     check "signed out"
@@ -750,7 +747,7 @@ let test_list _db _state client =
         if query "cursor" req = "" then
           respond_json (page ~cursor:"a" [space lobby]) req
         else xrpc_error "InvalidRequest" req )
-      "Your current PDS says: \"no\""
+      "Your current PDS returned: \"no\"."
   in
   let before = !Remote_spaces.max_spaces in
   Remote_spaces.max_spaces := 5 ;
@@ -761,8 +758,8 @@ let test_list _db _state client =
           (endless (fun n ->
                page ~cursor:(string_of_int n) [space (uri (string_of_int n))] )
           )
-          "Your current PDS lists more than 5 spaces for your account, and \
-           this PDS can't copy that many." )
+          "Your current PDS lists more than 5 spaces for your account, more \
+           than this PDS can copy." )
       (fun () ->
         Remote_spaces.max_spaces := before ;
         Lwt.return_unit )
@@ -795,7 +792,8 @@ let test_list _db _state client =
        ; "x - -" ] )
 
 (* accounts on other servers that aren't there *)
-let describe_owner = Printf.sprintf "an account we couldn't verify (%s)"
+let describe_owner =
+  Printf.sprintf "an account whose handle couldn't be verified (%s)"
 
 (* like the last step does it *)
 let sum_up state client db =
@@ -823,7 +821,7 @@ let test_unlisted db state client =
        if name = "listSpaces" then Some (xrpc_error ~message:"full" "Oops")
        else None ) ;
   let%lwt state = copy db state client "not listed" in
-  check (option string) "reason" (Some "Your current PDS says: \"full\"")
+  check (option string) "reason" (Some "Your current PDS returned: \"full\".")
     state.spaces.unlisted ;
   let%lwt problems = Spaces.describe_problems state db in
   check (option string) "on the page" state.spaces.unlisted problems.unlisted ;
@@ -835,10 +833,10 @@ let test_unlisted db state client =
   let%lwt {is_complete; notices; _} = sum_up after client db in
   check bool "something can be missing" false is_complete ;
   check (list string) "notices"
-    [ "We couldn't find out if your account has spaces on your old PDS. Spaces \
+    [ "Failed to check whether your account has spaces on your old PDS. Spaces \
        are where some apps keep what you post for certain people instead of \
-       everyone. If you've never used an app that uses spaces, nothing of \
-       yours is in one. If your account has spaces, they aren't here." ]
+       everyone. If you've never used an app with spaces, nothing of yours is \
+       in one. If your account has spaces, they aren't here." ]
     notices ;
   (* it works later *)
   (instead := fun _ _ -> None ) ;
@@ -874,8 +872,7 @@ let test_unlisted_again db state client =
     instead := refuse_list "Oops" ;
     let%lwt state = copy db (retry state) client "not listed" in
     let%lwt () =
-      check_problem state lobby
-        (Some "Your current PDS answered with an error (502).")
+      check_problem state lobby (Some "Your current PDS returned HTTP 502.")
     in
     let%lwt () = Spaces.start_over ~did ~old_pds:state.old_pds db in
     instead := refuse_list "Oops" ;
@@ -905,12 +902,11 @@ let test_unlisted_again db state client =
   check bool "isn't complete" false is_complete ;
   check bool "is known already" true (last_changes = Up_to_date) ;
   let left =
-    "3 spaces couldn't be copied completely from your old PDS: "
+    "3 spaces weren't fully copied from your old PDS: "
     ^ String.concat "; " lounges ^ "."
   in
   let unlisted =
-    "We couldn't find out if your old PDS has something new in your spaces \
-     that isn't here."
+    "Failed to check your spaces on your old PDS for changes that aren't here."
   in
   check (list string) "notices"
     ["1 of your 3 spaces has been copied here too."; left; unlisted]
@@ -979,8 +975,7 @@ let test_not_there_anymore db state client =
   (instead := fun _ _ -> Some (fun _ -> Dream.empty `Not_Found)) ;
   let%lwt state = copy db state client "not listed" ~is_last:true in
   check (option string) "reason"
-    (Some "Your current PDS now says that it doesn't have spaces.")
-    state.spaces.unlisted ;
+    (Some "Your current PDS no longer supports spaces.") state.spaces.unlisted ;
   check_records own (posts 3)
 
 (* going on without some *)
@@ -998,7 +993,7 @@ let test_accept db state client =
   let%lwt state = copy db state client "some failed" in
   check (pair int int) "progress" (2, 3)
     (state.spaces.copied, state.spaces.total) ;
-  let reason = "Your current PDS says: \"no\"" in
+  let reason = "Your current PDS returned: \"no\"." in
   let%lwt problems = Spaces.describe_problems state db in
   check (pair int int) "on the page" (1, 3) (problems.failed, problems.total) ;
   check
@@ -1040,8 +1035,8 @@ let test_accept db state client =
   let%lwt {is_complete; notices; _} = sum_up state client db in
   check bool "isn't complete" false is_complete ;
   let left =
-    "1 space couldn't be copied completely from your old PDS: \
-     com.example.forum/lobby, owned by " ^ describe_owner forum ^ "."
+    "1 space wasn't fully copied from your old PDS: com.example.forum/lobby, \
+     owned by " ^ describe_owner forum ^ "."
   in
   check (list string) "notices"
     [ "Your space has been copied here too, and so has what you posted in 1 of \
@@ -1166,7 +1161,7 @@ let test_no_time db state client =
       let%lwt state = copy db state client "some failed" in
       let%lwt problem = problem_of state (uri "7") in
       check (option string) "reason"
-        (Some "Your current PDS took too long to answer.") problem ;
+        (Some "Requests to your current PDS took too long.") problem ;
       set before ;
       let%lwt state = copy db (retry state) client "all copied" in
       (* those that are the same as shortly before can be left out if there's no time *)
@@ -1697,7 +1692,7 @@ let test_question_gone db state client =
   let%lwt () = check_undecided "one" state [(lobby, "10+0/9+0")] in
   let%lwt () = check_records lobby (posts 10) in
   let%lwt () =
-    check_problem state lounge (Some "Your current PDS says: \"no\"")
+    check_problem state lounge (Some "Your current PDS returned: \"no\".")
   in
   (* there's nothing to choose anymore once they're the same *)
   put_there lobby (theirs ~records:(posts 10) ~at:5 ()) ;
@@ -1876,7 +1871,7 @@ let test_chosen_but_missing db state client =
   let%lwt {is_complete; notices; _} = sum_up state client db in
   check bool "isn't complete" false is_complete ;
   check bool "says so" true
-    (List.exists (String.starts_with ~prefix:"3 spaces couldn't") notices) ;
+    (List.exists (String.starts_with ~prefix:"3 spaces weren't") notices) ;
   (* what's here is newer for everyone than what they know from there *)
   let%lwt () =
     Lwt_list.iter_s
@@ -1936,8 +1931,8 @@ let test_kept db state client =
     "2 spaces from when your account was here before weren't on your old PDS, \
      and are still here: "
   and rest =
-    ". If you deleted any of them there, please delete the same ones here too, \
-     in the apps you use them with."
+    ". If you deleted any of them there, delete the same ones here too, in the \
+     apps you use them with."
   in
   let diary = "com.example.forum/diary" and own = "com.example.forum/own" in
   check bool "own ones" true
@@ -1948,8 +1943,8 @@ let test_kept db state client =
     [ "What you posted in 1 space owned by someone else when your account was \
        here before wasn't on your old PDS, and is still here: \
        com.example.forum/lobby, owned by " ^ describe_owner forum
-      ^ ". If you deleted it there, please delete it here too, in the app you \
-         posted it with." ]
+      ^ ". If you deleted it there, delete it here too, in the app you posted \
+         it with." ]
     (List.tl notices) ;
   (* that doesn't matter anymore once it's gone *)
   let%lwt () = Spaces.forget_finished ~did in
@@ -2034,8 +2029,8 @@ let test_changed_too_late db state client =
     check_end "known already" {unlisted with spaces}
       ( false
       , [ moved
-        ; "We couldn't find out if your old PDS has something new in your \
-           spaces that isn't here." ]
+        ; "Failed to check your spaces on your old PDS for changes that aren't \
+           here." ]
       , "up to date" )
   in
   (* the old account stays active if this server can't tell *)
@@ -2045,7 +2040,7 @@ let test_changed_too_late db state client =
   in
   check bool "can't tell" false is_complete ;
   let unknown =
-    ["We couldn't find out if everything in your spaces is here."]
+    ["Failed to check whether everything in your spaces is here."]
   in
   check (list string) "says so" unknown notices ;
   check int "none" 0 (List.length copied) ;
@@ -2059,26 +2054,25 @@ let test_last_changes () =
   let known = Spaces.Unknown {has_spaces= true}
   and none = Spaces.Unknown {has_spaces= false} in
   let posted =
-    "Something changed on your old PDS while the migration was finishing, for \
-     example because you posted, and that change isn't here."
+    "Something that changed on your old PDS while the migration was finishing, \
+     such as a new post, isn't here."
   and repo_unknown =
-    "We couldn't check whether anything changed on your old PDS while the \
-     migration was finishing, for example because you posted."
+    "Failed to check whether anything, such as a new post, changed on your old \
+     PDS while the migration was finishing."
   and both_unknown =
-    "We couldn't check whether anything changed on your old PDS or in your \
-     spaces there while the migration was finishing, for example because you \
-     posted."
+    "Failed to check whether anything, such as a new post, changed on your old \
+     PDS or in your spaces there while the migration was finishing."
   and written =
-    "Something changed in your spaces on your old PDS while the migration was \
-     finishing, and that change isn't here."
+    "Something that changed in your spaces on your old PDS while the migration \
+     was finishing isn't here."
   and spaces_unknown =
-    "We couldn't check whether anything changed in your spaces on your old PDS \
+    "Failed to check whether anything changed in your spaces on your old PDS \
      while the migration was finishing."
   and none_known =
-    "Spaces are where some apps keep what you post for certain people instead \
-     of everyone. We couldn't check whether an app created one for you on your \
-     old PDS while the migration was finishing. If you've never used an app \
-     that uses spaces, none was created."
+    "Failed to check whether an app created a space for you on your old PDS \
+     while the migration was finishing. Spaces are where some apps keep what \
+     you post for certain people instead of everyone. If you've never used an \
+     app with spaces, none was created."
   in
   check "nothing" `Up_to_date Up_to_date [] ;
   check "posted" `Behind Up_to_date [posted] ;
@@ -2167,7 +2161,7 @@ let test_deactivate _ _ client =
   check_result "deactivated" (Ok ()) found ;
   let%lwt found = deactivate (xrpc_error ~message:"Not now" "InvalidRequest") in
   check_result "refused"
-    (Error "Failed to deactivate account. Your old PDS says: \"Not now\".")
+    (Error "Failed to deactivate account. Your old PDS returned: \"Not now\".")
     found ;
   check int "only once" 1 !asked ;
   let started = Unix.gettimeofday () in
@@ -2178,8 +2172,8 @@ let test_deactivate _ _ client =
   in
   check_result "no answer"
     (Error
-       "Your old PDS didn't answer in time, so we don't know if your account \
-        is deactivated there." )
+       "The request to your old PDS timed out, so your account there may still \
+        be active." )
     found ;
   check bool "doesn't wait for it" true (Unix.gettimeofday () -. started < 10.) ;
   Lwt.return_unit
@@ -2206,22 +2200,21 @@ let test_rules_changed db state client =
      for 1 space."
   in
   let changed =
-    "The members or settings of one of your spaces were changed on your old \
-     PDS after it was copied, and that change isn't here: \
-     com.example.forum/own. Please check its members and settings in the app \
-     you use it with. Until you've corrected them, anyone you removed there \
-     can still use it, and anyone you added there may not be able to."
+    "The members or settings of one of your spaces changed on your old PDS \
+     after it was copied, and that change isn't here: com.example.forum/own. \
+     Check its members and settings in the app you use it with. Until you fix \
+     them, anyone you removed there can still use it, and anyone you added \
+     there may not be able to."
   and unknown =
-    "We couldn't check whether the members and settings of 2 of your spaces \
-     are the same here as on your old PDS: com.example.forum/other; \
-     com.example.forum/own. If you removed anyone there, please check that \
-     they're removed here too, in the apps you use those spaces with. \
-     Otherwise they can still use those spaces."
+    "Failed to check whether the members and settings of 2 of your spaces \
+     match those on your old PDS: com.example.forum/other; \
+     com.example.forum/own. If you removed anyone there, check that they're \
+     removed here too, in the apps you use those spaces with; otherwise they \
+     can still use those spaces."
   and gone =
     "One of your spaces was deleted on your old PDS after it was copied, but \
      it's still here and can still be used: com.example.forum/own. If you \
-     deleted it yourself, please delete it here too, in the app you use it \
-     with."
+     deleted it there, delete it here too, in the app you use it with."
   in
   (* until it's clear, also for whoever comes back because this server was stopped
      meanwhile, or because they've loaded the page again *)
@@ -2242,17 +2235,16 @@ let test_rules_changed db state client =
   (* nobody can be asked about that one at the end *)
   let%lwt () = Spaces.expect_end state in
   let left =
-    "1 space couldn't be copied completely from your old PDS: \
-     com.example.forum/kept."
+    "1 space wasn't fully copied from your old PDS: com.example.forum/kept."
   in
   let%lwt () =
     check_left db "undecided"
       [ left
-      ; "We couldn't check whether the members and settings of 3 of your \
-         spaces are the same here as on your old PDS: com.example.forum/kept; \
+      ; "Failed to check whether the members and settings of 3 of your spaces \
+         match those on your old PDS: com.example.forum/kept; \
          com.example.forum/other; com.example.forum/own. If you removed anyone \
-         there, please check that they're removed here too, in the apps you \
-         use those spaces with. Otherwise they can still use those spaces." ]
+         there, check that they're removed here too, in the apps you use those \
+         spaces with; otherwise they can still use those spaces." ]
   in
   let%lwt state = copy db (retry state) client "some failed" in
   let%lwt _ = Spaces.choose_copies state client db [(kept, `Here)] in
@@ -2311,10 +2303,10 @@ let test_rules_changed db state client =
   instead := not_found ;
   let%lwt () =
     check_summary "only says that it's gone"
-      [ "We couldn't check whether the members and settings of one of your \
-         spaces are the same here as on your old PDS: com.example.forum/own. \
-         If you removed anyone there, please check that they're removed here \
-         too, in the app you use it with. Otherwise they can still use it." ]
+      [ "Failed to check whether the members and settings of one of your \
+         spaces match those on your old PDS: com.example.forum/own. If you \
+         removed anyone there, check that they're removed here too, in the app \
+         you use it with; otherwise they can still use it." ]
   in
   (* it doesn't say, or not in time *)
   let refuse answer name _ =
@@ -2372,10 +2364,10 @@ let test_rules_changed db state client =
   in
   let%lwt () = Spaces.expect_end state in
   check_left db "deleted here"
-    [ "We couldn't check whether the members and settings of one of your \
-       spaces are the same here as on your old PDS: com.example.forum/other. \
-       If you removed anyone there, please check that they're removed here \
-       too, in the app you use it with. Otherwise they can still use it." ]
+    [ "Failed to check whether the members and settings of one of your spaces \
+       match those on your old PDS: com.example.forum/other. If you removed \
+       anyone there, check that they're removed here too, in the app you use \
+       it with; otherwise they can still use it." ]
 
 (* a space that couldn't be copied completely can still be used here *)
 let test_some_moved db state client =
@@ -2439,16 +2431,16 @@ let test_rules_of_failed db state client =
   (instead :=
      fun name space -> if space = reused then None else refuse name space ) ;
   let left =
-    "4 spaces couldn't be copied completely from your old PDS: \
-     com.example.forum/diary; com.example.forum/missing; \
-     com.example.forum/own; com.example.forum/reused."
+    "4 spaces weren't fully copied from your old PDS: com.example.forum/diary; \
+     com.example.forum/missing; com.example.forum/own; \
+     com.example.forum/reused."
   in
   let unknown count names =
     Printf.sprintf
-      "We couldn't check whether the members and settings of %d of your spaces \
-       are the same here as on your old PDS: %s. If you removed anyone there, \
-       please check that they're removed here too, in the apps you use those \
-       spaces with. Otherwise they can still use those spaces."
+      "Failed to check whether the members and settings of %d of your spaces \
+       match those on your old PDS: %s. If you removed anyone there, check \
+       that they're removed here too, in the apps you use those spaces with; \
+       otherwise they can still use those spaces."
       count names
   in
   (* nobody can use the one that isn't here at all *)
@@ -2466,11 +2458,11 @@ let test_rules_of_failed db state client =
   check bool "isn't complete" false is_complete ;
   let expected =
     [ left
-    ; "The members or settings of one of your spaces were changed on your old \
-       PDS after it was copied, and that change isn't here: \
-       com.example.forum/own. Please check its members and settings in the app \
-       you use it with. Until you've corrected them, anyone you removed there \
-       can still use it, and anyone you added there may not be able to."
+    ; "The members or settings of one of your spaces changed on your old PDS \
+       after it was copied, and that change isn't here: com.example.forum/own. \
+       Check its members and settings in the app you use it with. Until you \
+       fix them, anyone you removed there can still use it, and anyone you \
+       added there may not be able to."
     ; unknown 2 "com.example.forum/diary; com.example.forum/reused" ]
   in
   check (list string) "notices" expected notices ;
@@ -2494,8 +2486,8 @@ let said_in page =
     [ "Migration complete!"
     ; "has been copied here too"
     ; "has been deactivated automatically"
-    ; "was left active, because"
-    ; "are the same here as on your old PDS" ]
+    ; "was left active, since"
+    ; "match those on your old PDS" ]
 
 let is_moved = "Migration complete!"
 
@@ -2593,9 +2585,7 @@ let test_last_page db state client =
   Moved_accounts.forget did ;
   let%lwt () =
     check_page "stopped" ~is_theirs:true
-      [ is_moved
-      ; "was left active, because"
-      ; "are the same here as on your old PDS" ]
+      [is_moved; "was left active, since"; "match those on your old PDS"]
   in
   check_page "stopped, someone else" ~is_theirs:false [is_moved]
 

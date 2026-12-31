@@ -946,6 +946,23 @@ let[@react.component] make
               }
             |}]
           in
+          (* the value of the button that was pressed *)
+          let pressed : Event.Form.t -> string =
+            [%mel.raw
+              {| function (event) {
+                   var submitter = event.nativeEvent && event.nativeEvent.submitter;
+                   return submitter && submitter.value ? submitter.value : "";
+                 } |}]
+          in
+          let failed =
+            match pressed e with
+            | "allow" ->
+                "Failed to authorize."
+            | _ when can_authorize ->
+                "Failed to cancel."
+            | _ ->
+                "Failed to go back to the app."
+          in
           submit e
             (fun url -> set_fallback_url (fun _ -> Some url))
             (fun message ->
@@ -953,9 +970,9 @@ let[@react.component] make
               set_submit_error (fun _ ->
                   Some
                     ( if message = "" then
-                        "This PDS, which hosts your account, returned an \
-                         error, so nothing was sent to the app. Try again in a \
-                         moment."
+                        failed
+                        ^ " This PDS, which hosts your account, returned an \
+                           error; try again in a moment."
                       else message ) ) )
         end]
   in
@@ -998,13 +1015,11 @@ let[@react.component] make
       />
       ( match request with
       | Asks_for {permissions= []; permission_sets= []; spaces= []} ->
-          string
-            " so that it knows who you are. It won't be able to change \
-             anything."
+          string ". The app won't be able to change anything."
       | Asks_for _ ->
           string " and granting it the following permissions:"
       | Refused _ ->
-          null )
+          string "." )
     </span>
     ( match request with
     | Refused reason ->

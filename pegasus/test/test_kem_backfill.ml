@@ -708,11 +708,12 @@ let test_unreadable ~endpoint directory =
       (200, "<html></html>")
   in
   let%lwt () =
-    try_answer "maintenance page" "unavailable: it answered with HTTP 503"
-      (503, "<html></html>")
+    try_answer "maintenance page"
+      "unavailable: the PLC directory returned HTTP 503" (503, "<html></html>")
   in
   let%lwt () =
-    try_answer "overloaded" "unavailable: slow down (HTTP 429)"
+    try_answer "overloaded"
+      "unavailable: the PLC directory returned an error: slow down (HTTP 429)"
       (Directory.error 429 "slow down")
   in
   (* an operation that was undone doesn't count *)
@@ -786,33 +787,32 @@ let test_uncertain_answers ~endpoint directory =
       (Directory.count directory Submit - before) ;
     check_published directory did
   in
-  let postponed =
-    "postponed for everyone: the PLC directory isn't available: "
-  in
+  let postponed = "postponed for everyone: " in
   let%lwt () =
     try_once "accepted-but-lost" Submit
       (fun answer ->
         ignore (answer ()) ;
         lost )
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   let%lwt () =
     try_once "not-accepted" Submit
       (fun _ -> Directory.error 429 "slow down")
       ~submitted:2
-      ~expected:(postponed ^ "slow down (HTTP 429)")
+      ~expected:
+        (postponed ^ "the PLC directory returned an error: slow down (HTTP 429)")
   in
   let%lwt () =
     try_once "unavailable-at-first" Read
       (fun _ -> lost)
       ~state:"queued"
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   let%lwt () =
     try_once "unavailable-at-the-second-look" Read_last
       (fun _ -> lost)
       ~state:"queued"
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   (* something on the way sends it again, and we only see the second answer *)
   let did = new_account directory "sent-twice" in
@@ -998,7 +998,7 @@ let test_removed ~endpoint directory =
     publish ~permission:Kem_backfill.Types.Restore ~endpoint did
   in
   check string "uncertain"
-    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+    "postponed for everyone: the PLC directory returned an error: Bad Gateway \
      (HTTP 502)"
     outcome ;
   remove did ;
@@ -1084,7 +1084,7 @@ let test_replaced ~endpoint directory =
       Directory.error 502 "Bad Gateway" ) ;
   let%lwt outcome = publish ~permission:Replace ~endpoint did in
   check string "uncertain"
-    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+    "postponed for everyone: the PLC directory returned an error: Bad Gateway \
      (HTTP 502)"
     outcome ;
   change directory did (with_key (new_did_key ())) ;
@@ -1174,7 +1174,8 @@ let test_refused ~endpoint directory =
   Directory.always directory Submit refusal ;
   let%lwt outcome = publish ~endpoint did in
   let reason =
-    "the PLC directory refused it: Too many verification methods (HTTP 400)"
+    "the PLC directory returned an error: Too many verification methods (HTTP \
+     400)"
   in
   check string "refused" ("rejected: " ^ reason) outcome ;
   check row_testable "recorded" ("failed", reason, true) (row did) ;
@@ -1313,7 +1314,7 @@ let test_owners_changes ~endpoint directory =
   let%lwt renamed = rename "second" in
   check outcome "always something else"
     (Error
-       "the handle wasn't changed: the PLC directory couldn't be updated: Not \
+       "the handle wasn't changed: the PLC directory returned an error: Not \
         the latest operation (HTTP 412)" )
     renamed ;
   let%lwt () = check_handle "not here either" "first" in
@@ -1352,10 +1353,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit from_before in
   check outcome "page from before"
     (Error
-       "Nothing was changed, because the operation leaves out the key for \
-        spaces (atproto_kem), which is in your DID document now. This PDS \
-        needs that key, so it can't be removed. Reload this page to get the \
-        key back, then make your changes again." )
+       "Failed to submit operation. It leaves out the key for spaces \
+        (atproto_kem), which is now in your DID document and can't be removed. \
+        Reload this page to get the key back, then make your changes again." )
     result ;
   check int "not submitted" before (submitted ()) ;
   in_between (fun () -> add_alias did) ;
@@ -1363,9 +1363,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Nothing was changed, because your identity was updated somewhere else \
-        at the same time. This operation would replace that update, so check \
-        it in the PLC directory before you try again." )
+       "Failed to submit operation. Your identity was updated elsewhere at the \
+        same time, and this operation would replace that update. Check it in \
+        the PLC directory before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

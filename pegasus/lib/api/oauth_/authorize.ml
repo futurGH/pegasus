@@ -269,8 +269,9 @@ let post_handler =
                                  the app and try again."
                             else if code_rec.shown_to <> Some did then
                               Errors.invalid_request
-                                "This page was for another account, so nothing \
-                                 was changed. Reload it and try again."
+                                "This page was signed in to a different \
+                                 account, so nothing was changed. Reload it \
+                                 and try again."
                             else
                               let redirect () =
                                 consent_response ctx.req

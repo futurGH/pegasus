@@ -385,7 +385,8 @@ let new_key () = Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey
 let postponed_by_directory e =
   Postponed
     { reason=
-        "the PLC directory isn't available: " ^ Plc.directory_error_to_string e
+        Plc.with_directory ~otherwise:"the PLC directory isn't available: "
+          (Plc.directory_error_to_string e)
     ; directory= true }
 
 let no_if_match =
@@ -451,8 +452,10 @@ let rec attempt ?endpoint ?(tries = 3) ~permission ~submitted ~did db :
           | Some (Ok (Addable {latest= {cid; _}; _})) when cid <> latest.cid ->
               start_over ~permission:Only_add ~submitted:true
           | _ ->
-              Lwt.return (Rejected ("the PLC directory refused it: " ^ reason))
-          )
+              Lwt.return
+                (Rejected
+                   (Plc.with_directory
+                      ~otherwise:"the PLC directory refused it: " reason ) ) )
         | Ok () -> (
           match%lwt find () with
           | Some (Ok Listed) ->

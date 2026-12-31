@@ -676,9 +676,8 @@ let[@react.component] make
                                 (string
                                    ( ( if actor.deactivated then
                                          "Unless the account has migrated to \
-                                          another PDS, deleting it will also \
-                                          delete "
-                                       else "Deleting it will also delete " )
+                                          another PDS, this will also delete "
+                                       else "This will also delete " )
                                    ^
                                    if actor.spaces = 1 then
                                      "the space it owns, for everyone."

@@ -217,9 +217,7 @@ module CredentialsForm = struct
                   showIndicator=false
                 />
                 <p className="text-xs text-mist-80 mt-1">
-                  (string
-                     "You don't need one if your account was on this PDS \
-                      before." )
+                  (string "Not needed if your account was on this PDS before.")
                 </p>
               </div>
             else null )
@@ -241,9 +239,8 @@ module CredentialsForm = struct
           />
           <p className="text-xs text-mist-80 -mt-1">
             (string
-               "Use your actual account password, not an app password. It's \
-                used to sign in to your current PDS, and will be your password \
-                here too." )
+               "Use your actual account password, not an app password. It will \
+                also be your password on this PDS." )
           </p>
           <Button type_="submit" formMethod="post" className="mt-2">
             (string "start migration")
@@ -344,25 +341,28 @@ let spaces_definition =
   "Spaces are where some apps keep what you post for certain people instead of \
    everyone."
 
-(* what continuing without them means *)
+(* what continuing without something means. [what] is what's left out, and [where] is
+   "there" or "on your current PDS" *)
+let keeps_active ~what ~where =
+  Printf.sprintf "Continuing without %s will keep your account %s active" what
+    where
+
+(* after keeps_active and ", but " *)
 let without_spaces =
-  "But after the migration, apps will only look for your spaces on this PDS, \
-   so they won't show anyone what wasn't copied."
+  "after the migration, apps won't show anyone what wasn't copied."
 
 let without_own_spaces =
   without_spaces
-  ^ " If a space you own wasn't copied, its members may not be able to use it \
-     at all."
+  ^ " If a space you own wasn't copied, its members may not be able to use it."
 
-(* after a sentence that says the account there stays active, in case it has some *)
+(* after keeps_active and ". ", if it isn't known whether there are any *)
 let without_unknown_spaces =
-  "But if it does, apps won't find them after the migration, because they'll \
-   only look for your spaces on this PDS. The members of a space you own there \
-   may then not be able to use it at all."
+  "If it has spaces, apps won't show them after the migration, and members of \
+   a space you own may not be able to use it."
 
-let without_media n =
-  "But after the migration, apps may show some of your posts, or your profile, \
-   without " ^ it_or_them n ^ "."
+(* after keeps_active and ", but " *)
+let without_media =
+  "apps may show some of your posts, or your profile, with missing media."
 
 type space_progress = {copied: int; total: int} [@@deriving json]
 
@@ -414,12 +414,11 @@ module ImportProgress = struct
     let is_listing =
       match space_progress with Some {total= 0; _} -> true | _ -> false
     in
-    let title, progress, things, left, skip_action =
+    let title, progress, left, skip_action =
       match space_progress with
       | Some ({copied; total} as spaces) ->
-          ( (if total = 0 then "Looking for spaces..." else "Copying spaces...")
+          ( (if total = 0 then "Checking for spaces..." else "Copying spaces...")
           , describe_spaces spaces
-          , "spaces"
           , total - copied
           , "continue_without_spaces" )
       | None ->
@@ -429,7 +428,6 @@ module ImportProgress = struct
                   (count_media blobs_imported)
                   blobs_failed
               else count_media blobs_imported ^ " copied" )
-          , "media files"
           , blobs_failed
           , "continue_without_blobs" )
     in
@@ -443,30 +441,31 @@ module ImportProgress = struct
       else if is_only_looking then "checking for changes"
       else it_or_them left
     in
-    let stays_active =
-      "Your account on your current PDS will then stay active, and nothing \
-       will be removed from it."
-    in
+    let where = "on your current PDS" in
     let skip =
       if is_listing then
-        "If you've never used an app that uses spaces, nothing of yours is in \
-         one. If you don't want to wait, you can continue without checking. \
-         Your account on your current PDS will then stay active, in case it \
-         has spaces. " ^ without_unknown_spaces
+        "If you've never used an app with spaces, there's nothing to copy. "
+        ^ keeps_active ~what:"checking for spaces" ~where
+        ^ ". " ^ without_unknown_spaces
       else if is_only_looking then
-        spaces_definition
-        ^ " If you don't want to wait, you can continue without checking your \
-           spaces for changes. " ^ stays_active ^ " " ^ without_spaces
+        spaces_definition ^ " "
+        ^ keeps_active ~what:"checking your spaces for changes" ~where
+        ^ ", but " ^ without_spaces
       else if space_progress <> None then
-        spaces_definition
-        ^ Printf.sprintf
-            " If you don't want to wait, you can continue without the %s. %s %s"
-            ( if left = 1 then "space that hasn't been copied yet"
-              else "spaces that haven't been copied yet" )
-            stays_active without_own_spaces
+        spaces_definition ^ " "
+        ^ keeps_active
+            ~what:
+              ( if left = 1 then "the remaining space"
+                else "the remaining spaces" )
+            ~where
+        ^ ", but " ^ without_own_spaces
       else
-        Printf.sprintf "If you don't want to wait, you can %s. %s %s" without
-          stays_active (without_media left)
+        keeps_active
+          ~what:
+            ( if left = 1 then "the remaining media file"
+              else "the remaining media files" )
+          ~where
+        ^ ", but " ^ without_media
     in
     <div>
       ( if seconds_left > 0 then
@@ -480,20 +479,12 @@ module ImportProgress = struct
             </p>
             <p className="text-sm text-mist-100">
               (string
-                 ( if is_listing || is_only_looking then
-                     Printf.sprintf
-                       "Checking is paused, because there's a limit on how \
-                        many requests can be made in a short time. It will \
-                        continue by itself in %s, as long as this page stays \
-                        open."
-                       (describe_wait seconds_left)
-                   else
-                     Printf.sprintf
-                       "Copying is paused, because there's a limit on how \
-                        quickly %s can be copied. It will continue by itself \
-                        in %s, as long as this page stays open."
-                       things
-                       (describe_wait seconds_left) ) )
+                 (Printf.sprintf
+                    "%s is paused because of a rate limit. It will continue by \
+                     itself in %s if this page stays open."
+                    ( if is_listing || is_only_looking then "Checking"
+                      else "Copying" )
+                    (describe_wait seconds_left) ) )
             </p>
             ( if is_long_wait then
                 <p className="text-sm text-mist-100 mt-2">(string skip)</p>
@@ -588,37 +579,35 @@ module SpaceFailuresView = struct
     let title, explanations, left =
       match unlisted with
       | Some reason when total > 0 ->
-          ( ( if total = 1 then "We couldn't find out if your space has changed"
-              else "We couldn't find out if your spaces have changed" )
+          ( ( if total = 1 then "Could not check your space for changes"
+              else "Could not check your spaces for changes" )
           , ( if failed > 0 then
                 [ reason
-                ; ( if total = 1 then "Your space hasn't been copied completely:"
+                ; ( if total = 1 then "Your space isn't fully copied:"
                     else if failed = total then
-                      Printf.sprintf
-                        "Your %d spaces haven't been copied completely:" total
+                      Printf.sprintf "Your %d spaces aren't fully copied:" total
                     else
-                      Printf.sprintf
-                        "%d of your %d spaces %s been copied completely:" failed
-                        total
-                        (if failed = 1 then "hasn't" else "haven't") ) ]
+                      Printf.sprintf "%d of your %d spaces %s fully copied:"
+                        failed total
+                        (if failed = 1 then "isn't" else "aren't") ) ]
               else
                 [ reason
                 ; ( if total = 1 then
-                      "Your space is here, but anything that changed in it \
-                       since it was copied may be missing."
+                      "Your space was copied, but changes made since then may \
+                       be missing."
                     else
                       Printf.sprintf
-                        "Your %d spaces are here, but anything that changed in \
-                         them since they were copied may be missing."
+                        "Your %d spaces were copied, but changes made since \
+                         then may be missing."
                         total ) ] )
           , failed )
       | Some reason ->
-          ( "We couldn't find out if your account has spaces"
+          ( "Could not check whether your account has spaces"
           , [ (* some reasons quote the old PDS *)
               ( if String.ends_with ~suffix:"." reason then reason
                 else reason ^ "." )
-              ^ " If you've never used an app that uses spaces, nothing of \
-                 yours is in one." ]
+              ^ " If you've never used an app with spaces, there's nothing to \
+                 copy." ]
           , 0 )
       | None when is_off ->
           ( ( if total = 1 then "Your space can't be copied to this PDS"
@@ -636,9 +625,9 @@ module SpaceFailuresView = struct
               else if failed = 1 then "One of your spaces could not be copied"
               else "Some of your spaces could not be copied" )
           , ( if failed < total then
-                [ Printf.sprintf "%d of your %d spaces %s here."
+                [ Printf.sprintf "%d of your %d spaces %s copied."
                     (total - failed) total
-                    (if total - failed = 1 then "is" else "are") ]
+                    (if total - failed = 1 then "was" else "were") ]
               else [] )
           , failed )
     in
@@ -650,33 +639,27 @@ module SpaceFailuresView = struct
       | [] ->
           [spaces_definition]
     in
-    let without =
-      "continue without "
-      ^
+    let left_out =
       if is_unknown then "checking for spaces"
       else if is_only_looking then "checking for changes"
       else it_or_them left
     in
+    let without = "continue without " ^ left_out in
+    let keeps_active = keeps_active ~what:left_out ~where:"there" in
     let choices =
       if is_off then
         Printf.sprintf
-          "Everything is still on your current PDS. You can ask the \
-           administrator of this PDS to turn spaces on, and try again after \
-           that. Or you can %s, and your account there will stay active. %s"
-          without without_own_spaces
+          "Everything is still on your current PDS. %s, but %s To copy %s, ask \
+           the administrator of this PDS to turn spaces on, then try again."
+          keeps_active without_own_spaces
+          (if total = 1 then "your space" else "your spaces")
       else if is_unknown then
-        Printf.sprintf
-          "Nothing has been removed from your current PDS. You can try again \
-           now or later. Or you can %s, and your account there will stay \
-           active, in case it has some. %s"
-          without without_unknown_spaces
+        "Nothing has been removed from your current PDS. " ^ keeps_active ^ ". "
+        ^ without_unknown_spaces
       else
-        Printf.sprintf
-          "Nothing has been removed from your current PDS. You can try again \
-           now or later. Or you can %s, and your account there will stay \
-           active. %s"
-          without
-          (if is_only_looking then without_spaces else without_own_spaces)
+        "Nothing has been removed from your current PDS. " ^ keeps_active
+        ^ ", but "
+        ^ if is_only_looking then without_spaces else without_own_spaces
     in
     let try_again =
       <form className="w-full" onSubmit=handle_submit>
@@ -717,8 +700,8 @@ module SpaceFailuresView = struct
           ( if has_more_groups then
               <p className="text-sm text-mist-100 mb-2">
                 (string
-                   "More of your spaces couldn't be copied, for other reasons \
-                    that aren't listed here." )
+                   "More of your spaces couldn't be copied, for reasons not \
+                    listed here." )
               </p>
             else null )
           <p className="text-sm text-mist-100">(string choices)</p>
@@ -857,18 +840,17 @@ module ChooseSpacesForm = struct
                ( if has_members then
                    "Choose the older copy of a space if you didn't delete the \
                     missing records or remove the missing members. The space \
-                    will then be as it was when your account left this PDS, \
-                    for everyone in it. Anything newer in it will stay only on \
+                    will go back to how it was when your account left this \
+                    PDS, for everyone in it. Anything newer will stay only on \
                     your current PDS, where your account will be deactivated \
-                    when the migration is complete, unless something else \
-                    couldn't be copied."
+                    after the migration unless something else wasn't copied."
                  else
                    "Choose the older copy of a space if you didn't delete the \
-                    missing records. The space will then be as it was when \
-                    your account left this PDS. Anything newer in it will stay \
-                    only on your current PDS, where your account will be \
-                    deactivated when the migration is complete, unless \
-                    something else couldn't be copied." ) )
+                    missing records. The space will go back to how it was when \
+                    your account left this PDS. Anything newer will stay only \
+                    on your current PDS, where your account will be \
+                    deactivated after the migration unless something else \
+                    wasn't copied." ) )
           </p>
           <Button type_="submit" formMethod="post" className="w-full">
             (string
@@ -897,8 +879,8 @@ let describe_too_large = function
       ""
   | n ->
       Printf.sprintf
-        " %d of them %s larger than this PDS allows. Its administrator can \
-         raise the limit."
+        " %d of them %s larger than this PDS allows. The administrator of this \
+         PDS can raise the limit."
         n
         (if n = 1 then "is" else "are")
 
@@ -957,10 +939,10 @@ module BlobFailuresView = struct
                    ^ describe_untried blobs_untried
                    ^ ( match blob_problem with
                      | Some "too_many_requests" ->
-                         " Your current PDS has stopped sending them for now, \
-                          because it has had too many requests."
+                         " Your current PDS returned HTTP 429 (too many \
+                          requests). Try again later."
                      | Some _ ->
-                         " Your current PDS took too long to send them."
+                         " Requests to your current PDS took too long."
                      | None ->
                          "" )
                    ^ describe_too_large blobs_too_large ) )
@@ -969,20 +951,16 @@ module BlobFailuresView = struct
             (string
                ( if all_too_large then
                    Printf.sprintf
-                     "Everything is still on your current PDS. You can ask the \
-                      administrator of this PDS to raise the limit, and try \
-                      again after that. Or you can continue without %s, and \
-                      your account there will stay active. %s"
-                     it
-                     (without_media blobs_failed)
+                     "Everything is still on your current PDS. %s, but %s To \
+                      copy %s, ask the administrator of this PDS to raise the \
+                      limit, then try again."
+                     (keeps_active ~what:it ~where:"there")
+                     without_media it
                  else
                    (* it can be that the old PDS doesn't have them either *)
-                   Printf.sprintf
-                     "Nothing has been removed from your current PDS. You can \
-                      try again now or later. Or you can continue without %s, \
-                      and your account there will stay active. %s"
-                     it
-                     (without_media blobs_failed) ) )
+                   "Nothing has been removed from your current PDS. "
+                   ^ keeps_active ~what:it ~where:"there"
+                   ^ ", but " ^ without_media ) )
           </p>
         </div>
         <div className="flex flex-col gap-y-3">
@@ -1042,8 +1020,8 @@ module ChooseRepoForm = struct
                 records and preferences, like muted words and saved feeds, \
                 will go back to how they were when your account left this PDS. \
                 Anything newer will stay only on your current PDS, where your \
-                account will be deactivated when the migration is complete, \
-                unless something else couldn't be copied." )
+                account will be deactivated after the migration unless \
+                something else wasn't copied." )
           </p>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
@@ -1081,7 +1059,7 @@ module PlcTokenForm = struct
           <p className="text-xs text-mist-80 -mt-1">
             (string
                "Your current PDS sends this code to the email address of your \
-                account there. The email may call it a token." )
+                account there. In the email, it may be called a token." )
           </p>
           <Button type_="submit" formMethod="post" className="mt-2">
             (string "complete migration")
@@ -1150,18 +1128,18 @@ module UpdateDidView = struct
               (value "publicKeyMultibase of #atproto_kem" key)
               <p className="text-xs text-mist-80 -mt-2 mb-3">
                 (string
-                   "This is the key for spaces. If your DID document doesn't \
-                    have #atproto_kem yet, add it next to #atproto, with the \
-                    same type and controller." )
+                   "The key for spaces. If your DID document doesn't have \
+                    #atproto_kem yet, add it next to #atproto, with the same \
+                    type and controller." )
               </p>
             </div>
         | None ->
             null )
         <p className="text-sm text-mist-100 mt-4">
           (string
-             "Your account can't be used from the moment your DID document \
-              points to this PDS until the migration is complete, so select \
-              complete migration as soon as you've saved the change." )
+             "Your account can't be used from when you save the change until \
+              the migration is complete, so select complete migration right \
+              after saving." )
         </p>
         <form className="mt-4" onSubmit=handle_submit>
           <FormFields csrf_token action="continue_blobs" ?did />
@@ -1243,17 +1221,16 @@ module CompleteView = struct
                    ( if blobs_failed > 0 then
                        Printf.sprintf
                          "%s still missing here, so apps may show some of your \
-                          posts, or your profile, without %s. Your account on \
-                          your old PDS was left active, because your old PDS \
-                          may still have %s. Once you're sure you don't need \
-                          %s, sign in there to deactivate your account."
+                          posts, or your profile, without %s. Your old PDS may \
+                          still have %s, so your account there was left \
+                          active. Once you no longer need %s, sign in there \
+                          and deactivate your account."
                          (count_files blobs_failed) (it_or_them blobs_failed)
                          (it_or_them blobs_failed) (it_or_them blobs_failed)
                      else if old_account_kept then
-                       "Your account on your old PDS was left active, because \
-                        it may have something that isn't here. Once you're \
-                        sure you don't need anything from it, sign in there to \
-                        deactivate it."
+                       "Your account on your old PDS was left active, since it \
+                        may have something that isn't here. Once you no longer \
+                        need it, sign in there and deactivate it."
                      else
                        "If your account on your old PDS is still active, sign \
                         in there to deactivate it." ) )
@@ -1291,9 +1268,9 @@ module ErrorView = struct
         <p className="text-mist-100 mb-4">
           (string
              ( if is_identity_here then
-                 "Until your account is active on this PDS, it can't be used, \
-                  and cancelling the migration won't change that. If trying \
-                  again doesn't work, contact the administrator of this PDS."
+                 "Your account can't be used until it's active on this PDS; \
+                  cancelling the migration won't help. If trying again doesn't \
+                  work, contact the administrator of this PDS."
                else
                  "Everything is still on the PDS you're migrating from. If \
                   this keeps happening, contact the administrator of this PDS."

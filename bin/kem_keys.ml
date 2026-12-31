@@ -94,25 +94,26 @@ type trouble = {reason: string; passing: bool}
 (* how many accounts in a row the directory didn't answer for *)
 let unanswered = ref 0
 
+(* most reasons already name the directory *)
+let unanswered_reason =
+  Plc.with_directory ~otherwise:"the PLC directory isn't answering: "
+
 (* the directory can have trouble for a moment, or with only one account. gives up
    once it has it with several *)
 let rec inspect ?(delay = 2) ?permission actor db =
   match%lwt Kem_backfill.inspect ?permission actor db with
   | Error (Unavailable reason | Outdated reason) when delay <= 8 ->
-      say "The PLC directory isn't answering for %s: %s. Trying again in %s."
-        (name actor) reason
+      say "Failed to look up %s. %s. Trying again in %s." (name actor)
+        (String.capitalize_ascii (unanswered_reason reason))
         (in_a_while (delay * 1000)) ;
       let%lwt () = Lwt_unix.sleep (float_of_int delay) in
       inspect ~delay:(delay * 2) ?permission actor db
   | Error (Unavailable reason | Outdated reason) ->
       incr unanswered ;
       if !unanswered >= 3 then
-        stop
-          "The PLC directory isn't answering: %s. Nothing was changed; try \
-           again later."
-          reason ;
-      Lwt.return_error
-        {reason= "the PLC directory isn't answering: " ^ reason; passing= true}
+        stop "%s. Nothing was changed; try again later."
+          (String.capitalize_ascii (unanswered_reason reason)) ;
+      Lwt.return_error {reason= unanswered_reason reason; passing= true}
   | Error (Refused reason) ->
       unanswered := 0 ;
       Lwt.return_error {reason; passing= false}

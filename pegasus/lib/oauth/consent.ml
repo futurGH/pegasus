@@ -37,11 +37,11 @@ let name_timeout = 3.0
 
 let problem_to_string = function
   | Unavailable ->
-      "We couldn't load the list of permissions this app is asking for, so you \
-       can't authorize it right now. Go back to the app and try again later."
+      "Failed to load the permissions this app requested. Go back to the app \
+       and try again later."
   | Too_many ->
-      "This app is asking for more permissions than we can show you, so it \
-       can't be authorized."
+      "This app requested too many permissions to show, so it can't be \
+       authorized."
 
 let space_permissions scopes =
   List.filter_map (function Scopes.Space perm -> Some perm | _ -> None) scopes
@@ -274,7 +274,7 @@ let describe_spaces ?(posting = false) ~names {space_type; owner; skey; _} =
     | SelfAuthority ->
         "that you own"
     | AnyAuthority when posting ->
-        "that you're in or that lets anyone post"
+        "that you're in or that anyone can post to"
     | AnyAuthority ->
         "that you're in"
     | Authority did ->
@@ -369,18 +369,17 @@ let describe_space_access ~names access : Page.space_access list =
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This covers %d collections, which are too many to \
-                          list. %s can change them, and the app's access will \
-                          change with them."
+                         "This covers %d collections, too many to list. %s can \
+                          change them, and the app's access will change with \
+                          them."
                          (List.length collections) domain )
               | Some [] ->
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This kind of space doesn't list any collections yet, \
-                          so this permission doesn't allow anything for now. \
-                          %s can add some later, and the app will get access \
-                          to them."
+                         "This kind of space has no collections yet, so this \
+                          allows nothing. If %s adds some, the app will get \
+                          access to them."
                          domain )
               | Some collections ->
                   line
@@ -395,8 +394,8 @@ let describe_space_access ~names access : Page.space_access list =
                   line text
                     ~note:
                       (Printf.sprintf
-                         "We couldn't check which collections this covers. %s \
-                          decides which ones, and can change them later."
+                         "Failed to load the list of collections this covers. \
+                          %s decides which ones and can change them."
                          domain ) )
         | DeclaredCollections, AnySpaceType ->
             (* nothing to take the kinds of content from, so nothing is granted *)
@@ -420,18 +419,16 @@ let describe_space_access ~names access : Page.space_access list =
             line
               ( match (access.skey, access.space_type) with
               | AnySpaceKey, _ ->
-                  Printf.sprintf "Create new %s" kind
+                  Printf.sprintf "Create %s" kind
               | SpaceKey skey, SpaceType _ ->
                   (* a name can be used once per type and owner *)
                   Printf.sprintf "Create a space of this kind named \"%s\"" skey
               | SpaceKey skey, AnySpaceType ->
-                  Printf.sprintf "Create new spaces named \"%s\"" skey )
+                  Printf.sprintf "Create spaces named \"%s\"" skey )
         | Update ->
             line ("Change the settings and members of " ^ where)
         | Delete ->
-            line
-              (Printf.sprintf "Permanently delete %s, with everything in it"
-                 where ) )
+            line (Printf.sprintf "Delete %s, with everything in it" where) )
       access.manage
   in
   read @ write @ manage
@@ -472,11 +469,10 @@ let warn_about_space_access accesses =
       (fun (applies, sentence) ->
         if List.exists applies accesses then Some sentence else None )
       [ ( is_broad
-        , "It will have this access to every kind of space, including kinds \
-           that don't exist yet." )
-      ; ( sees_all
-        , "It will be able to see what other members post in all of them." )
-      ; (deletes, "Spaces that it deletes can't be recovered.") ]
+        , "Its access covers every kind of space, including kinds that don't \
+           exist yet." )
+      ; (sees_all, "It can see what other members post in all of them.")
+      ; (deletes, "Deleted spaces can't be recovered.") ]
   in
   if sentences = [] then None
   else
@@ -519,7 +515,8 @@ let name_account ~db did =
     | Some handle ->
         "@" ^ handle
     | None ->
-        Printf.sprintf "an account we couldn't verify (%s)" did )
+        Printf.sprintf "an account whose handle couldn't be verified (%s)" did
+    )
 
 let load_space_type nsid =
   lookup nsid (fun () ->

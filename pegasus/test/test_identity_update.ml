@@ -206,8 +206,8 @@ let test_has_lived_here () =
       let%lwt found = ask ~endpoint key in
       check (result bool string) "nobody knows"
         (Error
-           "We couldn't look up your account in the PLC directory. Try again \
-            in a few minutes." )
+           "Failed to look up your account in the PLC directory. Try again in \
+            a few minutes." )
         found ;
       Lwt.return_unit )
     ()
@@ -229,13 +229,16 @@ let refuses ?status ?message body =
 let test_unusual_answers () =
   refuses "[]" () ;
   refuses ~status:`Not_found "{}" () ;
-  let not_a_log = "the PLC directory's answer isn't an audit log" in
+  let not_a_log =
+    "the PLC directory returned something other than an audit log"
+  in
   List.iter
     (fun body -> refuses ~message:not_a_log body ())
     [""; "<html>"; "null"; "{}"; "[1, 2]"] ;
   refuses {|[{"nullified": false, "cid": "x"}]|} () ;
   let unknown_format =
-    "the latest operation isn't in a format this PDS knows"
+    "the identity's latest PLC operation is in a format this PDS doesn't \
+     support"
   in
   let with_services services =
     match operation (new_key ()) with
@@ -571,40 +574,39 @@ let test_unchanged_handles =
       in
       let%lwt () =
         try_submit "refused" `Bad_request (message "Invalid handle")
-          "the PLC directory refused the new handle: Invalid handle (HTTP 400)"
+          "the PLC directory returned an error: Invalid handle (HTTP 400)"
       in
       let%lwt () =
         try_submit "without a reason" `Bad_request "<html>"
-          "the PLC directory refused the new handle: it answered with HTTP 400"
+          "the PLC directory returned HTTP 400"
       in
-      let not_updated reason =
-        "the handle wasn't changed: the PLC directory couldn't be updated: "
-        ^ reason
-      in
+      let not_updated reason = "the handle wasn't changed: " ^ reason in
       let%lwt () =
         try_submit "too many" `Too_many_requests
           (message "Rate limit exceeded")
-          (not_updated "Rate limit exceeded (HTTP 429)")
+          (not_updated
+             "the PLC directory returned an error: Rate limit exceeded (HTTP \
+              429)" )
       in
       let%lwt () =
         try_submit "down" `Bad_gateway "<html>"
-          (not_updated "it answered with HTTP 502")
+          (not_updated "the PLC directory returned HTTP 502")
       in
       let%lwt () =
         try_submit "always outdated" `Conflict (message "Outdated")
-          (not_updated "Outdated (HTTP 409)")
+          (not_updated
+             "the PLC directory returned an error: Outdated (HTTP 409)" )
       in
       (* before anything was sent *)
       on_read := refuse `Service_unavailable "<html>" ;
       let%lwt () =
         expect "can't be read"
-          "the handle wasn't changed: the PLC directory can't be read: it \
-           answered with HTTP 503"
+          "the handle wasn't changed: the PLC directory returned HTTP 503"
       in
       on_read := as_usual ;
       let%lwt () =
         expect "can't be reached" ~endpoint:"http://127.0.0.1:1"
-          "the handle wasn't changed: couldn't reach the PLC directory"
+          "the handle wasn't changed: the request to the PLC directory failed"
       in
       (* it works for the first request, and not for any later one *)
       let reads = ref 0 in
@@ -614,13 +616,12 @@ let test_unchanged_handles =
            if !reads = 1 then answer () else respond `Bad_gateway "" ) ;
       let%lwt () =
         try_submit "goes down" `Bad_gateway ""
-          (not_updated "it answered with HTTP 502")
+          (not_updated "the PLC directory returned HTTP 502")
       in
       reads := 0 ;
       let%lwt () =
         try_submit "goes down after it was outdated" `Conflict ""
-          "the handle wasn't changed: the PLC directory can't be read: it \
-           answered with HTTP 502"
+          "the handle wasn't changed: the PLC directory returned HTTP 502"
       in
       on_read := as_usual ;
       (* nothing is left over from that *)
@@ -666,9 +667,7 @@ let test_saved_despite_errors =
            save_and `Bad_gateway answer ) ;
       let%lwt result = update "unclear" in
       check string "unclear"
-        "the handle wasn't changed: the PLC directory couldn't be updated: it \
-         answered with HTTP 502"
-        result ;
+        "the handle wasn't changed: the PLC directory returned HTTP 502" result ;
       let%lwt () = check_names "unclear" "name3" ~in_directory:"unclear" in
       is_down := false ;
       let before = operations did in
@@ -701,7 +700,7 @@ let test_old_handle_is_taken =
       let%lwt result = update "wanted" in
       check string "can't be undone"
         "the handle was changed here, but not in the PLC directory: the PLC \
-         directory couldn't be updated: it answered with HTTP 502"
+         directory returned HTTP 502"
         result ;
       let%lwt () = check_names "for now" "wanted" ~in_directory:"start0" in
       let%lwt () = check_names ~did:other "someone else" "start0" in
@@ -738,13 +737,22 @@ let test_handle_messages () =
     (fun (expected, error) -> check string expected expected (describe error))
     [ ("Handle can't contain periods.", InvalidFormat "can't contain periods")
     ; ("Handle already taken.", HandleTaken)
-    ; ( "The handle wasn't changed, because the PLC directory refused the \
-         update: Invalid handle (HTTP 400)."
+    ; ( "Failed to update handle. The PLC directory returned an error: Invalid \
+         handle (HTTP 400)."
       , Refused "Invalid handle (HTTP 400)" )
-    ; ( "The handle wasn't changed. Couldn't reach the PLC directory. If the \
-         PLC directory is down or can't be reached, please try again in a few \
-         minutes."
-      , Unavailable "couldn't reach the PLC directory" ) ]
+    ; ( "Failed to update handle. Couldn't reach the PLC directory. It might \
+         be down or unreachable; try again in a few minutes."
+      , Unavailable "couldn't reach the PLC directory" )
+    ; ( "Failed to update handle. The PLC directory returned an unreadable \
+         audit log."
+      , Unreadable "the PLC directory returned an unreadable audit log" )
+    ; ( "Failed to update handle. This account's identity was updated \
+         elsewhere at the same time; try again."
+      , Conflict "the operation is outdated" )
+    ; ( "Handle changed on this PDS but not in the PLC directory, so apps may \
+         not show it yet. The PLC directory returned HTTP 503. It might be \
+         down or unreachable; try again in a few minutes."
+      , HalfChanged (Unavailable "the PLC directory returned HTTP 503") ) ]
 
 let test_failures () =
   let describe ?pds ?message status error =
@@ -753,27 +761,26 @@ let test_failures () =
   in
   List.iter
     (fun (expected, actual) -> check string expected expected actual)
-    [ ( {|Failed. Your current PDS says: "Token is invalid".|}
+    [ ( {|Failed. Your current PDS returned: "Token is invalid".|}
       , describe 400 "InvalidToken" ~message:"Token is invalid" )
-    ; ( {|Failed. Your current PDS says: "Token is invalid".|}
+    ; ( {|Failed. Your current PDS returned: "Token is invalid".|}
       , describe 400 "InvalidToken" ~message:"Token is invalid." )
-    ; ( "Failed. Your current PDS answered with an error (400 InvalidToken)."
+    ; ( "Failed. Your current PDS returned HTTP 400 (InvalidToken)."
       , describe 400 "InvalidToken" )
-    ; ( "Failed. Your current PDS answered with an error (400 InvalidToken)."
+    ; ( "Failed. Your current PDS returned HTTP 400 (InvalidToken)."
       , describe 400 "InvalidToken" ~message:" " )
-    ; ( "Failed. Your current PDS answered with an error (404)."
+    ; ( "Failed. Your current PDS returned HTTP 404."
       , describe 404 "UnknownError" ~message:"<html>not found</html>" )
-    ; ( "Failed. Your current PDS answered with an error (503 Down). Try again \
-         in a few minutes."
+    ; ( "Failed. Your current PDS returned HTTP 503 (Down). Try again in a few \
+         minutes."
       , describe 503 "Down" ~message:"internal details" )
-    ; ( "Failed. Your old PDS has had too many requests in a short time. Try \
-         again in a few minutes."
+    ; ( "Failed. Your old PDS returned HTTP 429 (too many requests). Try again \
+         in a few minutes."
       , describe 429 "RateLimitExceeded" ~pds:"old PDS"
           ~message:"Rate Limit Exceeded" )
-    ; ( "Failed. Your current PDS answered with an error (400 a b)."
+    ; ( "Failed. Your current PDS returned HTTP 400 (a b)."
       , describe 400 "a\n\u{202e}b" )
-    ; ( "Failed. Your current PDS answered with an error (400)."
-      , describe 400 "\n" ) ]
+    ; ("Failed. Your current PDS returned HTTP 400.", describe 400 "\n") ]
 
 let () =
   Mirage_crypto_rng_unix.use_default () ;

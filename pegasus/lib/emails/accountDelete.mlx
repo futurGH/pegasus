@@ -12,7 +12,7 @@ let describe_spaces ~spaces ~is_active =
   else
     Some
       (Printf.sprintf
-         "Unless your account has migrated to another PDS, deleting it will \
+         "Unless you've migrated to another PDS, deleting your account will \
           also delete %s."
          owned )
 

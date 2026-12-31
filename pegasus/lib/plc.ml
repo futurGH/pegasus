@@ -271,8 +271,7 @@ let can_sign_next ~rotation_keys =
   List.mem pds_pubkey rotation_keys
 
 let cannot_sign_next =
-  "this PDS can't update the identity because its key isn't one of the \
-   identity's rotation keys"
+  "this PDS's key isn't one of the identity's rotation keys"
 
 let validate_operation ~handle ?signing_key (op : signed_operation) =
   match op with
@@ -400,14 +399,28 @@ type directory_error =
 
 let directory_error_to_string (Unavailable e | Outdated e | Refused e) = e
 
+(* most reasons already name the PLC directory at the start. [otherwise] goes
+   before the others *)
+let with_directory ~otherwise reason =
+  if
+    List.exists
+      (fun prefix -> String.starts_with ~prefix reason)
+      ["the PLC directory"; "the request to the PLC directory"]
+  then reason
+  else otherwise ^ reason
+
+(* the statuses that trying again in a few minutes can help with *)
+let is_temporary status = status = 429 || status >= 500
+
 let directory_error_of_response status body =
   let message =
     match Yojson.Safe.(from_string body |> Util.member "message") with
     | `String message ->
-        Printf.sprintf "%s (HTTP %d)" message status
+        Printf.sprintf "the PLC directory returned an error: %s (HTTP %d)"
+          message status
     | _ | (exception _) ->
         (* could be a whole page *)
-        Printf.sprintf "it answered with HTTP %d" status
+        Printf.sprintf "the PLC directory returned HTTP %d" status
   in
   match status with
   | 400 | 413 ->
@@ -421,7 +434,7 @@ let directory_error_of_exn exn =
   Unavailable
     ( match exn with
     | Lwt_unix.Timeout ->
-        "it took too long to answer"
+        "the request to the PLC directory timed out"
     | Unix.Unix_error (error, _, _) ->
         Unix.error_message error
     | Failure message ->
@@ -429,9 +442,18 @@ let directory_error_of_exn exn =
     | exn ->
         Printexc.to_string exn )
 
+(* why an identity's audit log or latest operation can't be read *)
+type read_error =
+  | Unreachable of string
+      (** the request failed, or the directory returned a status that
+          [is_temporary]. trying again in a few minutes can help *)
+  | Unreadable of string  (** trying again won't change it *)
+
+let read_error_to_string (Unreachable e | Unreadable e) = e
+
 (* leaves out the entries that were undone by a later one, unless [with_undone] *)
-let get_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
-    (Yojson.Safe.t list, string) Lwt_result.t =
+let fetch_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
+    (Yojson.Safe.t list, read_error) Lwt_result.t =
   let uri = Uri.of_string @@ Format.sprintf "%s/%s/log/audit" endpoint did in
   let headers = Http.Header.init_with "Accept" "application/json" in
   match%lwt
@@ -446,40 +468,59 @@ let get_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
     | log ->
         Lwt.return_ok log
     | exception (Yojson.Json_error _ | Yojson.Safe.Util.Type_error _) ->
-        Lwt.return_error "the PLC directory's answer isn't an audit log" )
+        Lwt.return_error
+          (Unreadable
+             "the PLC directory returned something other than an audit log" ) )
   | status, body ->
-      let error =
-        directory_error_of_response (Http.Status.to_int status) body
+      let status = Http.Status.to_int status in
+      let reason =
+        directory_error_to_string (directory_error_of_response status body)
       in
       Lwt.return_error
-        ("the PLC directory can't be read: " ^ directory_error_to_string error)
+        (if is_temporary status then Unreachable reason else Unreadable reason)
   | exception exn ->
       Log.err (fun log ->
           log "couldn't fetch the audit log of %s: %s" did
             (Printexc.to_string exn) ) ;
-      Lwt.return_error "couldn't reach the PLC directory"
+      Lwt.return_error (Unreachable "the request to the PLC directory failed")
+
+let get_audit_log ?endpoint ?with_undone did :
+    (Yojson.Safe.t list, string) Lwt_result.t =
+  fetch_audit_log ?endpoint ?with_undone did
+  |> Lwt_result.map_error read_error_to_string
 
 (* the operation that an update to this DID has to follow. it's the only one
    that's parsed, because accounts from before 2023 start with one in a format
    that's no longer used *)
-let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
-    =
-  Lwt_result.bind_result (get_audit_log ?endpoint did) (fun log ->
+let find_latest_operation ?endpoint did :
+    (audit_log_entry, read_error) Lwt_result.t =
+  Lwt_result.bind_result (fetch_audit_log ?endpoint did) (fun log ->
       let open Yojson.Safe.Util in
       match Mist.Util.last log with
       | None ->
-          Error "the audit log is empty"
+          Error
+            (Unreadable "the PLC directory has no operations for this identity")
       | Some entry -> (
         match
           ( entry |> member "operation" |> member "type"
           , audit_log_entry_of_yojson entry )
         with
         | `String "plc_tombstone", _ ->
-            Error "this identity has been deleted from the PLC directory"
+            Error
+              (Unreadable
+                 "this identity has been deleted from the PLC directory" )
         | _, Ok entry ->
             Ok entry
         | _, Error _ | (exception (Type_error _ | Yojson.Json_error _)) ->
-            Error "the latest operation isn't in a format this PDS knows" ) )
+            Error
+              (Unreadable
+                 "the identity's latest PLC operation is in a format this PDS \
+                  doesn't support" ) ) )
+
+let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
+    =
+  find_latest_operation ?endpoint did
+  |> Lwt_result.map_error read_error_to_string
 
 (* all the atproto keys this DID has had, as multikeys *)
 let get_signing_keys ?endpoint ?with_undone did :
@@ -628,14 +669,21 @@ let honours_if_match ?(endpoint = default_endpoint) ~(latest : latest_operation)
           Lwt.return_error
             (directory_error_of_response (Http.Status.to_int status) body) )
 
-(* does nothing if there's an operation after the one with this [cid], as long as the
-   directory [honours_if_match] *)
-let submit_after ?endpoint ~cid did operation :
-    (unit, directory_error) Lwt_result.t =
+(* [submit_after], with whether trying again in a few minutes can help: the
+   request failed, or the directory returned a status that [is_temporary] *)
+let try_submit_after ?endpoint ~cid did operation :
+    (unit, directory_error * bool) Lwt_result.t =
   match%lwt submit_operation ?endpoint ~if_latest:cid did operation with
   | Ok () ->
       Lwt.return_ok ()
   | Error (status, body) ->
-      Lwt.return_error (directory_error_of_response status body)
+      Lwt.return_error
+        (directory_error_of_response status body, is_temporary status)
   | exception exn ->
-      Lwt.return_error (directory_error_of_exn exn)
+      Lwt.return_error (directory_error_of_exn exn, true)
+
+(* does nothing if there's an operation after the one with this [cid], as long as the
+   directory [honours_if_match] *)
+let submit_after ?endpoint ~cid did operation :
+    (unit, directory_error) Lwt_result.t =
+  try_submit_after ?endpoint ~cid did operation |> Lwt_result.map_error fst

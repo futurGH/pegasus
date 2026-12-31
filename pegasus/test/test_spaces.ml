@@ -1684,7 +1684,7 @@ let test_before_deleting db =
          everyone." )
     ; ( 1
       , false
-      , "Unless your account has migrated to another PDS, deleting it will \
+      , "Unless you've migrated to another PDS, deleting your account will \
          also delete the space you own, for everyone." ) ] ;
   (* one that can't be read can still be deleted *)
   let%lwt () =
