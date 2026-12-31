@@ -27,7 +27,9 @@ let handler =
       let cid = Cid.of_sha256 Raw (Util.Temp_file.sha256 file) in
       let size = Int64.of_int file.size in
       let%lwt user_db = User_store.connect did in
-      let%lwt () = User_store.store_blob user_db cid mime_type file in
+      let%lwt () =
+        User_store.store_blob ~is_new_upload:true user_db cid mime_type file
+      in
       Dream.json @@ Yojson.Safe.to_string
       @@ output_to_yojson
            { blob=

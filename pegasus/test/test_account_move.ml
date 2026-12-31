@@ -1728,10 +1728,10 @@ let check_blobs name us ~kept ~served =
   check (list string) (name ^ ": files") kept files ;
   Lwt.return_unit
 
-let put_blobs us =
+let put_blobs ?(is_new_upload = false) us =
   Lwt_list.iter_s (fun text ->
       let%lwt _ =
-        User_store.put_blob us (text_cid text) "text/plain"
+        User_store.put_blob ~is_new_upload us (text_cid text) "text/plain"
           (Bytes.of_string text)
       in
       Lwt.return_unit )
@@ -1775,27 +1775,29 @@ let deleted_media_since =
   ; delete "moved"
   ; with_blob "moved-here" "c" ]
 
+let export_car () =
+  let%lwt car, _, _ = export () in
+  Lwt.return car
+
+(* [key] is one that the account had earlier *)
+let import_car ?key car =
+  let%lwt repo = Repository.load did in
+  let signing_keys _ =
+    Lwt.return
+      { Repository.current= Kleidos.derive_pubkey repo.key
+      ; earlier= (fun () -> Lwt.return (Option.to_list key)) }
+  in
+  match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.return car) with
+  | Ok {db= us; _} ->
+      User_store.wait_for_tidying us
+  | Error e ->
+      Lwt.reraise e
+
 (* somebody who puts back an older copy by mistake, or one from a host that the
    account has left, can still undo it *)
 let test_media_of_other_copies db =
   let%lwt () = create_account db in
-  let export () =
-    let%lwt car, _, _ = export () in
-    Lwt.return car
-  in
-  let import ?key car =
-    let%lwt repo = Repository.load did in
-    let signing_keys _ =
-      Lwt.return
-        { Repository.current= Kleidos.derive_pubkey repo.key
-        ; earlier= (fun () -> Lwt.return (Option.to_list key)) }
-    in
-    match%lwt Repository.import_car ~signing_keys repo (Lwt_seq.return car) with
-    | Ok {db= us; _} ->
-        User_store.wait_for_tidying us
-    | Error e ->
-        Lwt.reraise e
-  in
+  let export = export_car and import = import_car in
   let%lwt {signing_key; _} = actor db in
   let%lwt {db= us; _} = Repository.load did in
   let%lwt () = put_blobs us ["a"; "b"] in
@@ -1850,6 +1852,61 @@ let test_media_of_other_copies db =
   check bool "activated" true (result = Ok ()) ;
   let%lwt () = User_store.wait_for_tidying us in
   check_blobs "active again" us ~kept:["a"] ~served:["a"]
+
+(* a file that was uploaded again for a new post, right before the repo is replaced *)
+let test_uploads_before_import db =
+  let%lwt () = create_account db in
+  let%lwt {signing_key; _} = actor db in
+  let%lwt {db= us; _} = Repository.load did in
+  let both = ["a"; "b"] in
+  let upload = put_blobs ~is_new_upload:true in
+  let%lwt () = upload us both in
+  let%lwt () = write [with_blob "one" "a"; with_blob "two" "b"] in
+  let%lwt saved = save_database () in
+  let%lwt () = write [delete "two"] in
+  let%lwt newer = export_car () in
+  let%lwt () = restore_database saved in
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt () = upload us ["b"] in
+  let%lwt () = import_car newer in
+  let%lwt () = check_records "newer" ["one"] in
+  let%lwt () = check_blobs "newer" us ~kept:both ~served:["a"] in
+  let%lwt () = write [with_blob "three" "b"] in
+  let%lwt () = check_blobs "posted" us ~kept:both ~served:both in
+  let%lwt () = write [delete "three"] in
+  let%lwt () = User_store.wait_for_tidying us in
+  let%lwt () = check_blobs "deleted" us ~kept:["a"] ~served:["a"] in
+  (* a copy that uses the file again can be replaced by one from another host, and that
+     can still be undone after the upload has expired *)
+  let%lwt () = upload us ["b"; "b"] in
+  let%lwt () = write [with_blob "four" "b"] in
+  let%lwt () = write [delete "four"] in
+  let%lwt saved = save_database () in
+  let%lwt () = write [with_blob "five" "b"] in
+  let%lwt newer = export_car () in
+  let%lwt () = restore_database saved in
+  let other_key, _ = Kleidos.K256.generate_keypair () in
+  let other_key = Kleidos.K256.privkey_to_multikey other_key in
+  let%lwt () = use_signing_key db other_key in
+  let%lwt () = write [with_link "six" "c"] in
+  let%lwt from_other_host = export_car () in
+  let%lwt () = restore_database saved in
+  let%lwt () = use_signing_key db signing_key in
+  let%lwt {db= us; _} = Repository.load did in
+  let%lwt () = check_blobs "restored" us ~kept:both ~served:["a"] in
+  let%lwt () = import_car newer in
+  let%lwt () = check_blobs "used again" us ~kept:both ~served:both in
+  let%lwt () =
+    import_car from_other_host
+      ~key:(Kleidos.derive_pubkey (Kleidos.parse_multikey_str other_key))
+  in
+  let%lwt () = check_records "from another host" ["one"; "six"] in
+  let%lwt () = execute us.db "UPDATE new_upload SET uploaded_at = 0" in
+  User_store.tidy_blobs us ;
+  let%lwt () = User_store.wait_for_tidying us in
+  let%lwt () = check_blobs "from another host" us ~kept:both ~served:["a"] in
+  let%lwt () = import_car newer in
+  check_blobs "undone" us ~kept:both ~served:both
 
 (* somebody with many moves from a slow PDS can't keep everyone else waiting *)
 let test_turns () =
@@ -2005,6 +2062,9 @@ let () =
         ; ( "keeps media when another copy is put back"
           , `Quick
           , with_db test_media_of_other_copies )
+        ; ( "keeps files that were uploaded for new records"
+          , `Quick
+          , with_db test_uploads_before_import )
         ; ( "signs the repo again"
           , `Quick
           , with_db (with_former_account test_activate) )

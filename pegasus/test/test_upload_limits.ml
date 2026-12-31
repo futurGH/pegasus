@@ -218,6 +218,64 @@ let car size =
   in
   start ^ String.make (size - String.length start) '\x00'
 
+(* a post is deleted while its picture is uploaded again for the next one *)
+let test_posted_again port =
+  let request ?headers method_ path body =
+    send ?headers port method_ path body
+  in
+  let post nsid body =
+    let%lwt status, body =
+      request "POST" nsid
+        (Yojson.Safe.to_string (`Assoc (("repo", `String did) :: body)))
+        ~headers:["Content-Type: application/json"]
+    in
+    check int (nsid ^ ": " ^ body) 200 status ;
+    Lwt.return_unit
+  in
+  let collection = ("collection", `String "com.example.post") in
+  let create rkey picture =
+    post "com.atproto.repo.createRecord"
+      [ collection
+      ; ("rkey", `String rkey)
+      ; ("validate", `Bool false)
+      ; ("record", `Assoc [("picture", picture)]) ]
+  in
+  let delete rkey =
+    post "com.atproto.repo.deleteRecord" [collection; ("rkey", `String rkey)]
+  in
+  let picture = "a picture" in
+  let upload () =
+    let%lwt status, body =
+      request "POST" "com.atproto.repo.uploadBlob" picture
+        ~headers:["Content-Type: text/plain"]
+    in
+    check int body 200 status ;
+    Lwt.return Yojson.Safe.(Util.member "blob" (from_string body))
+  in
+  let download what expected =
+    let cid = Cid.to_string (Cid.create Raw (Bytes.of_string picture)) in
+    let%lwt status, body =
+      request "GET"
+        (Printf.sprintf "com.atproto.sync.getBlob?did=%s&cid=%s" did cid)
+        ""
+    in
+    check (option string) what expected
+      (if status = 200 then Some body else None) ;
+    Lwt.return_unit
+  in
+  let%lwt repo = Repository.load did in
+  let%lwt _ = Repository.put_initial_commit repo in
+  let%lwt blob = upload () in
+  let%lwt () = create "one" blob in
+  let%lwt () = download "posted" (Some picture) in
+  let%lwt blob = upload () in
+  let%lwt () = delete "one" in
+  let%lwt () = download "deleted" None in
+  let%lwt () = create "two" blob in
+  let%lwt () = download "posted again" (Some picture) in
+  let%lwt () = delete "two" in
+  download "deleted again" None
+
 let test_repos port =
   let import encoding size =
     send port "POST" "com.atproto.repo.importRepo" (car size) ~encoding
@@ -577,6 +635,9 @@ let test_missing_files _port =
   (* it's still here if the tests have run before *)
   let%lwt us = User_store.connect moving_did in
   let%lwt () = User_store.delete_blob us file in
+  (* another tool can have activated it already *)
+  let%lwt db = Data_store.connect () in
+  let%lwt () = Data_store.activate_actor moving_did db in
   let import size =
     other.size <- size ;
     other.requests <- 0 ;
@@ -593,6 +654,9 @@ let test_missing_files _port =
   check "too large" (0, 2, 2) result ;
   let%lwt result = import Env.blob_upload_limit in
   check "not too large" (1, 0, 2) result ;
+  (* it's for records that are moving here too, not for a new one *)
+  let%lwt {is_new_upload; _} = User_store.get_blob_usage us file in
+  Alcotest.check bool "for a new record" false is_new_upload ;
   Lwt.return_unit
 
 let test_settings _port =
@@ -646,6 +710,11 @@ let start () =
   serve
     [ Dream.post "/xrpc/com.atproto.repo.uploadBlob"
         (xrpc Api.Repo.UploadBlob.handler)
+    ; Dream.post "/xrpc/com.atproto.repo.createRecord"
+        (xrpc Api.Repo.CreateRecord.handler)
+    ; Dream.post "/xrpc/com.atproto.repo.deleteRecord"
+        (xrpc Api.Repo.DeleteRecord.handler)
+    ; Dream.get "/xrpc/com.atproto.sync.getBlob" (xrpc Api.Sync.GetBlob.handler)
     ; Dream.post "/xrpc/com.atproto.repo.importRepo"
         (xrpc Api.Repo.ImportRepo.handler)
     ; Dream.get "/xrpc/com.atproto.server.describeServer"
@@ -654,6 +723,11 @@ let start () =
 
 let () =
   Dream.initialize_log ~enable:false () ;
+  List.iter
+    (fun name ->
+      Rate_limiter.Shared.register ~name ~duration_ms:Util.Time.day
+        ~points:1_000_000 )
+    ["repo-write-hour"; "repo-write-day"] ;
   let port = Lwt_main.run (start ()) in
   let test name f =
     test_case name `Quick (fun () ->
@@ -663,6 +737,7 @@ let () =
     [ ( "requests"
       , [ test "files" test_files
         ; test "stored files" test_stored_files
+        ; test "posted again" test_posted_again
         ; test "repos" test_repos
         ; test "passed on" test_passed_on
         ; test "early answers" test_early_answers ] )

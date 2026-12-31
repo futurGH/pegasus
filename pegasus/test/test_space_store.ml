@@ -122,9 +122,11 @@ let write_ ?space store writes = write ?space store writes >|= ignore
 let create_space ?(space = own) store =
   Store.transact store (fun tx -> Store.create_space tx space ~policy)
 
+(* test_blob_files is about files that are uploaded for new records *)
 let upload store text =
   let data = Bytes.of_string text in
-  User_store.put_blob store (Cid.create Raw data) "text/plain" data
+  User_store.put_blob ~is_new_upload:false store (Cid.create Raw data)
+    "text/plain" data
 
 let get_repo ?(space = other) store =
   Store.read store (fun conn -> Store.get_repo conn space)

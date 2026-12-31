@@ -450,7 +450,9 @@ let import_blobs_batch ~address ~did ~cids client =
                 let%lwt start = Util.Temp_file.read_at file 0 in
                 Lwt.return (Util.Mime_sniff.sniff start) )
         in
-        let%lwt () = User_store.store_blob user_db cid mimetype file in
+        let%lwt () =
+          User_store.store_blob ~is_new_upload:false user_db cid mimetype file
+        in
         bytes := !bytes + file.size ;
         Lwt.return_true
       with exn ->
