@@ -408,5 +408,4 @@ let () =
           , `Quick
           , with_db test_compatibility_and_binding )
         ; ("deleted account", `Quick, with_db test_deleted_account)
-        ; ("ended sessions", `Quick, with_db test_ended_sessions)
-        ] ) ]
+        ; ("ended sessions", `Quick, with_db test_ended_sessions) ] ) ]

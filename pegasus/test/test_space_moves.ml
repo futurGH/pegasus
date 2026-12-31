@@ -793,12 +793,9 @@ let () =
   start_server () ;
   let test name f = test_case name `Quick (with_db f) in
   run "space moves"
-    [ ( "archives"
-      , [ test "of spaces" test_read_meta] )
-    ; ( "repos"
-      , [test "import" test_import_repo] )
+    [ ("archives", [test "of spaces" test_read_meta])
+    ; ("repos", [test "import" test_import_repo])
     ; ( "spaces"
       , [ test "import" test_import_meta
         ; test "round trips" test_round_trips
-        ; test "blobs" test_blobs ] )
-    ]
+        ; test "blobs" test_blobs ] ) ]

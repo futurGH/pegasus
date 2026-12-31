@@ -518,10 +518,8 @@ let () =
       , [ test_case "answer" `Quick test_answer
         ; test_case "no answer" `Quick test_no_answer
         ; test_case "unfinished upload" `Quick test_unfinished_upload
-        ; test_case "refusals" `Quick test_refusals
-        ] )
+        ; test_case "refusals" `Quick test_refusals ] )
     ; ( "files"
       , [ test_case "sent" `Quick test_streams
-        ; test_case "whole files" `Quick test_file
-        ] )
+        ; test_case "whole files" `Quick test_file ] )
     ; ("blob store", [test_case "answers" `Quick test_blob_store]) ]

@@ -368,7 +368,4 @@ let () =
         ; ("only when the directory accepts it", `Quick, test_can_sign_next) ]
       )
     ; ("repo", [("importing an older copy", `Quick, test_import)])
-    ; ( "handles"
-      , [ ("changing", `Quick, test_handles)
-        ] )
-    ]
+    ; ("handles", [("changing", `Quick, test_handles)]) ]

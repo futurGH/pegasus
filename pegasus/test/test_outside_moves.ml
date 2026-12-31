@@ -400,5 +400,4 @@ let () =
   run "outside moves"
     [ ( "accounts"
       , [ test "moving here" test_moving_here
-        ; test "moving away" test_moving_away
-        ] ) ]
+        ; test "moving away" test_moving_away ] ) ]

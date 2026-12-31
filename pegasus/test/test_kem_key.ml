@@ -122,6 +122,4 @@ let () =
     [ ( "plc"
       , [ ("genesis publishes both keys", `Quick, test_genesis)
         ; ("recommended credentials", `Quick, test_recommended_credentials)
-        ; ("validate operation", `Quick, test_validate)
-        ] )
-    ]
+        ; ("validate operation", `Quick, test_validate) ] ) ]

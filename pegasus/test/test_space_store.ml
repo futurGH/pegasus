@@ -607,5 +607,4 @@ let () =
           (fun (name, test) -> test_case name `Quick test)
           [ ("random batches", test_random_batches)
           ; ("shared blobs", test_shared_blobs)
-          ; ("simultaneous writes", test_simultaneous_writes)
-          ] ) ]
+          ; ("simultaneous writes", test_simultaneous_writes) ] ) ]

@@ -1304,24 +1304,15 @@ let () =
   Alcotest.run "space notices"
     [ ( "to authorities"
       , [ test "after every change" test_repo_notice
-        ; test "tried again" test_repo_retries
-        ] )
+        ; test "tried again" test_repo_retries ] )
     ; ( "from other servers"
       , [ test "new writers" test_receiving
         ; test "wrong ones" test_wrong_notices
-        ; test "who can write" test_who_can_write
-        ] )
-    ; ( "writers"
-      , [ test "removing" test_removing_writers
-        ] )
+        ; test "who can write" test_who_can_write ] )
+    ; ("writers", [test "removing" test_removing_writers])
     ; ( "registrations"
       , [ test "confirming" test_registering
         ; test "losing access" test_losing_access ] )
     ; ( "to apps"
-      , [ test "updates" test_telling_apps
-        ; test "deletion" test_deletion
-        ] )
-    ; ( "revoked credentials"
-      , [ test "rejected" test_revoking
-        ] )
-    ]
+      , [test "updates" test_telling_apps; test "deletion" test_deletion] )
+    ; ("revoked credentials", [test "rejected" test_revoking]) ]

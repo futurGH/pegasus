@@ -383,13 +383,10 @@ let test_space_limits () =
 
 let () =
   run "consent"
-    [ ( "request"
-      , [ ("resolve", `Quick, test_request)
-        ] )
+    [ ("request", [("resolve", `Quick, test_request)])
     ; ( "scopes"
       , [ ("describe", `Quick, test_describe_scope)
-        ; ("nothing is hidden", `Quick, test_nothing_is_hidden)
-        ] )
+        ; ("nothing is hidden", `Quick, test_nothing_is_hidden) ] )
     ; ( "spaces"
       , [ ("describe", `Quick, test_describe_space)
         ; ("limits", `Quick, test_space_limits) ] ) ]

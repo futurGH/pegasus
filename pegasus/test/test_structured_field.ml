@@ -134,5 +134,4 @@ let () =
     [ ( "dictionary"
       , [ ("round trip", `Quick, test_round_trip)
         ; ("invalid", `Quick, test_invalid)
-        ; ("limits", `Quick, test_limits)
-        ] ) ]
+        ; ("limits", `Quick, test_limits) ] ) ]

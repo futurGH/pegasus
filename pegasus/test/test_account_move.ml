@@ -1030,9 +1030,6 @@ let () =
       , [ ("lists missing blobs", `Quick, with_db test_missing_blobs)
         ; ( "only follows redirects to public addresses"
           , `Quick
-          , with_db (with_former_account test_private_redirect) )
-        ] )
+          , with_db (with_former_account test_private_redirect) ) ] )
     ; ( "deleting"
-      , [ ("during writes", `Quick, with_db test_deleted_during_writes)
-        ] )
-    ]
+      , [("during writes", `Quick, with_db test_deleted_during_writes)] ) ]

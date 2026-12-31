@@ -76,5 +76,4 @@ let () =
     [ ( "lthash"
       , [ ("reference digests", `Quick, test_reference_digests)
         ; ("records", `Quick, test_records)
-        ; ("random batches", `Quick, test_random_batches)
-        ] ) ]
+        ; ("random batches", `Quick, test_random_batches) ] ) ]

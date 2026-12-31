@@ -53,5 +53,4 @@ let () =
   run "ttl cache"
     [ ( "size"
       , [ ("max size", `Quick, test_max_size)
-        ; ("too large", `Quick, test_too_large)
-        ] ) ]
+        ; ("too large", `Quick, test_too_large) ] ) ]

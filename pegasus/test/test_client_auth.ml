@@ -508,6 +508,4 @@ let () =
   let test name f = (name, `Quick, with_db f) in
   run "client auth"
     [ ( "keys"
-      , [ test "assertions" test_assertions
-        ; test "sessions" test_sessions
-        ] ) ]
+      , [test "assertions" test_assertions; test "sessions" test_sessions] ) ]

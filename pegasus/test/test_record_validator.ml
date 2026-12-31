@@ -1,5 +1,7 @@
 open Alcotest
 open Pegasus
+module Types = Hermes_cli.Lexicon_types
+
 let test_is_did () =
   check bool "valid plc" true
     (Record_validator.is_did "did:plc:vwzwgnygau7ed7b7wt5ux7y2") ;
@@ -607,6 +609,53 @@ let test_budget () =
   check_err "takes too long" result ;
   if count < 10 then failf "only %d were validated" count
 
+(* refs to lexicons that aren't known, which are looked up one after another *)
+let test_many_lookups () =
+  let nsid = "com.test.lookups" in
+  let refs =
+    numbered 300 (fun name -> (name, ref_to ("com.test." ^ name ^ "#main")))
+  in
+  setup_schema_cache nsid (object_lexicon nsid ~properties:refs) ;
+  let record = `Assoc (numbered 300 (fun name -> (name, `Int 1))) in
+  let integer name =
+    object_lexicon name |> Yojson.Safe.from_string
+    |> Hermes_cli.Parser.parse_lexicon_doc
+    |> fun doc ->
+    { doc with
+      defs=
+        [ { Types.name= "main"
+          ; type_def=
+              Types.Integer
+                { minimum= None
+                ; maximum= None
+                ; enum= None
+                ; const= None
+                ; default= None
+                ; description= None } } ] }
+  in
+  let known names =
+    List.iter
+      (fun name ->
+        let nsid = "com.test." ^ name in
+        Ttl_cache.String_cache.set Lexicon_resolver.schema_cache nsid
+          (integer nsid) )
+      names
+  in
+  known (numbered 300 Fun.id) ;
+  check_ok "all known"
+    (Lwt_main.run
+       (Record_validator.(validate_record ~budget:(new_budget ()))
+          ~nsid ~record ) ) ;
+  Lexicon_resolver.clear_schema_cache "com.test.field299" ;
+  let max_time = !Record_validator.max_lookup_time in
+  Record_validator.max_lookup_time := -1. ;
+  let result =
+    Lwt_main.run
+      (Record_validator.(validate_record ~budget:(new_budget ())) ~nsid ~record)
+  in
+  Record_validator.max_lookup_time := max_time ;
+  check_err "took too long to fetch" result
+
 let () =
   run "record_validator"
     [ ( "formats"
@@ -648,4 +697,4 @@ let () =
     ; ( "size"
       , [ ("large ones", `Quick, test_large_ones)
         ; ("several records", `Quick, test_budget)
-        ] ) ]
+        ; ("many lookups", `Quick, test_many_lookups) ] ) ]

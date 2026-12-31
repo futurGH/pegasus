@@ -308,6 +308,4 @@ let () =
       , [ test "files" test_files
         ; test "posted again" test_posted_again
         ; test "repos" test_repos
-        ; test "passed on" test_passed_on
-        ] )
-    ]
+        ; test "passed on" test_passed_on ] ) ]

@@ -615,11 +615,7 @@ let () =
     ; ( "clients that stay"
       , [ test "whole response" (test_whole "/big" 5_000_000)
         ; test "out of files" test_out_of_files ] )
-    ; ( "files"
-      , [ test_and_close "not read" test_unread_file
-        ] )
+    ; ("files", [test_and_close "not read" test_unread_file])
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
-        ; test "repeated records" test_repeated_records
-        ] )
-    ]
+        ; test "repeated records" test_repeated_records ] ) ]

@@ -889,8 +889,7 @@ let () =
           , with_db test_service_token_is_not_account_access )
         ; ( "aren't available for protected methods"
           , `Quick
-          , with_db test_protected_methods )
-        ] )
+          , with_db test_protected_methods ) ] )
     ; ( "scopes"
       , [ ("deactivateAccount", `Quick, with_db test_deactivate_scope)
         ; ("preferences", `Quick, with_db test_preferences_scope)
@@ -898,13 +897,11 @@ let () =
           , `Quick
           , with_db test_not_available_to_apps ) ] )
     ; ( "emailed codes"
-      , [ ("have one purpose", `Quick, with_db test_codes_have_one_purpose)
-        ] )
+      , [("have one purpose", `Quick, with_db test_codes_have_one_purpose)] )
     ; ( "createAccount"
       , [ ( "needs proof of did ownership"
           , `Quick
-          , with_db test_create_account_with_did )
-        ] )
+          , with_db test_create_account_with_did ) ] )
     ; ( "user-chosen hosts"
       , [("aren't private", `Quick, with_db test_user_chosen_hosts)] )
     ; ( "dids from requests"
@@ -913,9 +910,7 @@ let () =
     ; ("spaces", [("can be off", `Quick, with_db test_spaces)])
     ; ( "proxy"
       , [ ("destinations", `Quick, with_db test_proxy_destinations)
-        ; ("public addresses", `Quick, test_public_addresses)
-        ] )
+        ; ("public addresses", `Quick, test_public_addresses) ] )
     ; ( "outbound requests"
       , [ ("give up on endless responses", `Quick, test_endless_response)
-        ; ("report malformed responses", `Quick, test_malformed_response)
-        ] ) ]
+        ; ("report malformed responses", `Quick, test_malformed_response) ] ) ]

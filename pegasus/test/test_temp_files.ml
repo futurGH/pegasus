@@ -246,5 +246,4 @@ let () =
         [ ( "files"
           , [ test "saved" test_save
             ; test "not saved" test_failed_save
-            ; test "full disk" test_full_disk
-            ] ) ]
+            ; test "full disk" test_full_disk ] ) ]

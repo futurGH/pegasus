@@ -538,12 +538,8 @@ let () =
       , [ test_case "failed batches" `Quick test_failed_batches
         ; test_case "writes see each other" `Quick test_writes_see_each_other
         ; test_case "moved blobs" `Quick test_moved_blobs
-        ; test_case "failure while saving" `Quick test_failure_while_saving
-        ] )
+        ; test_case "failure while saving" `Quick test_failure_while_saving ] )
     ; ( "simultaneous"
       , [ test_case "writes" `Quick test_simultaneous_writes
-        ; test_case "swaps" `Quick test_simultaneous_swaps
-        ] )
-    ; ( "locks"
-      , [ test_case "one at a time" `Quick test_locks
-        ] ) ]
+        ; test_case "swaps" `Quick test_simultaneous_swaps ] )
+    ; ("locks", [test_case "one at a time" `Quick test_locks]) ]

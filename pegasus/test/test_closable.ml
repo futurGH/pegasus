@@ -168,6 +168,4 @@ let () =
     [ ( "closing"
       , [ test "unused" test_unused
         ; test "too many" test_too_many
-        ; test "used while closing" test_used_while_closing
-        ] )
-    ]
+        ; test "used while closing" test_used_while_closing ] ) ]

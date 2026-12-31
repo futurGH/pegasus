@@ -155,5 +155,4 @@ let () =
         ; ("clock set back", `Quick, test_clock_back)
         ; ("clock set far back", `Quick, test_clock_far_back)
         ; ("clock out of range", `Quick, test_clock_out_of_range)
-        ; ("in parallel", `Quick, test_in_parallel)
-        ] ) ]
+        ; ("in parallel", `Quick, test_in_parallel) ] ) ]

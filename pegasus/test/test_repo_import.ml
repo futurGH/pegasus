@@ -330,6 +330,4 @@ let () =
     [ ( "import"
       , [ ("blocks in any order", `Quick, with_account test_any_order)
         ; ("many copies", `Quick, with_account test_copies)
-        ; ("large", `Quick, with_account test_large)
-        ] )
-    ]
+        ; ("large", `Quick, with_account test_large) ] ) ]

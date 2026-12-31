@@ -227,8 +227,4 @@ let () =
     test_case name `Quick (fun () ->
         Lwt_main.run (Lwt_unix.with_timeout 20. (f endpoint)) )
   in
-  run "remote records"
-    [ ( "limits"
-      , [ test "another server" test_other_server
-        ] )
-    ]
+  run "remote records" [("limits", [test "another server" test_other_server])]

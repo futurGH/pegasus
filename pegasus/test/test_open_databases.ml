@@ -362,6 +362,5 @@ let () =
         ; ("many accounts", `Quick, test_many)
         ; ("deleted account", `Quick, test_deleted) ] )
     ; ( "problems"
-      , [ ("missing", `Quick, test_missing)
-        ; ("damaged", `Quick, test_damaged)
-        ] ) ]
+      , [("missing", `Quick, test_missing); ("damaged", `Quick, test_damaged)]
+      ) ]

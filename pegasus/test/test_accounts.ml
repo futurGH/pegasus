@@ -580,24 +580,16 @@ let () =
   run "accounts"
     [ ( "find"
       , [ ("by did, handle or email", `Quick, with_db test_lookups)
-        ; ("in public endpoints", `Quick, with_db test_public_endpoints)
-        ]
-      )
-    ; ( "format"
-      , [ ("email addresses", `Quick, test_email_format) ] )
+        ; ("in public endpoints", `Quick, with_db test_public_endpoints) ] )
+    ; ("format", [("email addresses", `Quick, test_email_format)])
     ; ( "create"
       , [ ("again after an error", `Quick, with_db test_failed_creation)
         ; ("with something that's taken", `Quick, with_db test_taken)
         ; ("at the same time", `Quick, with_db test_simultaneous_creation)
-        ; ("with any invite code", `Quick, with_db test_invite_codes)
-        ] )
+        ; ("with any invite code", `Quick, with_db test_invite_codes) ] )
     ; ( "list"
-      , [ ("all accounts that have a repo", `Quick, with_db test_list_repos)
-        ] )
-    ; ( "activate"
-      , [ ("needs a repo", `Quick, with_db test_activation)
-        ] )
+      , [("all accounts that have a repo", `Quick, with_db test_list_repos)] )
+    ; ("activate", [("needs a repo", `Quick, with_db test_activation)])
     ; ( "rate limits"
       , [ ("find the address", `Quick, test_request_ip)
-        ; ("are by network", `Quick, with_db test_limits_by_network)
-        ] ) ]
+        ; ("are by network", `Quick, with_db test_limits_by_network) ] ) ]

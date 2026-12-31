@@ -369,5 +369,4 @@ let () =
           , [ test_case "recent changes" `Quick test_recent_changes
             ; test_case "every account" `Quick test_every_account
             ; test_case "concurrent writes" `Quick test_concurrent_writes
-            ; test_case "other processes" `Quick test_other_processes ] )
-        ]
+            ; test_case "other processes" `Quick test_other_processes ] ) ]

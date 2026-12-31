@@ -105,6 +105,4 @@ let test_invalid () =
 let () =
   run "space_uri"
     [ ( "space_uri"
-      , [ ("parse", `Quick, test_parse)
-        ; ("invalid", `Quick, test_invalid)
-        ] ) ]
+      , [("parse", `Quick, test_parse); ("invalid", `Quick, test_invalid)] ) ]

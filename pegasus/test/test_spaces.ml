@@ -739,19 +739,15 @@ let () =
   run "spaces"
     [ ( "spaces"
       , [ test "create, update and delete" test_manage
-        ; test "listing" test_list_spaces
-        ] )
+        ; test "listing" test_list_spaces ] )
     ; ( "records"
       , [ test "one at a time" test_records
         ; test "batches" test_apply_writes
-        ; test "blobs" test_blobs
-        ] )
+        ; test "blobs" test_blobs ] )
     ; ( "access"
       , [ test "authentication" test_authentication
         ; test "only the account's own repo" test_own_repo_only
-        ; test "scopes for spaces" test_manage_scopes
-        ]
-      )
+        ; test "scopes for spaces" test_manage_scopes ] )
     ; ( "requests"
       , [ test "key publication" test_key_publication
         ; test "account that isn't ready" test_not_ready ] ) ]

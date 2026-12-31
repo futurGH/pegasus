@@ -322,16 +322,9 @@ let () =
   Mirage_crypto_rng_unix.use_default () ;
   let test name f = test_case name `Quick (with_db f) in
   run "space retention"
-    [ ( "log"
-      , [ test "old operations go" test_log
-        ] )
-    ; ( "writers"
-      , [ test "removed ones go" test_writers
-        ] )
+    [ ("log", [test "old operations go" test_log])
+    ; ("writers", [test "removed ones go" test_writers])
     ; ( "deleted spaces"
       , [ test "are forgotten" test_deleted_spaces
-        ; test "not before apps know" test_untold_apps
-        ] )
-    ; ( "server"
-      , [ test "daily" test_schedule
-        ] ) ]
+        ; test "not before apps know" test_untold_apps ] )
+    ; ("server", [test "daily" test_schedule]) ]

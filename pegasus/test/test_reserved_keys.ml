@@ -292,6 +292,4 @@ let () =
           , with_db_file test_simultaneous_requests ) ] )
     ; ( "creating the account"
       , [ ("uses the keys", `Quick, with_db test_create_account)
-        ; ("on the migration page", `Quick, with_db test_migration_page)
-        ] )
-    ]
+        ; ("on the migration page", `Quick, with_db test_migration_page) ] ) ]

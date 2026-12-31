@@ -4,6 +4,7 @@ open Lwt.Infix
 open Space_requests
 module Mac = Space.Mac
 module Token = Space.Token
+
 let with_db f =
   with_db (fun db ->
       publish_key forum (k256 forum_key) ;
@@ -1291,18 +1292,11 @@ let () =
     [ ( "tokens"
       , [ test "delegation tokens" test_delegation
         ; test "credentials" test_authorize
-        ; test "refusals" test_authorize_refusals
-        ] )
+        ; test "refusals" test_authorize_refusals ] )
     ; ( "reading"
       , [ test "access" test_access
         ; test "blobs" test_blobs
         ; test "revoked credentials" test_revocation
-        ; test "macs" test_macs
-        ] )
-    ; ( "log"
-      , [ test "operations" test_ops
-        ] )
-    ; ( "archives"
-      , [ test "small" test_small_archives
-        ] )
-    ]
+        ; test "macs" test_macs ] )
+    ; ("log", [test "operations" test_ops])
+    ; ("archives", [test "small" test_small_archives]) ]

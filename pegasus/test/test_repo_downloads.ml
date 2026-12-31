@@ -595,15 +595,11 @@ let () =
         ; test "records that are changed again and again" test_changed_often
         ; test "records that are created" test_created
         ; test "a write that's going on" test_wait_for_write
-        ; test "a write that fails" test_failed_write
-        ] )
+        ; test "a write that fails" test_failed_write ] )
     ; ( "slow clients"
       , [ test "all records in a single node" test_large_node
-        ; test "a record that's lost" test_dropped_and_damaged
-        ] )
+        ; test "a record that's lost" test_dropped_and_damaged ] )
     ; ( "limits"
       , [ test "too many at once" test_too_much_at_once
         ; test "too many of all accounts" test_too_much_in_total ] )
-    ; ( "requests"
-      , [ test "records and what proves them" test_records
-        ] ) ]
+    ; ("requests", [test "records and what proves them" test_records]) ]

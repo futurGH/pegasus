@@ -34,9 +34,7 @@ let request name key f =
   let%lwt () = !delay name in
   let result =
     match problem with
-    | None
-    | Some (Is_refused After)
-    | Some (Fails After) ->
+    | None | Some (Is_refused After) | Some (Fails After) ->
         Some (f ())
     | Some _ ->
         None
@@ -943,5 +941,4 @@ let () =
           ; ("files that are being deleted", test_claimed_files)
           ; ("always readable", test_always_readable)
           ; ("migrate every account", test_migrate_every_account)
-          ; ("move to s3", test_move_to_s3)
-          ] ) ]
+          ; ("move to s3", test_move_to_s3) ] ) ]

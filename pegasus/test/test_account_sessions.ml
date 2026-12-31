@@ -594,9 +594,7 @@ let () =
   Mirage_crypto_rng_unix.use_default () ;
   let case name f = test_case name `Quick (with_db f) in
   run "account sessions"
-    [ ( "tokens"
-      , [ case "deleted account" test_tokens
-        ] )
+    [ ("tokens", [case "deleted account" test_tokens])
     ; ( "website"
       , [ case "deleted account" (with_and_without_memory test_cookie)
         ; case "older cookie" (with_and_without_memory test_older_cookie)
@@ -605,6 +603,4 @@ let () =
     ; ( "new password"
       , [ case "on the page" (test_password_on_the_page ~forget:ignore)
         ; case "with a code" test_password_reset
-        ; case "refused" test_refused_passwords
-        ] )
-    ]
+        ; case "refused" test_refused_passwords ] ) ]

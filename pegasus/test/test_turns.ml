@@ -135,5 +135,4 @@ let () =
     [ ( "turns"
       , [ test "order" test_order
         ; test "groups" test_groups
-        ; test "limits" test_limits
-        ] ) ]
+        ; test "limits" test_limits ] ) ]

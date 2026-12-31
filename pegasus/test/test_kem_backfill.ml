@@ -723,15 +723,10 @@ let () =
         [""; "-wal"; "-shm"] ) ;
   let test name f = (name, `Quick, with_directory f) in
   run "kem backfill"
-    [ ( "accounts"
-      , [ test "nothing else is changed" test_publish
-        ] )
+    [ ("accounts", [test "nothing else is changed" test_publish])
     ; ( "trouble"
       , [ test "unsafe directory" test_unsafe_directory
-        ; test "owners' own changes" test_owners_changes
-        ] )
+        ; test "owners' own changes" test_owners_changes ] )
     ; ( "requests"
-      , [ test "first use of a space" test_request
-        ; test "worker" test_worker
-        ] )
+      , [test "first use of a space" test_request; test "worker" test_worker] )
     ]

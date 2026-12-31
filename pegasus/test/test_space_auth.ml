@@ -571,5 +571,4 @@ let () =
     ; ( "tokens"
       , [ ("round trip", `Quick, test_tokens)
         ; ("reuse", `Quick, test_token_reuse)
-        ; ("forgery", `Quick, test_token_forgery)
-        ] ) ]
+        ; ("forgery", `Quick, test_token_forgery) ] ) ]

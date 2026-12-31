@@ -861,11 +861,8 @@ let () =
   run "moving spaces"
     [ ( "copying"
       , [ test "everything, and then what changed" test_copy
-        ; test "files" test_blobs
-        ] )
-    ; ( "problems"
-      , [ test "going on without some" test_accept ] )
+        ; test "files" test_blobs ] )
+    ; ("problems", [test "going on without some" test_accept])
     ; ( "the end"
       , [ test "changed too late" test_changed_too_late
-        ; test "who can use them" test_rules_changed
-        ] ) ]
+        ; test "who can use them" test_rules_changed ] ) ]

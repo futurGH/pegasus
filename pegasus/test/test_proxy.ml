@@ -321,8 +321,7 @@ let () =
         ; test "a file" test_file ] )
     ; ( "not passed on"
       , [ test "no body" (test_cut_short (with_length ()))
-        ; test "too slow" (test_too_slow (with_length () ^ half) half)
-        ] )
+        ; test "too slow" (test_too_slow (with_length () ^ half) half) ] )
     ; ( "answers"
       , List.map
           (fun (name, header, body, is_complete) ->
@@ -330,6 +329,5 @@ let () =
               (test_answer ~is_complete
                  ("HTTP/1.1 200 OK\r\n" ^ header ^ "\r\n\r\n" ^ body) ) )
           [ ("whole", "Content-Length: 1000", whole, true)
-          ; ("half", "Content-Length: 1000", half, false)
-          ] )
+          ; ("half", "Content-Length: 1000", half, false) ] )
     ; ("somewhere else", [test "blob" test_redirected_blob]) ]

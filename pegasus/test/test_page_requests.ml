@@ -527,8 +527,8 @@ let () =
   Mirage_crypto_rng_unix.use_default () ;
   run "page requests"
     [ ( "signed in"
-      , [ test_case "api needs a token" `Quick (with_db test_api_needs_a_token)
-        ] )
+      , [test_case "api needs a token" `Quick (with_db test_api_needs_a_token)]
+      )
     ; ( "own pages"
       , [ test_case "requests" `Quick test_own_pages
         ; test_case "headers" `Quick test_page_headers ] )

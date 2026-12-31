@@ -6,6 +6,7 @@ open Pegasus
 open Lwt.Infix
 open Space_requests
 module Client_keys = Oauth.Client_keys
+
 let count_requests path =
   List.length (List.filter (fun req -> path_of req = path) !requests)
 
@@ -342,9 +343,5 @@ let test name f = test_case name `Quick (with_db f)
 
 let () =
   run "space apps"
-    [ ( "attestations"
-      , [ test "which app" test_attestations
-        ] )
-    ; ( "managing apps"
-      , [ test "asking" test_managing_app
-        ] ) ]
+    [ ("attestations", [test "which app" test_attestations])
+    ; ("managing apps", [test "asking" test_managing_app]) ]

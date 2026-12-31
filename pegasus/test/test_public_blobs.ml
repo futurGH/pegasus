@@ -285,8 +285,6 @@ let () =
         ; test_case "updating and deleting a record" `Quick
             test_update_and_delete
         ; test_case "a blob used by two records" `Quick
-            test_shared_blob_outlives_one_record
-        ] )
-    ; ( "backfill"
-      , [ test_case "records from old imports" `Quick test_backfill
-        ] ) ]
+            test_shared_blob_outlives_one_record ] )
+    ; ("backfill", [test_case "records from old imports" `Quick test_backfill])
+    ]

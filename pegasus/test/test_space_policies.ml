@@ -6,6 +6,7 @@ open Pegasus
 open Lwt.Infix
 open Space_requests
 module Policy = Space.Policy
+
 let entries page =
   Json.Util.(to_list (Json.Util.member "members" page))
   |> List.map (fun entry ->
@@ -555,6 +556,5 @@ let () =
     ; ( "settings"
       , [ test "policies" test_policies
         ; test "members" test_members
-        ; test "scopes" test_scopes
-        ] )
+        ; test "scopes" test_scopes ] )
     ; ("reading", [test "who can" test_reading]) ]

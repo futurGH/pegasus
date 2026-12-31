@@ -433,6 +433,4 @@ let () =
         ; test "small messages" test_small_messages
         ; test "leaving" test_leaving ] )
     ; ( "busy connections"
-      , List.map
-          (fun what -> test what (test_busy what))
-          ["requests"] ) ]
+      , List.map (fun what -> test what (test_busy what)) ["requests"] ) ]

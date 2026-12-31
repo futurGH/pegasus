@@ -57,5 +57,4 @@ let () =
   Alcotest.run "read ahead"
     [ ( "what's dropped"
       , [ test "the oldest" test_oldest
-        ; test "more than the limit" test_too_large
-        ] ) ]
+        ; test "more than the limit" test_too_large ] ) ]

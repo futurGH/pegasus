@@ -247,10 +247,7 @@ let () =
     ; ("include", [("parse_include_scope", `Quick, test_parse_include_scope)])
     ; ( "parsing"
       , [ ("canonical form", `Quick, test_canonical_form)
-        ; ("rejected", `Quick, test_rejected)
-        ]
-      )
+        ; ("rejected", `Quick, test_rejected) ] )
     ; ( "space"
       , [ ("parse", `Quick, test_parse_space_scope)
-        ; ("match", `Quick, test_match_space_scope)
-        ] ) ]
+        ; ("match", `Quick, test_match_space_scope) ] ) ]
