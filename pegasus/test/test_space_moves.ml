@@ -1420,7 +1420,9 @@ let test_blobs db =
   let%lwt status, _ = get_blob () in
   check int "isn't there yet" 400 status ;
   let%lwt store = User_store.connect did in
-  let%lwt _ = User_store.put_blob store cid "text/plain" data in
+  let%lwt _ =
+    User_store.put_blob ~is_new_upload:false store cid "text/plain" data
+  in
   let%lwt found = get_blob () in
   check (pair int string) "is there" (200, Bytes.to_string data) found ;
   (* still used once *)

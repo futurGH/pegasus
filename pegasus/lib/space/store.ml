@@ -511,6 +511,14 @@ module Queries = struct
               AND path IN (SELECT value FROM json_each(%string{paths}))
         |sql}]
 
+  let get_records_data =
+    [%rapper
+      get_many
+        {sql| SELECT @string{path}, @octets{data} FROM space_record
+              WHERE space = %string{space}
+              AND path IN (SELECT value FROM json_each(%string{paths}))
+        |sql}]
+
   (* like the one for the account's public records in user_store.ml *)
   let read_records =
     let open Caqti_request.Infix in
@@ -717,7 +725,7 @@ module Queries = struct
         {sql| DELETE FROM space_record_blob
               WHERE space = %string{space}
               AND path IN (SELECT value FROM json_each(%string{paths}))
-              RETURNING @CID{blob_cid}
+              RETURNING @string{path}, @CID{blob_cid}
         |sql}]
 
   (* like [delete_other_records] *)
@@ -925,6 +933,8 @@ type tx =
   ; mutable changed_blobs: Cid.t list
         (** ones that something started to use, or doesn't use anymore *)
   ; mutable released_blobs: Cid.t list
+  ; ref_changes: User_store.ref_changes
+        (** how many more times records use each blob than before *)
   ; mutable updates: update list
         (** what changed about the writers of the account's own spaces, from the last
             change to the first *)
@@ -936,6 +946,7 @@ let new_tx store conn =
   ; conn
   ; changed_blobs= []
   ; released_blobs= []
+  ; ref_changes= User_store.new_ref_changes ()
   ; updates= []
   ; changed_elsewhere= [] }
 
@@ -947,6 +958,7 @@ let transact store (f : tx -> 'a Lwt.t) : 'a Lwt.t =
         let tx = new_tx store conn in
         let%lwt result = f tx in
         (* a blob can move from one record to another, so this has to be last *)
+        let%lwt () = User_store.use_new_uploads tx.ref_changes conn in
         let%lwt () = User_store.delete_unused_blobs tx.released_blobs conn in
         Lwt.return (result, List.rev_append tx.released_blobs tx.changed_blobs) )
   in
@@ -1800,15 +1812,40 @@ let save_batch tx space ~rev ~indexed_at ~hash ~first (writes : write list) :
       [`Int (first + idx); `String path; cid_to_yojson cid; cid_to_yojson prev]
   in
   let ops = List.mapi save writes in
-  let%lwt () =
-    if String_map.is_empty stored then Lwt.return_unit
+  let%lwt old_refs =
+    if String_map.is_empty stored then Lwt.return_nil
     else
-      let$! old_blobs =
+      let$! refs =
         Queries.delete_blob_refs_at ~space:uri
           ~paths:(json_strings (List.map fst (String_map.bindings stored)))
           conn
       in
-      release_blobs tx old_blobs ; Lwt.return_unit
+      release_blobs tx (List.map snd refs) ;
+      Lwt.return refs
+  in
+  let%lwt () =
+    if List.is_empty old_refs then Lwt.return_unit
+    else
+      let refs_at = Hashtbl.create 16 in
+      List.iter
+        (fun (path, blob) ->
+          Hashtbl.replace refs_at path
+            (blob :: Option.value (Hashtbl.find_opt refs_at path) ~default:[]) )
+        old_refs ;
+      let$! old =
+        Queries.get_records_data ~space:uri
+          ~paths:(json_strings (List.of_seq (Hashtbl.to_seq_keys refs_at)))
+          conn
+      in
+      let data = Hashtbl.of_seq (List.to_seq old) in
+      Hashtbl.iter
+        (fun path refs ->
+          User_store.count_refs tx.ref_changes ~sign:(-1)
+            (Bytes.of_string
+               (Option.value (Hashtbl.find_opt data path) ~default:"") )
+            refs )
+        refs_at ;
+      Lwt.return_unit
   in
   let%lwt () =
     match
@@ -1862,7 +1899,8 @@ let save_batch tx space ~rev ~indexed_at ~hash ~first (writes : write list) :
         Hashtbl.fold
           (fun path encoded refs ->
             match encoded with
-            | Some {blobs; _} ->
+            | Some {blobs; data; _} ->
+                User_store.count_refs tx.ref_changes ~sign:1 data blobs ;
                 List.map
                   (fun blob ->
                     `List [`String path; `String (Cid.to_string blob)] )
