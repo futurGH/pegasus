@@ -206,8 +206,8 @@ let test_has_lived_here () =
       let%lwt found = ask ~endpoint key in
       check (result bool string) "nobody knows"
         (Error
-           "We couldn't look up the history of your account's identity. Please \
-            try again in a moment." )
+           "We couldn't look up your account in the PLC directory. Try again \
+            in a few minutes." )
         found ;
       Lwt.return_unit )
     ()
@@ -514,8 +514,8 @@ let test_handles =
       check string "someone else's" "handle already taken" result ;
       let before = operations did in
       let not_a_handle =
-        "handle can only contain letters, numbers and hyphens, and can't start \
-         or end with a hyphen"
+        "handle can only contain letters, numbers, and hyphens, and can't \
+         start or end with a hyphen"
       in
       let%lwt results = Lwt.both (update "mail0@test") (update "mail1@test") in
       check (pair string string) "email addresses"
@@ -738,11 +738,12 @@ let test_handle_messages () =
     (fun (expected, error) -> check string expected expected (describe error))
     [ ("Handle can't contain periods.", InvalidFormat "can't contain periods")
     ; ("Handle already taken.", HandleTaken)
-    ; ( "The handle wasn't changed, because the PLC directory refused it: \
-         Invalid handle (HTTP 400)."
+    ; ( "The handle wasn't changed, because the PLC directory refused the \
+         update: Invalid handle (HTTP 400)."
       , Refused "Invalid handle (HTTP 400)" )
-    ; ( "The handle wasn't changed: couldn't reach the PLC directory. Please \
-         try again in a few minutes."
+    ; ( "The handle wasn't changed. Couldn't reach the PLC directory. If the \
+         PLC directory is down or can't be reached, please try again in a few \
+         minutes."
       , Unavailable "couldn't reach the PLC directory" ) ]
 
 let test_failures () =

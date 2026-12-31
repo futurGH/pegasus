@@ -358,8 +358,9 @@ let with_state (ctx : Xrpc.context) fields f =
              continue here."
           else
             Printf.sprintf
-              "You've started moving another account in this browser, so the \
-               one on that page can't be continued. This is where @%s is."
+              "You've started migrating another account in this browser, so \
+               the one on that page can't be continued. This page shows the \
+               migration of @%s instead."
               state.handle
         in
         match state with
@@ -394,8 +395,8 @@ let validate_authenticated_session ~did (session : Hermes.session) =
 
 let get_address ctx = Xrpc.default_calc_key ctx |> Option.value ~default:""
 
-let sync_repo (ctx : Xrpc.context) ~old_client state =
-  Ops.sync_repo ~address:(get_address ctx) state old_client ctx.db
+let sync_repo (ctx : Xrpc.context) ?pds ~old_client state =
+  Ops.sync_repo ?pds ~address:(get_address ctx) state old_client ctx.db
 
 let import_blobs_batch ctx ~old_client ~did cids =
   Ops.import_blobs_batch ~address:(get_address ctx) ~did ~cids old_client
@@ -404,30 +405,33 @@ let import_blobs_batch ctx ~old_client ~did cids =
 let describe_did_web (identity : (State.identity, string) result) =
   match identity with
   | Ok (Here_with_other_key _) ->
-      "It points to this PDS now, but the key isn't the right one yet."
+      "Your DID document points to this PDS now, but its publicKeyMultibase of \
+       #atproto isn't the one below yet."
   | Ok (Here | Elsewhere _) ->
-      "It doesn't point to this PDS yet. If you've just changed it, wait a \
-       moment and check again."
+      "Your DID document doesn't point to this PDS yet. If you've just changed \
+       it, wait a moment and try again."
   | Error _ ->
-      "We couldn't load it. Check that it's online and valid JSON, and try \
-       again."
+      "We couldn't load your DID document. Check that it's online and valid \
+       JSON, and try again."
 
 (* what's here if the identity of an account that's supposed to move here already
    points to this PDS *)
 let describe_account_here did db =
   match%lwt Data_store.get_actor_by_identifier did db with
   | Some {deactivated_at= None; _} ->
-      Lwt.return "This account is already on this PDS. Try signing in instead."
+      Lwt.return
+        "Your account is already active on this PDS. Try signing in instead."
   | Some _ ->
       Lwt.return
-        "This account already points to this PDS, but it isn't active here \
-         yet. If you started moving it in another browser, continue there. \
-         Otherwise, sign in here and reactivate it on your account page. If \
-         you don't know your password on this PDS, you can reset it."
+        "Your identity already points to this PDS, but your account isn't \
+         active here yet. If you started migrating it in another browser, \
+         continue there. Otherwise, sign in here and reactivate it on your \
+         account page. If you don't know your password on this PDS, you can \
+         reset it."
   | None ->
       Lwt.return
-        "This account points to this PDS, but it doesn't exist here. Please \
-         contact the PDS administrator."
+        "Your identity points to this PDS, but this PDS has no account for it. \
+         Please contact its administrator."
 
 (* the ones that are left from an earlier stay stay as they are if this fails *)
 let copy_preferences (ctx : Xrpc.context) ~old_client (state : State.t) :
@@ -741,8 +745,9 @@ let kept_copy_gone ctx ~old_client (state : State.t) =
   let state = {state with local_repo= Undecided; plc_requested= false} in
   let%lwt () = save ctx ~old_client state in
   render_error ctx ~state ~step:"error"
-    "The copy on this PDS has been replaced in the meantime, so you can't go \
-     back to it. Try again to continue with the one from your current PDS."
+    "The older copy on this PDS has been replaced in the meantime, so you \
+     can't choose it anymore. If you try again, the copy on your current PDS \
+     will be used."
 
 (* the old PDS stays in use while the person waits for their code or updates their
    DID document. this copies what changed there before the identity moves, because
@@ -754,19 +759,25 @@ let rec with_latest_changes ?(rounds = 3) ctx ~old_client ~is_here
     unless_finished ctx state
     @@ fun actor ->
     let%lwt () = save ctx ~old_client state in
+    let e = if String.ends_with ~suffix:"." e then e else e ^ "." in
     let error =
       if is_here then
         "Your identity points to this PDS now, but we couldn't copy the latest \
-         changes from your old PDS. Try again in a moment. If your old PDS is \
-         gone for good, you can also sign in here and reactivate your account \
-         without them. " ^ e
+         changes from your old PDS. " ^ e
+        ^ " If your old PDS is gone for good, you can also sign in here and \
+           reactivate your account on your account page, without those \
+           changes. If the password from your old PDS doesn't work here, you \
+           can reset it."
       else
         "We couldn't copy the latest changes from your current PDS, so your \
-         account hasn't moved yet. " ^ e
+         account hasn't been migrated yet. " ^ e
     in
     if state.plc_requested then
       show_step ctx ~actor ~status:`Bad_Request ~error state
-    else render_error ctx ~state ~step:"error" error
+    else
+      render_error ctx ~state
+        ~step:(if is_here then "error_identity_here" else "error")
+        error
   in
   match%lwt
     if state.missing_accepted then Ops.list_all_missing_blobs ~did:state.did
@@ -782,7 +793,9 @@ let rec with_latest_changes ?(rounds = 3) ctx ~old_client ~is_here
       in
       let known = if missing_accepted then known else [] in
       let before = {state with missing_accepted} in
-      match%lwt sync_repo ctx ~old_client before with
+      (* the identity can point here already, and then that's the old PDS *)
+      let pds = if is_here then Some "old PDS" else None in
+      match%lwt sync_repo ctx ?pds ~old_client before with
       (* if it's unchanged, the request that copied it can have been interrupted
          before the media was here too *)
       | Ok (Unchanged state | Imported state) ->
@@ -836,30 +849,32 @@ let describe_last_changes repo (spaces : Spaces.last_changes) : string list =
     | `Up_to_date, _ ->
         []
     | `Behind, _ ->
-        [ "Something changed on your old PDS in the last moments of the move, \
-           for example because you posted, and it isn't here." ]
+        [ "Something changed on your old PDS while the migration was \
+           finishing, for example because you posted, and that change isn't \
+           here." ]
     | `Unknown, Unknown {has_spaces= true} ->
-        [ "We couldn't check if something changed on your old PDS in the last \
-           moments of the move, for example because you posted, or because an \
-           app saved something in one of your spaces." ]
+        [ "We couldn't check whether anything changed on your old PDS or in \
+           your spaces there while the migration was finishing, for example \
+           because you posted." ]
     | `Unknown, _ ->
-        [ "We couldn't check if something changed on your old PDS in the last \
-           moments of the move, for example because you posted." ]
+        [ "We couldn't check whether anything changed on your old PDS while \
+           the migration was finishing, for example because you posted." ]
   in
   let in_spaces =
     match (spaces, repo) with
     | Up_to_date, _ | Unknown _, `Unknown ->
         []
     | Behind, _ ->
-        [ "Something changed in your spaces on your old PDS in the last \
-           moments of the move, and it isn't here." ]
+        [ "Something changed in your spaces on your old PDS while the \
+           migration was finishing, and that change isn't here." ]
     | Unknown {has_spaces= true}, _ ->
-        [ "We couldn't check if something changed in your spaces on your old \
-           PDS in the last moments of the move." ]
+        [ "We couldn't check whether anything changed in your spaces on your \
+           old PDS while the migration was finishing." ]
     | Unknown {has_spaces= false}, _ ->
-        [ "We couldn't check if an app made a space for you on your old PDS in \
-           the last moments of the move. Spaces are where some apps keep what \
-           you share with certain people instead of everyone." ]
+        [ Spaces.definition
+          ^ " We couldn't check whether an app created one for you on your old \
+             PDS while the migration was finishing. If you've never used an \
+             app that uses spaces, none was created." ]
   in
   in_repo @ in_spaces
 
@@ -912,20 +927,21 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
         [ ( if password_updated then
               Some
                 "From now on, sign in here with the password from your old \
-                 PDS. It replaces the one this account had here before."
+                 PDS. It replaces the password your account had here before."
             else None )
         ; ( if password_updated then
               Some
-                "All apps and browsers that were signed in to this account \
-                 here before have been signed out, and passkeys and two-factor \
-                 authentication from before have been removed. You can set \
-                 them up again on your account's security page."
+                "All browsers and apps that were signed in to your account \
+                 here before have been signed out. Passkeys, security keys, \
+                 and backup codes from before have been deleted, and \
+                 two-factor authentication has been turned off. You can set \
+                 them up again on the security page."
             else None )
         ; ( match (email_in_use, email) with
           | Some in_use, Some email when email = Ops.no_email ~did ->
               Some
                 (Printf.sprintf
-                   "This account has no email address here yet, because \
+                   "Your account has no email address here yet, because \
                     another account on this PDS uses %s. You can add one on \
                     your account page."
                    in_use )
@@ -933,9 +949,8 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
             when email = Ops.no_email ~did
                  && Option.is_none (Identity_util.validate_email state.email) ->
               Some
-                "This account has no email address here yet, because your old \
-                 PDS didn't tell us yours. You can add it on your account \
-                 page."
+                "Your account has no email address here yet, because your old \
+                 PDS didn't send yours. You can add it on your account page."
           | Some in_use, Some email ->
               Some
                 (Printf.sprintf
@@ -947,16 +962,16 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
         ; ( if state.preferences_copied || is_kept then None
             else
               Some
-                "We couldn't copy your app preferences, like muted words and \
-                 saved feeds, from your old PDS. Please check them in the apps \
-                 you use." )
+                "We couldn't copy your preferences, like muted words and saved \
+                 feeds, from your old PDS. Please check them in the apps you \
+                 use." )
         ; ( if has_kem_key then None
             else
               Some
-                "Your did.json doesn't have the key of this PDS for spaces \
-                 yet. Until it does, apps can't be sure that what you write in \
-                 spaces is from you. Your account's identity page shows what \
-                 to add." ) ]
+                "Your DID document doesn't have the key for spaces \
+                 (#atproto_kem) yet. Until it does, apps can't confirm that \
+                 what you post in spaces is from you. The identity page shows \
+                 what to add." ) ]
   in
   let ending =
     { Moved_accounts.blobs_failed= state.blobs_failed
@@ -986,18 +1001,24 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
   let is_here = Option.is_none publish in
   let not_published e =
     let e = if String.ends_with ~suffix:"." e then e else e ^ "." in
+    (* some reasons are from the PLC directory, without a capital *)
+    let e = String.capitalize_ascii e in
     on_error
       ( if is_here then e
         else
           Printf.sprintf
-            "Your identity couldn't be updated: %s Codes only work once, so \
-             request a new one before you try again."
+            "Your identity couldn't be updated, so your account hasn't been \
+             migrated yet. %s Codes only work once, so resend the confirmation \
+             code before you try again."
             e )
   in
   let maybe_published () =
     on_error
-      "We couldn't find out if your identity was updated. Try again in a few \
-       minutes. If it was, that finishes the move."
+      (Printf.sprintf
+         "We couldn't find out%s whether your identity was updated. Try again \
+          in a few minutes. If it was, trying again will complete the \
+          migration."
+         (if is_did_web did then "" else " from the PLC directory") )
   in
   (* nothing else can change the repo while this runs, or before the account is
      active. after that, nobody replaces it anymore *)
@@ -1041,7 +1062,7 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
       let%lwt () = Spaces.forget_finished ~did in
       Lwt.return page
   | Error Already_finished ->
-      unless_finished ctx state (fun _ -> not_published State.already_active)
+      unless_finished ctx state (fun _ -> on_error State.already_active)
   | Error (Not_published e) ->
       not_published e
   | Error Maybe_published ->
@@ -1052,8 +1073,8 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
             ~on_error )
   | Error Repo_changed ->
       not_published
-        "Your account is being moved from another browser too. Please close \
-         all other tabs with this page, and try again."
+        "Your account is also being migrated in another tab or browser. Please \
+         close this page everywhere else, and try again."
   | Error (Failed exn) -> (
       Log.err (fun log ->
           log "migration %s: failed to activate account: %s" did
@@ -1062,9 +1083,11 @@ let rec finish ?(attempts = 5) ?publish (ctx : Xrpc.context) ~old_client
       | Ok Here ->
           let state = {state with plc_requested= false} in
           let%lwt () = save ctx ~old_client state in
-          render_error ctx ~state ~step:"error"
-            "Your identity points to this PDS now, but your account couldn't \
-             be activated here."
+          (* the page says what that means for the account *)
+          render_error ctx ~state ~step:"error_identity_here"
+            "Your identity points to this PDS now, but something went wrong on \
+             this PDS, so your account isn't active here yet. Please try \
+             again."
       | Ok _ ->
           not_published "Something went wrong on this PDS."
       | Error _ ->
@@ -1525,8 +1548,8 @@ let handle_continue_without_spaces ?on_progress ctx fields =
         let%lwt () = save ctx ~old_client state in
         show_space_problems ctx state ~status:`Bad_Request
           ~error:
-            "Something has changed since you opened that page, so nothing was \
-             done yet. Please have another look."
+            "More of your spaces need attention than when you opened that \
+             page, so nothing was changed. Please have another look."
 
 let handle_submit_plc_token (ctx : Xrpc.context) fields =
   with_chosen_repo ctx fields
@@ -1706,5 +1729,5 @@ let post_handler =
             show_current ctx ~by_itself:(is_by_itself action)
               ~status:`Bad_Request ?identifier
               (Some
-                 "That page was open for too long, so nothing was changed. \
-                  Please try again." ) ) )
+                 "That page was out of date, so nothing was changed. Please \
+                  try again." ) ) )

@@ -164,9 +164,11 @@ let check_form ~did = function
   | _ ->
       `Invalid
 
+(* shown on the page for the account that the browser uses now *)
 let wrong_page_error =
-  "That page was out of date, so nothing was changed. Please check the account \
-   and try again."
+  "That page was for another account, so nothing was changed. This page is for \
+   the account you're using now. To make the change for the other account, \
+   switch to it first, or sign in to it again if it isn't listed."
 
 (* loads the page for the account that the browser uses now. the pages' scripts also
    do this *)

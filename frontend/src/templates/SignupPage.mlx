@@ -16,9 +16,11 @@ let[@react.component] make
     <h1 className="text-2xl font-serif text-mana-200 mb-2">
       (string "sign up")
     </h1>
-    <span className="w-full text-balance text-mist-100">
-      (string "You'll need an invite code to create an account on this PDS.")
-    </span>
+    ( if invite_required then
+        <span className="w-full text-balance text-mist-100">
+          (string "You'll need an invite code to create an account on this PDS.")
+        </span>
+      else null )
     <form className="w-full flex flex-col mt-4 mb-2 gap-y-2">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
       ( if invite_required then

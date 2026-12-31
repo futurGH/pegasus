@@ -78,7 +78,11 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
       Lwt.return_error (`Internal_Server_Error, "Failed to get audit log: " ^ e)
   | Ok {operation= {rotation_keys; _}; _}
     when not (Plc.can_sign_next ~rotation_keys) ->
-      Lwt.return_error (`Bad_Request, Plc.cannot_sign_next)
+      Lwt.return_error
+        ( `Bad_Request
+        , "Nothing was changed. "
+          ^ String.capitalize_ascii Plc.cannot_sign_next
+          ^ "." )
   | Ok latest -> (
       let signed_op =
         Plc.sign_operation Env.rotation_key
@@ -106,9 +110,10 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
             (* it could have been published after they opened the page *)
             Lwt.return_error
               ( `Bad_Request
-              , "Your DID document has a key for spaces (atproto_kem) that's \
-                 missing here. This server needs it, so it can't be removed. \
-                 Reload this page to get it, and make your changes again." )
+              , "Nothing was changed, because the operation leaves out the key \
+                 for spaces (atproto_kem), which is in your DID document now. \
+                 This PDS needs that key, so it can't be removed. Reload this \
+                 page to get the key back, then make your changes again." )
         | Error e ->
             Lwt.return_error (`Bad_Request, e)
         | Ok () -> (
@@ -120,12 +125,14 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
           | Error ((409 | 412), _) ->
               Lwt.return_error
                 ( `Conflict
-                , "Your DID document was changed somewhere else at the same \
-                   time, so nothing was submitted. This would replace that \
-                   change, so take a look at it before you try again." )
+                , "Nothing was changed, because your identity was updated \
+                   somewhere else at the same time. This operation would \
+                   replace that update, so check it in the PLC directory \
+                   before you try again." )
           | Error (_status, msg) ->
               Lwt.return_error
-                (`Bad_Request, "The directory returned an error: " ^ msg) ) ) )
+                (`Bad_Request, "The PLC directory returned an error: " ^ msg) )
+        ) )
 
 type post_response = {error: string option [@default None]}
 [@@deriving yojson {strict= false}]
@@ -152,8 +159,14 @@ let post_handler =
                      (post_response_to_yojson
                         { error=
                             Some
-                              "This page is out of date. Please reload it \
-                               before you try again." } ) )
+                              "Nothing was changed, because this page is for \
+                               another account, not the one you're using now. \
+                               In another tab, switch back to this page's \
+                               account, or sign in to it again if it isn't \
+                               listed, then submit again here. If you reload \
+                               this page instead, it will show the account \
+                               you're using now, and your changes here will be \
+                               lost." } ) )
             | `Ok fields -> (
                 let action = List.assoc_opt "action" fields in
                 match action with

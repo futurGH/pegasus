@@ -85,7 +85,9 @@ let post_handler =
       in
       let sign_in () =
         if is_from_dialog action then
-          refuse "You're signed out. Reload the page to sign in again."
+          refuse
+            "You're signed out, so nothing was changed. Reload the page to \
+             sign in again."
         else Dream.redirect ctx.req "/account/login"
       in
       match%lwt Session.Raw.get_current_did ctx.req with
@@ -192,10 +194,11 @@ let post_handler =
                       render_page
                         ~error:
                           (Printf.sprintf
-                             "This account has no posts here yet, so it can't \
-                              be activated. To move it here, go to \
-                              %s/account/migrate."
-                             Env.hostname )
+                             "Your account wasn't reactivated, because it has \
+                              no repository on this PDS yet. To migrate it \
+                              here from another PDS, use the migration page: \
+                              %s/account/migrate"
+                             Env.host_endpoint )
                         () )
                 | Some "deactivate" ->
                     let%lwt _ =
@@ -323,7 +326,9 @@ let post_handler =
                     render_page ~error:"Invalid action." () )
               (* its token is only valid for an hour, and for one session *)
               | _ when is_from_dialog action ->
-                  refuse "This page is out of date. Reload it and try again."
+                  refuse
+                    "This page is out of date, so nothing was changed. Reload \
+                     it and try again."
               | _ ->
                   render_page
                     ~error:

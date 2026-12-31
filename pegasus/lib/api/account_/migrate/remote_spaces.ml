@@ -21,8 +21,9 @@ exception Interrupted of exn
 let failed ?(is_temporary = false) reason = Failed {reason; is_temporary}
 
 let signed_out =
-  "Your current PDS doesn't accept your sign-in anymore. Cancel the migration \
-   and start it again, and it goes on from where it was."
+  "Your current PDS has signed you out. To sign in again, use \"Cancel \
+   migration\" and start the migration again. Nothing on either PDS will be \
+   undone, and the migration will continue from where it stopped."
 
 let describe client (exn : exn) : error =
   let log_warning () =
@@ -63,28 +64,28 @@ let describe client (exn : exn) : error =
   | Refused reason ->
       failed reason
   | Too_slow ->
-      failed "Your current PDS is sending it too slowly."
+      failed "Your current PDS took too long to send the space."
   | Star.Parse_error _ ->
       log_warning () ;
       (* the connection can have been cut *)
       failed ~is_temporary:true
-        "Your current PDS didn't send a complete copy that this PDS \
-         understands."
+        "Your current PDS sent an incomplete copy, or one that this PDS \
+         doesn't understand."
   | Errors.InvalidRequestError ("UnsupportedPolicy", _) ->
-      failed "This PDS doesn't support its rules for who can use it."
+      failed "This PDS doesn't support the space's settings for who can use it."
   | Errors.InvalidRequestError (_, reason) ->
       log_warning () ;
-      failed (Printf.sprintf "This PDS can't take it: %s." reason)
+      failed (Printf.sprintf "This PDS can't accept the space: %s." reason)
   | Errors.InternalServerError ("NotReady", _) ->
       failed
-        "This PDS isn't done yet with preparing the data that your account has \
-         here for spaces. Try again in a few minutes."
+        "This PDS is still updating your account's data, and can't save spaces \
+         until that's done. Try again later."
   | Rate_limiter.Rate_limit_exceeded _ ->
       failed ~is_temporary:true "This PDS is busy. Try again in a few minutes."
   | exn ->
       Log.err (fun log ->
           log "migration: failed to save a space: %s" (Printexc.to_string exn) ) ;
-      failed "Something went wrong on this PDS while saving it."
+      failed "Something went wrong on this PDS while saving the space."
 
 (* tries again if it could work the next time. once [is_late], that's only for what isn't
    the fault of the old PDS *)
@@ -184,7 +185,8 @@ let list_spaces ?(max_duration = !max_listing_duration) ~is_late client :
             Lwt.return_error
               (failed
                  (Printf.sprintf
-                    "It would be more than %d, which is more than we can move."
+                    "Your current PDS lists more than %d spaces for your \
+                     account, and this PDS can't copy that many."
                     !max_spaces ) )
         | Some next when Hashtbl.mem cursors next || empty_pages >= 10 ->
             Lwt.return_error (not_understood ())
@@ -210,7 +212,9 @@ let fetch_archive client ~nsid ~params (f : Star.stream -> 'a Lwt.t) :
   let close = ref (fun () -> Lwt.return_unit) in
   let max_size = !Space_.Common.max_archive_size in
   let too_large =
-    Refused "It's larger than this PDS allows. Its admin can raise the limit."
+    Refused
+      "The space's data is larger than this PDS allows. The administrator of \
+       this PDS can raise the limit."
   in
   let rec without_interruption (archive : Star.stream) : Star.stream =
    fun () ->

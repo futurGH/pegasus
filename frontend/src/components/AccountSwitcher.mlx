@@ -56,6 +56,22 @@ let[@react.component] make ~current_user ~logged_in_users ~add_account_url
     [%browser_only
       fun newDid ->
         if newDid <> current_user.did && not switching then (
+          (* without ?wrong_page, which would show the message about a page for
+             another account again, on the page for the one they chose *)
+          let reload : unit -> unit =
+            [%mel.raw
+              {|
+              function () {
+                var url = new URL(window.location.href);
+                if (url.searchParams.has("wrong_page")) {
+                  url.searchParams.delete("wrong_page");
+                  window.location.replace(url.href);
+                } else {
+                  window.location.reload();
+                }
+              }
+            |}]
+          in
           let update ~switching ~failed =
             set_switching (fun _ -> switching) ;
             set_failed (fun _ -> failed) ;
@@ -79,8 +95,7 @@ let[@react.component] make ~current_user ~logged_in_users ~add_account_url
                ~body () )
           |> Js.Promise.then_ (fun response ->
               if Fetch.Response.ok response then (
-                ignore ([%mel.raw {| window.location.reload() |}] : unit) ;
-                Js.Promise.resolve () )
+                reload () ; Js.Promise.resolve () )
               else fail () )
           |> Js.Promise.catch (fun _ -> fail ())
           |> ignore )]
@@ -163,7 +178,8 @@ let[@react.component] make ~current_user ~logged_in_users ~add_account_url
           </span>
           ( if failed then
               <span role="alert" className="block text-sm text-phoenix-200">
-                (string "Couldn't switch accounts. Try again.")
+                (string
+                   "Couldn't switch accounts. Reload the page and try again." )
               </span>
             else null )
         </React.Fragment>]

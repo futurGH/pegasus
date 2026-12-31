@@ -1660,23 +1660,32 @@ let test_before_deleting db =
           check bool
             (Printf.sprintf "%d spaces" spaces)
             (expected <> "")
-            (Util.str_contains ~affix:"also deletes your" text) )
+            (Util.str_contains ~affix:"will also delete the" text) )
         [plain; html] ;
+      (* before the code is pointed to, so that it isn't read as what the code
+         does *)
       check bool expected true
         (Util.str_contains
            ~affix:
-             ( if expected = "" then "confirm this action:\n\nthe-code\n\n"
-               else "confirm this action:\n\n" ^ expected ^ "\n\nthe-code\n\n"
-             )
+             ( "You have requested to delete your account. "
+             ^ (if expected = "" then "" else expected ^ " ")
+             ^ "Use the confirmation code below to confirm this action:\n\n\
+                the-code\n\n" )
            plain ) )
     [ (0, true, "")
     ; (0, false, "")
-    ; (1, true, "This also deletes your space, for everyone in it.")
-    ; (3, true, "This also deletes your 3 spaces, for everyone in them.")
+    ; ( 1
+      , true
+      , "Deleting your account will also delete the space you own, for \
+         everyone." )
+    ; ( 3
+      , true
+      , "Deleting your account will also delete the 3 spaces you own, for \
+         everyone." )
     ; ( 1
       , false
-      , "Unless you've moved to another server, this also deletes your space, \
-         for everyone in it." ) ] ;
+      , "Unless your account has migrated to another PDS, deleting it will \
+         also delete the space you own, for everyone." ) ] ;
   (* one that can't be read can still be deleted *)
   let%lwt () =
     match Hashtbl.find_opt User_store.pool_cache other_did with

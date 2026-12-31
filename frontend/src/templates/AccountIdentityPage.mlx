@@ -57,8 +57,8 @@ let[@react.component] make
                 <p className="text-mist-100 mb-4">
                   (string
                      "Your account uses did:web, so only you can change its \
-                      DID document. This server needs these keys to be in it, \
-                      next to anything else that you have there:" )
+                      DID document. This PDS needs these keys to be in it, \
+                      along with anything else you have there:" )
                 </p>
                 <pre
                   className="w-full p-3 font-mono text-sm bg-feather-100 \

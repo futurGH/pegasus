@@ -269,8 +269,8 @@ let post_handler =
                                  the app and try again."
                             else if code_rec.shown_to <> Some did then
                               Errors.invalid_request
-                                "This page was for a different account. Reload \
-                                 it to continue."
+                                "This page was for another account, so nothing \
+                                 was changed. Reload it and try again."
                             else
                               let redirect () =
                                 consent_response ctx.req
@@ -320,7 +320,8 @@ let post_handler =
               Errors.invalid_request "invalid request" )
       | `Wrong_session _ | `Expired _ | `Invalid_token _ | `Missing_token _ ->
           Errors.invalid_request
-            "Your session has changed. Reload this page to continue."
+            "This page is out of date, so nothing was changed. Reload it and \
+             try again."
       | _ ->
           Errors.invalid_request "invalid request" )
 

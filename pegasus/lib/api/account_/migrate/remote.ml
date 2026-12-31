@@ -6,14 +6,15 @@ type auth_result =
   | AuthNeeds2FA
   | AuthError of string
 
-(* the text is shown to the user *)
-let describe_failure ?(pds = "current PDS") what exn =
+(* the text is shown to the user. [retry] is what they can do if trying again later could
+   work, or none if nothing on their page can try again *)
+let describe_failure ?(pds = "current PDS")
+    ?(retry = Some "Try again in a few minutes.") what exn =
+  let retry = match retry with Some text -> " " ^ text | None -> "" in
   match exn with
   | Hermes.Xrpc_error {status= 429; _} ->
-      Printf.sprintf
-        "%s. Your %s has had too many requests in a short time. Try again in a \
-         few minutes."
-        what pds
+      Printf.sprintf "%s. Your %s has had too many requests in a short time.%s"
+        what pds retry
   | Hermes.Xrpc_error {status; error; message} when status > 0 -> (
       let reason =
         (* the message is the whole response if that isn't an xrpc error *)
@@ -39,11 +40,11 @@ let describe_failure ?(pds = "current PDS") what exn =
           in
           Printf.sprintf "%s. Your %s answered with an error (%s).%s" what pds
             error
-            (if status >= 500 then " Try again in a few minutes." else "") )
+            (if status >= 500 then retry else "") )
   | exn ->
       Log.warn (fun log ->
           log "migration: %s: %s" what (Printexc.to_string exn) ) ;
-      Printf.sprintf "We couldn't reach your %s. Try again in a moment." pds
+      Printf.sprintf "%s. We couldn't reach your %s.%s" what pds retry
 
 let is_private_address address =
   match Ipaddr.of_string address with
@@ -120,8 +121,12 @@ let resolve_identity identifier =
         Log.info (fun log ->
             log "migration: could not resolve DID document %s: %s" did e ) ;
         Lwt.return_error
-          "We couldn't load that account's identity document. Check the DID \
-           and try again."
+          ( if String.starts_with ~prefix:"did:" identifier then
+              "We couldn't load the DID document for that DID. Check it and \
+               try again."
+            else
+              "We found the account for that handle, but couldn't load its DID \
+               document. Try again in a few minutes." )
     | Ok doc -> (
       match Id_resolver.Did.Document.get_service doc "#atproto_pds" with
       | None ->
@@ -186,8 +191,8 @@ let get_recommended_credentials client =
   with exn ->
     Lwt.return_error
       (describe_failure
-         "We couldn't prepare the identity update, so your account hasn't \
-          moved yet"
+         "We couldn't prepare the identity update, so your account hasn't been \
+          migrated yet"
          exn )
 
 let request_plc_signature client =
@@ -198,7 +203,10 @@ let request_plc_signature client =
     Lwt.return_ok ()
   with exn ->
     Lwt.return_error
-      (describe_failure "We couldn't request a confirmation code" exn)
+      (describe_failure
+         ~retry:
+           (Some "In a few minutes, you can resend the confirmation code below.")
+         "We couldn't get your current PDS to email you a confirmation code" exn )
 
 let is_about_token text =
   Util.str_contains ~affix:"token" (String.lowercase_ascii text)
@@ -223,12 +231,13 @@ let sign_plc_operation ~token ~(credentials : Plc.credentials) client =
     when is_about_token error
          || Option.fold ~none:false ~some:is_about_token message ->
       Lwt.return_error
-        "That code didn't work. Check it, or request a new one below."
+        "That code didn't work. Check it, or resend the confirmation code \
+         below."
   | exn ->
       Lwt.return_error
         (describe_failure
-           "We couldn't get the identity update signed, so your account hasn't \
-            moved yet"
+           "We couldn't update your identity, so your account hasn't been \
+            migrated yet"
            exn )
 
 let get_latest_commit ~did client =
@@ -309,11 +318,11 @@ let is_larger_than max_size response =
       false
 
 let repo_too_large =
-  "it's larger than this PDS allows. Its admin can raise the limit."
+  "it's larger than this PDS allows. Its administrator can raise the limit."
 
 (* also returns how to stop downloading it, which has to be done whenever the rest of it
-   isn't needed *)
-let fetch_repo ~did client =
+   isn't needed. [pds] is what the person calls the old PDS at this point *)
+let fetch_repo ?(pds = "current PDS") ~did client =
   try%lwt
     let%lwt {response; body; close}, content_type =
       Hermes.query_stream client "com.atproto.sync.getRepo"
@@ -339,12 +348,14 @@ let fetch_repo ~did client =
           ~too_large:(Failure repo_too_large)
           ~too_slow:
             (Failure
-               "your current PDS is sending it too slowly. Please try again \
-                later." )
+               (Printf.sprintf
+                  "your %s is sending it too slowly. Please try again later."
+                  pds ) )
       in
       Lwt.return_ok (stream, close)
   with exn ->
-    Lwt.return_error (describe_failure "Downloading your repository failed" exn)
+    Lwt.return_error
+      (describe_failure ~pds "We couldn't copy your repository" exn)
 
 exception Blob_too_large
 
@@ -457,7 +468,9 @@ let deactivate_account ?(max_duration = 10.) client =
          is deactivated there."
   | exception exn ->
       Lwt.return_error
-        (describe_failure ~pds:"old PDS" "Failed to deactivate account" exn)
+        (* nothing on the last page tries again *)
+        (describe_failure ~pds:"old PDS" ~retry:None
+           "Failed to deactivate account" exn )
 
 type plc_data =
   { rotation_keys: string list
@@ -470,6 +483,10 @@ let get_plc_data ~did =
     let uri =
       Uri.make ~scheme:"https" ~host:"plc.directory" ~path:(did ^ "/log/last")
         ()
+    in
+    let not_usable =
+      "The PLC directory sent an answer that we couldn't use, so your account \
+       hasn't been migrated yet. Please contact the administrator of this PDS."
     in
     let rec attempt remaining =
       try%lwt
@@ -486,8 +503,7 @@ let get_plc_data ~did =
             let rotation_keys =
               json |> member "rotationKeys" |> to_list |> List.map to_string
             in
-            if rotation_keys = [] then
-              Lwt.return_error "The PLC directory returned no rotation keys."
+            if rotation_keys = [] then Lwt.return_error not_usable
             else
               let handle =
                 json |> member "alsoKnownAs" |> to_list
@@ -499,17 +515,19 @@ let get_plc_data ~did =
             Log.warn (fun log ->
                 log "migration %s: invalid PLC directory response: %s" did
                   (Printexc.to_string exn) ) ;
-            Lwt.return_error
-              "The PLC directory sent something that we don't understand." )
+            Lwt.return_error not_usable )
         else if remaining > 1 && (status = 429 || status >= 500) then
           let%lwt () = Lwt_unix.sleep 0.2 in
           attempt (remaining - 1)
         else
           Lwt.return_error
             (Printf.sprintf
-               "The PLC directory answered with an error (%d). Try again in a \
-                few minutes."
-               status )
+               "The PLC directory answered with an error (%d), so your account \
+                hasn't been migrated yet. %s"
+               status
+               ( if status = 429 || status >= 500 then
+                   "Try again in a few minutes."
+                 else "Please contact the administrator of this PDS." ) )
       with exn ->
         if remaining > 1 then
           let%lwt () = Lwt_unix.sleep 0.2 in
@@ -519,6 +537,7 @@ let get_plc_data ~did =
               log "migration %s: PLC directory request failed: %s" did
                 (Printexc.to_string exn) ) ;
           Lwt.return_error
-            "We couldn't reach the PLC directory. Try again in a few minutes." )
+            "We couldn't reach the PLC directory, so your account hasn't been \
+             migrated yet. Try again in a few minutes." )
     in
     attempt 3

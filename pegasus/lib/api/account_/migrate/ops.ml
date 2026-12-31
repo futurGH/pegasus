@@ -25,8 +25,8 @@ let has_lived_here ?endpoint (actor : Data_store.Types.actor) db :
         Log.warn (fun log ->
             log "migration %s: failed to look up its keys: %s" did e ) ;
         Lwt.return_error
-          "We couldn't look up the history of your account's identity. Please \
-           try again in a moment." )
+          "We couldn't look up your account in the PLC directory. Try again in \
+           a few minutes." )
 
 (* whether an active account is only waiting for its move. tools can activate one before its
    identity points here, and the owner might not have a way to sign in to it. a did:web can
@@ -81,8 +81,9 @@ let create_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
             Lwt.return_error resumable
         | Ok false ->
             Lwt.return_error
-              "This account is still active on this PDS from before. Sign in \
-               here, deactivate it on your account page, and then start again."
+              "Your account is still active on this PDS from when it was here \
+               before. Sign in here, deactivate it on your account page, and \
+               then start the migration again."
         | Error e ->
             Lwt.return_error e )
       | None -> (
@@ -275,9 +276,9 @@ let check_unfinished (state : State.t) db =
                  later, or contact its administrator." ) )
 
 (* makes the repo that's here the same as the one on the old PDS, unless the person
-   chose to keep it *)
-let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
-    (sync_result, sync_error) Lwt_result.t =
+   chose to keep it. [pds] is what the person calls the old PDS at this point *)
+let sync_repo ?signing_keys:keys ?(pds = "current PDS") ~address
+    (state : State.t) client db : (sync_result, sync_error) Lwt_result.t =
   let did = state.did in
   let signing_keys =
     Option.value keys
@@ -296,8 +297,10 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
     ( match state.imported_rev with
     | Some imported when commit.rev < imported ->
         failwith
-          "your current PDS sent an older copy than it did before. Please try \
-           again in a moment."
+          (Printf.sprintf
+             "your %s sent an older copy than it did before. Please try again \
+              in a moment."
+             pds )
     | _ ->
         () ) ;
     if state.local_repo = Undecided then
@@ -312,7 +315,7 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
   let import () =
     Turns.take repo_imports ~address
     @@ fun () ->
-    match%lwt Remote.fetch_repo ~did client with
+    match%lwt Remote.fetch_repo ~pds ~did client with
     | Error e ->
         Lwt.return_error (Failed e)
     | Ok (car_stream, close) -> (
@@ -338,7 +341,9 @@ let sync_repo ?signing_keys:keys ~address (state : State.t) client db :
     try%lwt get_local_commit did |> Lwt.map Result.ok
     with exn ->
       Lwt.return_error
-        (Failed ("Failed to read your repository: " ^ friendly_exception exn))
+        (Failed
+           ( "Failed to read your repository on this PDS: "
+           ^ friendly_exception exn ) )
   in
   match%lwt check_unfinished state db with
   | Error e ->
@@ -653,8 +658,8 @@ let continue_account ?(has_lived_here = fun actor db -> has_lived_here actor db)
         then Lwt.return_ok ()
         else
           Lwt.return_error
-            "This account is being moved from another browser too. Please \
-             close all other tabs with this page, and try again."
+            "Your account is also being migrated in another tab or browser. \
+             Please close this page everywhere else, and try again."
       in
       let%lwt renewed =
         if has_lived_here then

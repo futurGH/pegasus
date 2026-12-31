@@ -1352,9 +1352,10 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit from_before in
   check outcome "page from before"
     (Error
-       "Your DID document has a key for spaces (atproto_kem) that's missing \
-        here. This server needs it, so it can't be removed. Reload this page \
-        to get it, and make your changes again." )
+       "Nothing was changed, because the operation leaves out the key for \
+        spaces (atproto_kem), which is in your DID document now. This PDS \
+        needs that key, so it can't be removed. Reload this page to get the \
+        key back, then make your changes again." )
     result ;
   check int "not submitted" before (submitted ()) ;
   in_between (fun () -> add_alias did) ;
@@ -1362,9 +1363,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Your DID document was changed somewhere else at the same time, so \
-        nothing was submitted. This would replace that change, so take a look \
-        at it before you try again." )
+       "Nothing was changed, because your identity was updated somewhere else \
+        at the same time. This operation would replace that update, so check \
+        it in the PLC directory before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

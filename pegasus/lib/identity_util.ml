@@ -29,8 +29,8 @@ let validate_handle handle =
       | _ when not (Record_validator.is_handle handle) ->
           Error
             (InvalidFormat
-               "can only contain letters, numbers and hyphens, and can't start \
-                or end with a hyphen" )
+               "can only contain letters, numbers, and hyphens, and can't \
+                start or end with a hyphen" )
       | _ ->
           Ok handle
 
@@ -153,23 +153,30 @@ let describe_update_handle_error = function
   | HandleTaken ->
       "Handle already taken."
   | CannotSign ->
-      "The handle can't be changed here: " ^ Plc.cannot_sign_next ^ "."
+      "The handle wasn't changed. "
+      ^ String.capitalize_ascii Plc.cannot_sign_next
+      ^ "."
   | MovedAway ->
       "Nothing was changed, because this account's identity points to another \
-       server. The handle can be changed there."
+       PDS. Its handle can be changed there."
   | Refused reason ->
       Printf.sprintf
-        "The handle wasn't changed, because the PLC directory refused it: %s."
+        "The handle wasn't changed, because the PLC directory refused the \
+         update: %s."
         reason
+  (* the reason is its own sentence. it can also be one that trying again won't
+     change, like an identity that was deleted, so the advice says when it helps *)
   | Unavailable reason ->
       Printf.sprintf
-        "The handle wasn't changed: %s. Please try again in a few minutes."
-        reason
+        "The handle wasn't changed. %s. If the PLC directory is down or can't \
+         be reached, please try again in a few minutes."
+        (String.capitalize_ascii reason)
   | HalfChanged reason ->
       Printf.sprintf
-        "The handle was changed here, but not in the PLC directory, so apps \
-         don't know it yet: %s. Please save it again in a few minutes."
-        reason
+        "The handle was changed on this PDS but not in the PLC directory, so \
+         apps don't know about it yet. %s. If the PLC directory is down or \
+         can't be reached, please save it again in a few minutes."
+        (String.capitalize_ascii reason)
 
 (* [handle] is what validate_handle returned *)
 let change_handle ?plc_endpoint ~did ~handle db =

@@ -2,36 +2,34 @@ open EmailStyles
 
 (* [spaces] is how many the account has *)
 let describe_spaces ~spaces ~is_active =
-  let your, them =
-    if spaces = 1 then ("your space", "it")
-    else (Printf.sprintf "your %d spaces" spaces, "them")
+  let owned =
+    if spaces = 1 then "the space you own, for everyone"
+    else Printf.sprintf "the %d spaces you own, for everyone" spaces
   in
   if spaces = 0 then None
   else if is_active then
-    Some (Printf.sprintf "This also deletes %s, for everyone in %s." your them)
+    Some (Printf.sprintf "Deleting your account will also delete %s." owned)
   else
     Some
       (Printf.sprintf
-         "Unless you've moved to another server, this also deletes %s, for \
-          everyone in %s."
-         your them )
+         "Unless your account has migrated to another PDS, deleting it will \
+          also delete %s."
+         owned )
+
+(* the sentence about spaces goes before the one that points to the code *)
+let request_text ~spaces =
+  Printf.sprintf
+    "You have requested to delete your account.%s Use the confirmation code \
+     below to confirm this action:"
+    (Option.fold spaces ~none:"" ~some:(fun spaces -> " " ^ spaces))
 
 let html_body ~handle ~code ~spaces : JSX.element =
   <div>
     <p style=Styles.paragraph>(JSX.string ("Hello, " ^ handle ^ "!"))</p>
-    <p style=Styles.paragraph>
-      (JSX.string
-         "You have requested to delete your account. Use the token below to \
-          confirm this action:" )
-    </p>
-    ( match spaces with
-    | Some spaces ->
-        <p style=Styles.paragraph>(JSX.string spaces)</p>
-    | None ->
-        JSX.null )
+    <p style=Styles.paragraph>(JSX.string (request_text ~spaces))</p>
     <div style=Styles.code_block>(JSX.string code)</div>
     <p style=Styles.small_text>
-      (JSX.string "This token will expire in 15 minutes.")
+      (JSX.string "This confirmation code will expire in 15 minutes.")
     </p>
     <p style=Styles.small_text>
       (JSX.string
@@ -43,15 +41,12 @@ let html_body ~handle ~code ~spaces : JSX.element =
 let plain_text ~handle ~code ~spaces : string =
   Printf.sprintf
     "Hello, %s!\n\n\
-     You have requested to delete your account. Use the token below to confirm \
-     this action:\n\n\
-     %s%s\n\n\
-     This token will expire in 15 minutes.\n\n\
+     %s\n\n\
+     %s\n\n\
+     This confirmation code will expire in 15 minutes.\n\n\
      If you didn't request account deletion, you should update your account \
      credentials."
-    handle
-    (Option.fold spaces ~none:"" ~some:(fun spaces -> spaces ^ "\n\n"))
-    code
+    handle (request_text ~spaces) code
 
 let make ~handle ~code ~spaces ~is_active : Letters.body =
   let spaces = describe_spaces ~spaces ~is_active in
