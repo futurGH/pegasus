@@ -913,21 +913,30 @@ let start_over ?(renewed : Ops.renewed option) ~did ~old_pds db : unit Lwt.t =
 
 (* what the person is told *)
 
-(* the account's own ones don't say whose they are *)
-let name_space ~did ~db uri : string Lwt.t =
+(* a space's name, and whose it is if it isn't the account's *)
+let name_and_owner ~did ~db uri : (string * string option) Lwt.t =
   match Space_uri.parse_space uri with
   | None ->
       Lwt.return
-        ( if String.starts_with ~prefix:"?" uri then "an unknown space"
-          else
-            Util.Syntax.display_text ~max_length:200 uri
-            |> Option.value ~default:"an unknown space" )
+        ( ( if String.starts_with ~prefix:"?" uri then "an unknown space"
+            else
+              Util.Syntax.display_text ~max_length:200 uri
+              |> Option.value ~default:"an unknown space" )
+        , None )
   | Some ({authority; space_type; skey} as space) ->
       let name = space_type ^ "/" ^ skey in
-      if is_own space ~did then Lwt.return name
+      if is_own space ~did then Lwt.return (name, None)
       else
         let%lwt owner = Oauth.Consent.name_account ~db authority in
-        Lwt.return (Printf.sprintf "%s, owned by %s" name owner)
+        Lwt.return (name, Some owner)
+
+(* the account's own ones don't say whose they are *)
+let name_space ~did ~db uri : string Lwt.t =
+  match%lwt name_and_owner ~did ~db uri with
+  | name, None ->
+      Lwt.return name
+  | name, Some owner ->
+      Lwt.return (Printf.sprintf "%s, owned by %s" name owner)
 
 (* names some of them, and says how many more there are *)
 let name_spaces ~did ~db ~max uris : (string list * int) Lwt.t =
@@ -992,7 +1001,7 @@ let describe_older_copies (state : State.t) db :
       let%lwt copies =
         Lwt_list.map_s
           (fun ({older_copy; _} as space : Moving.t) ->
-            let%lwt name = name_space ~did ~db (uri_of space) in
+            let%lwt name, owner = name_and_owner ~did ~db (uri_of space) in
             let {Moving.here; there; _} = Option.get older_copy in
             let size {Moving.records; members} =
               {Frontend.MigratePage.records; members}
@@ -1000,6 +1009,7 @@ let describe_older_copies (state : State.t) db :
             Lwt.return
               { Frontend.MigratePage.uri= uri_of space
               ; name
+              ; owner
               ; here= size here
               ; there= size there } )
           (List.take max_shown undecided)

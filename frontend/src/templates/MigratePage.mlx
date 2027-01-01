@@ -712,8 +712,13 @@ end
 (** how much there is in a copy of a space *)
 type space_size = {records: int; members: int} [@@deriving json]
 
+(** [owner] says whose space it is, if it isn't the account's *)
 type older_space =
-  {uri: string; name: string; here: space_size; there: space_size}
+  { uri: string
+  ; name: string
+  ; owner: string option [@default None]
+  ; here: space_size
+  ; there: space_size }
 [@@deriving json]
 
 (** spaces that are here from an earlier stay, with much more in them than now *)
@@ -722,41 +727,125 @@ type older_spaces = {copies: older_space list; more: int} [@@deriving json]
 let count_records n =
   if n = 1 then "1 record" else Printf.sprintf "%d records" n
 
-let count_members n =
-  if n = 1 then "1 member" else Printf.sprintf "%d members" n
+let count_members = function
+  | 0 ->
+      "no members"
+  | 1 ->
+      "1 member"
+  | n ->
+      Printf.sprintf "%d members" n
+
+(* what both screens for choosing a copy say and show the same way *)
+module Copies = struct
+  let current = "copy on your current PDS"
+
+  let older = "older copy on this PDS"
+
+  (* what happened, before what to do about it *)
+  let situation ~title ~text =
+    <div
+      className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg p-4 \
+                 mb-6">
+      <h2 className="font-medium text-phoenix-100 mb-2 text-pretty">
+        (string title)
+      </h2>
+      <p className="text-sm text-mist-100 text-pretty">(string text)</p>
+    </div>
+
+  (* the decision, and how to make it: when to use each copy, and what that does. the
+     sentences name the copies the way the choices do *)
+  let legend ~one ~when_current ~when_older =
+    <React.Fragment>
+      <legend>
+        <h2 className="text-xl font-serif text-mana-200 mb-1">
+          (string (if one then "which copy to use" else "which copies to use"))
+        </h2>
+      </legend>
+      <p className="text-sm text-mist-100 text-pretty mb-2">
+        (string when_current)
+      </p>
+      <p className="text-sm text-mist-100 text-pretty">(string when_older)</p>
+    </React.Fragment>
+
+  (* a copy to choose, with how much is in it. the whole row chooses it *)
+  let option ~name ~value ~label ~count =
+    <label
+      className="group flex items-start gap-3 rounded-lg cursor-pointer \
+                 has-focus-visible:outline-2 \
+                 has-focus-visible:outline-offset-4 \
+                 has-focus-visible:outline-mana-100">
+      <input
+        type_="radio"
+        name
+        value
+        required=true
+        className="size-4.5 mt-0.75 flex-shrink-0 accent-mana-100 \
+                   focus-visible:outline-none"
+      />
+      <span className="min-w-0">
+        <span className="block text-mist-100 group-has-checked:text-mana-200">
+          (string label)
+        </span>
+        <span className="block text-sm text-mist-80">(string count)</span>
+      </span>
+    </label>
+
+  (* the guide, each group of choices and the button are as far apart as each other,
+     and further than the choices in a group *)
+  let choices_classes = "flex flex-col gap-3.5"
+end
 
 module ChooseSpacesForm = struct
   (* only the account's own records are counted *)
-  let describe ~with_members {records; members} =
-    let records =
-      if records = 1 then "1 of your records"
-      else Printf.sprintf "%d of your records" records
-    in
-    if with_members then records ^ ", " ^ count_members members else records
+  let count_own records =
+    if records = 1 then "1 of your records"
+    else Printf.sprintf "%d of your records" records
 
-  (* [copy] is the word for it in the column above, which can be out of view *)
-  let show_option ~uri ~value ~copy ~size =
-    <label className="flex items-start gap-2 text-sm text-mist-100">
-      <input
-        type_="radio"
-        name=("copy:" ^ uri)
-        value
-        required=true
-        className="mt-1 flex-shrink-0 accent-mana-100"
-      />
-      <span>(string (copy ^ ": " ^ size))</span>
-    </label>
+  (* members are only counted in spaces the account owns. the current copy says how many
+     it has where that differs, and the older one whom going back affects *)
+  let describe_current {here; there; _} =
+    count_own there.records
+    ^
+    if there.members <> here.members then
+      {js| · |js} ^ count_members there.members
+    else ""
 
-  let show_space {uri; name; here; there} =
-    let with_members = here.members > 0 || there.members > 0 in
-    let describe = describe ~with_members in
-    <fieldset key=uri className="mb-4">
-      <legend className="text-sm text-mana-100 mb-1 wrap-anywhere">
-        (string name)
+  let describe_older {here; there; _} =
+    count_own here.records
+    ^
+    match here.members with
+    | 0 ->
+        if there.members > 0 then {js| · no members|js} else ""
+    | 1 ->
+        {js| · goes back for its member|js}
+    | n ->
+        {js| · goes back for all |js} ^ string_of_int n ^ " members"
+
+  let has_lost_members {here; there; _} = there.members < here.members
+
+  let show_space ({uri; name; owner; _} as space) =
+    <fieldset key=uri>
+      <legend className="mb-2.5 wrap-anywhere">
+        <span className="block font-serif text-mana-100">(string name)</span>
+        ( match owner with
+        | Some owner ->
+            <span className="block text-sm text-mist-80">
+              (string "owned by ")
+              <span
+                className=( if String.starts_with ~prefix:"@" owner then
+                              "text-mana-100"
+                            else "" )>
+                (string owner)
+              </span>
+            </span>
+        | None ->
+            null )
       </legend>
-      <div className="grid grid-cols-2 gap-x-4">
-        (show_option ~uri ~value:"there" ~copy:"current" ~size:(describe there))
-        (show_option ~uri ~value:"here" ~copy:"older" ~size:(describe here))
+      <div className=Copies.choices_classes>
+        (Copies.option ~name:("copy:" ^ uri) ~value:"there"
+           ~label:Copies.current ~count:(describe_current space) )
+        (Copies.option ~name:("copy:" ^ uri) ~value:"here" ~label:Copies.older
+           ~count:(describe_older space) )
       </div>
     </fieldset>
 
@@ -765,6 +854,7 @@ module ChooseSpacesForm = struct
     let handle_submit _ = set_is_submitting (fun _ -> true) in
     let {copies; more} = spaces in
     let count = List.length copies + more in
+    let one = List.length copies = 1 in
     let which =
       if count = 1 then "one of your spaces"
       else Printf.sprintf "%d of your spaces" count
@@ -773,78 +863,57 @@ module ChooseSpacesForm = struct
     let is_mostly_missing {here; there; _} =
       2 * there.records < here.records || 2 * there.members < here.members
     in
-    let has_members =
-      List.exists
-        (fun {here; there; _} -> here.members > 0 || there.members > 0)
-        copies
-    in
-    (* the two copies, and what choosing each means, said once above the spaces *)
-    let column title text =
-      <div>
-        <p className="text-sm text-mist-100">(string title)</p>
-        <p className="text-xs text-mist-80 mt-0.5">(string text)</p>
-      </div>
-    in
+    let has_lost_members = List.exists has_lost_members copies in
     <div>
       ( if is_submitting then
           <LoadingSpinner messages=[|"Copying your spaces..."|] />
         else null )
       <div className=(if is_submitting then "hidden" else "")>
-        <div
-          className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg \
-                     p-4 mb-4">
-          <h2 className="font-medium text-phoenix-100 mb-2">
-            (string
-               ( if List.for_all is_mostly_missing copies then
-                   if has_members then
-                     Printf.sprintf
-                       "Most of the records or members of %s aren't on your \
-                        current PDS"
-                       which
-                   else
-                     Printf.sprintf
-                       "Most of your records in %s aren't on your current PDS"
-                       which
+        (Copies.situation
+           ~title:
+             ( if List.for_all is_mostly_missing copies then
+                 if has_lost_members then
+                   Printf.sprintf
+                     "Most of the records or members of %s aren't on your \
+                      current PDS"
+                     which
                  else
                    Printf.sprintf
-                     "This PDS and your current PDS have different copies of %s"
-                     which ) )
-          </h2>
-          <p className="text-sm text-mist-100">
-            (string
-               (Printf.sprintf
-                  "%s This PDS still has %s from when your account was here \
-                   before."
-                  spaces_definition
-                  ( if count = 1 then "an older copy of this space"
-                    else "older copies of these spaces" ) ) )
-          </p>
-        </div>
+                     "Most of your records in %s aren't on your current PDS"
+                     which
+               else
+                 Printf.sprintf
+                   "This PDS and your current PDS have different copies of %s"
+                   which )
+           ~text:
+             (Printf.sprintf
+                "%s This PDS still has %s from when your account was here \
+                 before."
+                spaces_definition
+                ( if count = 1 then "an older copy of this space"
+                  else "older copies of these spaces" ) ) )
         <form className="w-full" onSubmit=handle_submit>
           <FormFields csrf_token action="choose_spaces" ?did />
-          <p className="text-sm text-mist-100 mb-3">
-            (string
-               ( if has_members then
-                   "If you deleted the missing records or removed the missing \
-                    members yourself, use the copy on your current PDS."
-                 else
-                   "If you deleted the missing records yourself, use the copy \
-                    on your current PDS." ) )
-          </p>
-          <div className="grid grid-cols-2 gap-x-4 mb-4">
-            (column "copy on your current PDS"
-               "The older copy will be replaced for good." )
-            (column "older copy on this PDS"
-               ( if has_members then
-                   "The space goes back to how it was when you left, for all \
-                    its members. Later changes won't be copied."
-                 else
-                   "Your records go back to how they were when you left. Later \
-                    changes won't be copied." ) )
-          </div>
-          (List.map show_space copies |> Array.of_list |> array)
+          <fieldset>
+            (Copies.legend ~one
+               ~when_current:
+                 ( if has_lost_members then
+                     "If you removed the missing records or members yourself, \
+                      use the copy on your current PDS. The older copy will be \
+                      replaced for good."
+                   else
+                     "If you deleted the missing records yourself, use the \
+                      copy on your current PDS. The older copy will be \
+                      replaced for good." )
+               ~when_older:
+                 "Otherwise, use the older copy. Your records go back to how \
+                  they were when you left. Later changes won't be copied." )
+            <div className="flex flex-col gap-9 mt-9">
+              (List.map show_space copies |> Array.of_list |> array)
+            </div>
+          </fieldset>
           ( if more > 0 then
-              <p className="text-sm text-mist-100 mb-4">
+              <p className="text-sm text-mist-100 mt-8">
                 (string
                    ( if more = 1 then
                        "You'll be asked about 1 more space after this."
@@ -854,10 +923,8 @@ module ChooseSpacesForm = struct
                    ) )
               </p>
             else null )
-          <Button type_="submit" formMethod="post" className="w-full">
-            (string
-               ( if List.length copies = 1 then "use this copy"
-                 else "use these copies" ) )
+          <Button type_="submit" formMethod="post" className="w-full mt-8">
+            (string (if one then "use this copy" else "use these copies"))
           </Button>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
@@ -969,22 +1036,7 @@ module BlobFailuresView = struct
 end
 
 module ChooseRepoForm = struct
-  (* the radio button sends the action, so nothing is sent until one is chosen *)
-  let option ~value ~label ~text =
-    <label className="flex items-start gap-2 text-sm text-mist-100 mb-2">
-      <input
-        type_="radio"
-        name="action"
-        value
-        required=true
-        className="mt-1 flex-shrink-0 accent-mana-100"
-      />
-      <span>
-        (string label)
-        <span className="block text-xs text-mist-80 mt-0.5">(string text)</span>
-      </span>
-    </label>
-
+  (* the radio buttons send the action, so nothing is sent until one is chosen *)
   let[@react.component] make ~csrf_token ~did ~records_here ~records_there () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
@@ -993,41 +1045,32 @@ module ChooseRepoForm = struct
           <LoadingSpinner messages=[|"Copying your data..."|] />
         else null )
       <div className=(if is_submitting then "hidden" else "")>
-        <div
-          className="bg-phoenix-100/10 border border-phoenix-100/30 rounded-lg \
-                     p-4 mb-4">
-          <h2 className="font-medium text-phoenix-100 mb-2">
-            (string "Most of your records aren't on your current PDS")
-          </h2>
-          <p className="text-sm text-mist-100">
-            (string
-               "This PDS still has an older copy from when your account was \
-                here before. Records are your posts, likes, follows, and so \
-                on." )
-          </p>
-        </div>
+        (Copies.situation
+           ~title:"Most of your records aren't on your current PDS"
+           ~text:
+             "This PDS still has an older copy from when your account was here \
+              before. Records are your posts, likes, follows, and so on." )
         <form className="w-full" onSubmit=handle_submit>
           <FormFields csrf_token ?did />
-          <fieldset className="mb-4">
-            <legend className="text-sm text-mist-100 mb-2">
-              (string
+          <fieldset>
+            (Copies.legend ~one:true
+               ~when_current:
                  "If you deleted the missing records yourself, use the copy on \
-                  your current PDS." )
-            </legend>
-            (option ~value:"use_old_pds_repo"
-               ~label:
-                 ( "the copy on your current PDS, with "
-                 ^ count_records records_there )
-               ~text:"The older copy will be replaced for good." )
-            (option ~value:"use_local_repo"
-               ~label:
-                 ( "the older copy on this PDS, with "
-                 ^ count_records records_here )
-               ~text:
-                 "Your records and preferences go back to how they were when \
-                  you left. Later changes won't be copied." )
+                  your current PDS. The older copy will be replaced for good."
+               ~when_older:
+                 "Otherwise, use the older copy. Your records and preferences \
+                  go back to how they were when you left. Later changes won't \
+                  be copied." )
+            <div className=(Copies.choices_classes ^ " mt-9")>
+              (Copies.option ~name:"action" ~value:"use_old_pds_repo"
+                 ~label:Copies.current
+                 ~count:(count_records records_there) )
+              (Copies.option ~name:"action" ~value:"use_local_repo"
+                 ~label:Copies.older
+                 ~count:(count_records records_here) )
+            </div>
           </fieldset>
-          <Button type_="submit" formMethod="post" className="w-full">
+          <Button type_="submit" formMethod="post" className="w-full mt-8">
             (string "use this copy")
           </Button>
         </form>
