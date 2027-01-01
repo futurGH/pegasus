@@ -469,8 +469,7 @@ let fetch_audit_log ?(endpoint = default_endpoint) ?(with_undone = false) did :
         Lwt.return_ok log
     | exception (Yojson.Json_error _ | Yojson.Safe.Util.Type_error _) ->
         Lwt.return_error
-          (Unreadable
-             "the PLC directory returned a response that isn't an audit log" ) )
+          (Unreadable "the PLC directory returned an invalid audit log") )
   | status, body ->
       let status = Http.Status.to_int status in
       let reason =
@@ -514,8 +513,8 @@ let find_latest_operation ?endpoint did :
         | _, Error _ | (exception (Type_error _ | Yojson.Json_error _)) ->
             Error
               (Unreadable
-                 "the identity's latest PLC operation is in a format this PDS \
-                  doesn't support" ) ) )
+                 "the latest PLC operation is in a format this PDS doesn't \
+                  support" ) ) )
 
 let get_latest_operation ?endpoint did : (audit_log_entry, string) Lwt_result.t
     =

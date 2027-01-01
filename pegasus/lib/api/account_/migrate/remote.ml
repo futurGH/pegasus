@@ -7,13 +7,15 @@ type auth_result =
   | AuthError of string
 
 (* the text is shown to the user. [retry] is what they can do if trying again later could
-   work, or none if nothing on their page can try again *)
+   work, or none if nothing on their page can try again. [what] is left out if it's
+   empty, for a title above that already says what failed *)
 let describe_failure ?(pds = "current PDS")
     ?(retry = Some "Try again in a few minutes.") what exn =
   let retry = match retry with Some text -> " " ^ text | None -> "" in
+  let lead = if what = "" then "" else what ^ ". " in
   match exn with
   | Hermes.Xrpc_error {status= 429; _} ->
-      Printf.sprintf "%s. Your %s returned HTTP 429 (too many requests).%s" what
+      Printf.sprintf "%sYour %s returned HTTP 429 (too many requests).%s" lead
         pds retry
   | Hermes.Xrpc_error {status; error; message} when status > 0 -> (
       let reason =
@@ -29,7 +31,7 @@ let describe_failure ?(pds = "current PDS")
               String.sub reason 0 (String.length reason - 1)
             else reason
           in
-          Printf.sprintf "%s. Your %s returned: \"%s\"." what pds reason
+          Printf.sprintf "%sYour %s returned: \"%s\"." lead pds reason
       | None ->
           let error =
             match Util.Syntax.display_text ~max_length:64 error with
@@ -38,12 +40,14 @@ let describe_failure ?(pds = "current PDS")
             | _ ->
                 string_of_int status
           in
-          Printf.sprintf "%s. Your %s returned HTTP %s.%s" what pds error
+          Printf.sprintf "%sYour %s returned HTTP %s.%s" lead pds error
             (if status >= 500 then retry else "") )
   | exn ->
       Log.warn (fun log ->
-          log "migration: %s: %s" what (Printexc.to_string exn) ) ;
-      Printf.sprintf "%s. Your %s couldn't be reached.%s" what pds retry
+          log "migration: %s: %s"
+            (if what = "" then pds else what)
+            (Printexc.to_string exn) ) ;
+      Printf.sprintf "%sYour %s couldn't be reached.%s" lead pds retry
 
 let is_private_address address =
   match Ipaddr.of_string address with
@@ -460,9 +464,8 @@ let deactivate_account ?(max_duration = 10.) client =
          still be active."
   | exception exn ->
       Lwt.return_error
-        (* nothing on the last page tries again *)
-        (describe_failure ~pds:"old PDS" ~retry:None
-           "Failed to deactivate account" exn )
+        (* nothing on the last page tries again, and its title says what failed *)
+        (describe_failure ~pds:"old PDS" ~retry:None "" exn)
 
 type plc_data =
   { rotation_keys: string list

@@ -160,9 +160,9 @@ let describe_scope (scope : Scopes.scope) : Page.permission list =
   | Account {attr= Repo; actions} ->
       [ Other
           ( if List.mem Scopes.Manage actions then
-              "Replace all records in your repository, including your Bluesky \
-               posts, with a CAR file it uploads"
-            else "See how many records and files your repository has" ) ]
+              "Replace your repository, including your posts, with an uploaded \
+               copy"
+            else "See information about your repository" ) ]
   | Account {attr= Status; actions} ->
       [ Other
           ( if List.mem Scopes.Manage actions then "Deactivate your account"
@@ -256,28 +256,27 @@ let merge_space_permissions ~did (perms : Scopes.space_permission list) =
            {space_type; owner= owner'; skey; reads= []; writes= []; manage= []}
       |> fun access -> {access with writes= List.sort compare access.writes} )
 
-(* e.g. every space of this kind that you own or are a member of. [posting] is
-   for what the app writes to spaces, which can also be ones that the user isn't
-   a member of, if they take writes from anyone. the name of the type is only
-   used as a heading. its author could choose one that changes the meaning of a
-   sentence that has it in the middle *)
+(* e.g. every space of this kind that you own or are in. [posting] is for what
+   the app writes to spaces, which can also be ones that the user isn't a member
+   of, if they take writes from anyone. the name of the type is only used as a
+   heading. its author could choose one that changes the meaning of a sentence
+   that has it in the middle *)
 let describe_spaces ?(posting = false) ~names {space_type; owner; skey; _} =
-  let kind =
+  let kind, that =
     match space_type with
     | AnySpaceType ->
-        "space"
+        ("space", "")
     | SpaceType _ ->
-        "space of this kind"
+        ("space of this kind", "that ")
   in
   let which =
     match owner with
     | SelfAuthority ->
-        "that you own"
+        that ^ "you own"
     | AnyAuthority when posting ->
-        "that you can write to"
+        that ^ "you can write to"
     | AnyAuthority ->
-        (* owners aren't on the member list, and can always read their spaces *)
-        "that you own or are a member of"
+        that ^ "you own or are in"
     | Authority did ->
         "owned by " ^ names.authority did
   in

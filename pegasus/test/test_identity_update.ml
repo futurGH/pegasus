@@ -229,16 +229,13 @@ let refuses ?status ?message body =
 let test_unusual_answers () =
   refuses "[]" () ;
   refuses ~status:`Not_found "{}" () ;
-  let not_a_log =
-    "the PLC directory returned a response that isn't an audit log"
-  in
+  let not_a_log = "the PLC directory returned an invalid audit log" in
   List.iter
     (fun body -> refuses ~message:not_a_log body ())
     [""; "<html>"; "null"; "{}"; "[1, 2]"] ;
   refuses {|[{"nullified": false, "cid": "x"}]|} () ;
   let unknown_format =
-    "the identity's latest PLC operation is in a format this PDS doesn't \
-     support"
+    "the latest PLC operation is in a format this PDS doesn't support"
   in
   let with_services services =
     match operation (new_key ()) with
@@ -746,8 +743,8 @@ let test_handle_messages () =
     ; ( "Failed to update handle. The PLC directory returned an unreadable \
          audit log."
       , Unreadable "the PLC directory returned an unreadable audit log" )
-    ; ( "Failed to update handle. Another operation for this account was \
-         submitted to the PLC directory at the same time; try again."
+    ; ( "Failed to update handle. Another operation was submitted to the PLC \
+         directory at the same time; try again."
       , Conflict "the operation is outdated" )
     ; ( "Handle changed on this PDS but not in the PLC directory, so apps may \
          not show it yet. The PLC directory returned HTTP 503. It might be \

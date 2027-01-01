@@ -363,11 +363,11 @@ module Bluesky_permissions = struct
     let preferences =
       match (can_call get_preferences, can_call put_preferences) with
       | true, true ->
-          ["See and change your preferences, like muted words and saved feeds"]
+          ["See and change your private preferences"]
       | true, false ->
-          ["See your preferences, like muted words and saved feeds"]
+          ["See your private preferences"]
       | false, true ->
-          ["Change your preferences, like muted words and saved feeds"]
+          ["Change your private preferences"]
       | false, false ->
           []
     in
@@ -415,8 +415,7 @@ module Bluesky_permissions = struct
     if
       List.mem Chat permissions
       || List.exists (function Rpc {call= None; _} -> true | _ -> false) chat
-    then
-      "Use Bluesky chat on your behalf, including reading and sending messages"
+    then "Use Bluesky chat on your behalf"
     else if all reads then "Read your messages"
     else if all sends then "Send messages"
     else if all (fun rpc -> reads rpc || sends rpc) then
@@ -660,10 +659,9 @@ module Permissions = struct
           null )
       ( if has Bluesky then
           <Section icon=(<BlueskyIcon className="w-4 h-4" />) title="bluesky">
-            <Summary text="Manage your profile, posts, likes, and follows" />
             <Summary
-              text="See and change your preferences, like muted words and \
-                    saved feeds"
+              text="Manage your profile, posts, likes and follows, and see and \
+                    change your private preferences"
             />
           </Section>
         else if bluesky <> [] then
@@ -714,7 +712,7 @@ module Permissions = struct
             ( if upload_types = [] then null
               else
                 <Fold
-                  summary=(Printf.sprintf "%d file types it can upload"
+                  summary=(Printf.sprintf "%d file types"
                              (List.length upload_types) )>
                   <Summary text=(String.concat ", " upload_types) />
                 </Fold> )
@@ -949,23 +947,6 @@ let[@react.component] make
               }
             |}]
           in
-          (* the value of the button that was pressed *)
-          let pressed : Event.Form.t -> string =
-            [%mel.raw
-              {| function (event) {
-                   var submitter = event.nativeEvent && event.nativeEvent.submitter;
-                   return submitter && submitter.value ? submitter.value : "";
-                 } |}]
-          in
-          let failed =
-            match pressed e with
-            | "allow" ->
-                "Failed to authorize."
-            | _ when can_authorize ->
-                "Failed to cancel."
-            | _ ->
-                "Failed to go back to the app."
-          in
           submit e
             (fun url -> set_fallback_url (fun _ -> Some url))
             (fun message ->
@@ -973,8 +954,7 @@ let[@react.component] make
               set_submit_error (fun _ ->
                   Some
                     ( if message = "" then
-                        failed
-                        ^ " This PDS returned an error; try again in a moment."
+                        "Something went wrong. Try again in a moment."
                       else message ) ) )
         end]
   in
@@ -1017,11 +997,11 @@ let[@react.component] make
       />
       ( match request with
       | Asks_for {permissions= []; permission_sets= []; spaces= []} ->
-          string ". The app won't be able to change any data."
+          string " without granting it any permissions."
       | Asks_for _ ->
           string " and granting it the following permissions:"
       | Refused _ ->
-          string "." )
+          null )
     </span>
     ( match request with
     | Refused reason ->

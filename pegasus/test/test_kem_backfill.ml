@@ -1367,9 +1367,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Failed to submit operation. Another operation was submitted to the PLC \
-        directory at the same time, and this one would replace it. Check the \
-        latest operation in the PLC directory before you try again." )
+       "Failed to submit operation. Another operation was submitted at the \
+        same time, and this one would replace it. Check the PLC directory \
+        before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

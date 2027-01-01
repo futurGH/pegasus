@@ -109,9 +109,7 @@ let post_handler =
       in
       let sign_in () =
         if is_from_dialog action then
-          refuse
-            "You're signed out, so nothing was changed. Reload the page to \
-             sign in again."
+          refuse "You're signed out. Reload the page to sign in again."
         else Dream.redirect ctx.req "/account/login"
       in
       match%lwt Session.Raw.get_current_did ctx.req with
@@ -361,9 +359,7 @@ let post_handler =
                     render_page ~error:"Invalid action." () )
               (* its token is only valid for an hour, and for one session *)
               | _ when is_from_dialog action ->
-                  refuse
-                    "This page is out of date, so nothing was changed. Reload \
-                     it and try again."
+                  refuse "This page is out of date. Reload it and try again."
               | _ ->
                   render_page
                     ~error:

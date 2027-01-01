@@ -1189,16 +1189,13 @@ let describe_moved ~own ~others =
     | 0, _ ->
         None
     | 1, 1 ->
-        Some "Your space has been copied to this PDS too"
+        Some "Your space was copied too"
     | moved, all when moved = all ->
-        Some
-          (Printf.sprintf "Your %d spaces have been copied to this PDS too"
-             moved )
+        Some (Printf.sprintf "Your %d spaces were copied too" moved)
     | moved, all ->
         Some
-          (Printf.sprintf "%d of your %d spaces %s been copied to this PDS too"
-             moved all
-             (if moved = 1 then "has" else "have") )
+          (Printf.sprintf "%d of your %d spaces %s copied too" moved all
+             (if moved = 1 then "was" else "were") )
   in
   let others =
     match others with
@@ -1221,10 +1218,9 @@ let describe_moved ~own ~others =
   | Some own, None ->
       Some (own ^ ".")
   | None, Some others ->
-      Some
-        (String.capitalize_ascii others ^ " have been copied to this PDS too.")
+      Some (String.capitalize_ascii others ^ " were copied too.")
   | Some own, Some others ->
-      Some (Printf.sprintf "%s, and so have %s." own others)
+      Some (Printf.sprintf "%s, and so were %s." own others)
 
 (* only waits for a bad connection to the old PDS for as long as its answer is worth. none if
    it doesn't say it, and that matters *)
@@ -1454,7 +1450,7 @@ let summarize (state : State.t) client db : summary Lwt.t =
     else if not state.spaces.unlisted_accepted then None
     else if List.is_empty known then
       (* the person was told what spaces are when they chose that *)
-      Some (unlisted_start ^ " If your account has any, they weren't copied.")
+      Some (unlisted_start ^ " If it has any, they weren't copied.")
     else
       Some
         "Failed to check your spaces on your old PDS for changes that aren't \

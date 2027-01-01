@@ -149,7 +149,7 @@ let[@react.component] make
         </h2>
         <p className="text-mist-100 mb-4">
           (string
-             "Change your account password. You'll be signed out of all other \
+             "Change your account password. This signs you out of all other \
               browsers and apps." )
         </p>
         <form className="flex flex-col gap-y-2">

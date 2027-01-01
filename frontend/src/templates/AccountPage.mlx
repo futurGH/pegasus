@@ -136,8 +136,8 @@ let[@react.component] make
       <p className>
         (string
            ( ( if deactivated then
-                 "Unless you've migrated to another PDS, this will also delete "
-               else "This will also delete " )
+                 "Unless you've migrated to another PDS, this also deletes "
+               else "This also deletes " )
            ^ owned ^ ", for everyone." ) )
       </p>
   in
@@ -804,9 +804,9 @@ let[@react.component] make
                                 else begin
                                   let error =
                                     if Fetch.Response.status response = 413 then
-                                      "Import failed. The backup is larger \
-                                       than this PDS allows; its administrator \
-                                       can raise the limit."
+                                      "This file is larger than this PDS \
+                                       allows; its administrator can raise the \
+                                       limit."
                                     else "Import failed. Please try again."
                                   in
                                   setImportError (fun _ -> Some error) ;

@@ -382,10 +382,9 @@ let with_state (ctx : Xrpc.context) fields f =
               in
               Lwt.return
                 (Printf.sprintf
-                   "That page was for a different account, so nothing was \
-                    changed. You're now migrating %s in this browser. To \
-                    continue migrating %s, cancel this migration and start \
-                    again with %s. Cancelling undoes nothing."
+                   "Nothing was changed. You're now migrating %s in this \
+                    browser, not %s. To go back to %s, cancel this migration \
+                    and start again. Cancelling undoes nothing."
                    (name state.handle) (fst other) (snd other) )
         in
         match state with

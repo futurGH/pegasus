@@ -160,10 +160,15 @@ end
 (* every form says which account it's for, because another tab can have started to
    move another one *)
 module FormFields = struct
-  let[@react.component] make ~csrf_token ~action ?did () =
+  (* without [action], the form's radio buttons choose it *)
+  let[@react.component] make ~csrf_token ?action ?did () =
     <div className="hidden">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
-      <input type_="hidden" name="action" value=action />
+      ( match action with
+      | Some action ->
+          <input type_="hidden" name="action" value=action />
+      | None ->
+          null )
       ( match did with
       | Some did ->
           <input type_="hidden" name="did" value=did />
@@ -342,38 +347,39 @@ let spaces_definition = "Spaces are where non-public data is stored."
 let has_no_spaces =
   "If you've never used an app with spaces, your account has none."
 
-(* a line under a button, about what choosing it means *)
-let hint text = <p className="text-xs text-mist-80 mt-1">(string text)</p>
-
-(* what continuing without something means. the old account is left active then *)
-let stays_active = "Your account on your current PDS will stay active"
+(* what continuing without something means, said once above the buttons. the old
+   account is left active then *)
+let stays_active =
+  " Your account on your current PDS will stay active, with all its data."
 
 (* [one] is whether one space is left *)
 let without_spaces ~one =
-  stays_active
-  ^ ", but after the migration, you and other members won't see what wasn't \
-     copied. "
-  ^
-  if one then "If you own the space, its members may not be able to use it."
-  else "Members of a space you own may not be able to use it."
+  ( if one then
+      "If you continue without it, you and other members won't see what wasn't \
+       copied, and if you own the space, its members may not be able to use \
+       it."
+    else
+      "If you continue without them, you and other members won't see what \
+       wasn't copied, and members of a space you own may not be able to use \
+       it." )
+  ^ stays_active
 
 let without_changes =
-  stays_active
-  ^ ", but after the migration, you and other members won't see changes that \
-     weren't copied."
+  "If you continue anyway, you and other members won't see changes made to \
+   your spaces since they were copied." ^ stays_active
 
 (* if it isn't known whether there are any *)
-let unknown_spaces_lost =
-  "apps won't show them after the migration, and members of a space you own \
-   may not be able to use it."
-
 let without_unknown_spaces =
-  stays_active ^ ". If it has spaces, " ^ unknown_spaces_lost
+  "If your account has spaces and you continue without them, apps won't show \
+   them, and members of a space you own may not be able to use it."
+  ^ stays_active
 
-let without_media =
-  stays_active
-  ^ ", but apps may show some of your posts, or your profile, with missing \
-     media."
+let without_media ~one =
+  Printf.sprintf
+    "If you continue without %s, apps may show some of your posts or your \
+     profile with missing media."
+    (if one then "it" else "them")
+  ^ stays_active
 
 type space_progress = {copied: int; total: int} [@@deriving json]
 
@@ -425,20 +431,27 @@ module ImportProgress = struct
     let is_listing =
       match space_progress with Some {total= 0; _} -> true | _ -> false
     in
+    (* the spinner's title already says that it's media *)
     let title, progress, left, skip_action =
       match space_progress with
       | Some ({copied; total} as spaces) ->
           ( (if total = 0 then "Checking for spaces..." else "Copying spaces...")
-          , describe_spaces spaces
+          , (fun ~media:_ -> describe_spaces spaces)
           , total - copied
           , "continue_without_spaces" )
       | None ->
+          let count ~media n =
+            if media then count_media n
+            else if n = 1 then "1 file"
+            else Printf.sprintf "%d files" n
+          in
           ( "Importing media..."
-          , ( if blobs_failed > 0 then
+          , (fun ~media ->
+              if blobs_failed > 0 then
                 Printf.sprintf "%s copied, %d to go"
-                  (count_media blobs_imported)
+                  (count ~media blobs_imported)
                   blobs_failed
-              else count_media blobs_imported ^ " copied" )
+              else count ~media blobs_imported ^ " copied" )
           , blobs_failed
           , "continue_without_blobs" )
     in
@@ -446,20 +459,16 @@ module ImportProgress = struct
       left = 0 && space_progress <> None && not is_listing
     in
     let without =
-      "continue without "
-      ^
-      if is_listing then "checking for spaces"
-      else if is_only_looking then "checking for changes"
-      else it_or_them left
+      if is_listing then "continue without spaces"
+      else if is_only_looking then "continue anyway"
+      else "continue without " ^ it_or_them left
     in
-    (* under the button for that *)
+    (* what that costs, said above the button *)
     let skip =
-      if is_listing then
-        has_no_spaces ^ " If it has any, " ^ unknown_spaces_lost ^ " "
-        ^ stays_active ^ "."
+      if is_listing then has_no_spaces ^ " " ^ without_unknown_spaces
       else if is_only_looking then without_changes
       else if space_progress <> None then without_spaces ~one:(left = 1)
-      else without_media
+      else without_media ~one:(left = 1)
     in
     <div>
       ( if seconds_left > 0 then
@@ -469,7 +478,7 @@ module ImportProgress = struct
                  ( if is_listing then
                      "Checking whether your account has spaces. "
                      ^ spaces_definition
-                   else progress ) )
+                   else progress ~media:true ) )
             </p>
             <p className="text-sm text-mist-100">
               (string
@@ -489,7 +498,7 @@ module ImportProgress = struct
             />
             <p className="text-mist-100 text-center mb-1">(string title)</p>
             <p className="text-sm text-mist-80 text-center">
-              (string progress)
+              (string (progress ~media:false))
             </p>
           </div> )
       <form ref=(ReactDOM.Ref.domRef (Obj.magic form_ref))>
@@ -501,7 +510,8 @@ module ImportProgress = struct
         </noscript>
       </form>
       ( if is_long_wait then
-          <form className="w-full mt-2">
+          <form className="w-full">
+            <p className="text-sm text-mist-100 mb-4">(string skip)</p>
             <FormFields csrf_token action=skip_action ?did />
             <Button
               type_="submit"
@@ -510,7 +520,6 @@ module ImportProgress = struct
               className="w-full">
               (string without)
             </Button>
-            (hint skip)
           </form>
         else null )
       ( if seconds_left > 0 then
@@ -613,7 +622,7 @@ module SpaceFailuresView = struct
           , defined
               [ Printf.sprintf
                   "Your account has %s on your current PDS, but spaces are \
-                   turned off on this PDS."
+                   turned off on this PDS. Its administrator can turn them on."
                   (if total = 1 then "one" else string_of_int total) ]
           , failed )
       | None ->
@@ -632,11 +641,17 @@ module SpaceFailuresView = struct
           , failed )
     in
     let without =
-      "continue without "
-      ^
-      if is_unknown then "checking for spaces"
-      else if is_only_looking then "checking for changes"
-      else it_or_them left
+      if is_unknown then "continue without spaces"
+      else if is_only_looking then "continue anyway"
+      else "continue without " ^ it_or_them left
+    in
+    (* what continuing without them costs, once, at the end of the box *)
+    let cost =
+      if is_unknown then without_unknown_spaces
+      else if is_only_looking then
+        "If you continue anyway, you and other members won't see those changes."
+        ^ stays_active
+      else without_spaces ~one:(left = 1)
     in
     let try_again =
       <form className="w-full" onSubmit=handle_submit>
@@ -648,9 +663,6 @@ module SpaceFailuresView = struct
           className="w-full">
           (string "try again")
         </Button>
-        ( if is_off then
-            hint "Ask the administrator of this PDS to turn spaces on first."
-          else null )
       </form>
     in
     let continue_without =
@@ -663,10 +675,6 @@ module SpaceFailuresView = struct
           className="w-full">
           (string without)
         </Button>
-        (hint
-           ( if is_unknown then without_unknown_spaces
-             else if is_only_looking then without_changes
-             else without_spaces ~one:(left = 1) ) )
       </form>
     in
     <div>
@@ -689,6 +697,7 @@ module SpaceFailuresView = struct
                       listed here." )
                 </p>
               else null )
+            <p className="text-sm text-mist-100">(string cost)</p>
           </div>
         </div>
         <div className="flex flex-col gap-y-3">
@@ -723,10 +732,11 @@ module ChooseSpacesForm = struct
       if records = 1 then "1 of your records"
       else Printf.sprintf "%d of your records" records
     in
-    if with_members then records ^ " and " ^ count_members members else records
+    if with_members then records ^ ", " ^ count_members members else records
 
-  let show_option ~uri ~value ~label ~size =
-    <label className="flex items-start gap-2 text-sm text-mist-100 mb-1">
+  (* [copy] is the word for it in the column above, which can be out of view *)
+  let show_option ~uri ~value ~copy ~size =
+    <label className="flex items-start gap-2 text-sm text-mist-100">
       <input
         type_="radio"
         name=("copy:" ^ uri)
@@ -734,23 +744,20 @@ module ChooseSpacesForm = struct
         required=true
         className="mt-1 flex-shrink-0 accent-mana-100"
       />
-      <span>
-        (string (label ^ ", with "))
-        <span className="text-mana-100">(string size)</span>
-      </span>
+      <span>(string (copy ^ ": " ^ size))</span>
     </label>
 
   let show_space {uri; name; here; there} =
     let with_members = here.members > 0 || there.members > 0 in
     let describe = describe ~with_members in
     <fieldset key=uri className="mb-4">
-      <legend className="text-sm font-medium text-mana-100 mb-1 wrap-anywhere">
+      <legend className="text-sm text-mana-100 mb-1 wrap-anywhere">
         (string name)
       </legend>
-      (show_option ~uri ~value:"there" ~label:"the copy on your current PDS"
-         ~size:(describe there) )
-      (show_option ~uri ~value:"here" ~label:"the older copy on this PDS"
-         ~size:(describe here) )
+      <div className="grid grid-cols-2 gap-x-4">
+        (show_option ~uri ~value:"there" ~copy:"current" ~size:(describe there))
+        (show_option ~uri ~value:"here" ~copy:"older" ~size:(describe here))
+      </div>
     </fieldset>
 
   let[@react.component] make ~csrf_token ~did ~spaces () =
@@ -770,6 +777,13 @@ module ChooseSpacesForm = struct
       List.exists
         (fun {here; there; _} -> here.members > 0 || there.members > 0)
         copies
+    in
+    (* the two copies, and what choosing each means, said once above the spaces *)
+    let column title text =
+      <div>
+        <p className="text-sm text-mist-100">(string title)</p>
+        <p className="text-xs text-mist-80 mt-0.5">(string text)</p>
+      </div>
     in
     <div>
       ( if is_submitting then
@@ -808,31 +822,26 @@ module ChooseSpacesForm = struct
         </div>
         <form className="w-full" onSubmit=handle_submit>
           <FormFields csrf_token action="choose_spaces" ?did />
-          <ul className="list-disc pl-5 text-sm text-mist-100 mb-4">
-            <li className="mb-1">
-              (string
-                 ( if has_members then
-                     "Choose the copy on your current PDS if you deleted the \
-                      missing records or removed the missing members yourself. \
-                      The older copy will be replaced for good."
-                   else
-                     "Choose the copy on your current PDS if you deleted the \
-                      missing records yourself. The older copy will be \
-                      replaced for good." ) )
-            </li>
-            <li>
-              (string
-                 ( if has_members then
-                     "Choose the older copy if you didn't. The space will go \
-                      back to how it was when your account left this PDS, for \
-                      all its members. Changes made since then won't be \
-                      copied."
-                   else
-                     "Choose the older copy if you didn't. The space will go \
-                      back to how it was when your account left this PDS. \
-                      Changes made since then won't be copied." ) )
-            </li>
-          </ul>
+          <p className="text-sm text-mist-100 mb-3">
+            (string
+               ( if has_members then
+                   "If you deleted the missing records or removed the missing \
+                    members yourself, use the copy on your current PDS."
+                 else
+                   "If you deleted the missing records yourself, use the copy \
+                    on your current PDS." ) )
+          </p>
+          <div className="grid grid-cols-2 gap-x-4 mb-4">
+            (column "copy on your current PDS"
+               "The older copy will be replaced for good." )
+            (column "older copy on this PDS"
+               ( if has_members then
+                   "The space goes back to how it was when you left, for all \
+                    its members. Later changes won't be copied."
+                 else
+                   "Your records go back to how they were when you left. Later \
+                    changes won't be copied." ) )
+          </div>
           (List.map show_space copies |> Array.of_list |> array)
           ( if more > 0 then
               <p className="text-sm text-mist-100 mb-4">
@@ -847,8 +856,8 @@ module ChooseSpacesForm = struct
             else null )
           <Button type_="submit" formMethod="post" className="w-full">
             (string
-               ( if List.length copies = 1 then "use the chosen copy"
-                 else "use the chosen copies" ) )
+               ( if List.length copies = 1 then "use this copy"
+                 else "use these copies" ) )
           </Button>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
@@ -876,8 +885,8 @@ let describe_too_large = function
       ""
   | n ->
       Printf.sprintf
-        " %d of them %s larger than this PDS allows. The administrator of this \
-         PDS can raise the limit."
+        " %d of them %s larger than this PDS allows. Its administrator can \
+         raise the limit."
         n
         (if n = 1 then "is" else "are")
 
@@ -900,9 +909,6 @@ module BlobFailuresView = struct
           (string
              (if all_too_large then "try again" else "retry missing media") )
         </Button>
-        ( if all_too_large then
-            hint "Ask the administrator of this PDS to raise the limit first."
-          else null )
       </form>
     in
     let continue_without =
@@ -915,7 +921,6 @@ module BlobFailuresView = struct
           className="w-full">
           (string ("continue without " ^ it))
         </Button>
-        (hint without_media)
       </form>
     in
     <div>
@@ -931,10 +936,12 @@ module BlobFailuresView = struct
                ( if all_too_large then "Some media is too large for this PDS"
                  else "Some media could not be copied" ) )
           </h2>
-          <p className="text-sm text-mist-100">
+          <p className="text-sm text-mist-100 mb-2">
             (string
                ( if all_too_large then
-                   count_files blobs_failed ^ " larger than this PDS allows."
+                   count_files blobs_failed
+                   ^ " larger than this PDS allows. Its administrator can \
+                      raise the limit."
                  else
                    count_files blobs_failed ^ " still missing"
                    ^ describe_untried ~failed:blobs_failed blobs_untried
@@ -948,6 +955,9 @@ module BlobFailuresView = struct
                          "" )
                    ^ describe_too_large blobs_too_large ) )
           </p>
+          <p className="text-sm text-mist-100">
+            (string (without_media ~one:(blobs_failed = 1)))
+          </p>
         </div>
         <div className="flex flex-col gap-y-3">
           (if all_too_large then continue_without else try_again)
@@ -959,6 +969,22 @@ module BlobFailuresView = struct
 end
 
 module ChooseRepoForm = struct
+  (* the radio button sends the action, so nothing is sent until one is chosen *)
+  let option ~value ~label ~text =
+    <label className="flex items-start gap-2 text-sm text-mist-100 mb-2">
+      <input
+        type_="radio"
+        name="action"
+        value
+        required=true
+        className="mt-1 flex-shrink-0 accent-mana-100"
+      />
+      <span>
+        (string label)
+        <span className="block text-xs text-mist-80 mt-0.5">(string text)</span>
+      </span>
+    </label>
+
   let[@react.component] make ~csrf_token ~did ~records_here ~records_there () =
     let is_submitting, set_is_submitting = React.useState (fun () -> false) in
     let handle_submit _ = set_is_submitting (fun _ -> true) in
@@ -975,37 +1001,35 @@ module ChooseRepoForm = struct
           </h2>
           <p className="text-sm text-mist-100">
             (string
-               (Printf.sprintf
-                  "This PDS still has an older copy from when your account was \
-                   here before, with %s. The copy on your current PDS has %d. \
-                   Records are your posts, likes, follows, and so on."
-                  (count_records records_here)
-                  records_there ) )
+               "This PDS still has an older copy from when your account was \
+                here before. Records are your posts, likes, follows, and so \
+                on." )
           </p>
         </div>
-        <form className="w-full mb-4" onSubmit=handle_submit>
-          <FormFields csrf_token action="use_old_pds_repo" ?did />
-          <Button type_="submit" formMethod="post" className="w-full">
-            (string "use the copy on my current PDS")
-          </Button>
-          <p className="text-xs text-mist-80 mt-1">
-            (string
-               "Choose this if you deleted the missing records yourself. The \
-                older copy will be replaced for good." )
-          </p>
-        </form>
         <form className="w-full" onSubmit=handle_submit>
-          <FormFields csrf_token action="use_local_repo" ?did />
+          <FormFields csrf_token ?did />
+          <fieldset className="mb-4">
+            <legend className="text-sm text-mist-100 mb-2">
+              (string
+                 "If you deleted the missing records yourself, use the copy on \
+                  your current PDS." )
+            </legend>
+            (option ~value:"use_old_pds_repo"
+               ~label:
+                 ( "the copy on your current PDS, with "
+                 ^ count_records records_there )
+               ~text:"The older copy will be replaced for good." )
+            (option ~value:"use_local_repo"
+               ~label:
+                 ( "the older copy on this PDS, with "
+                 ^ count_records records_here )
+               ~text:
+                 "Your records and preferences go back to how they were when \
+                  you left. Later changes won't be copied." )
+          </fieldset>
           <Button type_="submit" formMethod="post" className="w-full">
-            (string "use the older copy on this PDS")
+            (string "use this copy")
           </Button>
-          <p className="text-xs text-mist-80 mt-1">
-            (string
-               "Choose this if you didn't delete them. Your records and \
-                preferences, like muted words and saved feeds, will go back to \
-                how they were when your account left this PDS. Changes made \
-                since then won't be copied." )
-          </p>
         </form>
         <CancelMigration csrf_token ?did label="Cancel migration" />
       </div>
@@ -1095,8 +1119,8 @@ module UpdateDidView = struct
         <p className="text-mist-100 mb-4 wrap-anywhere">
           (string
              (Printf.sprintf
-                "To complete the migration, set these values in your DID \
-                 document at https://%s/.well-known/did.json."
+                "To complete the migration, set these values in \
+                 https://%s/.well-known/did.json."
                 domain ) )
         </p>
         (value "serviceEndpoint of #atproto_pds" endpoint)
@@ -1137,11 +1161,44 @@ let display_name name =
 module CompleteView = struct
   let[@react.component] make ~handle ~blobs_failed ~old_account_deactivated
       ~old_account_deactivation_error ~old_account_kept ~notices () =
+    (* what happened to the old account, unless the box about it says so. it comes
+       after the notices, like them, because deactivating it is the last thing to do *)
+    let old_account =
+      match (old_account_deactivated, old_account_deactivation_error) with
+      | false, Some _ ->
+          None
+      | _ ->
+          Some
+            ( if old_account_deactivated then
+                "Your account on your old PDS has been deactivated \
+                 automatically."
+              else if blobs_failed > 0 then
+                Printf.sprintf
+                  "%s still missing on this PDS, so your account on your old \
+                   PDS was left active. Once you no longer need %s, deactivate \
+                   your account there."
+                  (count_files blobs_failed) (it_or_them blobs_failed)
+              else if old_account_kept then
+                "Your account on your old PDS was left active, since it may \
+                 contain data that isn't on this PDS. Once you no longer need \
+                 that data, deactivate your account there."
+              else
+                "If your account on your old PDS is still active, sign in \
+                 there to deactivate it." )
+    in
+    (* a notice's first line says what it's about, and the others name the spaces *)
+    let split notice =
+      match String.split_on_char '\n' notice with
+      | text :: names ->
+          (text, names)
+      | [] ->
+          (notice, [])
+    in
     <div className="py-4">
       <div className="flex items-center gap-3 mb-4">
         <div
-          className="w-10 h-10 bg-mana-100/20 rounded-full flex items-center \
-                     justify-center">
+          className="w-10 h-10 flex-shrink-0 bg-mana-100/20 rounded-full flex \
+                     items-center justify-center">
           <CheckmarkIcon className="w-5 h-5 text-mana-100" />
         </div>
         <div>
@@ -1161,76 +1218,37 @@ module CompleteView = struct
           </p>
         </div>
       </div>
-      ( if old_account_deactivated then
-          <p className="mb-4 text-sm text-mist-80">
-            (string
-               "Your account on your old PDS has been deactivated \
-                automatically." )
-          </p>
-        else
-          match old_account_deactivation_error with
-          | Some err ->
-              <div
-                className="flex mb-4 p-3 bg-phoenix-100/10 border \
-                           border-phoenix-100/30 rounded-lg">
-                <div className="flex items-start gap-2">
-                  <CircleAlertIcon
-                    className="w-4 h-4 text-phoenix-100 mt-0.5 flex-shrink-0"
-                  />
-                  <div>
-                    <p className="text-sm text-phoenix-100 font-medium">
-                      (string "Could not deactivate your old account")
-                    </p>
-                    <p className="text-xs text-phoenix-100/80 mt-1">
-                      (string err)
-                    </p>
-                    <p className="text-sm text-mist-100 mt-2">
-                      (string
-                         "You may need to log into your account on your old \
-                          PDS to deactivate it there." )
-                    </p>
-                  </div>
-                </div>
+      ( match old_account_deactivation_error with
+      | Some err when not old_account_deactivated ->
+          <div
+            className="flex mb-4 p-3 bg-phoenix-100/10 border \
+                       border-phoenix-100/30 rounded-lg">
+            <div className="flex items-start gap-2">
+              <CircleAlertIcon
+                className="w-4 h-4 text-phoenix-100 mt-0.5 flex-shrink-0"
+              />
+              <div>
+                <p className="text-sm text-phoenix-100 font-medium">
+                  (string "Could not deactivate your old account")
+                </p>
+                <p className="text-xs text-phoenix-100/80 mt-1">(string err)</p>
+                <p className="text-sm text-mist-100 mt-2">
+                  (string
+                     "You may need to log into your account on your old PDS to \
+                      deactivate it there." )
+                </p>
               </div>
-          | None ->
-              <p className="mb-4 text-sm text-mist-80">
-                (string
-                   ( if blobs_failed > 0 then
-                       Printf.sprintf
-                         "%s still missing on this PDS, so apps may show some \
-                          of your posts, or your profile, without %s. Your old \
-                          PDS may still have %s, so your account there was \
-                          left active. Once you no longer need %s, deactivate \
-                          your account there."
-                         (count_files blobs_failed) (it_or_them blobs_failed)
-                         (it_or_them blobs_failed) (it_or_them blobs_failed)
-                     else if old_account_kept then
-                       "Your account on your old PDS was left active, since it \
-                        may contain data that isn't on this PDS. Once you no \
-                        longer need that data, deactivate your account there."
-                     else
-                       "If your account on your old PDS is still active, sign \
-                        in there to deactivate it." ) )
-              </p> )
-      ( match notices with
-      | [] ->
-          null
+            </div>
+          </div>
       | _ ->
-          <ul className="mb-4 flex flex-col gap-y-2">
+          null )
+      ( if old_account = None && notices = [] then null
+        else
+          <ul className="mb-4 flex flex-col gap-y-2 text-sm text-mist-100">
             ( List.mapi
                 (fun i notice ->
-                  (* a notice's first line says what it's about, and the others name
-                     the spaces it's about *)
-                  let text, names =
-                    match String.split_on_char '\n' notice with
-                    | text :: names ->
-                        (text, names)
-                    | [] ->
-                        (notice, [])
-                  in
-                  <li
-                    key=(string_of_int i)
-                    className="text-sm text-mist-100 wrap-anywhere">
+                  let text, names = split notice in
+                  <li key=(string_of_int i) className="wrap-anywhere">
                     (string text)
                     ( match names with
                     | [] ->
@@ -1255,6 +1273,11 @@ module CompleteView = struct
                   </li> )
                 notices
             |> Array.of_list |> array )
+            ( match old_account with
+            | Some text ->
+                <li>(string text)</li>
+            | None ->
+                null )
           </ul> )
       <div className="flex gap-3">
         <a href="/account"><Button>(string "go to account")</Button></a>

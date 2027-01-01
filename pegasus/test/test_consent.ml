@@ -177,22 +177,19 @@ let test_describe_bluesky () =
     ["Create, update, and delete your Bluesky data"]
     "repo:app.bsky.graph.list" ;
   shows "preferences"
-    ["See your preferences, like muted words and saved feeds"]
+    ["See your private preferences"]
     ("rpc:app.bsky.actor.getPreferences" ^ appview) ;
   shows "methods"
-    [ "Change your preferences, like muted words and saved feeds"
-    ; "Use Bluesky on your behalf" ]
+    ["Change your private preferences"; "Use Bluesky on your behalf"]
     ( "rpc:app.bsky.actor.putPreferences" ^ appview
     ^ " rpc:app.bsky.feed.getTimeline" ^ appview ) ;
   shows "any method"
-    [ "See and change your preferences, like muted words and saved feeds"
-    ; "Use Bluesky on your behalf" ]
+    ["See and change your private preferences"; "Use Bluesky on your behalf"]
     ("rpc:*" ^ appview) ;
   shows "someone else's service" []
     "rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app.example.com%23x" ;
   shows "any service, which includes bluesky's"
-    [ "See your preferences, like muted words and saved feeds"
-    ; "Use Bluesky on your behalf" ]
+    ["See your private preferences"; "Use Bluesky on your behalf"]
     "rpc:app.bsky.actor.getPreferences?aud=* \
      rpc:app.bsky.feed.getTimeline?aud=*" ;
   shows "preferences, from a service that doesn't have any"
@@ -212,10 +209,7 @@ let test_describe_chat () =
         else None )
   in
   let chat = "?aud=did:web:api.bsky.chat%23bsky_chat" in
-  let all =
-    Some
-      "Use Bluesky chat on your behalf, including reading and sending messages"
-  in
+  let all = Some "Use Bluesky chat on your behalf" in
   let sending = Some "Send messages" in
   shows "any method" all ("rpc:*" ^ chat) ;
   shows "sending" sending ("rpc:chat.bsky.convo.sendMessage" ^ chat) ;
@@ -381,8 +375,8 @@ let test_describe_space () =
     "space:com.atmoboards.forum" ;
   shows "a type that can't be loaded"
     [ ( "com.example.bookmarks"
-      , [ "See all data in every space of this kind that you own or are a \
-           member of, including other members' records"
+      , [ "See all data in every space of this kind that you own or are in, \
+           including other members' records"
         ; "Create your records in every space of this kind that you can write \
            to" ] ) ]
     "space:com.example.bookmarks?authority=*&action=read&action=create" ;
@@ -407,8 +401,8 @@ let test_describe_space () =
     ("space:com.atmoboards.forum?skey=main&action=read&authority=" ^ did) ;
   shows "separate scopes for the same spaces"
     [ ( "Forum"
-      , [ "See all data in every space of this kind that you own or are a \
-           member of, including other members' records"
+      , [ "See all data in every space of this kind that you own or are in, \
+           including other members' records"
         ; "Create and delete your records in every space of this kind that you \
            can write to, in these collections: | com.example.x" ] ) ]
     "space:com.atmoboards.forum?authority=*&action=read \
@@ -417,13 +411,13 @@ let test_describe_space () =
      space:com.atmoboards.forum?authority=*&action=delete&collection=com.example.x" ;
   shows "everything"
     [ ( "spaces of any kind"
-      , [ "See all data in every space that you own or are a member of, \
-           including other members' records"
-        ; "Create, update, and delete your records in every space that you can \
+      , [ "See all data in every space you own or are in, including other \
+           members' records"
+        ; "Create, update, and delete your records in every space you can \
            write to, in any collection"
         ; "Create spaces"
-        ; "Change the settings and members of every space that you own"
-        ; "Delete every space that you own, with all its data" ] ) ]
+        ; "Change the settings and members of every space you own"
+        ; "Delete every space you own, with all its data" ] ) ]
     ~warning:
       "This app can see other members' records, including in spaces you use \
        with other apps. Deleted spaces can't be recovered."
@@ -433,15 +427,14 @@ let test_describe_space () =
       , [ "See your records in every space of this kind that you own, and \
            their member lists"
         ; "Delete every space of this kind that you own, with all its data"
-        ; "See your records in every space of this kind that you own or are a \
-           member of, and the member lists of the ones you own" ] ) ]
+        ; "See your records in every space of this kind that you own or are \
+           in, and the member lists of the ones you own" ] ) ]
     ~warning:"Deleted spaces can't be recovered."
     "space:com.atmoboards.forum?authority=*&action=read_self&manage=delete \
      space:com.atmoboards.forum?action=read_self&manage=delete" ;
   shows "only adding"
     [ ( "spaces of any kind"
-      , ["Create your records in every space that you own, in any collection"]
-      ) ]
+      , ["Create your records in every space you own, in any collection"] ) ]
     ~warning:"This app's access includes spaces you use with other apps."
     "space:*?collection=*&action=create" ;
   (* the lines say whose spaces, so the warning doesn't say every space *)

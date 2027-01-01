@@ -833,8 +833,8 @@ let test_unlisted db state client =
   let%lwt {is_complete; notices; _} = sum_up after client db in
   check bool "something can be missing" false is_complete ;
   check (list string) "notices"
-    [ "Failed to check whether your account has spaces on your old PDS. If \
-       your account has any, they weren't copied." ]
+    [ "Failed to check whether your account has spaces on your old PDS. If it \
+       has any, they weren't copied." ]
     notices ;
   (* it works later *)
   (instead := fun _ _ -> None ) ;
@@ -908,7 +908,7 @@ let test_unlisted_again db state client =
      this PDS."
   in
   check (list string) "notices"
-    ["1 of your 3 spaces has been copied to this PDS too."; left; unlisted]
+    ["1 of your 3 spaces was copied too."; left; unlisted]
     notices ;
   let%lwt () = Spaces.forget_finished ~did in
   let%lwt () = check_left db "which ones" [left] in
@@ -1038,8 +1038,8 @@ let test_accept db state client =
      com.example.forum/lobby, owned by " ^ describe_owner forum
   in
   check (list string) "notices"
-    [ "Your space has been copied to this PDS too, and so have your records in \
-       1 of 2 spaces owned by other accounts."
+    [ "Your space was copied too, and so were your records in 1 of 2 spaces \
+       owned by other accounts."
     ; left ]
     notices ;
   (* for whoever comes back to the page later *)
@@ -1657,9 +1657,9 @@ let test_choose db state client =
   let%lwt () = check_all "deleted there" in
   let%lwt {notices; _} = sum_up state client db in
   check (list string) "notices"
-    [ "2 of your 3 spaces have been copied to this PDS too, and so have your \
-       records in 1 of 2 spaces owned by other accounts. You chose the older \
-       copy on this PDS for 2 spaces." ]
+    [ "2 of your 3 spaces were copied too, and so were your records in 1 of 2 \
+       spaces owned by other accounts. You chose the older copy on this PDS \
+       for 2 spaces." ]
     notices ;
   (* another move asks again *)
   put_there own (mine ~records:(posts 1) ~at:21 ()) ;
@@ -1986,8 +1986,8 @@ let test_changed_too_late db state client =
   put_there lobby (theirs ()) ;
   let%lwt state = copy db state client "all copied" in
   let moved =
-    "Your space has been copied to this PDS too, and so have your records in 1 \
-     space owned by another account."
+    "Your space was copied too, and so were your records in 1 space owned by \
+     another account."
   in
   let%lwt () = check_end "complete" state (true, [moved], "up to date") in
   put_there own (mine ~at:8 ()) ;
@@ -2156,9 +2156,7 @@ let test_deactivate _ _ client =
   let%lwt found = deactivate (respond "") in
   check_result "deactivated" (Ok ()) found ;
   let%lwt found = deactivate (xrpc_error ~message:"Not now" "InvalidRequest") in
-  check_result "refused"
-    (Error "Failed to deactivate account. Your old PDS returned: \"Not now\".")
-    found ;
+  check_result "refused" (Error "Your old PDS returned: \"Not now\".") found ;
   check int "only once" 1 !asked ;
   let started = Unix.gettimeofday () in
   let%lwt found =
@@ -2191,9 +2189,9 @@ let test_rules_changed db state client =
   let%lwt _ = Spaces.choose_copies state client db [(kept, `Here)] in
   let%lwt state = copy db (retry state) client "all copied" in
   let moved =
-    "2 of your 3 spaces have been copied to this PDS too, and so have your \
-     records in 1 space owned by another account. You chose the older copy on \
-     this PDS for 1 space."
+    "2 of your 3 spaces were copied too, and so were your records in 1 space \
+     owned by another account. You chose the older copy on this PDS for 1 \
+     space."
   in
   let changed =
     "One of your spaces may not have the same members and settings here as on \
@@ -2386,15 +2384,15 @@ let test_some_moved db state client =
   in
   let%lwt () =
     check_moved state
-      "1 of your 3 spaces has been copied to this PDS too. You chose the older \
-       copy on this PDS for 1 space."
+      "1 of your 3 spaces was copied too. You chose the older copy on this PDS \
+       for 1 space."
   in
   (instead := fun _ _ -> None) ;
   let%lwt state = copy db (retry state) client "all copied" in
   (* the person has kept the other one *)
   check_moved state
-    "2 of your 3 spaces have been copied to this PDS too. You chose the older \
-     copy on this PDS for 1 space."
+    "2 of your 3 spaces were copied too. You chose the older copy on this PDS \
+     for 1 space."
 
 let test_rules_of_failed db state client =
   let reused = uri "reused" and missing = uri "missing" in
@@ -2477,24 +2475,21 @@ let ending : Moved_accounts.ending =
   ; old_account_deactivated= true
   ; old_account_deactivation_error= None
   ; old_account_kept= false
-  ; notices= ["Your space has been copied to this PDS too."] }
+  ; notices= ["Your space was copied too."] }
 
 (* which of these a page says *)
 let said_in page =
   List.filter
     (fun text -> Util.str_contains ~affix:text page)
     [ "Migration complete!"
-    ; "has been copied to this PDS too"
+    ; "was copied too"
     ; "has been deactivated automatically"
     ; "was left active, since"
     ; "may still be able to use" ]
 
 let is_moved = "Migration complete!"
 
-let all_said =
-  [ is_moved
-  ; "has been copied to this PDS too"
-  ; "has been deactivated automatically" ]
+let all_said = [is_moved; "was copied too"; "has been deactivated automatically"]
 
 (* one that keeps its cookie *)
 let new_browser db =
@@ -2762,33 +2757,27 @@ let test_wording () =
   in
   let check own others = check_some (own, own) (others, others) in
   check 0 0 None ;
-  check 1 0 (Some "Your space has been copied to this PDS too.") ;
-  check 2 0 (Some "Your 2 spaces have been copied to this PDS too.") ;
+  check 1 0 (Some "Your space was copied too.") ;
+  check 2 0 (Some "Your 2 spaces were copied too.") ;
   check 0 1
-    (Some
-       "Your records in 1 space owned by another account have been copied to \
-        this PDS too." ) ;
+    (Some "Your records in 1 space owned by another account were copied too.") ;
   check 0 3
-    (Some
-       "Your records in 3 spaces owned by other accounts have been copied to \
-        this PDS too." ) ;
+    (Some "Your records in 3 spaces owned by other accounts were copied too.") ;
   check 1 2
     (Some
-       "Your space has been copied to this PDS too, and so have your records \
-        in 2 spaces owned by other accounts." ) ;
+       "Your space was copied too, and so were your records in 2 spaces owned \
+        by other accounts." ) ;
   check_some (0, 3) (0, 1) None ;
-  check_some (1, 4) (0, 1)
-    (Some "1 of your 4 spaces has been copied to this PDS too.") ;
-  check_some (2, 3) (0, 0)
-    (Some "2 of your 3 spaces have been copied to this PDS too.") ;
+  check_some (1, 4) (0, 1) (Some "1 of your 4 spaces was copied too.") ;
+  check_some (2, 3) (0, 0) (Some "2 of your 3 spaces were copied too.") ;
   check_some (0, 1) (1, 2)
     (Some
-       "Your records in 1 of 2 spaces owned by other accounts have been copied \
-        to this PDS too." ) ;
+       "Your records in 1 of 2 spaces owned by other accounts were copied too."
+    ) ;
   check_some (3, 4) (1, 1)
     (Some
-       "3 of your 4 spaces have been copied to this PDS too, and so have your \
-        records in 1 space owned by another account." )
+       "3 of your 4 spaces were copied too, and so were your records in 1 \
+        space owned by another account." )
 
 (* cookies from before this was there *)
 let test_old_cookie db state _client =

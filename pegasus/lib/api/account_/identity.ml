@@ -128,9 +128,8 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
               Lwt.return_error
                 ( `Conflict
                 , "Failed to submit operation. Another operation was submitted \
-                   to the PLC directory at the same time, and this one would \
-                   replace it. Check the latest operation in the PLC directory \
-                   before you try again." )
+                   at the same time, and this one would replace it. Check the \
+                   PLC directory before you try again." )
           | Error (_status, msg) ->
               Lwt.return_error
                 ( `Bad_Request

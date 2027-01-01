@@ -277,8 +277,8 @@ let post_handler =
                 | Error NoRepo ->
                     render_page
                       ~error:
-                        "Failed to reactivate account. It has no repository on \
-                         this PDS yet; it may still be migrating here."
+                        "Failed to reactivate account. It has no repository \
+                         yet; it may still be migrating here."
                       () )
               | Some "delete" ->
                   let%lwt _ = Server.DeleteAccount.delete_account ~did ctx.db in
