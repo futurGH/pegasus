@@ -1199,12 +1199,12 @@ let describe_moved ~own ~others =
     | 0, _ ->
         None
     | 1, 1 ->
-        Some "Your space was copied too"
+        Some "Your space was copied"
     | moved, all when moved = all ->
-        Some (Printf.sprintf "Your %d spaces were copied too" moved)
+        Some (Printf.sprintf "Your %d spaces were copied" moved)
     | moved, all ->
         Some
-          (Printf.sprintf "%d of your %d spaces %s copied too" moved all
+          (Printf.sprintf "%d of your %d spaces %s copied" moved all
              (if moved = 1 then "was" else "were") )
   in
   let others =
@@ -1228,7 +1228,7 @@ let describe_moved ~own ~others =
   | Some own, None ->
       Some (own ^ ".")
   | None, Some others ->
-      Some (String.capitalize_ascii others ^ " were copied too.")
+      Some (String.capitalize_ascii others ^ " were copied.")
   | Some own, Some others ->
       Some (Printf.sprintf "%s, and so were %s." own others)
 
@@ -1390,7 +1390,7 @@ let summarize (state : State.t) client db : summary Lwt.t =
         None
     | kept ->
         Some
-          (Printf.sprintf "You chose the older copy on this PDS for %s."
+          (Printf.sprintf "You chose the older copy from this PDS for %s."
              (count_spaces (List.length kept)) )
   in
   let%lwt listed, compared =

@@ -737,9 +737,9 @@ let count_members = function
 
 (* what both screens for choosing a copy say and show the same way *)
 module Copies = struct
-  let current = "copy on your current PDS"
+  let current = "copy from your current PDS"
 
-  let older = "older copy on this PDS"
+  let older = "older copy from this PDS"
 
   (* what happened, before what to do about it *)
   let situation ~title ~text =
@@ -801,25 +801,19 @@ module ChooseSpacesForm = struct
     if records = 1 then "1 of your records"
     else Printf.sprintf "%d of your records" records
 
-  (* members are only counted in spaces the account owns. the current copy says how many
-     it has where that differs, and the older one whom going back affects *)
+  (* members are only counted in spaces the account owns, and only shown where the two
+     copies differ *)
   let describe_current {here; there; _} =
     count_own there.records
     ^
-    if there.members <> here.members then
-      {js| · |js} ^ count_members there.members
+    if there.members <> here.members then " and " ^ count_members there.members
     else ""
 
   let describe_older {here; there; _} =
     count_own here.records
     ^
-    match here.members with
-    | 0 ->
-        if there.members > 0 then {js| · no members|js} else ""
-    | 1 ->
-        {js| · goes back for its member|js}
-    | n ->
-        {js| · goes back for all |js} ^ string_of_int n ^ " members"
+    if here.members <> there.members then " and " ^ count_members here.members
+    else ""
 
   let has_lost_members {here; there; _} = there.members < here.members
 
@@ -886,28 +880,54 @@ module ChooseSpacesForm = struct
                    "This PDS and your current PDS have different copies of %s"
                    which )
            ~text:
-             (Printf.sprintf
-                "%s This PDS still has %s from when your account was here \
-                 before."
+             (Printf.sprintf "%s This PDS contains %s than %s you're importing."
                 spaces_definition
-                ( if count = 1 then "an older copy of this space"
-                  else "older copies of these spaces" ) ) )
+                ( match (count, has_lost_members) with
+                | 1, false ->
+                    "a copy of this space with more of your records"
+                | 1, true ->
+                    "a copy of this space with more records or members"
+                | _, false ->
+                    "copies of these spaces with more of your records"
+                | _, true ->
+                    "copies of these spaces with more records or members" )
+                (if count = 1 then "the one" else "the ones") ) )
         <form className="w-full" onSubmit=handle_submit>
           <FormFields csrf_token action="choose_spaces" ?did />
           <fieldset>
             (Copies.legend ~one
                ~when_current:
-                 ( if has_lost_members then
+                 ( match copies with
+                 | _ when has_lost_members ->
                      "If you removed the missing records or members yourself, \
-                      use the copy on your current PDS. The older copy will be \
-                      replaced for good."
-                   else
+                      use the copy from your current PDS."
+                 | [{here; there; _}] when here.records > there.records ->
+                     Printf.sprintf
+                       "If you deleted %s yourself, use the copy from your \
+                        current PDS."
+                       (count_records (here.records - there.records))
+                 | _ ->
                      "If you deleted the missing records yourself, use the \
-                      copy on your current PDS. The older copy will be \
-                      replaced for good." )
+                      copy from your current PDS." )
                ~when_older:
-                 "Otherwise, use the older copy. Your records go back to how \
-                  they were when you left. Later changes won't be copied." )
+                 (let those =
+                    if has_lost_members then "those records and members"
+                    else "those records"
+                  in
+                  if List.for_all (fun space -> space.owner = None) copies then
+                    Printf.sprintf
+                      "If you want to bring back %s and restore %s to how %s \
+                       when you migrated away from this PDS, use the older \
+                       copy from this PDS."
+                      those
+                      (if count = 1 then "this space" else "these spaces")
+                      (if count = 1 then "it was" else "they were")
+                  else
+                    Printf.sprintf
+                      "If you want to bring back %s as they were when you \
+                       migrated away from this PDS, use the older copy from \
+                       this PDS."
+                      those ) )
             <div className="flex flex-col gap-9 mt-9">
               (List.map show_space copies |> Array.of_list |> array)
             </div>
@@ -1048,19 +1068,25 @@ module ChooseRepoForm = struct
         (Copies.situation
            ~title:"Most of your records aren't on your current PDS"
            ~text:
-             "This PDS still has an older copy from when your account was here \
-              before. Records are your posts, likes, follows, and so on." )
+             "This PDS contains a copy of your account with more records than \
+              the one you're importing." )
         <form className="w-full" onSubmit=handle_submit>
           <FormFields csrf_token ?did />
           <fieldset>
             (Copies.legend ~one:true
                ~when_current:
-                 "If you deleted the missing records yourself, use the copy on \
-                  your current PDS. The older copy will be replaced for good."
+                 ( if records_here > records_there then
+                     Printf.sprintf
+                       "If you deleted %s yourself, use the copy from your \
+                        current PDS."
+                       (count_records (records_here - records_there))
+                   else
+                     "If you deleted the missing records yourself, use the \
+                      copy from your current PDS." )
                ~when_older:
-                 "Otherwise, use the older copy. Your records and preferences \
-                  go back to how they were when you left. Later changes won't \
-                  be copied." )
+                 "If you want to bring back those records and restore your \
+                  account to how it was when you migrated away from this PDS, \
+                  use the older copy from this PDS." )
             <div className=(Copies.choices_classes ^ " mt-9")>
               (Copies.option ~name:"action" ~value:"use_old_pds_repo"
                  ~label:Copies.current
@@ -1092,8 +1118,8 @@ module PlcTokenForm = struct
       <div className=(if is_submitting then "hidden" else "")>
         <p className="text-mist-100 mb-4">
           (string
-             "To complete the migration, enter the confirmation code from your \
-              email." )
+             "To complete the migration, enter the confirmation code your \
+              current PDS sent to your email." )
         </p>
         <form className="w-full flex flex-col gap-y-3" onSubmit=handle_submit>
           <FormFields csrf_token action="submit_plc_token" ?did />
@@ -1105,11 +1131,6 @@ module PlcTokenForm = struct
             required=true
             showIndicator=false
           />
-          <p className="text-xs text-mist-80 -mt-1">
-            (string
-               "Sent by your current PDS. In the email, it may be called a \
-                token." )
-          </p>
           <Button type_="submit" formMethod="post" className="mt-2">
             (string "complete migration")
           </Button>

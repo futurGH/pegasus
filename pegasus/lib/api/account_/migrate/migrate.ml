@@ -768,8 +768,8 @@ let kept_copy_gone ctx ~old_client (state : State.t) =
   let state = {state with local_repo= Undecided; plc_requested= false} in
   let%lwt () = save ctx ~old_client state in
   render_error ctx ~state ~step:"error"
-    "The older copy on this PDS was replaced in the meantime. Trying again \
-     will use the copy on your current PDS."
+    "The older copy from this PDS was replaced in the meantime. Trying again \
+     will use the copy from your current PDS."
 
 (* the old PDS stays in use while the person waits for their code or updates their
    DID document. this copies what changed there before the identity moves, because
