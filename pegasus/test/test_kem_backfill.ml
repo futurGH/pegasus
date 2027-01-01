@@ -565,9 +565,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit from_before in
   check outcome "page from before"
     (Error
-       "Failed to submit operation. It leaves out the key for spaces \
-        (atproto_kem), which is now in your DID document and can't be removed. \
-        Reload this page to get the key back, then make your changes again." )
+       "Failed to submit operation. It must include the key for spaces \
+        (atproto_kem). Reload this page to get it, then make your changes \
+        again." )
     result ;
   check int "not submitted" before (submitted ()) ;
   in_between (fun () -> add_alias did) ;
@@ -575,9 +575,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Failed to submit operation. Your identity was updated elsewhere at the \
-        same time, and this operation would replace that update. Check it in \
-        the PLC directory before you try again." )
+       "Failed to submit operation. Another operation was submitted at the \
+        same time, and this one would replace it. Check the PLC directory \
+        before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

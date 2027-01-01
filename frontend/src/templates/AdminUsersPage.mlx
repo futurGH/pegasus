@@ -524,8 +524,8 @@ let[@react.component] make
                           />
                           <p className="text-mist-100 text-sm">
                             (string
-                               "All browsers and apps will be signed out of \
-                                this account." )
+                               "This signs all browsers and apps out of the \
+                                account." )
                           </p>
                           <div className="flex gap-3 mt-2">
                             <SubmitButton busy_label="saving...">
@@ -675,9 +675,9 @@ let[@react.component] make
                               <p className="text-mist-100">
                                 (string
                                    ( ( if actor.deactivated then
-                                         "Unless the account has migrated to \
-                                          another PDS, this will also delete "
-                                       else "This will also delete " )
+                                         "Unless it has migrated to another \
+                                          PDS, this also deletes "
+                                       else "This also deletes " )
                                    ^
                                    if actor.spaces = 1 then
                                      "the space it owns, for everyone."

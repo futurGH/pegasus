@@ -110,12 +110,14 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
             (* it could have been published after they opened the page *)
             Lwt.return_error
               ( `Bad_Request
-              , "Failed to submit operation. It leaves out the key for spaces \
-                 (atproto_kem), which is now in your DID document and can't be \
-                 removed. Reload this page to get the key back, then make your \
-                 changes again." )
+              , "Failed to submit operation. It must include the key for \
+                 spaces (atproto_kem). Reload this page to get it, then make \
+                 your changes again." )
         | Error e ->
-            Lwt.return_error (`Bad_Request, e)
+            Lwt.return_error
+              ( `Bad_Request
+              , "Failed to submit operation. " ^ String.capitalize_ascii e ^ "."
+              )
         | Ok () -> (
           match%lwt
             Plc.submit_operation ?endpoint ~if_latest:latest.cid did signed_op
@@ -125,14 +127,14 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
           | Error ((409 | 412), _) ->
               Lwt.return_error
                 ( `Conflict
-                , "Failed to submit operation. Your identity was updated \
-                   elsewhere at the same time, and this operation would \
-                   replace that update. Check it in the PLC directory before \
-                   you try again." )
+                , "Failed to submit operation. Another operation was submitted \
+                   at the same time, and this one would replace it. Check the \
+                   PLC directory before you try again." )
           | Error (_status, msg) ->
               Lwt.return_error
-                (`Bad_Request, "The PLC directory returned an error: " ^ msg) )
-        ) )
+                ( `Bad_Request
+                , "Failed to submit operation. The PLC directory returned an \
+                   error: " ^ msg ) ) ) )
 
 type post_response = {error: string option [@default None]}
 [@@deriving yojson {strict= false}]

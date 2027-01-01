@@ -56,9 +56,9 @@ let[@react.component] make
               <div>
                 <p className="text-mist-100 mb-4">
                   (string
-                     "Your account uses did:web, so only you can change its \
-                      DID document. It must include these keys, along with \
-                      anything else you have there:" )
+                     "Your DID document must list these keys in \
+                      verificationMethod, in place of any entries with the \
+                      same id:" )
                 </p>
                 <pre
                   className="w-full p-3 font-mono text-sm bg-feather-100 \

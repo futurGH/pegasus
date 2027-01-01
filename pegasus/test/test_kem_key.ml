@@ -103,7 +103,7 @@ let test_validate () =
     (validate ~kem_key:held ~published:[signing] (with_kem other_did_key)) ;
   check result_unit "publishing a key when none is held"
     (Error
-       "this server has no KEM key for the account, so the operation can't \
+       "this PDS has no KEM key for the account, so the operation can't \
         include atproto_kem" )
     (validate ~kem_key:None ~published:[signing] (with_kem other_did_key)) ;
   check result_unit "dropping the published key"

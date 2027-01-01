@@ -367,9 +367,7 @@ let keep_outdated_copy ({actor; store; _} as ctx)
 let spaces_off = "This PDS doesn't have spaces turned on."
 
 (* for readers who don't know the word, the same as on the page *)
-let definition =
-  "Spaces are where some apps keep what you post for certain people instead of \
-   everyone."
+let definition = "Spaces are where non-public data is stored."
 
 let has_copy ({copied; _} : Moving.t) =
   copied.meta <> None
@@ -915,21 +913,30 @@ let start_over ?(renewed : Ops.renewed option) ~did ~old_pds db : unit Lwt.t =
 
 (* what the person is told *)
 
-(* the account's own ones don't say whose they are *)
-let name_space ~did ~db uri : string Lwt.t =
+(* a space's name, and whose it is if it isn't the account's *)
+let name_and_owner ~did ~db uri : (string * string option) Lwt.t =
   match Space_uri.parse_space uri with
   | None ->
       Lwt.return
-        ( if String.starts_with ~prefix:"?" uri then "an unknown space"
-          else
-            Util.Syntax.display_text ~max_length:200 uri
-            |> Option.value ~default:"an unknown space" )
+        ( ( if String.starts_with ~prefix:"?" uri then "an unknown space"
+            else
+              Util.Syntax.display_text ~max_length:200 uri
+              |> Option.value ~default:"an unknown space" )
+        , None )
   | Some ({authority; space_type; skey} as space) ->
       let name = space_type ^ "/" ^ skey in
-      if is_own space ~did then Lwt.return name
+      if is_own space ~did then Lwt.return (name, None)
       else
         let%lwt owner = Oauth.Consent.name_account ~db authority in
-        Lwt.return (Printf.sprintf "%s, owned by %s" name owner)
+        Lwt.return (name, Some owner)
+
+(* the account's own ones don't say whose they are *)
+let name_space ~did ~db uri : string Lwt.t =
+  match%lwt name_and_owner ~did ~db uri with
+  | name, None ->
+      Lwt.return name
+  | name, Some owner ->
+      Lwt.return (Printf.sprintf "%s, owned by %s" name owner)
 
 (* names some of them, and says how many more there are *)
 let name_spaces ~did ~db ~max uris : (string list * int) Lwt.t =
@@ -994,7 +1001,7 @@ let describe_older_copies (state : State.t) db :
       let%lwt copies =
         Lwt_list.map_s
           (fun ({older_copy; _} as space : Moving.t) ->
-            let%lwt name = name_space ~did ~db (uri_of space) in
+            let%lwt name, owner = name_and_owner ~did ~db (uri_of space) in
             let {Moving.here; there; _} = Option.get older_copy in
             let size {Moving.records; members} =
               {Frontend.MigratePage.records; members}
@@ -1002,6 +1009,7 @@ let describe_older_copies (state : State.t) db :
             Lwt.return
               { Frontend.MigratePage.uri= uri_of space
               ; name
+              ; owner
               ; here= size here
               ; there= size there } )
           (List.take max_shown undecided)
@@ -1012,11 +1020,12 @@ let describe_older_copies (state : State.t) db :
 
 let count_spaces n = if n = 1 then "1 space" else Printf.sprintf "%d spaces" n
 
+(* one on each line, which the page shows as a list under the line before them *)
 let list_names ~did ~db uris : string Lwt.t =
   let%lwt names, more = name_spaces ~did ~db ~max:5 uris in
   Lwt.return
-    ( String.concat "; " names
-    ^ if more > 0 then Printf.sprintf "; and %d more" more else "" )
+    (String.concat "\n"
+       (names @ if more > 0 then [Printf.sprintf "and %d more" more] else []) )
 
 let or_ignore what ~did ~default f =
   try%lwt f ()
@@ -1062,11 +1071,15 @@ type left =
 
 (* what the person has to know about access to their own spaces *)
 let describe_access ~did ~db (left : Moving.left list) : string list Lwt.t =
-  let describe access say =
+  let describe accesses say =
     match
       List.filter_map
         (fun ({uri; access= found; _} : Moving.left) ->
-          if found = Some access then Some uri else None )
+          match found with
+          | Some access when List.mem access accesses ->
+              Some uri
+          | _ ->
+              None )
         left
     with
     | [] ->
@@ -1082,49 +1095,38 @@ let describe_access ~did ~db (left : Moving.left list) : string list Lwt.t =
   in
   (* pegasus has no page for them, so that's done in an app *)
   let app ~one = if one then "app" else "apps" in
-  let%lwt changed =
-    describe Moving.Changed (fun ~one ~which ~names ->
+  (* the ones whose members and settings changed there after they were copied, and the
+     ones for which that isn't known. the person does the same for both *)
+  let%lwt differs =
+    describe [Moving.Changed; Moving.Unchecked] (fun ~one ~which ~names ->
         Printf.sprintf
-          "The members or settings of %s changed on your old PDS after %s \
-           copied, and %s here: %s. Check %s members and settings in the %s \
-           you use %s with. Until you fix them, anyone you removed there can \
-           still use %s, and anyone you added there may not be able to."
-          which
-          (if one then "it was" else "they were")
-          (if one then "that change isn't" else "those changes aren't")
-          names
+          "%s may not have the same members and settings here as on your old \
+           PDS, so anyone you removed there may still be able to use %s. Check \
+           %s members and settings in the %s you use %s with:\n\
+           %s"
+          (String.capitalize_ascii which)
+          (if one then "it" else "them")
           (if one then "its" else "their")
           (app ~one)
           (if one then "it" else "them")
-          (if one then "it" else "those spaces") )
-  in
-  let%lwt unchecked =
-    describe Moving.Unchecked (fun ~one ~which ~names ->
-        Printf.sprintf
-          "Failed to check whether the members and settings of %s match those \
-           on your old PDS: %s. If you removed anyone there, check that \
-           they're removed here too, in the %s you use %s with; otherwise they \
-           can still use %s."
-          which names (app ~one)
-          (if one then "it" else "those spaces")
-          (if one then "it" else "those spaces") )
+          names )
   in
   let%lwt gone =
-    describe Moving.Gone (fun ~one ~which ~names ->
+    describe [Moving.Gone] (fun ~one ~which ~names ->
         Printf.sprintf
-          "%s deleted on your old PDS after %s copied, but %s still here and \
-           can still be used: %s. If you deleted %s there, delete %s here too, \
-           in the %s you use %s with."
+          "%s deleted on your old PDS during the migration, but %s still on \
+           this PDS and can still be used. If you deleted %s, delete %s here \
+           too, in the %s you use %s with:\n\
+           %s"
           (String.capitalize_ascii which ^ if one then " was" else " were")
-          (if one then "it was" else "they were")
           (if one then "it's" else "they're")
-          names
           (if one then "it" else "them")
           (if one then "it" else "them")
           (app ~one)
-          (if one then "it" else "them") )
+          (if one then "it" else "them")
+          names )
   in
-  Lwt.return (List.filter_map Fun.id [changed; unchecked; gone])
+  Lwt.return (List.filter_map Fun.id [differs; gone])
 
 let read_left ~did db : left Lwt.t =
   let%lwt store = User_store.connect did in
@@ -1141,7 +1143,7 @@ let read_left ~did db : left Lwt.t =
       let%lwt names = list_names ~did ~db failed in
       let count = List.length failed in
       Lwt.return
-        [ Printf.sprintf "%s %s fully copied from your old PDS: %s."
+        [ Printf.sprintf "%s %s fully copied from your old PDS:\n%s"
             (count_spaces count)
             (if count = 1 then "wasn't" else "weren't")
             names ]
@@ -1157,7 +1159,8 @@ let read_left ~did db : left Lwt.t =
 
 let unknown_left =
   { is_complete= false
-  ; notices= ["Failed to check whether everything in your spaces is here."] }
+  ; notices= ["Failed to check whether all data in your spaces is on this PDS."]
+  }
 
 (* for someone who comes back to the page after the move *)
 let describe_left ~did db : left Lwt.t =
@@ -1196,28 +1199,28 @@ let describe_moved ~own ~others =
     | 0, _ ->
         None
     | 1, 1 ->
-        Some "Your space has been copied here too"
+        Some "Your space was copied"
     | moved, all when moved = all ->
-        Some (Printf.sprintf "Your %d spaces have been copied here too" moved)
+        Some (Printf.sprintf "Your %d spaces were copied" moved)
     | moved, all ->
         Some
-          (Printf.sprintf "%d of your %d spaces %s been copied here too" moved
-             all
-             (if moved = 1 then "has" else "have") )
+          (Printf.sprintf "%d of your %d spaces %s copied" moved all
+             (if moved = 1 then "was" else "were") )
   in
   let others =
     match others with
     | 0, _ ->
         None
     | 1, 1 ->
-        Some "what you posted in 1 space owned by someone else"
+        Some "your records in 1 space owned by another account"
     | moved, all when moved = all ->
         Some
-          (Printf.sprintf "what you posted in %d spaces owned by others" moved)
+          (Printf.sprintf "your records in %d spaces owned by other accounts"
+             moved )
     | moved, all ->
         Some
-          (Printf.sprintf "what you posted in %d of %d spaces owned by others"
-             moved all )
+          (Printf.sprintf
+             "your records in %d of %d spaces owned by other accounts" moved all )
   in
   match (own, others) with
   | None, None ->
@@ -1225,9 +1228,9 @@ let describe_moved ~own ~others =
   | Some own, None ->
       Some (own ^ ".")
   | None, Some others ->
-      Some (String.capitalize_ascii others ^ " has been copied here too.")
+      Some (String.capitalize_ascii others ^ " were copied.")
   | Some own, Some others ->
-      Some (Printf.sprintf "%s, and so has %s." own others)
+      Some (Printf.sprintf "%s, and so were %s." own others)
 
 (* only waits for a bad connection to the old PDS for as long as its answer is worth. none if
    it doesn't say it, and that matters *)
@@ -1313,27 +1316,32 @@ let describe_kept ~did ~db store known : string list Lwt.t =
     let%lwt own =
       describe own (fun ~one ~count ~names ->
           Printf.sprintf
-            "%s from when your account was here before %s on your old PDS, and \
-             %s still here: %s. If you deleted %s there, delete %s here too, \
-             in the %s you use %s with."
+            "%s from when your account was on this PDS before %s on your old \
+             PDS, and %s still here. If you deleted %s there, delete %s here \
+             too, in the %s you use %s with:\n\
+             %s"
             (count_spaces count)
             (if one then "wasn't" else "weren't")
             (if one then "is" else "are")
-            names
             (if one then "it" else "any of them")
             (if one then "it" else "the same ones")
             (if one then "app" else "apps")
-            (if one then "it" else "them") )
+            (if one then "it" else "them")
+            names )
     in
     (* the person can't delete those, but what they wrote there *)
     let%lwt others =
       describe others (fun ~one ~count ~names ->
           Printf.sprintf
-            "What you posted in %s when your account was here before wasn't on \
-             your old PDS, and is still here: %s. If you deleted it there, \
-             delete it here too, in the app you posted it with."
+            "Your records in %s, from when your account was on this PDS \
+             before, weren't on your old PDS and are still here. If you \
+             deleted them there, delete them here too, in the app you posted \
+             them with:\n\
+             %s"
             ( count_spaces count
-            ^ if one then " owned by someone else" else " owned by others" )
+            ^
+            if one then " owned by another account"
+            else " owned by other accounts" )
             names )
     in
     Lwt.return (List.filter_map Fun.id [own; others])
@@ -1382,7 +1390,7 @@ let summarize (state : State.t) client db : summary Lwt.t =
         None
     | kept ->
         Some
-          (Printf.sprintf "You chose the older copy on this PDS for %s."
+          (Printf.sprintf "You chose the older copy from this PDS for %s."
              (count_spaces (List.length kept)) )
   in
   let%lwt listed, compared =
@@ -1435,9 +1443,7 @@ let summarize (state : State.t) client db : summary Lwt.t =
   let%lwt left = read_left ~did db in
   let%lwt kept_notices = describe_kept ~did ~db store known in
   let unlisted_start =
-    "Failed to check whether your account has spaces on your old PDS. "
-    ^ definition
-    ^ " If you've never used an app with spaces, nothing of yours is in one."
+    "Failed to check whether your account has spaces on your old PDS."
   in
   let unlisted_notice =
     if
@@ -1445,17 +1451,20 @@ let summarize (state : State.t) client db : summary Lwt.t =
       && state.spaces.unlisted <> None
       && List.is_empty known
     then
+      (* nothing was said about spaces before then *)
       Some
         ( unlisted_start
-        ^ " If your account has spaces, they aren't here, because this PDS \
-           doesn't have them turned on." )
+        ^ " If you've never used an app with spaces, your account has none. If \
+           it has any, they weren't copied, because this PDS doesn't have \
+           spaces turned on." )
     else if not state.spaces.unlisted_accepted then None
     else if List.is_empty known then
-      Some (unlisted_start ^ " If your account has spaces, they aren't here.")
+      (* the person was told what spaces are when they chose that *)
+      Some (unlisted_start ^ " If it has any, they weren't copied.")
     else
       Some
         "Failed to check your spaces on your old PDS for changes that aren't \
-         here."
+         on this PDS."
   in
   Lwt.return
     { is_complete=

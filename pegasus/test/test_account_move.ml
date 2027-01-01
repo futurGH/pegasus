@@ -371,7 +371,7 @@ let test_active_account db old_pds client =
     check_sync "used since" state
       "Your account on this PDS changed after you started migrating it in this \
        browser. If you started the migration again in another browser, \
-       continue there; otherwise, start over here."
+       continue in that browser; otherwise, start over in this one."
   in
   check_records "nothing is replaced" ["one"; "two"]
 

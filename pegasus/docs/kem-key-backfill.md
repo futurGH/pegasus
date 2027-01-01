@@ -19,7 +19,7 @@ Use these in order. With Docker, put `docker compose exec pds` in front of them.
 5. `pegasus kem-keys publish --limit 10` does the same for up to ten accounts.
 6. `pegasus kem-keys publish --all` does the rest.
 
-Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If the directory had trouble with any account, it says so at the end and exits with 1. An account whose history can't be read is only left out.
+Publishing asks for confirmation first, unless there's `--yes`. It can be stopped at any time with ctrl-c, and continues with the remaining accounts when it's run again. It stops by itself at the first account that the directory refuses, in case the same would happen to others, and after three accounts in a row that the directory has trouble with. If the directory had trouble with any account, it says so at the end and exits with 1. An account whose audit log can't be read is only left out.
 
 `--limit` and `--all` leave out these accounts, and name them. Publishing one by itself goes ahead with it:
 

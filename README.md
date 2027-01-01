@@ -130,8 +130,8 @@ To restore a backup:
 6. If any blobs are stored in S3, run `pegasus migrate-blobs` (with Docker, `docker compose run --rm pds migrate-blobs`), and run it again if it reports errors. It finds blobs that were moved after the backup was made, and deletes files that were waiting to be deleted. Until you do this, the PDS doesn't move or delete anything in S3. Don't go back to the databases from step 2 afterwards. Files that were uploaded after the backup was made stay in the bucket.
 7. If the backup is from before you updated to a version that has `pegasus mark-restored`, or you've used any other copy, run that now, like [below](#other-copies). The PDS recognizes newer backups by itself.
 8. Start the PDS. It tells apps and other servers what your accounts have in [spaces](#spaces) now.
-9. Run `pegasus kem-keys check` (with Docker, `docker compose exec pds pegasus kem-keys check`). It finds accounts whose second key was added after the backup was made. Apps can't read what these have in spaces until you've [replaced it](pegasus/docs/kem-key-backfill.md#after-restoring-an-older-pegasusdb).
-10. If any accounts have moved to another server since the backup was made, they're active here again, so deactivate them at `/admin/users`. `kem-keys check` says that their DID document belongs to another server.
+9. Run `pegasus kem-keys check` (with Docker, `docker compose exec pds pegasus kem-keys check`). It finds accounts whose second key was added after the backup was made. Apps can't verify these accounts' space data until you've [replaced the key](pegasus/docs/kem-key-backfill.md#after-restoring-an-older-pegasusdb).
+10. If any accounts have moved to another PDS since the backup was made, they're active here again, so deactivate them at `/admin/users`. `kem-keys check` says that their DID document lists another PDS or another signing key.
 
 If a database is damaged, its backups have names that end in `-damaged.db`. Use the latest one from before that instead. If there isn't one, SQLite can often [recover](https://sqlite.org/recovery.html) most of a damaged one. Then it's one of the [other copies](#other-copies).
 
@@ -163,7 +163,7 @@ A few things to know:
 
 #### Accounts from before spaces
 
-Each account needs a second key in its DID document, which apps use to check what it has in spaces. New accounts have it from the start. For older ones, the PDS adds it when they use a space for the first time. That's an operation in the PLC directory, which is public, has a date, and can't be deleted, so anyone can see when that was. To avoid this, add the key to all accounts before anyone can use spaces:
+Each account needs a second key in its DID document, which apps use to verify its space data. New accounts have it from the start. For older ones, the PDS adds it when they use a space for the first time. That's an operation in the PLC directory, which is public, has a date, and can't be deleted, so anyone can see when that was. To avoid this, add the key to all accounts before anyone can use spaces:
 
 1. Set `PDS_SPACES_ENABLED=false` before you update.
 2. Update, and start the PDS.

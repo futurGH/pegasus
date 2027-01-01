@@ -37,8 +37,7 @@ let name_timeout = 3.0
 
 let problem_to_string = function
   | Unavailable ->
-      "Failed to load the permissions this app requested. Go back to the app \
-       and try again later."
+      "Failed to load the permissions this app requested. Try again later."
   | Too_many ->
       "This app requested too many permissions to show, so it can't be \
        authorized."
@@ -161,9 +160,9 @@ let describe_scope (scope : Scopes.scope) : Page.permission list =
   | Account {attr= Repo; actions} ->
       [ Other
           ( if List.mem Scopes.Manage actions then
-              "Replace everything in your repository, including your Bluesky \
-               posts, with a file it uploads"
-            else "See how many records and files your repository has" ) ]
+              "Replace your repository, including your posts, with an uploaded \
+               copy"
+            else "See information about your repository" ) ]
   | Account {attr= Status; actions} ->
       [ Other
           ( if List.mem Scopes.Manage actions then "Deactivate your account"
@@ -257,26 +256,27 @@ let merge_space_permissions ~did (perms : Scopes.space_permission list) =
            {space_type; owner= owner'; skey; reads= []; writes= []; manage= []}
       |> fun access -> {access with writes= List.sort compare access.writes} )
 
-(* e.g. every space of this kind that you're in. [posting] is for what the app
-   adds to spaces, which can also be ones that the user isn't in, if they let
-   anyone post. the name of the type is only used as a heading. its author could
-   choose one that changes the meaning of a sentence that has it in the middle *)
+(* e.g. every space of this kind that you own or are in. [posting] is for what
+   the app writes to spaces, which can also be ones that the user isn't a member
+   of, if they take writes from anyone. the name of the type is only used as a
+   heading. its author could choose one that changes the meaning of a sentence
+   that has it in the middle *)
 let describe_spaces ?(posting = false) ~names {space_type; owner; skey; _} =
-  let kind =
+  let kind, that =
     match space_type with
     | AnySpaceType ->
-        "space"
+        ("space", "")
     | SpaceType _ ->
-        "space of this kind"
+        ("space of this kind", "that ")
   in
   let which =
     match owner with
     | SelfAuthority ->
-        "that you own"
+        that ^ "you own"
     | AnyAuthority when posting ->
-        "that you're in or that anyone can post to"
+        that ^ "you can write to"
     | AnyAuthority ->
-        "that you're in"
+        that ^ "you own or are in"
     | Authority did ->
         "owned by " ^ names.authority did
   in
@@ -306,26 +306,22 @@ let describe_space_access ~names access : Page.space_access list =
   let read =
     if List.mem Scopes.SpaceRead access.reads then
       [ line
-          (Printf.sprintf
-             "See everything in %s, including what other members post" where )
-      ]
+          (Printf.sprintf "See all data in %s, including other members' records"
+             where ) ]
     else if access.reads <> [] then
-      (* it can also see who is in the spaces that the user owns *)
+      (* it can also see the members of the spaces that the user owns *)
       let members =
         match (access.owner, access.space_type, access.skey) with
         | SelfAuthority, SpaceType _, SpaceKey _ ->
-            ", and who is in it"
+            ", and its member list"
         | SelfAuthority, _, _ ->
-            ", and who is in them"
+            ", and their member lists"
         | AnyAuthority, _, _ ->
-            ", and who is in the ones you own"
+            ", and the member lists of the ones you own"
         | Authority _, _, _ ->
             ""
       in
-      [ line
-          (Printf.sprintf
-             "See what you've posted in %s%s, but not what other members post"
-             where members ) ]
+      [line (Printf.sprintf "See your records in %s%s" where members)]
     else []
   in
   let write =
@@ -369,17 +365,17 @@ let describe_space_access ~names access : Page.space_access list =
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This covers %d collections, too many to list. %s can \
-                          change them, and the app's access will change with \
+                         "This covers %d collections, too many to list. If %s \
+                          changes which ones, the app's access changes with \
                           them."
                          (List.length collections) domain )
               | Some [] ->
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This kind of space has no collections yet, so this \
-                          allows nothing. If %s adds some, the app will get \
-                          access to them."
+                         "This kind of space has no collections yet. If %s \
+                          adds collections, the app's access will include \
+                          them."
                          domain )
               | Some collections ->
                   line
@@ -387,15 +383,15 @@ let describe_space_access ~names access : Page.space_access list =
                     ~collections
                     ~note:
                       (Printf.sprintf
-                         "%s can change this list, and the app's access will \
-                          change with it."
+                         "If %s changes this list, the app's access changes \
+                          with it."
                          domain )
               | None ->
                   line text
                     ~note:
                       (Printf.sprintf
-                         "Failed to load the list of collections this covers. \
-                          %s decides which ones and can change them."
+                         "Failed to load the list of collections. %s decides \
+                          which ones this covers."
                          domain ) )
         | DeclaredCollections, AnySpaceType ->
             (* nothing to take the kinds of content from, so nothing is granted *)
@@ -428,7 +424,7 @@ let describe_space_access ~names access : Page.space_access list =
         | Update ->
             line ("Change the settings and members of " ^ where)
         | Delete ->
-            line (Printf.sprintf "Delete %s, with everything in it" where) )
+            line (Printf.sprintf "Delete %s, with all its data" where) )
       access.manage
   in
   read @ write @ manage
@@ -444,7 +440,10 @@ let without_unusable access =
       access
 
 (* the access itself is already described. this is for what's easy to miss about
-   it when it's broad or can't be undone *)
+   it when it's broad or can't be undone, for someone who only reads the red
+   line: at most one sentence on how far it reaches, and one on deleting. the
+   one on reach also shows for access limited to one owner or one name, which
+   the lines above say, so it doesn't say that it covers every space *)
 let warn_about_space_access accesses =
   let is_any access = access.space_type = AnySpaceType in
   let writes_all access =
@@ -464,21 +463,25 @@ let warn_about_space_access accesses =
     && ( sees_all access || writes_all access || deletes access
        || List.mem Scopes.Update access.manage )
   in
-  let sentences =
-    List.filter_map
-      (fun (applies, sentence) ->
-        if List.exists applies accesses then Some sentence else None )
-      [ ( is_broad
-        , "Its access covers every kind of space, including kinds that don't \
-           exist yet." )
-      ; (sees_all, "It can see what other members post in all of them.")
-      ; (deletes, "Deleted spaces can't be recovered.") ]
+  let reach =
+    if List.exists sees_all accesses then
+      Some
+        "This app can see other members' records, including in spaces you use \
+         with other apps."
+    else if List.exists is_broad accesses then
+      Some "This app's access includes spaces you use with other apps."
+    else None
   in
-  if sentences = [] then None
-  else
-    Some
-      (String.concat " "
-         ("Only authorize this app if you fully trust it." :: sentences) )
+  let undo =
+    if List.exists deletes accesses then
+      Some "Deleted spaces can't be recovered."
+    else None
+  in
+  match List.filter_map Fun.id [reach; undo] with
+  | [] ->
+      None
+  | sentences ->
+      Some (String.concat " " sentences)
 
 (* gives up on a lookup that's only for display when it takes too long *)
 let lookup name f =

@@ -23,6 +23,10 @@ type props =
   ; delete_pending: bool [@default false]
   ; spaces: int [@default 0] (* the ones that end when it's deleted *)
   ; error: string option [@default None]
+  ; show_migrate_link: bool
+        [@default false]
+        (* after the error, when reactivating failed because the account has
+           no repository here *)
   ; success: string option [@default None] }
 [@@deriving json]
 
@@ -42,6 +46,7 @@ let[@react.component] make
        ; delete_pending
        ; spaces
        ; error
+       ; show_migrate_link
        ; success } :
         props ) () =
   let emailModalOpen, setEmailModalOpen =
@@ -131,9 +136,8 @@ let[@react.component] make
       <p className>
         (string
            ( ( if deactivated then
-                 "Unless you've migrated to another PDS, deleting your account \
-                  will also delete "
-               else "Deleting your account will also delete " )
+                 "Unless you've migrated to another PDS, this also deletes "
+               else "This also deletes " )
            ^ owned ^ ", for everyone." ) )
       </p>
   in
@@ -312,7 +316,17 @@ let[@react.component] make
                   className="inline-flex items-center text-phoenix-100 text-sm \
                              mb-4 wrap-anywhere">
                   <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
-                  (string error)
+                  <span>
+                    (string (if show_migrate_link then error ^ " " else error))
+                    ( if show_migrate_link then
+                        <a
+                          className="underline text-mana-100 \
+                                     hover:text-mana-200"
+                          href="/account/migrate">
+                          (string "migrate it here")
+                        </a>
+                      else null )
+                  </span>
                 </span>
             | None ->
                 null )
@@ -790,9 +804,9 @@ let[@react.component] make
                                 else begin
                                   let error =
                                     if Fetch.Response.status response = 413 then
-                                      "Import failed. The backup is larger \
-                                       than this PDS allows; its administrator \
-                                       can raise the limit."
+                                      "This file is larger than this PDS \
+                                       allows; its administrator can raise the \
+                                       limit."
                                     else "Import failed. Please try again."
                                   in
                                   setImportError (fun _ -> Some error) ;

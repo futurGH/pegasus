@@ -184,8 +184,8 @@ let describe_update_handle_error error =
     | Unreadable reason ->
         String.capitalize_ascii reason ^ "."
     | Conflict _ ->
-        "This account's identity was updated elsewhere at the same time; try \
-         again."
+        "Another operation was submitted to the PLC directory at the same \
+         time; try again."
     | InvalidFormat _ | HandleTaken | TooShort _ | TooLong _ | HalfChanged _ ->
         ""
   in

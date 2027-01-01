@@ -22,8 +22,7 @@ let failed ?(is_temporary = false) reason = Failed {reason; is_temporary}
 
 let signed_out =
   "You've been signed out of your current PDS. To sign in again, cancel the \
-   migration and start it again. Cancelling undoes nothing, and the migration \
-   will continue where it stopped."
+   migration and start it again; it will continue where it stopped."
 
 let describe client (exn : exn) : error =
   let log_warning () =
@@ -75,7 +74,7 @@ let describe client (exn : exn) : error =
       failed ~is_temporary:true
         "Your current PDS sent an incomplete or unreadable copy."
   | Errors.InvalidRequestError ("UnsupportedPolicy", _) ->
-      failed "This PDS doesn't support the space's settings for who can use it."
+      failed "This PDS doesn't support the space's access settings."
   | Errors.InvalidRequestError (_, reason) ->
       log_warning () ;
       failed (Printf.sprintf "This PDS can't save the space: %s." reason)
@@ -86,7 +85,7 @@ let describe client (exn : exn) : error =
   | exn ->
       Log.err (fun log ->
           log "migration: failed to save a space: %s" (Printexc.to_string exn) ) ;
-      failed "Something went wrong on this PDS while saving the space."
+      failed "This PDS had an internal error while saving the space."
 
 (* tries again if it could work the next time. once [is_late], that's only for what isn't
    the fault of the old PDS *)

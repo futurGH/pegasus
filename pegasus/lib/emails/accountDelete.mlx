@@ -7,20 +7,17 @@ let describe_spaces ~spaces ~is_active =
     else Printf.sprintf "the %d spaces you own, for everyone" spaces
   in
   if spaces = 0 then None
-  else if is_active then
-    Some (Printf.sprintf "Deleting your account will also delete %s." owned)
+  else if is_active then Some (Printf.sprintf "This also deletes %s." owned)
   else
     Some
       (Printf.sprintf
-         "Unless you've migrated to another PDS, deleting your account will \
-          also delete %s."
-         owned )
+         "Unless you've migrated to another PDS, this also deletes %s." owned )
 
 (* the sentence about spaces goes before the one that points to the code *)
 let request_text ~spaces =
   Printf.sprintf
-    "You have requested to delete your account.%s Use the confirmation code \
-     below to confirm this action:"
+    "You have requested to delete your account.%s Use the token below to \
+     confirm this action:"
     (Option.fold spaces ~none:"" ~some:(fun spaces -> " " ^ spaces))
 
 let html_body ~handle ~code ~spaces : JSX.element =
@@ -29,7 +26,7 @@ let html_body ~handle ~code ~spaces : JSX.element =
     <p style=Styles.paragraph>(JSX.string (request_text ~spaces))</p>
     <div style=Styles.code_block>(JSX.string code)</div>
     <p style=Styles.small_text>
-      (JSX.string "This confirmation code will expire in 15 minutes.")
+      (JSX.string "This token will expire in 15 minutes.")
     </p>
     <p style=Styles.small_text>
       (JSX.string
@@ -43,7 +40,7 @@ let plain_text ~handle ~code ~spaces : string =
     "Hello, %s!\n\n\
      %s\n\n\
      %s\n\n\
-     This confirmation code will expire in 15 minutes.\n\n\
+     This token will expire in 15 minutes.\n\n\
      If you didn't request account deletion, you should update your account \
      credentials."
     handle (request_text ~spaces) code
