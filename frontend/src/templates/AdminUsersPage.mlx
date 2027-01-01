@@ -675,15 +675,15 @@ let[@react.component] make
                               <p className="text-mist-100">
                                 (string
                                    ( ( if actor.deactivated then
-                                         "Unless it has moved to another \
-                                          server, this also deletes its "
-                                       else "This also deletes its " )
+                                         "Unless it has migrated to another \
+                                          PDS, this also deletes "
+                                       else "This also deletes " )
                                    ^
                                    if actor.spaces = 1 then
-                                     "space, for everyone in it."
+                                     "the space it owns, for everyone."
                                    else
-                                     string_of_int actor.spaces
-                                     ^ " spaces, for everyone in them." ) )
+                                     "the " ^ string_of_int actor.spaces
+                                     ^ " spaces it owns, for everyone." ) )
                               </p> )
                           <div className="flex gap-3 mt-2">
                             <Button

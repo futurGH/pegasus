@@ -148,7 +148,7 @@ let post_handler =
                     | Error (InvalidFormat e), _
                     | Error (TooLong e), _
                     | Error (TooShort e), _ ->
-                        render_page ~error:("Handle " ^ e) ()
+                        render_page ~error:("Handle " ^ e ^ ".") ()
                     | _, None ->
                         render_page ~error:"Invalid email address." ()
                     | Ok handle, Some email -> (
@@ -277,8 +277,8 @@ let post_handler =
                 | Error NoRepo ->
                     render_page
                       ~error:
-                        "This account wasn't activated, because it has no repo \
-                         yet. It might still be moving here."
+                        "Failed to reactivate account. It has no repository \
+                         yet; it may still be migrating here."
                       () )
               | Some "delete" ->
                   let%lwt _ = Server.DeleteAccount.delete_account ~did ctx.db in

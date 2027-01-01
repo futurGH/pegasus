@@ -323,8 +323,8 @@ let find_in_plc ?endpoint ~permission (actor : Data_store.Types.actor) =
               else
                 Error
                   (Plc.Refused
-                     "adding the KEM key would have changed something else too"
-                  ) ) )
+                     "the operation that adds the KEM key would also change \
+                      other fields" ) ) )
 
 let find_in_document (actor : Data_store.Types.actor) =
   let held = Option.map Plc.did_key_of_multikey actor.kem_key in
@@ -385,7 +385,9 @@ let new_key () = Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey
 let postponed_by_directory e =
   Postponed
     { reason=
-        "the PLC directory isn't available: " ^ Plc.directory_error_to_string e
+        Plc.with_directory
+          ~otherwise:"the request to the PLC directory failed: "
+          (Plc.directory_error_to_string e)
     ; directory= true }
 
 let no_if_match =
@@ -429,7 +431,8 @@ let rec attempt ?endpoint ?(tries = 3) ~permission ~submitted ~did db :
            {reason= "the account's identity keeps changing"; directory= false}
         )
   | Some (Ok (Addable {operation= None; _})) ->
-      Lwt.return (Postponed {reason= "the account has no key"; directory= false})
+      Lwt.return
+        (Postponed {reason= "the account has no KEM key"; directory= false})
   | Some (Ok (Addable {latest; operation= Some operation})) -> (
       let start_over ~permission ~submitted =
         attempt ?endpoint ~tries:(tries - 1) ~permission ~submitted ~did db
@@ -451,8 +454,11 @@ let rec attempt ?endpoint ?(tries = 3) ~permission ~submitted ~did db :
           | Some (Ok (Addable {latest= {cid; _}; _})) when cid <> latest.cid ->
               start_over ~permission:Only_add ~submitted:true
           | _ ->
-              Lwt.return (Rejected ("the PLC directory refused it: " ^ reason))
-          )
+              Lwt.return
+                (Rejected
+                   (Plc.with_directory
+                      ~otherwise:"the PLC directory returned an error: " reason )
+                ) )
         | Ok () -> (
           match%lwt find () with
           | Some (Ok Listed) ->
@@ -463,7 +469,8 @@ let rec attempt ?endpoint ?(tries = 3) ~permission ~submitted ~did db :
               Lwt.return
                 (Postponed
                    { reason=
-                       "the directory accepted the key, but doesn't list it yet"
+                       "the operation was submitted, but the key isn't in the \
+                        PLC directory yet"
                    ; directory= false } ) )
       in
       match%lwt Plc.honours_if_match ?endpoint ~latest did with
@@ -496,21 +503,21 @@ let obstacle_to_string = function
   | Changing ->
       "its owner is changing or moving the account's identity"
   | Unregistered ->
-      "the PLC directory doesn't know its DID"
+      "its DID isn't in the PLC directory"
   | Tombstoned ->
       "its DID was deleted"
   | Moved ->
-      "its DID document belongs to another server"
+      "its DID document lists another PDS or another signing key"
   | No_rotation_key ->
       "this server's rotation key isn't in its DID document, so only its owner \
        can add the key"
   | Foreign_key ->
       "its DID document has a KEM key that this server doesn't have, so apps \
-       can't read what it has in spaces"
+       can't verify its space data"
   | Unreplaceable_key ->
       "its DID document has a KEM key that this server doesn't have, so apps \
-       can't read what it has in spaces, and only its owner can replace the \
-       key, because this server's rotation key isn't in the document"
+       can't verify its space data, and only its owner can replace the key, \
+       because this server's rotation key isn't in the document"
   | Removed ->
       "its DID document had a KEM key before, which has been removed"
 

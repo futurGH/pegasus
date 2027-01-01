@@ -576,8 +576,8 @@ let test_moves _port =
     check_limit "file" fetch_blob Env.blob_upload_limit "too large"
   in
   let repo_too_large =
-    "Failed to import repository: it's larger than this PDS allows. Its admin \
-     can raise the limit."
+    "Failed to import repository: it's larger than this PDS allows. The \
+     administrator of this PDS can raise the limit."
   in
   let%lwt () =
     check_limit "repo" fetch_repo Env.max_repo_import_size repo_too_large

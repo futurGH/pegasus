@@ -7,6 +7,17 @@ let get_client_host client_id =
   let uri = Uri.of_string client_id in
   Uri.host uri |> Option.value ~default:client_id
 
+(* what someone tried to do on this page when it was for another account, for the
+   message about that. [name] is that account's *)
+let describe_action action name =
+  match action with
+  | "revoke_app" ->
+      "revoke an app's access to " ^ name
+  | "sign_out_device" ->
+      "sign a device out of " ^ name
+  | _ ->
+      "make this change for " ^ name
+
 let get_handler =
   Xrpc.handler (fun ctx ->
       match%lwt Session.Raw.get_current_did ctx.req with
@@ -69,6 +80,10 @@ let get_handler =
                       : Frontend.AccountPermissionsPage.device ) )
                   device_rows
               in
+              let%lwt error =
+                Session.get_page_error ~describe_action ~current:current_user
+                  ~logged_in:logged_in_users ctx.req ctx.db
+              in
               Util.Html.render_page ~title:"Permissions"
                 (module Frontend.AccountPermissionsPage)
                 ~props:
@@ -77,7 +92,7 @@ let get_handler =
                   ; csrf_token
                   ; authorized_apps
                   ; devices
-                  ; error= Session.get_page_error ctx.req } ) )
+                  ; error } ) )
 
 let post_handler =
   Xrpc.handler (fun ctx ->
@@ -88,7 +103,10 @@ let post_handler =
       | Some did -> (
         match Session.check_form ~did form with
         | `Wrong_page ->
-            Session.redirect_from_wrong_page ctx.req "/account/permissions"
+            Session.redirect_from_wrong_page
+              ?action:(Session.find_in_form "action" form)
+              ?did:(Session.find_in_form "did" form)
+              ctx.req ctx.db "/account/permissions"
         | `Ok fields -> (
             let action = List.assoc_opt "action" fields in
             match action with

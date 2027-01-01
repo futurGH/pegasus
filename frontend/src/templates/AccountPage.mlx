@@ -23,6 +23,10 @@ type props =
   ; delete_pending: bool [@default false]
   ; spaces: int [@default 0] (* the ones that end when it's deleted *)
   ; error: string option [@default None]
+  ; show_migrate_link: bool
+        [@default false]
+        (* after the error, when reactivating failed because the account has
+           no repository here *)
   ; success: string option [@default None] }
 [@@deriving json]
 
@@ -42,6 +46,7 @@ let[@react.component] make
        ; delete_pending
        ; spaces
        ; error
+       ; show_migrate_link
        ; success } :
         props ) () =
   let emailModalOpen, setEmailModalOpen =
@@ -124,16 +129,16 @@ let[@react.component] make
   let spacesNote ~className =
     if spaces = 0 then null
     else
-      let your, them =
-        if spaces = 1 then ("your space", "it")
-        else ("your " ^ string_of_int spaces ^ " spaces", "them")
+      let owned =
+        if spaces = 1 then "the space you own"
+        else "the " ^ string_of_int spaces ^ " spaces you own"
       in
       <p className>
         (string
            ( ( if deactivated then
-                 "Unless you've moved to another server, this also deletes "
+                 "Unless you've migrated to another PDS, this also deletes "
                else "This also deletes " )
-           ^ your ^ ", for everyone in " ^ them ^ "." ) )
+           ^ owned ^ ", for everyone." ) )
       </p>
   in
   let deleteDialog =
@@ -311,7 +316,17 @@ let[@react.component] make
                   className="inline-flex items-center text-phoenix-100 text-sm \
                              mb-4 wrap-anywhere">
                   <CircleAlertIcon className="w-4 h-4 mr-2 flex-shrink-0" />
-                  (string error)
+                  <span>
+                    (string (if show_migrate_link then error ^ " " else error))
+                    ( if show_migrate_link then
+                        <a
+                          className="underline text-mana-100 \
+                                     hover:text-mana-200"
+                          href="/account/migrate">
+                          (string "migrate it here")
+                        </a>
+                      else null )
+                  </span>
                 </span>
             | None ->
                 null )
@@ -332,9 +347,9 @@ let[@react.component] make
               </h2>
               <p className="text-mist-100 mb-4">
                 (string
-                   "Deleting your account will permanently remove everything \
-                    it has on this PDS. If it's on another PDS too, nothing \
-                    changes there." )
+                   "Deleting your account will remove all its data for good. \
+                    If you've migrated to another PDS, this will not affect \
+                    data there." )
               </p>
               <div className="flex flex-row mt-2">deleteDialog</div>
             </section>
@@ -790,7 +805,8 @@ let[@react.component] make
                                   let error =
                                     if Fetch.Response.status response = 413 then
                                       "This file is larger than this PDS \
-                                       allows."
+                                       allows; its administrator can raise the \
+                                       limit."
                                     else "Import failed. Please try again."
                                   in
                                   setImportError (fun _ -> Some error) ;

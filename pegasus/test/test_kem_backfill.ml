@@ -676,10 +676,14 @@ let test_unreadable ~endpoint directory =
     Lwt.return_unit
   in
   let refused reason =
-    "refused: the account's history in the PLC directory can't be read: "
+    "refused: the account's audit log in the PLC directory can't be read: "
     ^ reason
   in
-  let unknown = refused "the latest operation has something unknown in it" in
+  let unknown =
+    refused
+      "the latest operation has fields this PDS doesn't support, or doesn't \
+       match its CID"
+  in
   let%lwt () =
     try_operation "unknown field" unknown (with_field "new" (`String "x"))
   in
@@ -704,15 +708,16 @@ let test_unreadable ~endpoint directory =
     try_answer "no operations" (refused "there are no operations") (200, "[]")
   in
   let%lwt () =
-    try_answer "not json" "unavailable: its answer isn't json"
+    try_answer "not json" "unavailable: the PLC directory returned invalid JSON"
       (200, "<html></html>")
   in
   let%lwt () =
-    try_answer "maintenance page" "unavailable: it answered with HTTP 503"
-      (503, "<html></html>")
+    try_answer "maintenance page"
+      "unavailable: the PLC directory returned HTTP 503" (503, "<html></html>")
   in
   let%lwt () =
-    try_answer "overloaded" "unavailable: slow down (HTTP 429)"
+    try_answer "overloaded"
+      "unavailable: the PLC directory returned an error: slow down (HTTP 429)"
       (Directory.error 429 "slow down")
   in
   (* an operation that was undone doesn't count *)
@@ -786,33 +791,32 @@ let test_uncertain_answers ~endpoint directory =
       (Directory.count directory Submit - before) ;
     check_published directory did
   in
-  let postponed =
-    "postponed for everyone: the PLC directory isn't available: "
-  in
+  let postponed = "postponed for everyone: " in
   let%lwt () =
     try_once "accepted-but-lost" Submit
       (fun answer ->
         ignore (answer ()) ;
         lost )
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   let%lwt () =
     try_once "not-accepted" Submit
       (fun _ -> Directory.error 429 "slow down")
       ~submitted:2
-      ~expected:(postponed ^ "slow down (HTTP 429)")
+      ~expected:
+        (postponed ^ "the PLC directory returned an error: slow down (HTTP 429)")
   in
   let%lwt () =
     try_once "unavailable-at-first" Read
       (fun _ -> lost)
       ~state:"queued"
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   let%lwt () =
     try_once "unavailable-at-the-second-look" Read_last
       (fun _ -> lost)
       ~state:"queued"
-      ~expected:(postponed ^ "it answered with HTTP 504")
+      ~expected:(postponed ^ "the PLC directory returned HTTP 504")
   in
   (* something on the way sends it again, and we only see the second answer *)
   let did = new_account directory "sent-twice" in
@@ -998,7 +1002,7 @@ let test_removed ~endpoint directory =
     publish ~permission:Kem_backfill.Types.Restore ~endpoint did
   in
   check string "uncertain"
-    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+    "postponed for everyone: the PLC directory returned an error: Bad Gateway \
      (HTTP 502)"
     outcome ;
   remove did ;
@@ -1084,7 +1088,7 @@ let test_replaced ~endpoint directory =
       Directory.error 502 "Bad Gateway" ) ;
   let%lwt outcome = publish ~permission:Replace ~endpoint did in
   check string "uncertain"
-    "postponed for everyone: the PLC directory isn't available: Bad Gateway \
+    "postponed for everyone: the PLC directory returned an error: Bad Gateway \
      (HTTP 502)"
     outcome ;
   change directory did (with_key (new_did_key ())) ;
@@ -1174,7 +1178,8 @@ let test_refused ~endpoint directory =
   Directory.always directory Submit refusal ;
   let%lwt outcome = publish ~endpoint did in
   let reason =
-    "the PLC directory refused it: Too many verification methods (HTTP 400)"
+    "the PLC directory returned an error: Too many verification methods (HTTP \
+     400)"
   in
   check string "refused" ("rejected: " ^ reason) outcome ;
   check row_testable "recorded" ("failed", reason, true) (row did) ;
@@ -1313,7 +1318,7 @@ let test_owners_changes ~endpoint directory =
   let%lwt renamed = rename "second" in
   check outcome "always something else"
     (Error
-       "the handle wasn't changed: the PLC directory couldn't be updated: Not \
+       "the handle wasn't changed: the PLC directory returned an error: Not \
         the latest operation (HTTP 412)" )
     renamed ;
   let%lwt () = check_handle "not here either" "first" in
@@ -1352,9 +1357,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit from_before in
   check outcome "page from before"
     (Error
-       "Your DID document has a key for spaces (atproto_kem) that's missing \
-        here. This server needs it, so it can't be removed. Reload this page \
-        to get it, and make your changes again." )
+       "Failed to submit operation. It must include the key for spaces \
+        (atproto_kem). Reload this page to get it, then make your changes \
+        again." )
     result ;
   check int "not submitted" before (submitted ()) ;
   in_between (fun () -> add_alias did) ;
@@ -1362,9 +1367,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit reloaded in
   check outcome "changed in between"
     (Error
-       "Your DID document was changed somewhere else at the same time, so \
-        nothing was submitted. This would replace that change, so take a look \
-        at it before you try again." )
+       "Failed to submit operation. Another operation was submitted at the \
+        same time, and this one would replace it. Check the PLC directory \
+        before you try again." )
     result ;
   check int "their change is still there" 0 (undone directory did) ;
   let%lwt result = submit reloaded in

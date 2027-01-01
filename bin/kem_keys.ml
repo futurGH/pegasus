@@ -27,8 +27,8 @@ accounts from before that, and are meant to be used in this order:
     --yes                       don't ask before publishing
 
 An account can be a DID or a handle. Publishing needs the server to be running,
-can be stopped at any time with ctrl-c, and carries on where it was when it's
-started again.
+can be stopped at any time with ctrl-c, and resumes where it stopped when it's
+run again.
 |}
 
 let say fmt = Printf.ksprintf print_endline fmt
@@ -94,25 +94,26 @@ type trouble = {reason: string; passing: bool}
 (* how many accounts in a row the directory didn't answer for *)
 let unanswered = ref 0
 
+(* most reasons already name the directory *)
+let unanswered_reason =
+  Plc.with_directory ~otherwise:"the request to the PLC directory failed: "
+
 (* the directory can have trouble for a moment, or with only one account. gives up
    once it has it with several *)
 let rec inspect ?(delay = 2) ?permission actor db =
   match%lwt Kem_backfill.inspect ?permission actor db with
   | Error (Unavailable reason | Outdated reason) when delay <= 8 ->
-      say "The PLC directory isn't answering for %s: %s. Trying again in %s."
-        (name actor) reason
+      say "Failed to look up %s. %s. Trying again in %s." (name actor)
+        (String.capitalize_ascii (unanswered_reason reason))
         (in_a_while (delay * 1000)) ;
       let%lwt () = Lwt_unix.sleep (float_of_int delay) in
       inspect ~delay:(delay * 2) ?permission actor db
   | Error (Unavailable reason | Outdated reason) ->
       incr unanswered ;
       if !unanswered >= 3 then
-        stop
-          "The PLC directory isn't answering: %s. Nothing was changed; try \
-           again later."
-          reason ;
-      Lwt.return_error
-        {reason= "the PLC directory isn't answering: " ^ reason; passing= true}
+        stop "%s. Nothing was changed; try again later."
+          (String.capitalize_ascii (unanswered_reason reason)) ;
+      Lwt.return_error {reason= unanswered_reason reason; passing= true}
   | Error (Refused reason) ->
       unanswered := 0 ;
       Lwt.return_error {reason; passing= false}
@@ -231,7 +232,7 @@ let show_counts {published; ready; without_key; blocked; failed; errors} =
   show ready "with a key that's ready to be published" ;
   show without_key "without a key" ;
   show blocked "skipped" ;
-  show failed "that didn't work last time" ;
+  show failed "whose last attempt failed" ;
   show errors "that couldn't be checked"
 
 let check ?account ~operations () =
@@ -259,8 +260,8 @@ let check ?account ~operations () =
   | None when has_addable ->
       say
         "\n\
-         The PLC directory didn't say whether it can be used safely. Run this \
-         again before you publish any keys."
+         Failed to check whether the PLC directory can be used safely. Run \
+         this again before you publish any keys."
   | _ ->
       () ) ;
   if counts.without_key > 0 then
@@ -269,7 +270,7 @@ let check ?account ~operations () =
     say
       "\n\
        Next, back up %s if you haven't since the keys were made, then publish \
-       one account's key to try it out: pegasus kem-keys publish <account>"
+       one account's key as a test: pegasus kem-keys publish <account>"
       Util.Constants.pegasus_db_filepath ;
   Lwt.return_unit
 
@@ -280,9 +281,8 @@ let generate () =
     if%lwt Util.Sqlite.checkpoint db then Lwt.return_unit
     else if tries = 0 then
       stop
-        "The keys were saved, but the server is too busy to put them in \
-         pegasus.db itself, so a copy of that file might not have them yet. \
-         Run this again before you back it up."
+        "The keys were saved, but the database is in use, so they may still be \
+         only in pegasus.db-wal. Run this again before you back up pegasus.db."
     else
       let%lwt () = Lwt_unix.sleep 1. in
       checkpoint (tries - 1)
@@ -292,9 +292,9 @@ let generate () =
   else say "Made keys for %s. They haven't been published." (accounts count) ;
   say
     "\n\
-     Next, back up %s. %s. If a key is lost after it was published, nobody can \
-     use that account's spaces until it gets a new one. To check your copy: \
-     pegasus kem-keys check-backup <file>"
+     Next, back up %s. %s. If a key is lost after it was published, apps can't \
+     verify that account's space data until the key is replaced. To check your \
+     copy: pegasus kem-keys check-backup <file>"
     Util.Constants.pegasus_db_filepath
     ( match Env.s3_config with
     | Some {backups_enabled= true; _} ->
@@ -334,7 +334,7 @@ let without_key actor =
     (name actor)
 
 let blocked actor reason =
-  stop "%s can't get a key right now: %s." (name actor) reason
+  stop "Can't publish a key for %s: %s." (name actor) reason
 
 (* none if it has a published key already. the other half is what publishing it needs the
    admin's permission for *)
@@ -371,11 +371,11 @@ let find_account_to_publish id db =
             say
               "\n\
                The DID document of %s has a KEM key that this server doesn't \
-               have. That's what happens after %s was replaced with a copy \
-               from before the key was published, or if another server made \
-               it. If you have a newer copy of the database, it can still have \
-               that key. Otherwise, replace it, because apps can't read what \
-               the account has in spaces until then."
+               have. This happens when %s is restored from a copy made before \
+               the key was published, or when another server made the key. A \
+               newer copy of the database may still have it. Otherwise, \
+               replace it: apps can't verify the account's space data until \
+               then."
               (name actor) Util.Constants.pegasus_db_filepath ) ;
         Lwt.return ([actor], permission)
   in
@@ -426,7 +426,9 @@ let find_accounts_to_publish ~limit db =
   in
   if ready = [] then
     if !trouble > 0 then
-      stop "No keys were published, since there was trouble with %s."
+      stop
+        "No keys were published, because looking up %s in the PLC directory \
+         failed."
         (accounts !trouble)
     else
       say
@@ -440,8 +442,8 @@ let confirm ~yes ~permission count =
   say
     "\n\
      This %s the DID %s of %s in the public PLC directory. It can be replaced \
-     later, but the directory's history is permanent. If you haven't backed up \
-     %s since the keys were made, do that first."
+     later, but the directory's audit log is permanent. If you haven't backed \
+     up %s since the keys were made, do that first."
     (if permission = Replace then "replaces the KEM key in" else "adds a key to")
     (if count = 1 then "document" else "documents")
     (accounts count) Util.Constants.pegasus_db_filepath ;
@@ -481,7 +483,8 @@ let wait ~impatient ~did db =
       | None ->
           Lwt.return_some (Skipped "the account was deleted")
       | Some _ ->
-          Lwt.return_some (Skipped "someone else stopped it") )
+          Lwt.return_some
+            (Skipped "another kem-keys command withdrew the request") )
     | Some {state= Published; _} ->
         Lwt.return_some Published
     | Some ({state= Skipped; _} as p) ->
@@ -514,8 +517,8 @@ let wait ~impatient ~did db =
               say
                 "  The server hasn't %s. Is it running, and up to date? \
                  Waiting for another 3 minutes."
-                (if p.attempts = 0 then "started on this" else "finished this")
-              ) ;
+                ( if p.attempts = 0 then "started publishing this key"
+                  else "finished publishing this key" ) ) ;
             let%lwt () = Lwt_unix.sleep 0.25 in
             poll () )
   in
@@ -553,18 +556,24 @@ let publish_one ~impatient ~permission (actor : actor) db =
   | `Result None ->
       let%lwt gave_up = give_up () in
       if gave_up then
-        stop "The server didn't answer, so it doesn't seem to be running."
+        stop
+          "The server didn't process the request, so it doesn't seem to be \
+           running."
       else
         stop
-          "The server stopped answering, so it may not be running anymore. It \
-           finishes %s when it's started again."
+          "The server stopped processing the request, so it may not be running \
+           anymore. It will finish publishing the key for %s when it's started \
+           again."
           (name actor)
   | `Result (Some result) ->
       Lwt.return_some result
   | `Interrupted ->
       let%lwt gave_up = give_up () in
       if not gave_up then
-        say "\nThe server had already started on %s, and will finish it."
+        say
+          "\n\
+           The server had already started publishing the key for %s, and will \
+           finish it."
           (name actor) ;
       Lwt.return_none
 
@@ -600,13 +609,13 @@ let publish ~yes target =
     let published = ref 0 in
     let stuck = ref left_out in
     let finish_early reason =
-      stop "%s\nPublished %d of %d. To carry on with the rest, run this again."
-        reason !published (total + left_out)
+      stop "%s\nPublished %d of %d. To publish the rest, run this again." reason
+        !published (total + left_out)
     in
     (* [stuck_in_a_row] is about the directory, [stuck] about what's left *)
     let rec go index stuck_in_a_row = function
       | [] when !stuck > 0 ->
-          finish_early "\nThere was trouble with some of the accounts."
+          finish_early "\nSome accounts were left out or skipped for now."
       | [] ->
           say "\nPublished %d of %d." !published total ;
           Lwt.return_unit
@@ -636,8 +645,8 @@ let publish ~yes target =
                         ; obstacle_to_string Foreign_key ] ->
               stop
                 "The key was sent to the PLC directory, but it isn't in the \
-                 DID document of %s now. Either that didn't work, or somebody \
-                 has changed it back. To try once more, run this again."
+                 DID document of %s now. Either the operation failed, or the \
+                 key has been changed back. To retry, run this again."
                 (name actor)
           | Some (Skipped reason) when not impatient ->
               blocked actor reason
@@ -653,8 +662,7 @@ let publish ~yes target =
               show ("skipped for now: " ^ reason) ;
               if stuck_in_a_row >= 2 then
                 finish_early
-                  "Stopped, since that was the third account in a row with \
-                   trouble."
+                  "Stopped, since 3 accounts in a row were skipped for now."
               else go (index + 1) (stuck_in_a_row + 1) rest )
     in
     go 1 0 ready )

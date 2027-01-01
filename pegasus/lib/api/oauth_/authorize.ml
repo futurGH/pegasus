@@ -320,7 +320,7 @@ let post_handler =
               Errors.invalid_request "invalid request" )
       | `Wrong_session _ | `Expired _ | `Invalid_token _ | `Missing_token _ ->
           Errors.invalid_request
-            "Your session has changed. Reload this page to continue."
+            "This page is out of date. Reload it to continue."
       | _ ->
           Errors.invalid_request "invalid request" )
 

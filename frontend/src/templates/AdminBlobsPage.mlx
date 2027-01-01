@@ -35,6 +35,18 @@ let describe (blob : blob) =
   else if blob.mimetype = "*/*" then "Unknown"
   else blob.mimetype
 
+(* what deleting it could break *)
+let describe_use (blob : blob) =
+  match (blob.is_public, blob.is_in_space) with
+  | true, true ->
+      "In a public record and in a space"
+  | true, false ->
+      "In a public record"
+  | false, true ->
+      "In a space"
+  | false, false ->
+      "Not in use"
+
 let[@react.component] make
     ~props:({blobs; csrf_token; cursor; next_cursor; error; success} : props) ()
     =
@@ -222,6 +234,12 @@ let[@react.component] make
                             </p>
                             <p className="text-xs text-mist-100 mb-2">
                               (string blob.size)
+                            </p>
+                            <p className="text-xs text-mist-80 mb-1">
+                              (string "Use")
+                            </p>
+                            <p className="text-xs text-mist-100 mb-2">
+                              (string (describe_use blob))
                             </p>
                             <p className="text-xs text-mist-80 mb-1">
                               (string "CID")

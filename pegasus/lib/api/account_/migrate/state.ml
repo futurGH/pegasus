@@ -114,10 +114,12 @@ let set req state =
 
 let clear req = Dream.drop_session_field req state_key
 
-let not_here = "This account isn't on this PDS anymore. Please start over."
+let not_here =
+  "Your account was deleted from this PDS during the migration. Please start \
+   over."
 
 let already_active =
-  "This account is already active on this PDS. Try signing in instead."
+  "Your account is already active on this PDS. Try signing in instead."
 
 (* a page that was left open in another browser can be from before the move was
    finished, and continuing from there would undo what the person did since *)
@@ -132,8 +134,9 @@ let check_unfinished (state : t) db :
     when state.deactivated_at <> None && state.deactivated_at <> deactivated_at
     ->
       Lwt.return_error
-        "This account was used on this PDS after you started moving it. Please \
-         start over."
+        "Your account on this PDS changed after you started migrating it in \
+         this browser. If you started the migration again in another browser, \
+         continue in that browser; otherwise, start over in this one."
   | Some actor ->
       Lwt.return_ok actor
 

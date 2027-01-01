@@ -166,15 +166,15 @@ let test_describe_bluesky () =
       (Page.Bluesky_permissions.describe (permissions scope))
   in
   let appview = "?aud=did:web:api.bsky.app%23bsky_appview" in
-  shows "one collection"
-    ["Make changes to your posts"]
+  shows "one collection" ["Create your posts"]
     "repo:app.bsky.feed.post?action=create" ;
   shows "collections"
-    ["Make changes to your profile, posts, likes and other Bluesky data"]
+    [ "Create, update, and delete your profile, posts, likes, and other \
+       Bluesky data" ]
     "repo:app.bsky.feed.like repo:app.bsky.feed.post repo:app.bsky.graph.list \
      repo:app.bsky.actor.profile repo:com.example.x" ;
   shows "less known data"
-    ["Make changes to your Bluesky data"]
+    ["Create, update, and delete your Bluesky data"]
     "repo:app.bsky.graph.list" ;
   shows "preferences"
     ["See your private preferences"]
@@ -209,11 +209,12 @@ let test_describe_chat () =
         else None )
   in
   let chat = "?aud=did:web:api.bsky.chat%23bsky_chat" in
-  let all = Some "Read and send messages" in
+  let all = Some "Use Bluesky chat on your behalf" in
+  let sending = Some "Send messages" in
   shows "any method" all ("rpc:*" ^ chat) ;
-  shows "sending" all ("rpc:chat.bsky.convo.sendMessage" ^ chat) ;
-  shows "any service" all "rpc:chat.bsky.convo.sendMessage?aud=*" ;
-  shows "letter case" all
+  shows "sending" sending ("rpc:chat.bsky.convo.sendMessage" ^ chat) ;
+  shows "any service" sending "rpc:chat.bsky.convo.sendMessage?aud=*" ;
+  shows "letter case" sending
     "rpc:Chat.bsky.convo.sendMessage?aud=did:web:API.bsky.chat" ;
   shows "reading" (Some "Read your messages")
     "rpc?lxm=chat.bsky.convo.getLog&lxm=chat.bsky.convo.listConvos&aud=*" ;
@@ -366,80 +367,85 @@ let test_describe_space () =
   in
   shows "defaults"
     [ ( "Forum"
-      , [ "See everything in every space of this kind that you own, including \
-           what other members post"
-        ; "Add, edit and delete your posts and other content in every space of \
-           this kind that you own: | com.atmoboards.reply | \
+      , [ "See all data in every space of this kind that you own, including \
+           other members' records"
+        ; "Create, update, and delete your records in every space of this kind \
+           that you own, in these collections: | com.atmoboards.reply | \
            com.atmoboards.thread" ] ) ]
     "space:com.atmoboards.forum" ;
   shows "a type that can't be loaded"
     [ ( "com.example.bookmarks"
-      , [ "See everything in every space of this kind that you're in, \
-           including what other members post"
-        ; "Add your posts and other content in every space of this kind that \
-           you're in" ] ) ]
+      , [ "See all data in every space of this kind that you own or are in, \
+           including other members' records"
+        ; "Create your records in every space of this kind that you can write \
+           to" ] ) ]
     "space:com.example.bookmarks?authority=*&action=read&action=create" ;
+  (* managing someone else's space is always refused, so it isn't listed *)
   shows "one space"
     [ ( "Forum"
-      , [ "See only what you've posted in the space of this kind named \
-           \"main\" run by @a.test"
-        ; "Change the settings and members of the space of this kind named \
-           \"main\" run by @a.test"
-        ; "Permanently delete the space of this kind named \"main\" run by \
-           @a.test, with everything in it" ] ) ]
-    ~warning:
-      "Only continue if you fully trust this app. Spaces that it deletes can't \
-       be recovered."
+      , [ "See your records in the space of this kind named \"main\" owned by \
+           @a.test" ] ) ]
     "space:com.atmoboards.forum?authority=did:plc:a&skey=main&action=read_self&manage=update&manage=delete" ;
+  shows "managing someone else's space, with the default actions"
+    [ ( "Forum"
+      , [ "See all data in the space of this kind named \"main\" owned by \
+           @a.test, including other members' records"
+        ; "Create, update, and delete your records in the space of this kind \
+           named \"main\" owned by @a.test, in these collections: | \
+           com.atmoboards.reply | com.atmoboards.thread" ] ) ]
+    "space:com.atmoboards.forum?authority=did:plc:a&skey=main&manage=update&manage=delete" ;
   shows "the user's own did, and one space of theirs"
     [ ( "Forum"
-      , [ "See everything in the space of this kind named \"main\" that you \
-           own, including what other members post" ] ) ]
+      , [ "See all data in the space of this kind named \"main\" that you own, \
+           including other members' records" ] ) ]
     ("space:com.atmoboards.forum?skey=main&action=read&authority=" ^ did) ;
   shows "separate scopes for the same spaces"
     [ ( "Forum"
-      , [ "See everything in every space of this kind that you're in, \
-           including what other members post"
-        ; "Add and delete your content of these kinds in every space of this \
-           kind that you're in: | com.example.x" ] ) ]
+      , [ "See all data in every space of this kind that you own or are in, \
+           including other members' records"
+        ; "Create and delete your records in every space of this kind that you \
+           can write to, in these collections: | com.example.x" ] ) ]
     "space:com.atmoboards.forum?authority=*&action=read \
      space:com.atmoboards.forum?authority=*&action=read_self \
      space:com.atmoboards.forum?authority=*&action=create&collection=com.example.x \
      space:com.atmoboards.forum?authority=*&action=delete&collection=com.example.x" ;
   shows "everything"
-    [ ( "private spaces of any kind"
-      , [ "See everything in every private space you're in, including what \
-           other members post"
-        ; "Add, edit and delete your content of any kind in every private \
-           space you're in"
-        ; "Create new private spaces"
-        ; "Change the settings and members of every private space you own"
-        ; "Permanently delete every private space you own, with everything in \
-           it" ] ) ]
+    [ ( "spaces of any kind"
+      , [ "See all data in every space you own or are in, including other \
+           members' records"
+        ; "Create, update, and delete your records in every space you can \
+           write to, in any collection"
+        ; "Create spaces"
+        ; "Change the settings and members of every space you own"
+        ; "Delete every space you own, with all its data" ] ) ]
     ~warning:
-      "Only continue if you fully trust this app. It will have this access to \
-       every kind of private space, now and in the future. That includes other \
-       people's messages. Spaces that it deletes can't be recovered."
+      "This app can see other members' records, including in spaces you use \
+       with other apps. Deleted spaces can't be recovered."
     "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete" ;
   shows "managing, with two scopes"
     [ ( "Forum"
-      , [ "See only what you've posted in every space of this kind that you own"
-        ; "Permanently delete every space of this kind that you own, with \
-           everything in it"
-        ; "See only what you've posted in every space of this kind that you're \
-           in" ] ) ]
-    ~warning:
-      "Only continue if you fully trust this app. Spaces that it deletes can't \
-       be recovered."
+      , [ "See your records in every space of this kind that you own, and \
+           their member lists"
+        ; "Delete every space of this kind that you own, with all its data"
+        ; "See your records in every space of this kind that you own or are \
+           in, and the member lists of the ones you own" ] ) ]
+    ~warning:"Deleted spaces can't be recovered."
     "space:com.atmoboards.forum?authority=*&action=read_self&manage=delete \
      space:com.atmoboards.forum?action=read_self&manage=delete" ;
   shows "only adding"
-    [ ( "private spaces of any kind"
-      , ["Add your content of any kind in every private space you own"] ) ]
-    ~warning:
-      "Only continue if you fully trust this app. It will have this access to \
-       every kind of private space, now and in the future."
+    [ ( "spaces of any kind"
+      , ["Create your records in every space you own, in any collection"] ) ]
+    ~warning:"This app's access includes spaces you use with other apps."
     "space:*?collection=*&action=create" ;
+  (* the lines say whose spaces, so the warning doesn't say every space *)
+  shows "every kind, one owner"
+    [ ( "spaces of any kind"
+      , [ "See all data in every space owned by @a.test, including other \
+           members' records" ] ) ]
+    ~warning:
+      "This app can see other members' records, including in spaces you use \
+       with other apps."
+    "space:*?authority=did:plc:a&action=read" ;
   shows "any type grants no writes by default" []
     "space:*?authority=*&action=create"
 
@@ -473,7 +479,9 @@ let test_space_limits () =
   | Asks_for {spaces= [{access= [_; {collections; note; _}]; _}]; _}, Some _ ->
       check (list string) "not listed" [] collections ;
       check (option string) "counted"
-        (Some "This covers 101 kinds of content, which are too many to list.")
+        (Some
+           "This covers 101 collections, too many to list. If atmoboards.com \
+            changes which ones, the app's access changes with them." )
         note
   | _ ->
       fail "expected one space" ) ;

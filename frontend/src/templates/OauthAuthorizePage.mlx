@@ -127,15 +127,19 @@ module Fold = struct
     </details>
 end
 
-let rec join_words ?(conjunction = "and") = function
+(* with a comma before the conjunction when there are three or more *)
+let join_words ?(conjunction = "and") words =
+  match List.rev words with
   | [] ->
       ""
   | [word] ->
       word
-  | [a; b] ->
+  | [b; a] ->
       Printf.sprintf "%s %s %s" a conjunction b
-  | word :: rest ->
-      word ^ ", " ^ join_words ~conjunction rest
+  | last :: rest ->
+      Printf.sprintf "%s, %s %s"
+        (String.concat ", " (List.rev rest))
+        conjunction last
 
 module RepoTable = struct
   type actions = {create: bool; update: bool; delete: bool}
@@ -224,16 +228,21 @@ module RepoTable = struct
       </tbody>
     </table>
 
+  (* e.g. ["create"; "delete"] *)
+  let verbs (actions : actions) =
+    [ (actions.create, "create")
+    ; (actions.update, "update")
+    ; (actions.delete, "delete") ]
+    |> List.filter_map (fun (allowed, verb) ->
+        if allowed then Some verb else None )
+
   let summarize rows =
     let all =
       List.fold_left (fun all (_, actions) -> union all actions) nothing rows
     in
-    [(all.create, "create"); (all.update, "update"); (all.delete, "delete")]
-    |> List.filter_map (fun (allowed, verb) ->
-        if allowed then Some verb else None )
+    verbs all
     |> join_words ~conjunction:"or"
-    |> Printf.sprintf "Show all %d collections it can %s records in"
-         (List.length rows)
+    |> Printf.sprintf "%d collections it can %s records in" (List.length rows)
 
   let[@react.component] make ~permissions ?(shows = fun _ -> true) () =
     let rows = rows ~shows permissions in
@@ -285,15 +294,17 @@ module Bluesky_permissions = struct
 
   (* the tables have the details *)
   let describe permissions =
-    let collections =
-      List.filter_map
-        (function
-          | Repo {collection= Some nsid; _} when is_app nsid ->
-              Some nsid
+    (* what it can do in each collection, counting what it can do in any *)
+    let rows =
+      RepoTable.rows ~shows:is_app_collection permissions
+      |> List.filter_map (fun (collection, (actions : RepoTable.actions)) ->
+          match collection with
+          | Some nsid when actions <> RepoTable.nothing ->
+              Some (nsid, actions)
           | _ ->
               None )
-        permissions
     in
+    let collections = List.map fst rows in
     let calls, other_calls =
       List.filter_map
         (function
@@ -322,15 +333,30 @@ module Bluesky_permissions = struct
         collections
     in
     let changes =
-      if collections = [] then []
-      else
-        [ "Make changes to your "
-          ^ join_words
-              ( known
-              @
-              if not has_others then []
-              else if known = [] then ["Bluesky data"]
-              else ["other Bluesky data"] ) ]
+      match rows with
+      | [] ->
+          []
+      | (_, first) :: _ ->
+          let all =
+            List.fold_left
+              (fun all (_, actions) -> RepoTable.union all actions)
+              RepoTable.nothing rows
+          in
+          (* "or" when it can't do all of them in every collection *)
+          let conjunction =
+            if List.for_all (fun (_, actions) -> actions = first) rows then
+              "and"
+            else "or"
+          in
+          [ String.capitalize_ascii
+              (join_words ~conjunction (RepoTable.verbs all))
+            ^ " your "
+            ^ join_words
+                ( known
+                @
+                if not has_others then []
+                else if known = [] then ["Bluesky data"]
+                else ["other Bluesky data"] ) ]
     in
     let get_preferences = "app.bsky.actor.getpreferences" in
     let put_preferences = "app.bsky.actor.putpreferences" in
@@ -357,22 +383,44 @@ module Bluesky_permissions = struct
     in
     changes @ preferences @ others
 
+  (* the table has the methods *)
   let describe_chat permissions =
-    let only_reads = function
+    let chat = List.filter is_chat_rpc permissions in
+    let name = function
       | Rpc {call= Some nsid; _} ->
-          let name =
-            List.hd (List.rev (String.split_on_char '.' nsid))
-            |> String.lowercase_ascii
-          in
+          Some
+            ( List.hd (List.rev (String.split_on_char '.' nsid))
+            |> String.lowercase_ascii )
+      | _ ->
+          None
+    in
+    let reads rpc =
+      match name rpc with
+      | Some name ->
           List.exists
             (fun prefix -> String.starts_with ~prefix name)
             ["get"; "list"]
-      | _ ->
+      | None ->
           false
     in
-    if List.for_all only_reads (List.filter is_chat_rpc permissions) then
-      "Read your messages"
-    else "Read and send messages"
+    let sends rpc =
+      match name rpc with
+      | Some name ->
+          List.mem name ["sendmessage"; "sendmessagebatch"]
+      | None ->
+          false
+    in
+    let all f = List.for_all f chat in
+    (* any method can also delete and leave things, among others *)
+    if
+      List.mem Chat permissions
+      || List.exists (function Rpc {call= None; _} -> true | _ -> false) chat
+    then "Use Bluesky chat on your behalf"
+    else if all reads then "Read your messages"
+    else if all sends then "Send messages"
+    else if all (fun rpc -> reads rpc || sends rpc) then
+      "Read and send messages"
+    else "Use Bluesky chat on your behalf"
 end
 
 module RpcTable = struct
@@ -382,21 +430,23 @@ module RpcTable = struct
       permissions
     |> List.sort_uniq compare
 
+  (* the domain of a did:web service, like api.bsky.app *)
+  let service_domain service =
+    let prefix = "did:web:" in
+    if String.starts_with ~prefix service then
+      let host =
+        String.sub service (String.length prefix)
+          (String.length service - String.length prefix)
+      in
+      match String.index_opt host '#' with
+      | Some i ->
+          Some (String.sub host 0 i)
+      | None ->
+          Some host
+    else None
+
   let show_service service =
-    let host prefix =
-      if String.starts_with ~prefix service then
-        let host =
-          String.sub service (String.length prefix)
-            (String.length service - String.length prefix)
-        in
-        match String.index_opt host '#' with
-        | Some i ->
-            Some (String.sub host 0 i)
-        | None ->
-            Some host
-      else None
-    in
-    match host "did:web:" with
+    match service_domain service with
     | Some "api.bsky.app" ->
         "Bluesky services"
     | Some "api.bsky.chat" ->
@@ -447,12 +497,17 @@ module RpcTable = struct
       if List.mem None services then "any service"
       else
         match List.sort_uniq compare (List.filter_map Fun.id services) with
-        | [service] ->
-            show_service service
+        | [service] -> (
+          (* "Service by example.com" is a label for the table, not a sentence *)
+          match service_domain service with
+          | Some ("api.bsky.app" | "api.bsky.chat") | None ->
+              show_service service
+          | Some domain ->
+              domain )
         | services ->
             Printf.sprintf "%d services" (List.length services)
     in
-    Printf.sprintf "Show all %d %s it can use with %s"
+    Printf.sprintf "%d %s it can use with %s"
       (count (List.map snd rows))
       what with_
 
@@ -511,12 +566,11 @@ let describe_uploads types =
       , types )
 
 module Permissions = struct
-  (* [allows_chat] is whether anything that the app asks for does *)
-  let[@react.component] make ~permissions ~allows_chat () =
+  let[@react.component] make ~permissions () =
     let has permission = List.mem permission permissions in
     let email =
       if has (Email {manage= true}) then
-        Some "Read and update your account's email address"
+        Some "Read and confirm your account's email address"
       else if has (Email {manage= false}) then
         Some "Read your account's email address"
       else None
@@ -575,6 +629,18 @@ module Permissions = struct
       describe (if full_access then bluesky_rpcs else permissions)
     in
     let has_repo shows = RepoTable.rows ~shows permissions <> [] in
+    let any_collection, _ = RepoTable.collect permissions in
+    let repo_summary =
+      if any_collection = RepoTable.nothing then
+        "Publish changes to your repository"
+      else
+        let verbs =
+          RepoTable.verbs any_collection
+          |> join_words |> String.capitalize_ascii
+        in
+        if has Bluesky then verbs ^ " any public record"
+        else verbs ^ " any public record, including your Bluesky posts"
+    in
     let is_other_collection collection = not (is_app_collection collection) in
     <div className="space-y-1">
       ( match email with
@@ -612,24 +678,14 @@ module Permissions = struct
         else null )
       ( if has Chat || chat_rpcs <> [] then
           <Section icon=(<MessageIcon className="w-4 h-4" />) title="chat">
-            <Summary
-              text=( if has Chat then "Read and send messages"
-                     else describe_chat permissions )
-            />
+            <Summary text=(describe_chat permissions) />
             (if chat_rows = [] then null else <RpcTable permissions=chat_rows />)
           </Section>
         else null )
       ( if has_repo is_other_collection then
           <Section
             icon=(<FolderGitIcon className="w-4 h-4" />) title="repository">
-            <Summary
-              text=( if not full_access then "Publish changes to your repository"
-                     else if has Bluesky then
-                       "Create, update, and delete any public record"
-                     else
-                       "Create, update, and delete any public record, \
-                        including your Bluesky posts" )
-            />
+            <Summary text=repo_summary />
             ( if full_access then null
               else <RepoTable permissions shows=is_other_collection /> )
           </Section>
@@ -639,7 +695,7 @@ module Permissions = struct
             icon=(<UsersRoundIcon className="w-4 h-4" />) title="authenticate">
             <Summary
               text=( if not any_rpc then "Perform actions on your behalf"
-                     else if allows_chat then
+                     else if has Chat then
                        "Perform actions on your behalf with any service"
                      else
                        "Perform actions on your behalf with any service, \
@@ -656,7 +712,7 @@ module Permissions = struct
             ( if upload_types = [] then null
               else
                 <Fold
-                  summary=(Printf.sprintf "Show all %d types"
+                  summary=(Printf.sprintf "%d file types"
                              (List.length upload_types) )>
                   <Summary text=(String.concat ", " upload_types) />
                 </Fold> )
@@ -689,7 +745,7 @@ module PermissionSet = struct
                | Some domain ->
                    <div className="text-xs text-mist-100 wrap-anywhere">
                      <Nsid nsid=set.nsid />
-                     (string ({js| · described by |js} ^ domain))
+                     (string (", described by " ^ domain))
                    </div>
                | None ->
                    null )>
@@ -712,7 +768,7 @@ module Space = struct
             <Nsid nsid />
             ( match space.named_by with
             | Some domain ->
-                string ({js| · name chosen by |js} ^ domain)
+                string (", name chosen by " ^ domain)
             | None ->
                 null )
           </div>
@@ -736,7 +792,10 @@ module Space = struct
                 else null )
               ( match access.note with
               | Some note ->
-                  <div className="text-xs text-mist-100 mt-0.5">
+                  <div
+                    className=( if access.collections <> [] then
+                                  "text-xs text-mist-100 mt-1.5"
+                                else "text-xs text-mist-100 mt-0.5" )>
                     (string note)
                   </div>
               | None ->
@@ -938,9 +997,7 @@ let[@react.component] make
       />
       ( match request with
       | Asks_for {permissions= []; permission_sets= []; spaces= []} ->
-          string
-            " so that it knows who you are. It won't be able to change \
-             anything."
+          string " without granting it any permissions."
       | Asks_for _ ->
           string " and granting it the following permissions:"
       | Refused _ ->
@@ -955,20 +1012,17 @@ let[@react.component] make
           <span>(string reason)</span>
         </div>
     | Asks_for {permissions; permission_sets; spaces} ->
-        let allows_chat =
-          permissions
-          @ List.concat_map
-              (fun (set : permission_set_display) -> set.permissions)
-              permission_sets
-          |> List.exists (fun permission ->
-              permission = Chat || Bluesky_permissions.is_chat_rpc permission )
-        in
         <div className="w-full mt-3 space-y-1">
-          <Permissions permissions allows_chat />
+          <Permissions permissions />
           ( permission_sets
           |> List.mapi (fun i set ->
               <PermissionSet key=(string_of_int i) set /> )
           |> to_elements )
+          ( if spaces = [] then null
+            else
+              <p className="px-3 pt-2 text-sm text-mist-100">
+                (string "Spaces are where non-public data is stored.")
+              </p> )
           ( spaces
           |> List.mapi (fun i space -> <Space key=(string_of_int i) space />)
           |> to_elements )
@@ -983,7 +1037,8 @@ let[@react.component] make
         </div>
     | None ->
         null )
-    <div className="w-full flex flex-row items-center justify-between mt-6">
+    <div
+      className="w-full flex flex-row items-center justify-between gap-x-2 mt-6">
       <input type_="hidden" name="dream.csrf" value=csrf_token />
       <input type_="hidden" name="code" value=code />
       <input type_="hidden" name="did" value=current_user.did />

@@ -269,8 +269,7 @@ let test_redirected_blob _port =
   let%lwt () = check "redirected again" "file" "/again" in
   let%lwt () =
     check "not there"
-      "Failed to fetch blob abc. Your current PDS answered with an error (404)."
-      "/other"
+      "Failed to fetch blob abc. Your current PDS returned HTTP 404." "/other"
   in
   (answer :=
      fun () ->
