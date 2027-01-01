@@ -1226,10 +1226,10 @@ let test_unknown_spaces db =
       (pair bool (list string))
       "only says so"
       ( true
-      , [ "Failed to check whether your account has spaces on your old PDS. \
-           Spaces are where non-public data is stored. If you've never used an \
-           app with spaces, your account has none. If it has any, they weren't \
-           copied, because this PDS doesn't have spaces turned on." ] )
+      , [ "Failed to check whether your account has spaces on your old PDS. If \
+           you've never used an app with spaces, your account has none. If it \
+           has any, they weren't copied, because this PDS doesn't have spaces \
+           turned on." ] )
       (is_complete, notices) ;
     (* some of them are known from when this server had spaces *)
     let uri = "at:space/" ^ did ^ "/com.example.forum/one" in
@@ -1262,7 +1262,7 @@ let test_unknown_spaces db =
       (pair bool (list string))
       "names it"
       ( false
-      , ["1 space wasn't fully copied from your old PDS: com.example.forum/one."]
+      , ["1 space wasn't fully copied from your old PDS:\ncom.example.forum/one"]
       )
       (is_complete, notices) ;
     Lwt.return_unit )

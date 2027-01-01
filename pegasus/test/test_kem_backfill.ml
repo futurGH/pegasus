@@ -1357,9 +1357,9 @@ let test_owners_changes ~endpoint directory =
   let%lwt result = submit from_before in
   check outcome "page from before"
     (Error
-       "Failed to submit operation. It leaves out the key for spaces \
-        (atproto_kem), which is now in your DID document and can't be removed. \
-        Reload this page to get the key back, then make your changes again." )
+       "Failed to submit operation. It must include the key for spaces \
+        (atproto_kem). Reload this page to get it, then make your changes \
+        again." )
     result ;
   check int "not submitted" before (submitted ()) ;
   in_between (fun () -> add_alias did) ;

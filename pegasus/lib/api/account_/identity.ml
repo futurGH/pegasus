@@ -110,10 +110,9 @@ let submit ?endpoint ~did (credentials : Plc.credentials) db :
             (* it could have been published after they opened the page *)
             Lwt.return_error
               ( `Bad_Request
-              , "Failed to submit operation. It leaves out the key for spaces \
-                 (atproto_kem), which is now in your DID document and can't be \
-                 removed. Reload this page to get the key back, then make your \
-                 changes again." )
+              , "Failed to submit operation. It must include the key for \
+                 spaces (atproto_kem). Reload this page to get it, then make \
+                 your changes again." )
         | Error e ->
             Lwt.return_error
               ( `Bad_Request

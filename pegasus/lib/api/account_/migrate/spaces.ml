@@ -1010,11 +1010,12 @@ let describe_older_copies (state : State.t) db :
 
 let count_spaces n = if n = 1 then "1 space" else Printf.sprintf "%d spaces" n
 
+(* one on each line, which the page shows as a list under the line before them *)
 let list_names ~did ~db uris : string Lwt.t =
   let%lwt names, more = name_spaces ~did ~db ~max:5 uris in
   Lwt.return
-    ( String.concat "; " names
-    ^ if more > 0 then Printf.sprintf "; and %d more" more else "" )
+    (String.concat "\n"
+       (names @ if more > 0 then [Printf.sprintf "and %d more" more] else []) )
 
 let or_ignore what ~did ~default f =
   try%lwt f ()
@@ -1060,11 +1061,15 @@ type left =
 
 (* what the person has to know about access to their own spaces *)
 let describe_access ~did ~db (left : Moving.left list) : string list Lwt.t =
-  let describe access say =
+  let describe accesses say =
     match
       List.filter_map
         (fun ({uri; access= found; _} : Moving.left) ->
-          if found = Some access then Some uri else None )
+          match found with
+          | Some access when List.mem access accesses ->
+              Some uri
+          | _ ->
+              None )
         left
     with
     | [] ->
@@ -1080,50 +1085,38 @@ let describe_access ~did ~db (left : Moving.left list) : string list Lwt.t =
   in
   (* pegasus has no page for them, so that's done in an app *)
   let app ~one = if one then "app" else "apps" in
-  let%lwt changed =
-    describe Moving.Changed (fun ~one ~which ~names ->
+  (* the ones whose members and settings changed there after they were copied, and the
+     ones for which that isn't known. the person does the same for both *)
+  let%lwt differs =
+    describe [Moving.Changed; Moving.Unchecked] (fun ~one ~which ~names ->
         Printf.sprintf
-          "The members or settings of %s changed on your old PDS after %s \
-           copied, and %s on this PDS: %s. Check %s members and settings in \
-           the %s you use %s with. Until you fix them, anyone you removed \
-           there can still use %s, and anyone you added there may not be able \
-           to."
-          which
-          (if one then "it was" else "they were")
-          (if one then "that change isn't" else "those changes aren't")
-          names
+          "%s may not have the same members and settings here as on your old \
+           PDS, so anyone you removed there may still be able to use %s. Check \
+           %s members and settings in the %s you use %s with:\n\
+           %s"
+          (String.capitalize_ascii which)
+          (if one then "it" else "them")
           (if one then "its" else "their")
           (app ~one)
           (if one then "it" else "them")
-          (if one then "it" else "those spaces") )
-  in
-  let%lwt unchecked =
-    describe Moving.Unchecked (fun ~one ~which ~names ->
-        Printf.sprintf
-          "Failed to check whether the members and settings of %s match those \
-           on your old PDS: %s. If you removed anyone there, check that \
-           they're removed on this PDS too, in the %s you use %s with; \
-           otherwise they can still use %s."
-          which names (app ~one)
-          (if one then "it" else "those spaces")
-          (if one then "it" else "those spaces") )
+          names )
   in
   let%lwt gone =
-    describe Moving.Gone (fun ~one ~which ~names ->
+    describe [Moving.Gone] (fun ~one ~which ~names ->
         Printf.sprintf
-          "%s deleted on your old PDS after %s copied, but %s still on this \
-           PDS and can still be used: %s. If you deleted %s there, delete %s \
-           here too, in the %s you use %s with."
+          "%s deleted on your old PDS during the migration, but %s still on \
+           this PDS and can still be used. If you deleted %s, delete %s here \
+           too, in the %s you use %s with:\n\
+           %s"
           (String.capitalize_ascii which ^ if one then " was" else " were")
-          (if one then "it was" else "they were")
           (if one then "it's" else "they're")
-          names
           (if one then "it" else "them")
           (if one then "it" else "them")
           (app ~one)
-          (if one then "it" else "them") )
+          (if one then "it" else "them")
+          names )
   in
-  Lwt.return (List.filter_map Fun.id [changed; unchecked; gone])
+  Lwt.return (List.filter_map Fun.id [differs; gone])
 
 let read_left ~did db : left Lwt.t =
   let%lwt store = User_store.connect did in
@@ -1140,7 +1133,7 @@ let read_left ~did db : left Lwt.t =
       let%lwt names = list_names ~did ~db failed in
       let count = List.length failed in
       Lwt.return
-        [ Printf.sprintf "%s %s fully copied from your old PDS: %s."
+        [ Printf.sprintf "%s %s fully copied from your old PDS:\n%s"
             (count_spaces count)
             (if count = 1 then "wasn't" else "weren't")
             names ]
@@ -1318,25 +1311,27 @@ let describe_kept ~did ~db store known : string list Lwt.t =
       describe own (fun ~one ~count ~names ->
           Printf.sprintf
             "%s from when your account was on this PDS before %s on your old \
-             PDS, and %s still here: %s. If you deleted %s there, delete %s \
-             here too, in the %s you use %s with."
+             PDS, and %s still here. If you deleted %s there, delete %s here \
+             too, in the %s you use %s with:\n\
+             %s"
             (count_spaces count)
             (if one then "wasn't" else "weren't")
             (if one then "is" else "are")
-            names
             (if one then "it" else "any of them")
             (if one then "it" else "the same ones")
             (if one then "app" else "apps")
-            (if one then "it" else "them") )
+            (if one then "it" else "them")
+            names )
     in
     (* the person can't delete those, but what they wrote there *)
     let%lwt others =
       describe others (fun ~one ~count ~names ->
           Printf.sprintf
             "Your records in %s, from when your account was on this PDS \
-             before, weren't on your old PDS and are still here: %s. If you \
+             before, weren't on your old PDS and are still here. If you \
              deleted them there, delete them here too, in the app you posted \
-             them with."
+             them with:\n\
+             %s"
             ( count_spaces count
             ^
             if one then " owned by another account"
@@ -1442,9 +1437,7 @@ let summarize (state : State.t) client db : summary Lwt.t =
   let%lwt left = read_left ~did db in
   let%lwt kept_notices = describe_kept ~did ~db store known in
   let unlisted_start =
-    "Failed to check whether your account has spaces on your old PDS. "
-    ^ definition
-    ^ " If you've never used an app with spaces, your account has none."
+    "Failed to check whether your account has spaces on your old PDS."
   in
   let unlisted_notice =
     if
@@ -1452,13 +1445,16 @@ let summarize (state : State.t) client db : summary Lwt.t =
       && state.spaces.unlisted <> None
       && List.is_empty known
     then
+      (* nothing was said about spaces before then *)
       Some
         ( unlisted_start
-        ^ " If it has any, they weren't copied, because this PDS doesn't have \
+        ^ " If you've never used an app with spaces, your account has none. If \
+           it has any, they weren't copied, because this PDS doesn't have \
            spaces turned on." )
     else if not state.spaces.unlisted_accepted then None
     else if List.is_empty known then
-      Some (unlisted_start ^ " If it has any, they weren't copied.")
+      (* the person was told what spaces are when they chose that *)
+      Some (unlisted_start ^ " If your account has any, they weren't copied.")
     else
       Some
         "Failed to check your spaces on your old PDS for changes that aren't \

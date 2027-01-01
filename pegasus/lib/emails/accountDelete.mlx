@@ -7,13 +7,11 @@ let describe_spaces ~spaces ~is_active =
     else Printf.sprintf "the %d spaces you own, for everyone" spaces
   in
   if spaces = 0 then None
-  else if is_active then
-    Some (Printf.sprintf "Deleting your account will also delete %s." owned)
+  else if is_active then Some (Printf.sprintf "This will also delete %s." owned)
   else
     Some
       (Printf.sprintf
-         "Unless you've migrated to another PDS, deleting your account will \
-          also delete %s."
+         "Unless you've migrated to another PDS, this will also delete %s."
          owned )
 
 (* the sentence about spaces goes before the one that points to the code *)

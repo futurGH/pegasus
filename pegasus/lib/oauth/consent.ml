@@ -37,8 +37,7 @@ let name_timeout = 3.0
 
 let problem_to_string = function
   | Unavailable ->
-      "Failed to load the permissions this app requested. Go back to the app \
-       and try again later."
+      "Failed to load the permissions this app requested. Try again later."
   | Too_many ->
       "This app requested too many permissions to show, so it can't be \
        authorized."
@@ -323,10 +322,7 @@ let describe_space_access ~names access : Page.space_access list =
         | Authority _, _, _ ->
             ""
       in
-      [ line
-          (Printf.sprintf
-             "See your records in %s%s, but not other members' records" where
-             members ) ]
+      [line (Printf.sprintf "See your records in %s%s" where members)]
     else []
   in
   let write =
@@ -370,17 +366,17 @@ let describe_space_access ~names access : Page.space_access list =
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This covers %d collections, too many to list. %s can \
-                          change them, and the app's access will change with \
+                         "This covers %d collections, too many to list. If %s \
+                          changes which ones, the app's access changes with \
                           them."
                          (List.length collections) domain )
               | Some [] ->
                   line text
                     ~note:
                       (Printf.sprintf
-                         "This kind of space has no collections yet, so this \
-                          permission has no effect. If %s adds collections, \
-                          the app will get access to them."
+                         "This kind of space has no collections yet. If %s \
+                          adds collections, the app's access will include \
+                          them."
                          domain )
               | Some collections ->
                   line
@@ -388,15 +384,15 @@ let describe_space_access ~names access : Page.space_access list =
                     ~collections
                     ~note:
                       (Printf.sprintf
-                         "%s can change this list, and the app's access will \
-                          change with it."
+                         "If %s changes this list, the app's access changes \
+                          with it."
                          domain )
               | None ->
                   line text
                     ~note:
                       (Printf.sprintf
-                         "Failed to load the list of collections this covers. \
-                          %s decides which ones and can change them."
+                         "Failed to load the list of collections. %s decides \
+                          which ones this covers."
                          domain ) )
         | DeclaredCollections, AnySpaceType ->
             (* nothing to take the kinds of content from, so nothing is granted *)
@@ -445,7 +441,10 @@ let without_unusable access =
       access
 
 (* the access itself is already described. this is for what's easy to miss about
-   it when it's broad or can't be undone *)
+   it when it's broad or can't be undone, for someone who only reads the red
+   line: at most one sentence on how far it reaches, and one on deleting. the
+   one on reach also shows for access limited to one owner or one name, which
+   the lines above say, so it doesn't say that it covers every space *)
 let warn_about_space_access accesses =
   let is_any access = access.space_type = AnySpaceType in
   let writes_all access =
@@ -465,21 +464,25 @@ let warn_about_space_access accesses =
     && ( sees_all access || writes_all access || deletes access
        || List.mem Scopes.Update access.manage )
   in
-  let sentences =
-    List.filter_map
-      (fun (applies, sentence) ->
-        if List.exists applies accesses then Some sentence else None )
-      [ ( is_broad
-        , "Its access covers every kind of space, including kinds that don't \
-           exist yet." )
-      ; (sees_all, "It can see other members' records in all of them.")
-      ; (deletes, "Deleted spaces can't be recovered.") ]
+  let reach =
+    if List.exists sees_all accesses then
+      Some
+        "This app can see other members' records, including in spaces you use \
+         with other apps."
+    else if List.exists is_broad accesses then
+      Some "This app's access includes spaces you use with other apps."
+    else None
   in
-  if sentences = [] then None
-  else
-    Some
-      (String.concat " "
-         ("Only authorize this app if you fully trust it." :: sentences) )
+  let undo =
+    if List.exists deletes accesses then
+      Some "Deleted spaces can't be recovered."
+    else None
+  in
+  match List.filter_map Fun.id [reach; undo] with
+  | [] ->
+      None
+  | sentences ->
+      Some (String.concat " " sentences)
 
 (* gives up on a lookup that's only for display when it takes too long *)
 let lookup name f =

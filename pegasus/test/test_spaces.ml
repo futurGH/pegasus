@@ -1674,18 +1674,12 @@ let test_before_deleting db =
            plain ) )
     [ (0, true, "")
     ; (0, false, "")
-    ; ( 1
-      , true
-      , "Deleting your account will also delete the space you own, for \
-         everyone." )
-    ; ( 3
-      , true
-      , "Deleting your account will also delete the 3 spaces you own, for \
-         everyone." )
+    ; (1, true, "This will also delete the space you own, for everyone.")
+    ; (3, true, "This will also delete the 3 spaces you own, for everyone.")
     ; ( 1
       , false
-      , "Unless you've migrated to another PDS, deleting your account will \
-         also delete the space you own, for everyone." ) ] ;
+      , "Unless you've migrated to another PDS, this will also delete the \
+         space you own, for everyone." ) ] ;
   (* one that can't be read can still be deleted *)
   let%lwt () =
     match Hashtbl.find_opt User_store.pool_cache other_did with

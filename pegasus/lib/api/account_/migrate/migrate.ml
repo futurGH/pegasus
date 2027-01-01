@@ -904,8 +904,8 @@ let describe_last_changes repo (spaces : Spaces.last_changes) : string list =
            changed while the migration was finishing." ]
     | Unknown {has_spaces= false}, _ ->
         [ "Failed to check whether an app created a space for your account on \
-           your old PDS while the migration was finishing. " ^ Spaces.definition
-          ^ " If you've never used an app with spaces, none was created." ]
+           your old PDS while the migration was finishing. If you've never \
+           used an app with spaces, none was created." ]
   in
   in_repo @ in_spaces
 
@@ -958,11 +958,11 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
         [ (if password_updated then Some sign_in_notice else None)
         ; ( if password_updated then
               Some
-                "Browsers and apps signed in to your account on this PDS \
-                 before the migration are now signed out. Passkeys, security \
-                 keys, and backup codes from before were deleted, and \
-                 two-factor authentication was turned off. You can set them up \
-                 again on the security page."
+                "Browsers and apps signed in to your account here before the \
+                 migration were signed out. Passkeys, security keys, and \
+                 backup codes from before were deleted, and two-factor \
+                 authentication was turned off; set them up again on the \
+                 security page."
             else None )
         ; ( match (email_in_use, email) with
           | Some in_use, Some email when email = Ops.no_email ~did ->
@@ -995,9 +995,9 @@ let complete (ctx : Xrpc.context) ~old_client (state : State.t)
         ; ( if has_kem_key then None
             else
               Some
-                "Your DID document doesn't have the key for spaces \
-                 (#atproto_kem) yet, so apps can't verify that your records in \
-                 spaces are from you. The identity page shows what to add." ) ]
+                "Add the key for spaces (#atproto_kem) to your DID document, \
+                 as shown on the identity page. Until then, apps can't verify \
+                 your records in spaces." ) ]
   in
   let ending =
     { Moved_accounts.blobs_failed= state.blobs_failed

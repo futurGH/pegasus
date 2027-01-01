@@ -22,8 +22,7 @@ let failed ?(is_temporary = false) reason = Failed {reason; is_temporary}
 
 let signed_out =
   "You've been signed out of your current PDS. To sign in again, cancel the \
-   migration and start it again. Cancelling undoes nothing, and the migration \
-   will continue where it stopped."
+   migration and start it again; it will continue where it stopped."
 
 let describe client (exn : exn) : error =
   let log_warning () =

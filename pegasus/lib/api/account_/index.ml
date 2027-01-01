@@ -78,6 +78,7 @@ let get_handler =
                   ; delete_pending
                   ; spaces
                   ; error
+                  ; show_migrate_link= false
                   ; success= None } ) )
 
 (* the page's dialogs show this as their error *)
@@ -131,7 +132,8 @@ let post_handler =
                   current_user
               in
               let csrf_token = Dream.csrf_token ctx.req in
-              let render_page ?status ?error ?success ?new_handle () =
+              let render_page ?status ?error ?(show_migrate_link = false)
+                  ?success ?new_handle () =
                 let%lwt actor_opt =
                   Data_store.get_actor_by_identifier did ctx.db
                 in
@@ -171,6 +173,7 @@ let post_handler =
                     ; delete_pending
                     ; spaces
                     ; error
+                    ; show_migrate_link
                     ; success }
               in
               match Session.check_form ~did form with
@@ -226,14 +229,12 @@ let post_handler =
                       render_page ~success:"Your account has been reactivated."
                         ()
                   | Error NoRepo ->
+                      (* the page links to the migration page after this *)
                       render_page
                         ~error:
-                          (Printf.sprintf
-                             "Failed to reactivate account. It has no \
-                              repository on this PDS yet. To migrate it here, \
-                              go to %s/account/migrate"
-                             Env.host_endpoint )
-                        () )
+                          "Failed to reactivate account. It has no repository \
+                           on this PDS yet."
+                        ~show_migrate_link:true () )
                 | Some "deactivate" ->
                     let%lwt _ =
                       Server.DeactivateAccount.deactivate_account ~did ctx.db
