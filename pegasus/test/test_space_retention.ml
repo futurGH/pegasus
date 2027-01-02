@@ -63,6 +63,12 @@ let in_store ?(did = did) f =
   let%lwt store = User_store.connect did in
   Util.Sqlite.use_pool store.db f
 
+let execute ?did sql =
+  in_store ?did (fun (module C : Caqti_lwt.CONNECTION) ->
+      C.exec
+        (Caqti_request.Infix.(Caqti_type.(unit ->. unit)) ~oneshot:true sql)
+        () )
+
 let query ?did sql : (string * string) list Lwt.t =
   in_store ?did (fun (module C : Caqti_lwt.CONNECTION) ->
       C.collect_list
@@ -84,6 +90,11 @@ let paths_in_log ?did space = ops ?did space >|= List.map fst
 let path n = Printf.sprintf "com.example.post/%03d" n
 
 let numbered from upto = List.init (upto - from + 1) (fun i -> path (from + i))
+
+let create_all db space paths =
+  succeed db "applyWrites"
+    (in_repo space (apply (List.map (fun path -> create_ path) paths)))
+  >|= ignore
 
 let latest db space = succeed db "getLatestCommit" (in_repo space [])
 
@@ -127,6 +138,41 @@ let test_log db =
   let%lwt () = write space (path 8) in
   let%lwt () = check_log space [path 8] in
   check_paths db space (path 8 :: List.rev (numbered 1 4))
+
+(* a commit can have more operations than are deleted at once *)
+let test_log_batches db =
+  let%lwt space = create_space db "one" in
+  let%lwt () = ago (50 * day) (fun () -> create_all db space (numbered 1 10)) in
+  let%lwt () =
+    ago (40 * day) (fun () -> create_all db space (numbered 11 13))
+  in
+  let%lwt () = create_all db space (numbered 14 20) in
+  let%lwt () = ago (50 * day) (fun () -> put db foreign (path 1) >|= ignore) in
+  let%lwt store = User_store.connect did in
+  let forget limit =
+    Store.transact store (fun tx ->
+        Store.forget_ops tx (parsed space) ~limit
+          ~before:
+            (Tid.of_timestamp_ms ~clockid:0
+               (Int64.of_int (Util.Time.now_ms () - (30 * day))) ) )
+  in
+  let%lwt has_more = forget 4 in
+  check bool "there are more" true has_more ;
+  let%lwt () =
+    paths_in_log space
+    >|= check (list string) "the oldest ones are gone" (numbered 5 20)
+  in
+  let%lwt has_more = forget 9 in
+  check bool "it can't tell" true has_more ;
+  let%lwt () =
+    paths_in_log space >|= check (list string) "all old ones" (numbered 14 20)
+  in
+  let%lwt has_more = forget 1 in
+  check bool "no more" false has_more ;
+  let%lwt () =
+    paths_in_log space >|= check (list string) "no others" (numbered 14 20)
+  in
+  paths_in_log foreign >|= check (list string) "only this space's" [path 1]
 
 (* writers *)
 
@@ -200,6 +246,57 @@ let test_writers db =
   check bool "goes on" true (later > other_rev) ;
   Lwt.return_unit
 
+(* only the ones that have been gone for long enough *)
+let test_writer_ages db =
+  let%lwt space = create_space db "one" in
+  let%lwt () =
+    ago (200 * day) (fun () -> add_writers space (List.init 9 succ))
+  in
+  let now = Util.Time.now_ms () in
+  (* [rev_age] is only another one if the clock was wrong, or changed since *)
+  let remove ?rev_age n age =
+    let rev_age = Option.value rev_age ~default:age in
+    let%lwt () = ago rev_age (fun () -> remove_writers space [n]) in
+    execute
+      (Printf.sprintf "UPDATE space_writer SET removed_at = %d WHERE did = '%s'"
+         (now - age) (writer n) )
+  in
+  let%lwt () = remove 1 (100 * day) in
+  let%lwt () = remove 2 (5 * day) in
+  let%lwt () = remove 3 ((4 * day) + 1000) in
+  let%lwt () = remove 4 ((4 * day) - 60_000) in
+  let%lwt () = remove 5 (-10 * day) ~rev_age:(3 * day) in
+  let%lwt () = remove 6 (100 * day) ~rev_age:(3 * day) in
+  let%lwt () = remove 7 (100 * day) ~rev_age:(-10 * day) in
+  let%lwt () = ago (-20 * day) (fun () -> add_writers space [10]) in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun size ->
+        Retention.batch_size := size ;
+        let%lwt () = clean db in
+        check_writers (string_of_int size) space ~here:[8; 9; 10]
+          ~removed:[4; 5; 6; 7] )
+      [1; 1000]
+  in
+  let%lwt () = check_done () in
+  let%lwt () = clean db ~ms:((14 * day) - 60_000) in
+  let%lwt () = check_writers "later" space ~here:[8; 9; 10] ~removed:[5; 7] in
+  let%lwt () = clean db ~ms:((14 * day) + 1000) in
+  check_writers "all" space ~here:[8; 9; 10] ~removed:[]
+
+let test_writer_batches db =
+  Lwt_list.iter_s
+    (fun size ->
+      Retention.batch_size := size ;
+      let%lwt space = create_space db (Printf.sprintf "writers-%d" size) in
+      let all = List.init 9 succ in
+      let%lwt () = add_writers space all in
+      let removed = [1; 2; 4; 6; 7; 8] in
+      let%lwt () = remove_writers space removed in
+      let%lwt () = clean db ~ms:(5 * day) in
+      check_writers (string_of_int size) space ~here:[3; 5; 9] ~removed:[8] )
+    [1; 2; 3; 5; 6; 7; 1000]
+
 (* deleted spaces *)
 
 let app n : Store.registration =
@@ -268,6 +365,204 @@ let test_untold_apps db =
   let%lwt () = ask db space not_found in
   Lwt.return_unit
 
+(* nobody can find out that a space is deleted while its account is deactivated *)
+let test_deactivated db =
+  let%lwt space = create_space db "one" in
+  let%lwt () = ago (50 * day) (fun () -> put db foreign (path 1) >|= ignore) in
+  let%lwt () = delete db space in
+  let%lwt other = create_space db "two" in
+  let%lwt () = add_writers other [1; 2; 3] in
+  let%lwt () = remove_writers other [1; 2] in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = clean db ~ms:(90 * day) in
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt () = ask db space deleted in
+  let%lwt () =
+    check_writers "nobody could read the list" other ~here:[3] ~removed:[1; 2]
+  in
+  let%lwt () =
+    paths_in_log foreign >|= check (list string) "the log isn't needed" []
+  in
+  let%lwt () = clean db ~ms:(90 * day) in
+  let%lwt () = check_writers "now it's gone" other ~here:[3] ~removed:[2] in
+  ask db space not_found
+
+(* it was created again after somebody has looked for deleted ones *)
+let test_created_again db =
+  let%lwt space = create_space db "one" in
+  let%lwt () = delete db space in
+  let%lwt store = User_store.connect did in
+  let clean_space ms =
+    set_time ms ;
+    Retention.clean_space store (parsed space) ~is_active:true
+      ~now:(!Clock.now ())
+      {logs= 0; writers= 0; spaces= 0}
+      db Deleted_space
+  in
+  let%lwt _ = create_space db "one" in
+  let%lwt () = put db space (path 1) >|= ignore in
+  let%lwt () = clean_space (90 * day) in
+  let%lwt () = check_paths db space [path 1] in
+  let%lwt () = ask db space not_found in
+  (* only the last time counts *)
+  let%lwt () = delete db space in
+  let%lwt () = clean_space (29 * day) in
+  let%lwt () = ask db space deleted in
+  let%lwt () = clean_space (90 * day) in
+  ask db space not_found
+
+(* accounts *)
+
+let file_of = Util.Constants.user_db_filepath
+
+let write_file path contents =
+  Out_channel.with_open_bin path (fun channel ->
+      Out_channel.output_string channel contents )
+
+let add_account db did name =
+  Data_store.create_actor db ~did ~handle:(name ^ ".invalid")
+    ~email:(name ^ "@example.invalid")
+    ~password:"test-only"
+    ~signing_key:(Kleidos.privkey_to_multikey Env.jwt_key)
+    ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+
+let raw_sql path sql =
+  Util.Sqlite.with_handle ~create:true (Util.Sqlite.uri_of_file path) (fun db ->
+      match Sqlite3.exec db sql with
+      | OK ->
+          Lwt.return_unit
+      | _ ->
+          failwith (Sqlite3.errmsg db) )
+
+(* one that can't be read must not keep the others from having theirs cleaned, wherever it
+   is among them *)
+let test_broken_accounts db =
+  let broken =
+    [ ("did:plc:aaaamissing", fun _ -> Lwt.return_unit)
+    ; ("did:plc:aaaempty", fun path -> write_file path "" ; Lwt.return_unit)
+    ; ( "did:plc:aaagarbage"
+      , fun path ->
+          write_file path (String.make 8192 'x') ;
+          Lwt.return_unit )
+    ; ("did:plc:aaafolder", fun path -> Lwt_unix.mkdir path 0o755)
+    ; (* from before spaces *)
+      ("did:plc:aaaold", fun path -> raw_sql path "CREATE TABLE records (a)")
+    ; ( "did:plc:zzzbroken"
+      , fun path ->
+          raw_sql path "CREATE TABLE space_op (a); CREATE TABLE space (b)" ) ]
+  in
+  let remove path =
+    (try Sys.rmdir path with Sys_error _ -> ()) ;
+    List.iter
+      (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+      [""; "-wal"; "-shm"]
+  in
+  let%lwt space = create_space db "one" in
+  let%lwt () = ago (50 * day) (fun () -> put db space (path 1) >|= ignore) in
+  Lwt.finalize
+    (fun () ->
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i (did, create) ->
+            let%lwt () = add_account db did (Printf.sprintf "broken%d" i) in
+            create (file_of did) )
+          broken
+      in
+      let errors = Logs.err_count () in
+      let%lwt () = clean db in
+      (* there's nothing wrong with the first two and the old one *)
+      check int "in the log" 3 (Logs.err_count () - errors) ;
+      let%lwt () = paths_in_log space >|= check (list string) "cleaned" [] in
+      check bool "no file was created" false
+        (Sys.file_exists (file_of "did:plc:aaaamissing")) ;
+      List.iter
+        (fun (broken, _) ->
+          check bool (broken ^ " isn't opened") false
+            (Hashtbl.mem User_store.pool_cache broken) )
+        broken ;
+      User_store.peek "did:plc:aaaold"
+        (User_store.Queries.count_tables ~name:"space_op")
+      >|= check (result int string) "the old one isn't updated" (Ok 0) )
+    (fun () ->
+      List.iter (fun (did, _) -> remove (file_of did)) broken ;
+      Lwt.return_unit )
+
+(* most accounts have nothing to delete. opening their databases would close others *)
+let test_unopened db =
+  let%lwt space = create_space db "one" in
+  let%lwt () = put db space (path 1) >|= ignore in
+  let%lwt () =
+    ago (50 * day) (fun () ->
+        succeed db "putRecord" ~auth:(Session other_did)
+          (in_repo ~repo:other_did foreign
+             [ ("collection", `String "com.example.post")
+             ; ("rkey", `String "a")
+             ; ("record", record "hi") ] )
+        >|= ignore )
+  in
+  let close did =
+    let store = Hashtbl.find User_store.pool_cache did in
+    let%lwt () = User_store.wait_for_tidying store in
+    let%lwt () = Util.Sqlite.close store.db in
+    Hashtbl.remove User_store.pool_cache did ;
+    Lwt.return_unit
+  in
+  let%lwt () = close did in
+  let%lwt () = close other_did in
+  let pauses = ref 0 in
+  (Clock.sleep := fun _ -> incr pauses ; Lwt.return_unit) ;
+  let%lwt () = clean db in
+  check int "after each account and batch" 3 !pauses ;
+  check bool "has nothing to delete" false
+    (Hashtbl.mem User_store.pool_cache did) ;
+  check bool "has something" true (Hashtbl.mem User_store.pool_cache other_did) ;
+  paths_in_log ~did:other_did foreign >|= check (list string) "deleted" []
+
+(* others don't have to wait until all of it is done *)
+let test_others_go_on db =
+  let pauses = ref [] in
+  (Clock.sleep :=
+     fun seconds ->
+       pauses := seconds :: !pauses ;
+       Lwt_unix.sleep 0.0001 ) ;
+  let%lwt space = create_space db "one" in
+  let%lwt () =
+    ago (50 * day) (fun () -> create_all db space (numbered 1 200))
+  in
+  Retention.batch_size := 1 ;
+  let cleaning = clean db in
+  let%lwt () = Lwt_unix.sleep 0.02 in
+  let%lwt () = put db space (path 300) >|= ignore in
+  check bool "it's still going on" true (Lwt.is_sleeping cleaning) ;
+  let%lwt () = cleaning in
+  check bool "after each" true (List.length !pauses >= 200) ;
+  check bool "not too long" true
+    (List.for_all (fun seconds -> seconds > 0. && seconds <= 1.) !pauses) ;
+  paths_in_log space >|= check (list string) "only the new one" [path 300]
+
+(* tokens in the main database *)
+let test_tokens db =
+  let now = Util.Time.now_s () in
+  let%lwt _ = Data_store.use_space_token ~key:"new" ~until:(now + 60) db in
+  let%lwt _ = Data_store.use_space_token ~key:"old" ~until:(now - 60) db in
+  let revoke jti until =
+    Data_store.revoke_space_credentials ~space:"a" ~until [jti] db
+  in
+  let%lwt () = revoke "new" (now + 60) in
+  let%lwt () = revoke "old" (now - 60) in
+  let%lwt () = clean db in
+  let%lwt left =
+    Util.Sqlite.use_pool db (fun (module C : Caqti_lwt.CONNECTION) ->
+        C.collect_list
+          (Caqti_request.Infix.(Caqti_type.(unit ->* string))
+             ~oneshot:true
+             "SELECT 'token ' || key FROM space_used_token UNION ALL SELECT \
+              'credential ' || jti FROM space_revoked_credential" )
+          () )
+  in
+  check (list string) "only what counts" ["token new"; "credential new"] left ;
+  Lwt.return_unit
+
 (* once a day, whatever happens *)
 let test_schedule db =
   let slept = ref [] in
@@ -318,13 +613,86 @@ let test_schedule db =
   check (list (float 0.)) "then daily" [86400.; 86400.; 86400.; 3600.] !slept ;
   Lwt.return_unit
 
+(* settings *)
+
+let test_settings () =
+  let name = "PDS_SPACES_TEST_SETTING" in
+  let with_value value f = Unix.putenv name value ; f () in
+  let refused f =
+    match f () with
+    | exception Failure message ->
+        let value = Unix.getenv name in
+        let has affix = Util.str_contains ~affix message in
+        check bool "says which one" true
+          (String.starts_with ~prefix:(name ^ " has to be ") message) ;
+        check bool "and how it's set" true (has ("set to " ^ value)) ;
+        check bool "that quotes are wrong"
+          (String.contains value '"')
+          (has "leave out the quotes")
+    | _ ->
+        fail "it isn't refused"
+  in
+  let flag ~default () = Env.flag name ~default in
+  List.iter
+    (fun (value, expected) ->
+      with_value value (fun () ->
+          check bool value expected (flag ~default:(not expected) ()) ) )
+    [ ("true", true)
+    ; ("false", false)
+    ; ("True", true)
+    ; ("FALSE", false)
+    ; (" false ", false)
+    ; ("true\r", true) ] ;
+  with_value "" (fun () ->
+      check bool "on by default" true (flag ~default:true ()) ;
+      check bool "off by default" false (flag ~default:false ()) ) ;
+  List.iter
+    (fun value -> with_value value (fun () -> refused (flag ~default:true)))
+    ["1"; "0"; "yes"; "no"; "on"; "off"; "\"false\""; "fals"; "true false"] ;
+  let size () = Env.size name ~default:5 in
+  with_value "7" (fun () -> check int "size" 7 (size ())) ;
+  List.iter
+    (fun value -> with_value value (fun () -> refused size))
+    ["0"; "-1"; "\"300\""; "300 MB"] ;
+  let days () = Env.days name ~default:30 in
+  List.iter
+    (fun (value, expected) ->
+      with_value value (fun () -> check int value expected (days ())) )
+    [("", 30); ("1", 1); ("365", 365); (" 7 ", 7); ("36500", 36500)] ;
+  List.iter
+    (fun value -> with_value value (fun () -> refused days))
+    [ "0"
+    ; "-1"
+    ; "36501"
+    ; "1.5"
+    ; "30d"
+    ; "abc"
+    ; "99999999999999999999999"
+    ; "4611686018427387903" ] ;
+  check bool "spaces are on unless they're turned off" true Env.spaces_enabled ;
+  check int "a month" 30 Env.space_log_days
+
 let () =
   Mirage_crypto_rng_unix.use_default () ;
   let test name f = test_case name `Quick (with_db f) in
   run "space retention"
-    [ ("log", [test "old operations go" test_log])
-    ; ("writers", [test "removed ones go" test_writers])
+    [ ( "log"
+      , [ test "old operations go" test_log
+        ; test "a few at a time" test_log_batches ] )
+    ; ( "writers"
+      , [ test "removed ones go" test_writers
+        ; test "only after a while" test_writer_ages
+        ; test "a few at a time" test_writer_batches ] )
     ; ( "deleted spaces"
       , [ test "are forgotten" test_deleted_spaces
-        ; test "not before apps know" test_untold_apps ] )
-    ; ("server", [test "daily" test_schedule]) ]
+        ; test "not before apps know" test_untold_apps
+        ; test "not while it's deactivated" test_deactivated
+        ; test "not if they're created again" test_created_again ] )
+    ; ( "accounts"
+      , [ test "broken ones are left out" test_broken_accounts
+        ; test "others aren't opened" test_unopened
+        ; test "others go on meanwhile" test_others_go_on ] )
+    ; ( "server"
+      , [ test "tokens" test_tokens
+        ; test "daily" test_schedule
+        ; test_case "settings" `Quick test_settings ] ) ]
