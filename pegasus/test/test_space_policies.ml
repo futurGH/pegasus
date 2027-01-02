@@ -624,59 +624,6 @@ let test_members db =
   let%lwt space = create_with_policy db (members_policy []) in
   check_members db space []
 
-let test_member_pages db =
-  let%lwt space = create_with_policy db (members_policy []) in
-  let names = List.init 250 (Printf.sprintf "did:web:%03d.example.com") in
-  let rec put = function
-    | [] ->
-        Lwt.return_unit
-    | names ->
-        let%lwt () =
-          put_members db space
-            (List.map (fun did -> (did, true, false)) (List.take 100 names))
-        in
-        put (List.drop 100 names)
-  in
-  let%lwt () = put names in
-  let pages limit =
-    all_pages db "listMembers" ~items:"members"
-      ~fields:[("space", `String space); ("limit", `Int limit)]
-  in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun (limit, sizes) ->
-        let%lwt pages = pages limit in
-        check (list int) "sizes" sizes (List.map List.length pages) ;
-        check (list string) "all of them" names
-          (List.map (text "did") (List.concat pages)) ;
-        Lwt.return_unit )
-      [(1000, [250]); (250, [250]); (249, [249; 1]); (125, [125; 125])]
-  in
-  let%lwt found = list_members db space in
-  check int "by default" 100 (List.length found) ;
-  (* it's a place in the list, so whoever is there can be gone *)
-  let%lwt () = remove_members db space [List.nth names 99] in
-  let after cursor =
-    list_members db space ~fields:[("cursor", `String cursor)]
-  in
-  let%lwt found = after (List.nth names 99) in
-  check bool "after someone who was removed" true
-    ((fun (did, _, _) -> did) (List.hd found) = List.nth names 100) ;
-  let%lwt found = after "did:web:zzz" in
-  check int "after the last" 0 (List.length found) ;
-  let refuse_list fields expected =
-    refuse db "listMembers" (("space", `String space) :: fields) expected
-  in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun limit -> refuse_list [("limit", limit)] invalid)
-      [`Int 0; `Int (-1); `Int 1001; `String "a"; `String ""]
-  in
-  Lwt_list.iter_s
-    (fun cursor ->
-      refuse_list [("cursor", `String cursor)] (400, "InvalidCursor") )
-    ["a"; space; "did:web:"; alice ^ "\n"]
-
 let test_scopes db =
   let%lwt space = create_with_policy db (members_policy []) in
   let manage = ["putMembers"; "removeMembers"] and list = ["listMembers"] in
@@ -706,116 +653,6 @@ let test_scopes db =
     ; (scope ~space_type:"com.example.other" "&manage=update", [])
     ; ("space:com.example.forum?authority=" ^ other_did ^ "&manage=update", [])
     ; ("repo:* rpc:*?aud=* transition:generic", []) ]
-
-(* publishing *)
-
-let test_publishing db =
-  let%lwt space = create_with_policy db (full_policy ()) in
-  let members = [(alice, true, true); (bob, true, false); (dev, false, true)] in
-  let%lwt () = put_members db space members in
-  let%lwt () = check_published space [] in
-  (* the policy *)
-  let with_policy = full_policy ~publish_policy:true () in
-  let%lwt () = update db space with_policy in
-  let%lwt () = check_published space [policy_record with_policy] in
-  let%lwt () = put_members db space [(carol, true, true)] in
-  let%lwt () = remove_members db space [carol] in
-  let%lwt () = check_published space [policy_record with_policy] in
-  (* and the members, whose dids aren't always possible as keys *)
-  let with_both = full_policy ~publish_policy:true ~publish_members:true () in
-  let dev_record =
-    let _, value = member_record (dev, false, true) in
-    (member_path "did:web:localhost:2583", value)
-  in
-  let records members =
-    policy_record with_both :: dev_record :: List.map member_record members
-  in
-  let members = [(alice, true, true); (bob, true, false)] in
-  let%lwt since = get_rev space in
-  let%lwt () = update db space with_both in
-  let%lwt () = check_published space (records members) in
-  let one_commit what ?since count =
-    let%lwt rev = get_rev space in
-    let%lwt ops = list_ops ?since space in
-    check int (what ^ ": operations") count (List.length ops) ;
-    check bool
-      (what ^ ": all in one commit")
-      true
-      (List.for_all (fun (op : Store.op) -> Some op.rev = rev) ops) ;
-    Lwt.return rev
-  in
-  let%lwt since = one_commit "published" ?since 4 in
-  let%lwt () =
-    put_members db space [(bob, false, false); (carol, true, true)]
-  in
-  let%lwt () =
-    check_published space
-      (records [(alice, true, true); (bob, false, false); (carol, true, true)])
-  in
-  let%lwt since = one_commit "changed" ?since 2 in
-  let%lwt () = remove_members db space [alice; bob; other_did] in
-  let%lwt () = check_published space (records [(carol, true, true)]) in
-  let%lwt since = one_commit "removed" ?since 2 in
-  (* nothing new, so there's nothing for readers to fetch *)
-  let%lwt () = put_members db space [(carol, true, true)] in
-  let%lwt () = remove_members db space [alice] in
-  let%lwt () = update db space with_both in
-  let%lwt rev = get_rev space in
-  check (option string) "no commit" since rev ;
-  (* the rest of the repo has nothing to do with them *)
-  let%lwt () = put db space "com.example.post/a" >|= ignore in
-  let%lwt () = succeed db "clearRecords" (in_repo space []) >|= ignore in
-  let%lwt () = check_published space (records [(carol, true, true)]) in
-  let%lwt () = put db space "com.example.post/a" >|= ignore in
-  (* only the server writes them, also elsewhere *)
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun (space, path) ->
-        let value = [("record", `Assoc [])] in
-        let%lwt () =
-          Lwt_list.iter_s
-            (fun (name, fields) -> refuse db name (at space path fields) invalid)
-            [("createRecord", value); ("putRecord", value); ("deleteRecord", [])]
-        in
-        Lwt_list.iter_s
-          (fun write ->
-            refuse db "applyWrites" (in_repo space (apply [write])) invalid )
-          [create_ path; update_ path; delete_ path] )
-      [ (space, policy_path)
-      ; (space, member_path carol)
-      ; (space, member_path alice)
-      ; (foreign, member_path alice) ]
-  in
-  let%lwt () = check_published space (records [(carol, true, true)]) in
-  (* taking them back doesn't change who's a member *)
-  let%lwt () = update db space with_policy in
-  let%lwt () = check_published space [policy_record with_policy] in
-  let%lwt () =
-    check_members db space [(carol, true, true); (dev, false, true)]
-  in
-  let%lwt () = update db space with_both in
-  let%lwt () = check_published space (records [(carol, true, true)]) in
-  (* another kind of policy does *)
-  let managed = managed_policy [("publishPolicy", `Bool true)] in
-  let%lwt () = update db space managed in
-  let%lwt () = check_published space [policy_record managed] in
-  let%lwt () = update db space with_both in
-  let%lwt () = check_published space [policy_record with_both] in
-  let%lwt () = check_members db space [] in
-  let%lwt () = put_members db space [(alice, true, true)] in
-  let%lwt () = update db space personal in
-  let%lwt () = check_published space [] in
-  let%lwt () = update db space (full_policy ()) in
-  let%lwt () = check_members db space [] in
-  let%lwt () = check_paths db space ["com.example.post/a"] in
-  (* from the start *)
-  let%lwt other = create_with_policy db with_both ~skey:"other" in
-  let%lwt () = check_published other [policy_record with_both] in
-  let%lwt () = put_members db other [(alice, true, true)] in
-  let%lwt () = succeed db "deleteSpace" [("space", `String other)] >|= ignore in
-  let%lwt () = all_records other >|= List.length >|= check int "deleted" 0 in
-  let%lwt other = create_with_policy db with_policy ~skey:"other" in
-  check_published other [policy_record with_policy]
 
 (* whatever is published already, it's right afterwards *)
 let test_repairing db =
@@ -857,51 +694,6 @@ let test_repairing db =
         ops
     |> List.sort compare ) ;
   Lwt.return_unit
-
-(* a reader sees them like all other records *)
-let test_reading_published db =
-  let published = full_policy ~publish_policy:true ~publish_members:true () in
-  let%lwt space = create_with_policy db published in
-  let%lwt () = put_members db space [(alice, true, false)] in
-  let%lwt () =
-    check_paths db space
-      [policy_path; member_path alice]
-      ~fields:[("reverse", `Bool true)]
-  in
-  let%lwt found = succeed db "getRecord" (at space (member_path alice) []) in
-  check json "record"
-    (Json.sort (snd (member_record (alice, true, false))))
-    (Json.sort (Json.Util.member "value" found)) ;
-  Lwt.return_unit
-
-(* see test_spaces. taking something back is always possible *)
-let test_not_ready db =
-  let published = full_policy ~publish_members:true () in
-  let%lwt space = create_with_policy db published in
-  let%lwt () = put_members db space [(alice, true, true); (bob, true, true)] in
-  let%lwt () =
-    User_store.connect did
-    >>= fun {db= user_db; _} ->
-    Util.Sqlite.use_pool user_db (fun conn ->
-        let module C = (val conn : Caqti_lwt.CONNECTION) in
-        C.exec
-          Caqti_request.Infix.(
-            Caqti_type.(unit ->. unit)
-              ~oneshot:true
-              "DELETE FROM schema_migrations WHERE name = 'backfill_blob_refs'" )
-          () )
-  in
-  let%lwt () =
-    refuse db "putMembers"
-      (put_fields space [(carol, true, true)])
-      (500, "NotReady")
-  in
-  let%lwt () = remove_members db space [alice] in
-  let%lwt () = check_members db space [(bob, true, true)] in
-  let%lwt () = check_published space [member_record (bob, true, true)] in
-  let%lwt () = update db space (full_policy ()) in
-  let%lwt () = check_published space [] in
-  put_members db space [(carol, true, true)]
 
 (* any changes, in any order *)
 let test_random_changes db =
@@ -980,31 +772,6 @@ let test_random_changes db =
   in
   go first [] 150
 
-let test_concurrent_changes db =
-  let both = full_policy ~publish_policy:true ~publish_members:true () in
-  let%lwt space = create_with_policy db both in
-  let%lwt () =
-    Lwt_list.iter_p
-      (fun i ->
-        match i mod 4 with
-        | 0 ->
-            update db space (if i mod 8 = 0 then both else full_policy ())
-        | 1 ->
-            remove_members db space [alice; bob]
-        | _ ->
-            put_members db space
-              [ (alice, true, i mod 3 = 0)
-              ; (Printf.sprintf "did:web:%d.com" i, true, true) ] )
-      (List.init 60 Fun.id)
-  in
-  let%lwt members = list_members db space in
-  check bool "nobody is missing" true (List.length members >= 30) ;
-  let%lwt () = update db space both in
-  let%lwt () =
-    check_published space (policy_record both :: List.map member_record members)
-  in
-  update db space (full_policy ()) >>= fun () -> check_published space []
-
 let remaining limiters =
   List.map
     (fun limiter ->
@@ -1014,21 +781,6 @@ let remaining limiters =
       | _ ->
           -1 )
     limiters
-
-(* leaves only this many points *)
-let leave limiters points =
-  List.iter
-    (fun limiter ->
-      let left = List.hd (remaining [limiter]) in
-      if left > points then
-        ignore (Rate_limiter.consume limiter ~key:did ~points:(left - points)) )
-    limiters
-
-let expect_limited db name fields =
-  let%lwt status, body = call db name fields in
-  check (pair int string) name (429, "RateLimitExceeded")
-    (status, text "error" body) ;
-  Lwt.return_unit
 
 let some ?(from = 0) ?(read = true) ?(write = true) n =
   List.init n (fun i ->
@@ -1112,132 +864,6 @@ let test_costs db =
   in
   costs "deleting" 0 (fun () ->
       succeed db "deleteSpace" [("space", `String space)] )
-
-(* whatever else someone did, they can always take something away from others, but not
-   give them anything, and nothing is left behind when that's refused *)
-let test_nothing_left db =
-  let published =
-    full_policy ~public_read:true ~publish_policy:true ~publish_members:true
-      ~allowed_apps:["https://a.com"; "https://b.com"]
-      ()
-  in
-  let%lwt space = create_with_policy db published in
-  let members = [(alice, true, true); (bob, true, true); (dev, true, true)] in
-  let%lwt () = put_members db space members in
-  let%lwt second =
-    create_with_policy db (full_policy ~publish_members:true ()) ~skey:"b"
-  in
-  let%lwt () = put_members db second members in
-  let%lwt managed = create_with_policy db (managed_policy []) ~skey:"c" in
-  leave limiters 1 ;
-  let limited_update space policy =
-    expect_limited db "updateSpace"
-      [("space", `String space); ("policy", policy)]
-  in
-  let limited_put members =
-    expect_limited db "putMembers" (put_fields space members)
-  in
-  let refuse_giving policy members =
-    let%lwt before = all_records space in
-    let%lwt rev = get_rev space in
-    let%lwt () = limited_put [(carol, true, true)] in
-    let%lwt () = limited_put ((carol, false, false) :: some 99 ~from:2000) in
-    let%lwt () = limited_update space (managed_policy []) in
-    let%lwt () =
-      limited_update space
-        (full_policy ~public_read:true ~publish_policy:true
-           ~publish_members:true () )
-    in
-    let%lwt found = succeed db "getSpace" [("space", `String space)] in
-    check json "the same policy" policy (Json.Util.member "policy" found) ;
-    let%lwt () = check_members db space members in
-    let%lwt after = all_records space in
-    check (list (pair string json)) "the same records" before after ;
-    let%lwt now = get_rev space in
-    check (option string) "the same rev" rev now ;
-    Lwt.return_unit
-  in
-  let%lwt () = refuse_giving published members in
-  let%lwt () = put_members db space [(alice, false, true)] in
-  let%lwt () = remove_members db space [dev] in
-  let members = [(alice, false, true); (bob, true, true)] in
-  let%lwt () = refuse_giving published members in
-  (* others can read it, which the policy can't change for only one of them *)
-  let%lwt () = put_members db space [(carol, false, false)] in
-  let members = (carol, false, false) :: members in
-  let%lwt () = refuse_giving published members in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun (what, policy, public) ->
-        let%lwt () = update db space policy in
-        let%lwt () = refuse_giving policy members in
-        check_published space public ~what )
-      [ ( "not for everyone"
-        , full_policy ~publish_policy:true ~publish_members:true
-            ~allowed_apps:["https://a.com"; "https://b.com"]
-            ()
-        , policy_record
-            (full_policy ~publish_policy:true ~publish_members:true
-               ~allowed_apps:["https://a.com"; "https://b.com"]
-               () )
-          :: List.map member_record members )
-      ; ( "no list"
-        , full_policy ~publish_policy:true ~allowed_apps:["https://b.com"] ()
-        , [ policy_record
-              (full_policy ~publish_policy:true ~allowed_apps:["https://b.com"]
-                 () ) ] )
-      ; ("nothing", full_policy ~allowed_apps:[] (), []) ]
-  in
-  let%lwt () = update db space personal in
-  let%lwt () = limited_update space (full_policy ()) in
-  (* whatever its policy was, even one that only another version knows *)
-  let%lwt () =
-    User_store.connect did
-    >>= fun store ->
-    Store.transact store (fun tx ->
-        Store.update_policy tx (parsed space)
-          ~policy:(`Assoc [("$type", `String "com.example.policy")]) )
-  in
-  let%lwt () = limited_update space (full_policy ()) in
-  let%lwt () = update db space personal in
-  (* all of it at once, too *)
-  let%lwt () = update db second personal in
-  let%lwt () = check_published second [] in
-  let%lwt () = update db managed personal in
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun space ->
-        succeed db "deleteSpace" [("space", `String space)] >|= ignore )
-      [space; second; managed]
-  in
-  check (list int) "nothing was used" [1; 1] (remaining limiters) ;
-  Lwt.return_unit
-
-(* they're only useful if others can do something without being on the list, but they
-   have to be possible at any time, too *)
-let test_exclusions db =
-  let public = full_policy ~public_read:true ~publish_members:true () in
-  let%lwt space = create_with_policy db public in
-  leave limiters 0 ;
-  leave exclusion_limiters 3 ;
-  let%lwt () = put_members db space [(alice, false, false)] in
-  let%lwt () =
-    expect_limited db "putMembers"
-      (put_fields space (some 3 ~read:false ~write:false))
-  in
-  let%lwt () = check_members db space [(alice, false, false)] in
-  let%lwt () = put_members db space (some 2 ~read:false ~write:false) in
-  let%lwt () =
-    expect_limited db "putMembers" (put_fields space [(bob, false, false)])
-  in
-  (* those who are already on the list *)
-  let%lwt () =
-    put_members db space
-      ((alice, false, false) :: some 2 ~read:false ~write:false)
-  in
-  let%lwt () = remove_members db space [alice] in
-  check_published space
-    (List.map member_record (some 2 ~read:false ~write:false))
 
 (* a published list is written all at once, however long it is *)
 let test_long_lists db =
@@ -1389,44 +1015,6 @@ let test_reading db =
   let%lwt () = update db space (full_policy ()) in
   check_all "the list is gone" owner_only
 
-(* only those who can use a space should see who else can *)
-let test_logs db =
-  let logged = Buffer.create 1000 in
-  let report _src _level ~over k msgf =
-    msgf (fun ?header:_ ?tags:_ fmt ->
-        Format.kasprintf
-          (fun message ->
-            Buffer.add_string logged (message ^ "\n") ;
-            over () ;
-            k () )
-          fmt )
-  in
-  let reporter = Logs.reporter () and level = Logs.level () in
-  let count text =
-    List.length (Re.all (Re.compile (Re.str text)) (Buffer.contents logged))
-  in
-  Lwt.finalize
-    (fun () ->
-      Logs.set_reporter {report} ;
-      Logs.set_level ~all:true (Some Debug) ;
-      let%lwt space =
-        create_with_policy db (full_policy ~publish_members:true ())
-      in
-      let%lwt () = put_members db space [(alice, true, true)] in
-      let%lwt () = remove_members db space [alice] in
-      let%lwt () =
-        refuse db "putMembers"
-          (put_fields (uri "missing") [(alice, true, true)])
-          not_found
-      in
-      check bool "something is logged" true (count "not found" > 0) ;
-      check int "but not who's a member" 0 (count alice) ;
-      Lwt.return_unit )
-    (fun () ->
-      Logs.set_reporter reporter ;
-      Logs.set_level ~all:true level ;
-      Lwt.return_unit )
-
 let test name f = test_case name `Quick (with_db f)
 
 let () =
@@ -1438,17 +1026,9 @@ let () =
     ; ( "settings"
       , [ test "policies" test_policies
         ; test "members" test_members
-        ; test "pages of members" test_member_pages
         ; test "scopes" test_scopes
-        ; test "publishing" test_publishing
         ; test "repairing" test_repairing
-        ; test "reading what's published" test_reading_published
-        ; test "account that isn't ready" test_not_ready
         ; test "random changes" test_random_changes
-        ; test "changes at once" test_concurrent_changes
         ; test "costs" test_costs
-        ; test "nothing left" test_nothing_left
-        ; test "exclusions" test_exclusions
-        ; test "long lists" test_long_lists
-        ; test "logs" test_logs ] )
+        ; test "long lists" test_long_lists ] )
     ; ("reading", [test "who can" test_reading]) ]

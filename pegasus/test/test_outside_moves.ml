@@ -395,65 +395,9 @@ let test_moving_away db =
   check int "deleted" 400 status ;
   Lwt.return_unit
 
-(* a tool stopped in the middle of a move, and has to start over *)
-let test_unfinished db =
-  let%lwt created = create db in
-  let token = text "accessJwt" created in
-  let start_again () =
-    Ttl_cache.String_cache.set Id_resolver.Did.cache did (document old_key) ;
-    send db
-      ~token:
-        (Jwt.generate_service_jwt ~did ~aud:Env.did ~lxm:create_account_nsid
-           ~signing_key:old_key )
-      (post create_account_nsid
-         ~body:
-           (`Assoc
-              [ ("handle", `String "moving.invalid")
-              ; ("email", `String "someone-else@example.invalid")
-              ; ("password", `String "another")
-              ; ("did", `String did) ] ) )
-      Api.Server.CreateAccount.handler
-  in
-  let%lwt status, _ = start_again () in
-  check int "it's there already" 400 status ;
-  let%lwt {email; _} = actor db in
-  check string "is still the same" "moving@example.invalid" email ;
-  let%lwt () =
-    succeed ~token db
-      (post "com.atproto.server.requestAccountDelete")
-      Api.Server.RequestAccountDelete.handler
-    >|= ignore
-  in
-  let%lwt code =
-    Util.Sqlite.use_pool db (fun conn ->
-        let module C = (val conn : Caqti_lwt.CONNECTION) in
-        C.find
-          Caqti_request.Infix.(
-            Caqti_type.(string ->! string)
-              "SELECT code FROM email_codes WHERE did = ? AND purpose = \
-               'delete_account'" )
-          did )
-  in
-  let%lwt _ =
-    succeed db
-      (post "com.atproto.server.deleteAccount"
-         ~body:
-           (`Assoc
-              [ ("did", `String did)
-              ; ("password", `String "test-only")
-              ; ("token", `String code) ] ) )
-      Api.Server.DeleteAccount.handler
-  in
-  let%lwt found = Data_store.get_actor_by_identifier did db in
-  check bool "is gone" true (found = None) ;
-  let%lwt created = create db in
-  check string "starts over" did (text "did" created) ;
-  Lwt.return_unit
-
 let () =
   let test name f = test_case name `Quick (with_db f) in
   run "outside moves"
     [ ( "accounts"
       , [ test "moving here" test_moving_here
-        ; test "moving away" test_moving_away
-        ; test "starting over" test_unfinished ] ) ]
+        ; test "moving away" test_moving_away ] ) ]

@@ -10,8 +10,6 @@ module Store = Space.Store
 module Archive = Space.Archive
 module Meta_archive = Space.Meta_archive
 module Spool = Space.Spool
-module Common = Api.Space_.Common
-
 (* requests *)
 
 let post ?(auth = me) ?(content_type = Archive.content_type) db name archive =
@@ -856,87 +854,6 @@ let test_strange_writers db =
   | writers ->
       failf "%d writers" (List.length writers)
 
-let test_published db =
-  let policy = full_policy ~publish_policy:true ~publish_members:true () in
-  let members =
-    [("did:plc:member1", true, false); ("did:web:localhost:8080", true, true)]
-  in
-  let member_path did = "com.atproto.memberspace.member/" ^ did in
-  let published =
-    [ (member_path "did:plc:member1", encode [])
-    ; (member_path "did:web:localhost:8080", encode [])
-    ; ("com.atproto.space.policy/self", encode []) ]
-  in
-  let paths space =
-    read_store (fun conn ->
-        Store.list_records conn (parsed space) ~with_data:false ~limit:1000 )
-    >|= List.map (fun ({path; _} : Store.record) -> path)
-  in
-  let%lwt () =
-    import_meta db
-      ( (policy_pair policy :: List.map (fun m -> member_pair m) members)
-      @ [ writer_pair ("did:plc:member1", later, earlier)
-        ; writer_pair (did, "3kabcdefgh225", "3kabcdefgh224") ] )
-  in
-  let%lwt found = paths own in
-  check (list string) "are published" (List.map fst published) found ;
-  let%lwt record =
-    succeed db "getRecord" (at own (member_path "did:web:localhost:8080") [])
-  in
-  check bool "a member" true
-    (member "write" (member "value" record) = `Bool true) ;
-  let check_own_writer () =
-    let%lwt state = get_state own in
-    let {rev; hash} : Store.repo = Option.get state in
-    let%lwt writers = get_writers own in
-    let {state; space_rev; _} : Store.writer =
-      List.find (fun (writer : Store.writer) -> writer.did = did) writers
-    in
-    check bool "the own repo as others see it" true
-      (state = Written {rev; data= Lthash.digest hash}) ;
-    check bool "has a new rev" true (space_rev > "3kabcdefgh224") ;
-    Lwt.return rev
-  in
-  let%lwt first = check_own_writer () in
-  (* what the other server published isn't used, because it could be out of date. it's in
-     the archive anyway, and even if not, it stays *)
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun more ->
-        let%lwt archive =
-          repo_archive ~space:own (List.sort compare (records @ more))
-        in
-        let%lwt () = import db "importRepo" archive in
-        let%lwt found = paths own in
-        check (list string) "all records"
-          (List.sort compare (List.map fst (records @ published)))
-          found ;
-        let%lwt archive = export_repo db own in
-        (* the hash is still about all of them *)
-        let%lwt _, read = read_repo archive in
-        check int "exported" (List.length found) (List.length read) ;
-        let%lwt rev = check_own_writer () in
-        assert_newer "the repo" first rev ;
-        Lwt.return_unit )
-      [ []
-      ; published
-      ; [ (member_path "did:plc:someoneelse", encode [])
-        ; ("com.atproto.space.policy/other", encode []) ] ]
-  in
-  let%lwt stored =
-    succeed db "getRecord" (at own "com.atproto.space.policy/self" [])
-  in
-  check_json "the policy" policy (member "policy" (member "value" stored)) ;
-  (* they're taken back *)
-  let%lwt () = import_meta db [policy_pair personal] in
-  let%lwt found = paths own in
-  check (list string) "aren't published" (List.map fst records) found ;
-  (* in someone else's space there's nothing to keep, and nobody would believe them *)
-  let%lwt archive = repo_archive (List.sort compare (records @ published)) in
-  let%lwt () = import db "importRepo" archive in
-  let%lwt _ = check_repo lobby ~records in
-  Lwt.return_unit
-
 (* what apps are told about an import, which is only ever the last change. if there were
    more, it doesn't come after what they know, so they ask *)
 let test_updates _ =
@@ -1544,18 +1461,6 @@ let test_inactive db =
   let%lwt () = activate db in
   check_notices "is active again" db others
 
-let test_without_spaces db =
-  let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = activate db in
-  let%lwt () = check_notices "nobody to tell" db [] in
-  let%lwt () = check_kem_request "no key" db false in
-  (* its own space, without a repo in it *)
-  let%lwt () = Data_store.deactivate_actor did db in
-  let%lwt () = import_meta db [policy_pair personal] in
-  let%lwt () = activate db in
-  let%lwt () = check_notices "still nobody" db [] in
-  check_kem_request "its space needs one" db true
-
 (* an active account can import something too, which is announced like any change *)
 let test_active db =
   let%lwt archive = repo_archive records in
@@ -1698,211 +1603,11 @@ let with_ref ref value f =
       ref := before ;
       Lwt.return_unit )
 
-(* its records can't be compressed or guessed, so that it's as large as it looks *)
-let large_records count =
-  List.init count (fun i ->
-      (Printf.sprintf "com.example.post/%06d" i, note (String.make 900_000 'a')) )
-
 let half text = String.sub text 0 (String.length text / 2)
 
 let other_half text =
   let start = String.length text / 2 in
   String.sub text start (String.length text - start)
-
-let test_slow_senders db =
-  let files = open_files () in
-  let%lwt archive = repo_archive records in
-  let start () =
-    let%lwt socket = start_upload "importRepo" in
-    let%lwt () = send_chunk socket (half archive) in
-    Lwt.return socket
-  in
-  let nothing_there () =
-    let%lwt state = get_state lobby in
-    check bool "nothing was imported" true (state = None) ;
-    nothing_left ~files ()
-  in
-  let%lwt () =
-    with_ref Archive.max_stall 0.2 (fun () ->
-        let%lwt socket = start () in
-        check_response "sends nothing more" socket (400, "InvalidRequest") )
-  in
-  let%lwt () = nothing_there () in
-  let%lwt () =
-    with_ref Archive.max_duration 0.2 (fun () ->
-        let%lwt socket = start () in
-        let rec go i =
-          if i = String.length archive / 2 then Lwt.return_unit
-          else
-            let%lwt () =
-              send_chunk socket (String.make 1 (other_half archive).[i])
-            in
-            let%lwt () = Lwt_unix.sleep 0.01 in
-            go (i + 1)
-        in
-        Lwt.async (fun () -> try%lwt go 0 with _ -> Lwt.return_unit) ;
-        check_response "takes too long" socket (400, "InvalidRequest") )
-  in
-  let%lwt () = nothing_there () in
-  (* nobody waits for senders that have left *)
-  let leave name start =
-    let%lwt socket = start () in
-    let%lwt () =
-      eventually
-        (fun () -> name ^ ": isn't there")
-        (fun () -> Spool.count did = 1)
-    in
-    let%lwt () = Lwt_unix.sleep 0.05 in
-    let%lwt () = Lwt_unix.close socket in
-    nothing_there ()
-  in
-  let%lwt () = leave "in chunks" start in
-  let%lwt () =
-    leave "with a length" (fun () ->
-        let%lwt socket =
-          start_upload ~length:(String.length archive) "importRepo"
-        in
-        let%lwt () = write_all socket (half archive) 0 in
-        Lwt.return socket )
-  in
-  let%lwt () =
-    leave "before sending anything" (fun () -> start_upload "importRepo")
-  in
-  let%lwt () =
-    leave "in the middle of a chunk" (fun () ->
-        let%lwt socket = start_upload "importRepo" in
-        let%lwt () = write_all socket ("ffff\r\n" ^ half archive) 0 in
-        Lwt.return socket )
-  in
-  (* nothing else has to wait for one *)
-  let%lwt socket = start () in
-  let%lwt () = import db "importRepo" archive in
-  let%lwt _ = put db lobby "com.example.post/z" in
-  let%lwt () = send_chunk socket (other_half archive) in
-  let%lwt () = finish socket in
-  let%lwt () = check_response "slow, but fine" socket (200, "") in
-  let%lwt _ = check_repo lobby ~records in
-  nothing_left ~files ()
-
-let test_limits db =
-  let files = open_files () in
-  let records = large_records 20 in
-  let%lwt archive = repo_archive records in
-  let length = String.length archive in
-  let upload ?length text =
-    let%lwt socket = start_upload ?length "importRepo" in
-    let send () =
-      match length with
-      | Some _ ->
-          write_all socket text 0
-      | None ->
-          let%lwt () = send_chunk socket (half text) in
-          let%lwt () = send_chunk socket (other_half text) in
-          finish socket
-    in
-    (* the response can come before all of it was sent *)
-    Lwt.async (fun () -> try%lwt send () with _ -> Lwt.return_unit) ;
-    Lwt.return socket
-  in
-  let%lwt () =
-    with_ref Common.max_archive_size (length - 1) (fun () ->
-        let%lwt socket = upload ~length archive in
-        let%lwt () =
-          check_response "too large" socket (413, "PayloadTooLarge")
-        in
-        let%lwt socket = upload archive in
-        check_response "too large in chunks" socket (413, "PayloadTooLarge") )
-  in
-  let%lwt () = nothing_left ~files () in
-  let limiter = List.hd import_limiters in
-  let before = used_points () in
-  let%lwt () =
-    with_ref Common.max_archive_size length (fun () ->
-        let%lwt socket = upload ~length archive in
-        check_response "just as large as it can be" socket (200, "") )
-  in
-  let%lwt _ = check_repo lobby ~records in
-  check int "costs more if it's larger"
-    (1 + (length / Common.size_per_point))
-    (used_points () - before) ;
-  let%lwt () = nothing_left ~files () in
-  (* some of it is still allowed *)
-  let _ =
-    Rate_limiter.consume limiter ~key:did
-      ~points:(1_000_000 - used_points () - 5)
-  in
-  let%lwt socket = upload archive in
-  let%lwt () = check_response "too many" socket (429, "RateLimitExceeded") in
-  Rate_limiter.reset limiter ~key:did ;
-  let%lwt () = nothing_left ~files () in
-  (* at once *)
-  let%lwt () =
-    with_ref Spool.max_files 2 (fun () ->
-        let%lwt archive = repo_archive [] in
-        let start () =
-          let%lwt socket = start_upload "importRepo" in
-          let%lwt () = send_chunk socket (half archive) in
-          Lwt.return socket
-        in
-        let%lwt first = start () in
-        let%lwt second = start () in
-        let%lwt () =
-          eventually (fun () -> "aren't there") (fun () -> Spool.count did = 2)
-        in
-        let%lwt third = start () in
-        let%lwt () =
-          check_response "too many" third (429, "RateLimitExceeded")
-        in
-        let%lwt () =
-          Lwt_list.iter_s
-            (fun socket ->
-              let%lwt () = send_chunk socket (other_half archive) in
-              let%lwt () = finish socket in
-              check_response "the ones before" socket (200, "") )
-            [first; second]
-        in
-        nothing_left ~files () )
-  in
-  (* apps can't take all of them *)
-  with_ref Spool.max_files 3 (fun () ->
-      with_ref Spool.kept_from_apps 1 (fun () ->
-          let app =
-            App
-              "space:*?authority=*&collection=*&action=read&action=create&action=update&action=delete&manage=create&manage=update"
-          in
-          let%lwt archive = repo_archive [] in
-          let%lwt () = import_meta db [policy_pair personal] in
-          let start () =
-            let%lwt socket = start_upload ~auth:app "importRepo" in
-            let%lwt () = send_chunk socket (half archive) in
-            Lwt.return socket
-          in
-          let%lwt first = start () in
-          let%lwt second = start () in
-          let%lwt () =
-            eventually (fun () -> "aren't there") (fun () -> Spool.count did = 2)
-          in
-          let too_many = (429, "RateLimitExceeded") in
-          let%lwt () =
-            refuse_import ~auth:app db "importRepo" archive too_many
-          in
-          let%lwt () =
-            refuse ~auth:app db "exportSpaceMeta"
-              [("space", `String own)]
-              too_many
-          in
-          let%lwt () = import db "importRepo" archive in
-          let%lwt _ = export_meta db own in
-          let%lwt () =
-            Lwt_list.iter_s
-              (fun socket ->
-                let%lwt () = send_chunk socket (other_half archive) in
-                let%lwt () = finish socket in
-                check_response "the app's" socket (200, "") )
-              [first; second]
-          in
-          let%lwt () = import ~auth:app db "importRepo" archive in
-          nothing_left ~files () ) )
 
 (* while the archive is on its way *)
 let test_changes_meanwhile db =
@@ -1965,63 +1670,6 @@ let test_changes_meanwhile db =
   let%lwt () = send_chunk socket (other_half archive) in
   let%lwt () = finish socket in
   check_response "a deleted space" socket (400, "SpaceNotFound")
-
-(* everything has arrived, but something else still writes to the account's database *)
-let test_deleted_before_saving db =
-  let%lwt actor = Data_store.get_actor_by_identifier did db in
-  let%lwt store = User_store.connect did in
-  let over, stop = Lwt.wait () in
-  let other = Store.transact store (fun _ -> over) in
-  let import =
-    Space.Changes.import (Option.get actor) db (fun _ ->
-        fail "imported something for an account that's gone" )
-  in
-  let%lwt () = Data_store.delete_actor did db in
-  Lwt.wakeup stop () ;
-  let%lwt () = other in
-  match%lwt import with
-  | exception Errors.InvalidRequestError ("RepoNotFound", _) ->
-      Lwt.return_unit
-  | () ->
-      fail "expected an error"
-
-(* whoever comes last wins, and it's never a mix *)
-let test_at_once db =
-  let%lwt () = import_meta db [policy_pair list_policy] in
-  let version i =
-    List.init (20 + i) (fun j ->
-        ( Printf.sprintf "com.example.post/%03d" (j * (i + 1) mod 199)
-        , note (Printf.sprintf "%d" i) ) )
-    |> List.sort_uniq (fun (a, _) (b, _) -> compare a b)
-  in
-  let versions = List.init 8 version in
-  let%lwt archives = Lwt_list.map_s (repo_archive ~space:own) versions in
-  let%lwt () =
-    with_ref Spool.max_files 100 (fun () ->
-        Lwt.join
-          ( List.map (import db "importRepo") archives
-          @ List.init 10 (fun _ -> put db own "com.example.like/a" >|= ignore)
-          @ List.init 4 (fun i ->
-              import_meta db
-                [policy_pair (if i = 3 then list_policy else public_policy)] )
-          ) )
-  in
-  let%lwt stored = list_records_of own in
-  let stored =
-    List.filter_map
-      (fun ({path; data; _} : Store.record) ->
-        if path = "com.example.like/a" then None
-        else Some (path, Option.get data) )
-      stored
-  in
-  check bool "is one of them" true (List.mem stored versions) ;
-  let%lwt archive = export_repo db own in
-  let%lwt commit, _ = read_repo archive in
-  let%lwt writers = get_writers own in
-  check bool "the space knows of the last one" true
-    ( List.map (fun ({state; _} : Store.writer) -> state) writers
-    = [Written {rev= commit.rev; data= commit.data}] ) ;
-  Lwt.return_unit
 
 (* a large export is sent from a file, so that nothing else has to wait *)
 let test_slow_readers db =
@@ -2103,20 +1751,12 @@ let () =
     ; ( "spaces"
       , [ test "import" test_import_meta
         ; test "strange writers" test_strange_writers
-        ; test "published" test_published
         ; test "updates" test_updates
         ; test "apps go on" test_apps_go_on
         ; test "refused" test_refused_meta
         ; test "round trips" test_round_trips
         ; test "blobs" test_blobs ] )
-    ; ( "accounts"
-      , [ test "inactive" test_inactive
-        ; test "without spaces" test_without_spaces
-        ; test "active" test_active ] )
+    ; ("accounts", [test "inactive" test_inactive; test "active" test_active])
     ; ( "transfers"
-      , [ test "slow senders" test_slow_senders
-        ; test "limits" test_limits
-        ; test "changes meanwhile" test_changes_meanwhile
-        ; test "deleted before saving" test_deleted_before_saving
-        ; test "at once" test_at_once
+      , [ test "changes meanwhile" test_changes_meanwhile
         ; test "slow readers" test_slow_readers ] ) ]

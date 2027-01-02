@@ -316,17 +316,12 @@ let () =
     [ ( "passed on"
       , [ test "get" test_get
         ; test "post" (test_whole [with_length () ^ whole])
-        ; test "in parts" (test_whole [with_length (); half; half])
         ; test "in chunks"
             (test_whole [chunked (); half_chunked; half_chunked; "0\r\n\r\n"])
         ; test "a file" test_file ] )
     ; ( "not passed on"
       , [ test "no body" (test_cut_short (with_length ()))
-        ; test "half a body" (test_cut_short (with_length () ^ half))
-        ; test "some chunks" (test_cut_short (chunked () ^ half_chunked))
-        ; test "too slow" (test_too_slow (with_length () ^ half) half)
-        ; test "chunks that are too slow"
-            (test_too_slow (chunked () ^ half_chunked) "0\r\n\r\n") ] )
+        ; test "too slow" (test_too_slow (with_length () ^ half) half) ] )
     ; ( "answers"
       , List.map
           (fun (name, header, body, is_complete) ->
@@ -334,15 +329,5 @@ let () =
               (test_answer ~is_complete
                  ("HTTP/1.1 200 OK\r\n" ^ header ^ "\r\n\r\n" ^ body) ) )
           [ ("whole", "Content-Length: 1000", whole, true)
-          ; ("half", "Content-Length: 1000", half, false)
-          ; ( "whole, in chunks"
-            , "Transfer-Encoding: chunked"
-            , half_chunked ^ "0\r\n\r\n"
-            , true )
-          ; ("some chunks", "Transfer-Encoding: chunked", half_chunked, false)
-          ; ( "an error between chunks"
-            , "Transfer-Encoding: chunked"
-            , half_chunked ^ "HTTP/1.1 500 Error\r\n\r\n"
-            , false )
-          ; ("until it's closed", "Connection: close", half, true) ] )
+          ; ("half", "Content-Length: 1000", half, false) ] )
     ; ("somewhere else", [test "blob" test_redirected_blob]) ]

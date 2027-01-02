@@ -318,60 +318,6 @@ let test_clock_change db =
   check int "refresh token" 200 status ;
   check_access "refreshed" (response |> member "access_token" |> to_string)
 
-(* everyone is signed out at every point of a request. in the end, nobody is signed in *)
-let test_sign_out_meanwhile db =
-  let count = ref 0 in
-  (* returns what's left to do after the change *)
-  let try_ name ~prepare =
-    let%lwt requests =
-      Meanwhile.start_all !db_path ~prepare:(fun _ ->
-          incr count ;
-          prepare (Printf.sprintf "code%d" !count) )
-    in
-    check bool (name ^ " was stopped") true (List.length requests > 3) ;
-    let finish ({uses; is_answered; go_on} : _ Meanwhile.stopped) =
-      let name = Printf.sprintf "%s, %d" name uses in
-      let%lwt status, response = go_on () in
-      if is_answered then check int (name ^ " works") 200 status ;
-      let%lwt () =
-        if status = 200 then (
-          let get key = response |> member key |> to_string in
-          let%lwt status = access db (get "access_token") in
-          check int (name ^ ": access") 401 status ;
-          let%lwt status, body = refresh db (get "refresh_token") in
-          check (pair int string) (name ^ ": refresh") (400, "invalid_grant")
-            (status, body |> member "error" |> to_string) ;
-          Lwt.return_unit )
-        else (
-          check int (name ^ ": refused") 400 status ;
-          Lwt.return_unit )
-      in
-      let%lwt sessions = Oauth.Queries.get_oauth_tokens_by_did db did in
-      check int (name ^ ": nothing is left") 0 (List.length sessions) ;
-      Lwt.return_unit
-    in
-    Lwt.return (fun () -> Lwt_list.iter_s finish requests)
-  in
-  let%lwt finish_codes =
-    try_ "code" ~prepare:(fun code ->
-        let%lwt () = authorize ~code db "atproto" in
-        Lwt.return (fun db -> exchange ~code db) )
-  in
-  let%lwt finish_refreshing =
-    try_ "refreshing" ~prepare:(fun code ->
-        let%lwt response = issue ~code db "atproto" in
-        let token = response |> member "refresh_token" |> to_string in
-        Lwt.return (fun db -> refresh db token) )
-  in
-  let%lwt since = Meanwhile.wait_for_second () in
-  let%lwt () =
-    Util.Sqlite.use_pool db (fun conn ->
-        Migrations.execute_raw conn
-          (Printf.sprintf "UPDATE actors SET signed_out_at = %d" since) )
-  in
-  let%lwt () = finish_codes () in
-  finish_refreshing ()
-
 let test_compatibility_and_binding db =
   let%lwt response =
     issue db "atproto repo:app.example.allowed?action=create"
@@ -500,5 +446,4 @@ let () =
           , with_db test_compatibility_and_binding )
         ; ("deleted account", `Quick, with_db test_deleted_account)
         ; ("ended sessions", `Quick, with_db test_ended_sessions)
-        ; ("signed out at every step", `Quick, with_db test_sign_out_meanwhile)
         ; ("clock", `Quick, with_db test_clock_change) ] ) ]

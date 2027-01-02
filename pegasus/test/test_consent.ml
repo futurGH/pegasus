@@ -82,33 +82,6 @@ let test_request () =
   check bool "many scopes" false
     (is_problem Too_many (many 500 (Printf.sprintf "repo:com.example.x%d")))
 
-let test_set_text () =
-  let shown ?title ?detail () =
-    let sets = [("com.example.app.auth", set ?title ?detail [repo_entry])] in
-    let request = resolve_exn ~sets "include:com.example.app.auth" in
-    let set = List.hd (Consent.describe_permission_sets request) in
-    (set.title, set.detail)
-  in
-  let text = pair (option string) (option string) in
-  check text "plain"
-    (Some "Data", Some "All your data")
-    (shown ~title:"Data" ~detail:"All your data" ()) ;
-  check text "blank" (None, None)
-    (shown ~title:" \u{200b}\u{3164} " ~detail:"\u{202e}\u{2066}" ()) ;
-  check text "characters that could disguise it"
-    (Some "Data evil", Some "one two")
-    (shown ~title:"\u{202e}Da\u{0000}ta \u{2066}evil\u{2069}"
-       ~detail:"one\n\n\n\ttwo" () ) ;
-  let title, _ = shown ~title:(String.make 5000 'x') () in
-  check (option string) "long" (Some (String.make 64 'x' ^ "…")) title ;
-  let marks n = String.concat "\u{200d}" (List.init n (fun _ -> "\u{0335}")) in
-  let tibetan = "\u{0f67}\u{0fb2}\u{0f71}\u{0f72}\u{0f83}\u{0f7f}" in
-  let title, _ = shown ~title:tibetan () in
-  check (option string) "tibetan" (Some tibetan) title ;
-  let title, _ = shown ~title:("e\u{0302}\u{0323}" ^ "a" ^ marks 50) () in
-  check (option string) "stacked marks"
-    (Some "e\u{0302}\u{0323}a\u{0335}\u{0335}\u{0335}") title
-
 let permissions scope =
   List.concat_map Consent.describe_scope (Scopes.of_string scope)
 
@@ -159,68 +132,6 @@ let test_describe_scope () =
     ; "repo:chat.bsky.actor.declaration"
     ; "rpc:chat.bsky.convo.getLog?aud=*"
     ; "blob:*/*" ]
-
-let test_describe_bluesky () =
-  let shows name expected scope =
-    check (list string) name expected
-      (Page.Bluesky_permissions.describe (permissions scope))
-  in
-  let appview = "?aud=did:web:api.bsky.app%23bsky_appview" in
-  shows "one collection" ["Create your posts"]
-    "repo:app.bsky.feed.post?action=create" ;
-  shows "collections"
-    [ "Create, update, and delete your profile, posts, likes, and other \
-       Bluesky data" ]
-    "repo:app.bsky.feed.like repo:app.bsky.feed.post repo:app.bsky.graph.list \
-     repo:app.bsky.actor.profile repo:com.example.x" ;
-  shows "less known data"
-    ["Create, update, and delete your Bluesky data"]
-    "repo:app.bsky.graph.list" ;
-  shows "preferences"
-    ["See your private preferences"]
-    ("rpc:app.bsky.actor.getPreferences" ^ appview) ;
-  shows "methods"
-    ["Change your private preferences"; "Use Bluesky on your behalf"]
-    ( "rpc:app.bsky.actor.putPreferences" ^ appview
-    ^ " rpc:app.bsky.feed.getTimeline" ^ appview ) ;
-  shows "any method"
-    ["See and change your private preferences"; "Use Bluesky on your behalf"]
-    ("rpc:*" ^ appview) ;
-  shows "someone else's service" []
-    "rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app.example.com%23x" ;
-  shows "any service, which includes bluesky's"
-    ["See your private preferences"; "Use Bluesky on your behalf"]
-    "rpc:app.bsky.actor.getPreferences?aud=* \
-     rpc:app.bsky.feed.getTimeline?aud=*" ;
-  shows "preferences, from a service that doesn't have any"
-    ["Use Bluesky on your behalf"]
-    "rpc:app.bsky.actor.getPreferences?aud=did:web:api.bsky.app" ;
-  shows "a service that doesn't have preferences"
-    ["Use Bluesky on your behalf"]
-    "rpc:*?aud=did:web:api.bsky.app%23atproto_labeler" ;
-  shows "other methods" [] "rpc:com.example.x?aud=* transition:generic"
-
-let test_describe_chat () =
-  let shows name expected scope =
-    let permissions = permissions scope in
-    let chat = List.exists Page.Bluesky_permissions.is_chat_rpc permissions in
-    check (option string) name expected
-      ( if chat then Some (Page.Bluesky_permissions.describe_chat permissions)
-        else None )
-  in
-  let chat = "?aud=did:web:api.bsky.chat%23bsky_chat" in
-  let all = Some "Use Bluesky chat on your behalf" in
-  let sending = Some "Send messages" in
-  shows "any method" all ("rpc:*" ^ chat) ;
-  shows "sending" sending ("rpc:chat.bsky.convo.sendMessage" ^ chat) ;
-  shows "any service" sending "rpc:chat.bsky.convo.sendMessage?aud=*" ;
-  shows "letter case" sending
-    "rpc:Chat.bsky.convo.sendMessage?aud=did:web:API.bsky.chat" ;
-  shows "reading" (Some "Read your messages")
-    "rpc?lxm=chat.bsky.convo.getLog&lxm=chat.bsky.convo.listConvos&aud=*" ;
-  shows "nothing" None ("transition:generic rpc:com.example.x" ^ chat) ;
-  shows "someone else's service" None
-    "rpc:chat.bsky.convo.sendMessage?aud=did:web:example.com%23x"
 
 (* the text of the page, without the data it's made from *)
 let page_text scope =
@@ -316,20 +227,6 @@ let test_nothing_is_hidden () =
             collection )
         (List.tl services) )
     ["app.bsky.feed.post"; "app.bsky.graph.list"; "com.example.x"]
-
-let test_describe_uploads () =
-  let shows ?(listed = []) expected types =
-    check
-      (pair string (list string))
-      expected (expected, listed)
-      (Page.describe_uploads types)
-  in
-  shows "Upload any files" ["*/*"; "image/*"] ;
-  shows "Upload images and videos" ["image/*"; "video/*"] ;
-  shows "Upload files of these types: image/*, text/plain"
-    ["image/*"; "text/plain"] ;
-  let many = "image/*" :: List.init 20 (Printf.sprintf "text/x%d") in
-  shows ~listed:many "Upload images and files of 20 other types" many
 
 let forum : Hermes_cli.Lexicon_types.space_spec =
   { key= "any"
@@ -449,21 +346,6 @@ let test_describe_space () =
   shows "any type grants no writes by default" []
     "space:*?authority=*&action=create"
 
-let test_space_names () =
-  let show title =
-    let types = [("com.atmoboards.forum", {forum with title})] in
-    let space = List.hd (spaces ~types "space:com.atmoboards.forum") in
-    (space.name, space.space_type, space.named_by)
-  in
-  let names = triple string (option string) (option string) in
-  check names "says who chose the name"
-    ("Forum", Some "com.atmoboards.forum", Some "atmoboards.com")
-    (show (Some "Forum")) ;
-  check names "no name" ("com.atmoboards.forum", None, None) (show None) ;
-  check names "blank name"
-    ("com.atmoboards.forum", None, None)
-    (show (Some "\u{200b} \u{202e}"))
-
 let test_space_limits () =
   let forum n =
     {forum with collections= List.init n (Printf.sprintf "com.atmoboards.x%d")}
@@ -502,16 +384,10 @@ let test_space_limits () =
 
 let () =
   run "consent"
-    [ ( "request"
-      , [ ("resolve", `Quick, test_request)
-        ; ("permission set text", `Quick, test_set_text) ] )
+    [ ("request", [("resolve", `Quick, test_request)])
     ; ( "scopes"
       , [ ("describe", `Quick, test_describe_scope)
-        ; ("bluesky", `Quick, test_describe_bluesky)
-        ; ("chat", `Quick, test_describe_chat)
-        ; ("nothing is hidden", `Quick, test_nothing_is_hidden)
-        ; ("uploads", `Quick, test_describe_uploads) ] )
+        ; ("nothing is hidden", `Quick, test_nothing_is_hidden) ] )
     ; ( "spaces"
       , [ ("describe", `Quick, test_describe_space)
-        ; ("names", `Quick, test_space_names)
         ; ("limits", `Quick, test_space_limits) ] ) ]

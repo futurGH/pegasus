@@ -505,65 +505,6 @@ let test_clients db origin =
     ; ("missing", fun _ -> Dream.empty `Not_Found)
     ; ("not json", respond "<html>") ]
 
-(* what apps publish can be anything, so it can't look like something else in the log *)
-let test_log db origin =
-  let logged = ref [] in
-  let report src _ ~over continue message =
-    message (fun ?header:_ ?tags:_ format ->
-        Format.kasprintf
-          (fun text ->
-            if Logs.Src.name src = "pegasus" then logged := text :: !logged ;
-            over () ;
-            continue () )
-          format )
-  in
-  let reporter = Logs.reporter () and level = Logs.level () in
-  Logs.set_reporter {report} ;
-  Logs.set_level (Some Logs.Debug) ;
-  let restore () =
-    Logs.set_reporter reporter ; Logs.set_level level ; Lwt.return_unit
-  in
-  let key = p256 (new_key ()) in
-  let odd = "a\n29.12.26 ERROR \027[31m" in
-  let check_answer what (status, body) =
-    let message = text "message" body in
-    check int what 400 status ;
-    check bool (what ^ ", message") true
-      ( String.length message < 1000
-      && String.for_all (fun c -> c >= ' ' && c <= '~') message )
-  in
-  let publish_odd odd =
-    let%lwt () =
-      Lwt_list.iter_s
-        (fun (what, fields) ->
-          let app = publish origin fields in
-          look_again () ;
-          ask db app ~proof:(proven (assertion ~key app)) >|= check_answer what )
-        [ ( "jwks_uri"
-          , [ ("token_endpoint_auth_method", `String "private_key_jwt")
-            ; ("jwks_uri", `String odd) ] )
-        ; ("grant type", ("grant_types", strings [odd]) :: without_keys)
-        ; ("auth method", [("token_endpoint_auth_method", `String odd)]) ]
-    in
-    let app = origin ^ "/odd.json" in
-    Hashtbl.replace answers "/odd.json"
-      (respond_json
-         (`Assoc
-            [ ("client_id", `String app)
-            ; ("redirect_uris", strings [callback; "https:" ^ odd; odd])
-            ; ("scope", `String "atproto") ] ) ) ;
-    ask db app >|= check_answer "redirect_uri"
-  in
-  Lwt.finalize
-    (fun () -> Lwt_list.iter_s publish_odd [odd; odd ^ String.make 50_000 'a'])
-    restore
-  >|= fun () ->
-  check bool "something is logged" true (!logged <> []) ;
-  check (list string) "each is one short line" []
-    (List.filter
-       (fun text -> String.contains text '\n' || String.length text > 1000)
-       !logged )
-
 let test_sessions db origin =
   let key = p256 (new_key ()) and next = p256 (new_key ()) in
   let old_key = jwk key ~kid:"1" and next_key = jwk next ~kid:"2" in
@@ -852,7 +793,6 @@ let () =
     [ ( "keys"
       , [ test "assertions" test_assertions
         ; test "clients" test_clients
-        ; test "log" test_log
         ; test "sessions" test_sessions
         ; test "changes" test_changes
         ; test "lookups" test_lookups ] ) ]

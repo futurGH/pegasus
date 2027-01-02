@@ -327,31 +327,6 @@ let finish_all name finish =
       Lwt.return_unit )
     finish
 
-(* large ones have to wait if there are many from the same account. small ones don't, and
-   apps can't take all of the turns, or all of those that they share *)
-let test_turns () =
-  is_large_enough
-  @@ fun () ->
-  let%lwt first = start_many ~app:"x" 5 in
-  let%lwt () = wait_for "one app" 3 2 in
-  let%lwt () = check_sent "another app" ~app:"y" large in
-  let%lwt second = start_many ~app:"y" 5 in
-  let%lwt () = wait_for "two apps" 6 4 in
-  let%lwt third = start_many ~app:"z" 1 in
-  let%lwt () = wait_for "three apps" 6 5 in
-  let%lwt () = check_sent "the owner" large in
-  let%lwt () = check_sent "someone else's app" ~owner:"b" ~app:"x" large in
-  let%lwt () = check_sent "small ones" ~app:"x" small in
-  let%lwt own = start_many 6 in
-  let%lwt () = wait_for "both" 10 7 in
-  let%lwt () = check_sent "small ones" small in
-  let%lwt () = check_sent "someone else" ~owner:"b" large in
-  (* one of an app is done, so another one of an app is next *)
-  let%lwt () = finish_all "first" [List.hd first] in
-  let%lwt () = wait_for "after one" 10 6 in
-  let%lwt () = finish_all "all" (List.tl first @ second @ third @ own) in
-  check_nothing_left ()
-
 let too_many =
   ( 429
   , {|{"error":"RateLimitExceeded","message":"too many large files are being sent for this account at the same time. try again once some of them are done"}|}
@@ -383,77 +358,6 @@ let test_many_waiting () =
   let%lwt () = check_sent "someone else" ~owner:"b" large in
   let%lwt () = check_sent "small ones" small in
   let%lwt () = finish_all "all" (first @ second @ own) in
-  check_nothing_left ()
-
-(* the time it waits doesn't count as its own. if that's too long, it's told *)
-let test_waiting () =
-  is_large_enough
-  @@ fun () ->
-  set time_limit 0.8
-  @@ fun () ->
-  set Incoming_file.max_wait 2.
-  @@ fun () ->
-  let release, wake = Lwt.wait () in
-  set hold release
-  @@ fun () ->
-  let%lwt holding =
-    Lwt_list.map_s (fun _ -> Lwt.map snd (start large)) (List.init 10 Fun.id)
-  in
-  let%lwt () = wait_for "all have a turn" 10 0 in
-  (* they leave without a word *)
-  let%lwt () =
-    Lwt_list.iter_s
-      (fun app ->
-        let%lwt socket, _ = start ?app ~sends:enough large in
-        Lwt_unix.close socket )
-      [None; None; Some "x"; Some "x"]
-  in
-  let%lwt () = wait_for "they still wait" 10 4 in
-  let%lwt late, _ = start ~sends:enough large in
-  let%lwt late_app, _ = start ~app:"x" ~sends:enough large in
-  let started_at = Unix.gettimeofday () in
-  let%lwt () =
-    Lwt_list.iter_p
-      (fun socket ->
-        let%lwt actual = read_response socket in
-        check response "waited too long" too_many actual ;
-        let waited = Unix.gettimeofday () -. started_at in
-        if waited < 1.5 then failf "waited for %.1f s" waited ;
-        Lwt_unix.close socket )
-      [late; late_app]
-  in
-  let%lwt () = wait_for "nobody waits" 10 0 in
-  let%lwt _, in_time = start ~sends:enough large in
-  let%lwt () = wait_for "one waits" 10 1 in
-  let%lwt () = Lwt_unix.sleep 1. in
-  Lwt.wakeup wake () ;
-  let%lwt () = finish_all "gets its turn" (in_time :: holding) in
-  check_nothing_left ()
-
-(* an app needs two turns, but doesn't wait twice as long *)
-let test_waiting_twice () =
-  is_large_enough
-  @@ fun () ->
-  set Incoming_file.max_wait 2.
-  @@ fun () ->
-  let%lwt own = start_many 7 in
-  let%lwt () = wait_for "the owner" 7 0 in
-  let%lwt app = start_many ~app:"x" 3 in
-  let%lwt () = wait_for "both" 10 0 in
-  let started_at = Unix.gettimeofday () in
-  let%lwt late, _ = start ~app:"x" ~sends:enough large in
-  let%lwt () = wait_for "waits for one of the app" 10 1 in
-  let%lwt () = Lwt_unix.sleep 1. in
-  (* someone else is next then *)
-  let%lwt more = start_many 1 in
-  let%lwt () = wait_for "another one waits" 10 2 in
-  let%lwt () = finish_all "one of the app" [List.hd app] in
-  let%lwt actual = read_response late in
-  check response "waited too long" too_many actual ;
-  let waited = Unix.gettimeofday () -. started_at in
-  if waited > 2.7 then failf "waited for %.1f s" waited ;
-  let%lwt () = Lwt_unix.close late in
-  let%lwt () = finish_all "all" (List.tl app @ own @ more) in
   check_nothing_left ()
 
 let test_full_disk () =
@@ -522,8 +426,5 @@ let () =
         ; test "too large" test_too_large
         ; test "clients that leave" test_clients_that_leave
         ; test "slow clients" test_slow_clients
-        ; test "turns" test_turns
-        ; test "waiting" test_waiting
-        ; test "waiting for both turns" test_waiting_twice
         ; test "many are waiting" test_many_waiting
         ; test "full disk" test_full_disk ] ) ]

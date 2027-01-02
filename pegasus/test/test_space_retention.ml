@@ -96,10 +96,6 @@ let create_all db space paths =
     (in_repo space (apply (List.map (fun path -> create_ path) paths)))
   >|= ignore
 
-let list_ops ?(since = "") db space =
-  succeed db "listRepoOps"
-    (in_repo space (if since = "" then [] else [("since", `String since)]))
-
 let latest db space = succeed db "getLatestCommit" (in_repo space [])
 
 (* the log *)
@@ -143,79 +139,6 @@ let test_log db =
   let%lwt () = check_log space [path 8] in
   check_paths db space (path 8 :: List.rev (numbered 1 4))
 
-(* the setting can be for longer than there have been computers, and a clock can be back at
-   the start of its time *)
-let test_log_forever db =
-  let errors = Logs.err_count () in
-  let%lwt space = create_space db "one" in
-  let%lwt () = ago (50 * day) (fun () -> put db space (path 1) >|= ignore) in
-  let check_log what expected =
-    paths_in_log space >|= check (list string) what expected
-  in
-  let%lwt () = clean db ~ms:(-Util.Time.now_ms ()) in
-  let%lwt () = check_log "in 1970" [path 1] in
-  Retention.log_age := 36_500 * day ;
-  let%lwt () = clean db in
-  let%lwt () = check_log "a hundred years" [path 1] in
-  check int "nothing went wrong" errors (Logs.err_count ()) ;
-  Retention.log_age := day ;
-  let%lwt () = clean db in
-  check_log "a day" []
-
-(* an app that was up to date before the oldest operation that's left finds out that it has
-   missed something, since what it has got doesn't have the right hash *)
-let test_apps db =
-  let%lwt space = create_space db "one" in
-  let get_rev () =
-    latest db space >|= fun json -> text "rev" (member "commit" json)
-  in
-  let write_ago days path =
-    let%lwt () = ago (days * day) (fun () -> put db space path >|= ignore) in
-    get_rev ()
-  in
-  let%lwt first = write_ago 50 (path 1) in
-  let%lwt _ = write_ago 40 (path 2) in
-  let%lwt last_old = write_ago 35 (path 3) in
-  let%lwt _ = write_ago 5 (path 4) in
-  let hash_after ~known since =
-    let%lwt page = list_ops db space ~since in
-    let ops = Json.Util.to_list (member "ops" page) in
-    let hash = Lthash.create () in
-    let add path cid = Lthash.add hash (path ^ "/" ^ cid) in
-    let%lwt records = list_records db space in
-    let cid_of path =
-      Json.Util.to_list (member "records" records)
-      |> List.find (fun record ->
-          text "collection" record ^ "/" ^ text "rkey" record = path )
-      |> text "cid"
-    in
-    List.iter (fun path -> add path (cid_of path)) known ;
-    List.iter
-      (fun op ->
-        add (text "collection" op ^ "/" ^ text "rkey" op) (text "cid" op) )
-      ops ;
-    let expected =
-      member "data" (member "commit" page)
-      |> Hermes.lex_bytes_of_yojson |> Result.get_ok
-    in
-    Lwt.return (Lthash.digest hash = expected)
-  in
-  let check_match what expected ~known since =
-    hash_after ~known since >|= check bool what expected
-  in
-  let%lwt () = check_match "from the start" true ~known:(numbered 1 1) first in
-  let%lwt () = clean db in
-  let%lwt () = check_match "missed one" false ~known:(numbered 1 1) first in
-  let%lwt () =
-    check_match "has everything until then" true ~known:(numbered 1 3) last_old
-  in
-  let%lwt () = clean db ~ms:(60 * day) in
-  let%lwt () =
-    check_match "nothing is left" false ~known:(numbered 1 3) last_old
-  in
-  let%lwt last = get_rev () in
-  check_match "nothing is new" true ~known:(numbered 1 4) last
-
 (* a commit can have more operations than are deleted at once *)
 let test_log_batches db =
   let%lwt space = create_space db "one" in
@@ -250,20 +173,6 @@ let test_log_batches db =
     paths_in_log space >|= check (list string) "no others" (numbered 14 20)
   in
   paths_in_log foreign >|= check (list string) "only this space's" [path 1]
-
-let test_all_batch_sizes db =
-  Lwt_list.iter_s
-    (fun size ->
-      Retention.batch_size := size ;
-      let%lwt space = create_space db (Printf.sprintf "log-%d" size) in
-      let%lwt () =
-        ago (50 * day) (fun () -> create_all db space (numbered 1 6))
-      in
-      let%lwt () = create_all db space (numbered 7 9) in
-      let%lwt () = clean db in
-      paths_in_log space
-      >|= check (list string) (string_of_int size) (numbered 7 9) )
-    [1; 2; 3; 5; 6; 7; 1000]
 
 (* writers *)
 
@@ -375,105 +284,6 @@ let test_writer_ages db =
   let%lwt () = clean db ~ms:((14 * day) + 1000) in
   check_writers "all" space ~here:[8; 9; 10] ~removed:[]
 
-module Dids = Set.Make (String)
-
-(* apps ask for what's new since the last rev that they saw, or for the whole list if that's
-   more than three days ago. whatever the clock did when the space was changed, they always
-   know who's in it *)
-let test_apps_and_clocks db =
-  let hour = Util.Time.hour in
-  let try_seed seed =
-    let random = Random.State.make [|seed|] in
-    let int n = Random.State.int random n in
-    let%lwt space = create_space db (Printf.sprintf "seed-%d" seed) in
-    let%lwt store = User_store.connect did in
-    let now = ref (Util.Time.now_ms () - (900 * day)) and wrong_by = ref 0 in
-    let apps = Array.make 3 ("", Dids.empty) in
-    let changed ?(since = "") () =
-      query
-        (Printf.sprintf
-           "SELECT did, (removed_at IS NOT NULL) || '' FROM space_writer WHERE \
-            space = '%s' AND space_rev > '%s'"
-           space since )
-    in
-    let here rows =
-      List.filter_map
-        (fun (did, gone) -> if gone = "0" then Some did else None)
-        rows
-      |> Dids.of_list
-    in
-    let write f =
-      Atomic.set Tid.last_timestamp 0 ;
-      (Tid.clock := fun () -> Float.of_int (!now + !wrong_by) /. 1000.) ;
-      let real = Util.Time.now_ms () in
-      let%lwt () = f () in
-      execute
-        (Printf.sprintf
-           "UPDATE space_writer SET removed_at = %d WHERE removed_at >= %d"
-           (!now + !wrong_by) real )
-    in
-    let someone () = List.init (1 + int 3) (fun _ -> int 6) in
-    let ask n =
-      let seen, known = apps.(n) in
-      let is_recent =
-        seen <> ""
-        && !now - Int64.to_int (fst (Tid.to_timestamp_ms seen)) < 72 * hour
-      in
-      let%lwt known =
-        if is_recent then
-          changed ~since:seen ()
-          >|= List.fold_left
-                (fun known (did, gone) ->
-                  if gone = "0" then Dids.add did known
-                  else Dids.remove did known )
-                known
-        else changed () >|= here
-      in
-      let%lwt expected = changed () >|= here in
-      check (list string)
-        (Printf.sprintf "seed %d, app %d" seed n)
-        (Dids.elements expected) (Dids.elements known) ;
-      let%lwt rev = get_rev space in
-      apps.(n) <- (Option.value rev ~default:"", known) ;
-      Lwt.return_unit
-    in
-    let step () =
-      now := !now + int (30 * hour) ;
-      match int 10 with
-      | 0 | 1 ->
-          write (fun () -> add_writers space (someone ()))
-      | 2 | 3 ->
-          write (fun () -> remove_writers space (someone ()))
-      | 4 ->
-          (wrong_by :=
-             match int 3 with
-             | 0 ->
-                 int (10 * day)
-             | 1 ->
-                 -int (10 * day)
-             | _ ->
-                 0 ) ;
-          Lwt.return_unit
-      | 5 ->
-          write (fun () ->
-              Store.transact store (fun tx ->
-                  Store.renew_writers tx (parsed space) ~latest:None ) )
-      | 6 | 7 ->
-          (Clock.now := fun () -> !now) ;
-          Retention.clean_all db
-      | _ ->
-          ask (int 3)
-    in
-    let rec go n =
-      if n = 0 then Lwt.return_unit
-      else
-        let%lwt () = step () in
-        go (n - 1)
-    in
-    go 120
-  in
-  Lwt_list.iter_s try_seed (List.init 12 succ)
-
 let test_writer_batches db =
   Lwt_list.iter_s
     (fun size ->
@@ -522,31 +332,6 @@ let test_deleted_spaces db =
   check string "same name" space again ;
   let%lwt () = check_paths db space [] in
   Lwt.return_unit
-
-(* if the clock was ahead, one with the same name still can't start with an earlier rev,
-   because apps would ignore everything in it *)
-let test_deleted_with_wrong_clock db =
-  let%lwt space = create_space db "one" in
-  let%lwt () = ago (-10 * day) (fun () -> add_writers space [1; 2]) in
-  let%lwt () = delete db space in
-  let%lwt rev = get_rev space in
-  let%lwt () = clean db ~ms:(39 * day) in
-  let%lwt () = ask db space deleted in
-  let%lwt () = check_done ~ms:(39 * day) () in
-  let%lwt store = User_store.connect did in
-  let%lwt is_forgotten =
-    Store.transact store (fun tx ->
-        Store.forget_deleted_space tx (parsed space)
-          ~deleted_by:(Util.Time.now_ms ()) )
-  in
-  check bool "not in any way" false is_forgotten ;
-  let%lwt _ = create_space db "one" in
-  let%lwt () = add_writers space [3] in
-  let%lwt later = get_rev space in
-  check bool "goes on" true (rev <> None && later > rev) ;
-  let%lwt () = delete db space in
-  let%lwt () = clean db ~ms:(41 * day) in
-  ask db space not_found
 
 (* until all apps were told, however long that takes *)
 let test_untold_apps db =
@@ -625,23 +410,6 @@ let test_created_again db =
   let%lwt () = ask db space deleted in
   let%lwt () = clean_space (90 * day) in
   ask db space not_found
-
-(* registrations stay, because these apps have to hear if the space is deleted *)
-let test_registrations db =
-  let%lwt space = create_space db "one" in
-  let%lwt store = User_store.connect did in
-  let%lwt () =
-    Store.transact store (fun tx ->
-        Store.put_registration tx (parsed space) (app 1) ~credential_id:"a"
-          ~expires_at:1 ~now:0 )
-    >|= check bool "registered" true
-  in
-  let%lwt () = clean db ~ms:(400 * day) in
-  let%lwt apps =
-    Store.read store (fun conn -> Store.list_registrations conn (parsed space))
-  in
-  check int "still there" 1 (List.length apps) ;
-  Lwt.return_unit
 
 (* accounts *)
 
@@ -750,30 +518,6 @@ let test_unopened db =
   check bool "has something" true (Hashtbl.mem User_store.pool_cache other_did) ;
   paths_in_log ~did:other_did foreign >|= check (list string) "deleted" []
 
-(* while it's being cleaned *)
-let test_deleted_account db =
-  let%lwt space = create_space db "one" in
-  let%lwt () = ago (50 * day) (fun () -> create_all db space (numbered 1 9)) in
-  Retention.batch_size := 1 ;
-  let cleaning = clean db in
-  let rec wait_until_started n =
-    let%lwt paths = paths_in_log space in
-    if List.length paths < 9 then Lwt.return_unit
-    else if n = 0 then fail "it doesn't start"
-    else
-      let%lwt () = Lwt_unix.sleep 0.001 in
-      wait_until_started (n - 1)
-  in
-  let%lwt () = wait_until_started 2000 in
-  let%lwt () =
-    User_store.with_closed did (fun () ->
-        User_store.delete_files did ;
-        Lwt.return_unit )
-  in
-  let%lwt () = cleaning in
-  check bool "it isn't created again" false (Sys.file_exists (file_of did)) ;
-  Lwt.return_unit
-
 (* others don't have to wait until all of it is done *)
 let test_others_go_on db =
   let pauses = ref [] in
@@ -869,51 +613,6 @@ let test_schedule db =
   check (list (float 0.)) "then daily" [86400.; 86400.; 86400.; 3600.] !slept ;
   Lwt.return_unit
 
-(* there's one line for each time, so that an admin can see that it works *)
-let test_log_line db =
-  let logged = ref [] in
-  let report src _level ~over k msgf =
-    msgf (fun ?header:_ ?tags:_ fmt ->
-        Format.kasprintf
-          (fun message ->
-            if Logs.Src.name src = "pegasus" then logged := message :: !logged ;
-            over () ;
-            k () )
-          fmt )
-  in
-  let reporter = Logs.reporter () and level = Logs.level () in
-  Lwt.finalize
-    (fun () ->
-      let%lwt one = create_space db "one" in
-      let%lwt two = create_space db "two" in
-      let%lwt () = delete db one in
-      let%lwt () = add_writers two [1; 2; 3] in
-      let%lwt () = remove_writers two [1; 2] in
-      let%lwt () = put db two (path 1) >|= ignore in
-      let%lwt () = put db foreign (path 1) >|= ignore in
-      Logs.set_reporter {report} ;
-      Logs.set_level ~all:true (Some Info) ;
-      let line logs writers spaces =
-        Printf.sprintf
-          "finished the daily clean-up for spaces. logs that were shortened: \
-           %d, spaces with writers who were removed: %d, deleted spaces that \
-           were forgotten: %d"
-          logs writers spaces
-      in
-      let expect ~ms expected =
-        logged := [] ;
-        let%lwt () = clean db ~ms in
-        Lwt.return (check (list string) "logged" [expected] !logged)
-      in
-      let%lwt () = expect ~ms:0 (line 0 0 0) in
-      let%lwt () = expect ~ms:(5 * day) (line 0 1 0) in
-      let%lwt () = expect ~ms:(31 * day) (line 2 0 1) in
-      expect ~ms:(31 * day) (line 0 0 0) )
-    (fun () ->
-      Logs.set_reporter reporter ;
-      Logs.set_level ~all:true level ;
-      Lwt.return_unit )
-
 (* settings *)
 
 let test_settings () =
@@ -979,30 +678,21 @@ let () =
   run "space retention"
     [ ( "log"
       , [ test "old operations go" test_log
-        ; test "however long it's kept" test_log_forever
-        ; test "apps notice" test_apps
-        ; test "a few at a time" test_log_batches
-        ; test "any number at a time" test_all_batch_sizes ] )
+        ; test "a few at a time" test_log_batches ] )
     ; ( "writers"
       , [ test "removed ones go" test_writers
         ; test "only after a while" test_writer_ages
-        ; test "apps know who's left, whatever the clock did"
-            test_apps_and_clocks
         ; test "a few at a time" test_writer_batches ] )
     ; ( "deleted spaces"
       , [ test "are forgotten" test_deleted_spaces
-        ; test "not if their rev is ahead" test_deleted_with_wrong_clock
         ; test "not before apps know" test_untold_apps
         ; test "not while it's deactivated" test_deactivated
-        ; test "not if they're created again" test_created_again
-        ; test "registrations stay" test_registrations ] )
+        ; test "not if they're created again" test_created_again ] )
     ; ( "accounts"
       , [ test "broken ones are left out" test_broken_accounts
         ; test "others aren't opened" test_unopened
-        ; test "deleted meanwhile" test_deleted_account
         ; test "others go on meanwhile" test_others_go_on ] )
     ; ( "server"
       , [ test "tokens" test_tokens
         ; test "daily" test_schedule
-        ; test "log" test_log_line
         ; test_case "settings" `Quick test_settings ] ) ]

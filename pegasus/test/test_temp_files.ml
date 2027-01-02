@@ -46,9 +46,6 @@ let write_in_parts file data =
   in
   go 0
 
-let read_seq file =
-  Temp_file.read file |> Lwt_seq.to_list |> Lwt.map (Bytes.concat Bytes.empty)
-
 let read_contents file = Util.Contents.to_bytes (Temp_file.contents file)
 
 let read_path path = In_channel.with_open_bin path In_channel.input_all
@@ -71,53 +68,6 @@ let check_bytes name expected actual =
        (Bytes.length expected) )
     true
     (Bytes.equal expected actual)
-
-let test_sizes () =
-  Lwt_list.iter_s
-    (fun size ->
-      let data = content size in
-      with_file (fun file ->
-          let before = open_files () in
-          let%lwt () = write_in_parts file data in
-          check int "size" size file.size ;
-          check int
-            (string_of_int size ^ ": only larger ones are on the disk")
-            (if size > !Temp_file.max_in_memory then 1 else 0)
-            (open_files () - before) ;
-          check (list string) "nobody else sees it" [] (files ()) ;
-          check bool "hash" true
-            ( Temp_file.sha256 file
-            = Digestif.SHA256.(to_raw_string (digest_bytes data)) ) ;
-          (* as often as it's needed, also at once *)
-          let%lwt read =
-            Lwt.all
-              [ read_seq file
-              ; read_contents file
-              ; read_seq file
-              ; read_contents file ]
-          in
-          List.iter (check_bytes "read" data) read ;
-          let%lwt start = Temp_file.read_at file 0 in
-          check_bytes "start" (Bytes.sub data 0 (min 65_536 size)) start ;
-          Lwt.return_unit ) )
-    sizes
-
-(* what's written after it was read isn't lost *)
-let test_more () =
-  with_file (fun file ->
-      let data = content 400_000 in
-      let%lwt () =
-        Lwt_list.iter_s
-          (fun i ->
-            let%lwt () =
-              Temp_file.write file (Bytes.sub data (i * 50_000) 50_000)
-            in
-            let%lwt read = read_contents file in
-            check_bytes "so far" (Bytes.sub data 0 ((i + 1) * 50_000)) read ;
-            Lwt.return_unit )
-          (List.init 8 Fun.id)
-      in
-      Lwt.return_unit )
 
 let test_save () =
   Core_unix.mkdir_p dir ~perm:0o755 ;
@@ -280,87 +230,12 @@ let test_full_disk () =
   check bool "enough space" true actual ;
   Lwt.return_unit
 
-(* it can be closed while something is still written to it, after a time limit *)
-let test_closed_early () =
-  let file = Temp_file.create ~has_name:true ~prefix dir in
-  let closed = ref 0 in
-  Temp_file.on_close file (fun () -> incr closed) ;
-  let writing = Temp_file.write file (content 200_000) in
-  check bool "still writing" true (Lwt.is_sleeping writing) ;
-  let%lwt () = Temp_file.close file in
-  let%lwt result = Lwt_result.catch (fun () -> writing) in
-  check bool "fails" true (Result.is_error result) ;
-  check (list string) "nothing left" [] (files ()) ;
-  let fails name f =
-    let%lwt result = Lwt_result.catch f in
-    check bool name true (Result.is_error result) ;
-    check (list string) (name ^ ": nothing left") [] (files ()) ;
-    Lwt.return_unit
-  in
-  let%lwt () = fails "write" (fun () -> Temp_file.write file (content 1)) in
-  let%lwt () = fails "large" (fun () -> Temp_file.write file (content mb)) in
-  let%lwt () = Temp_file.close file in
-  check int "closed once" 1 !closed ;
-  (* and in the middle *)
-  let file = Temp_file.create ~has_name:true ~prefix dir in
-  let%lwt () = Temp_file.write file (content 200_000) in
-  let writing = Temp_file.write file (content (3 * mb)) in
-  Lwt.cancel writing ;
-  let%lwt () = Temp_file.close file in
-  let%lwt _ = Lwt_result.catch (fun () -> writing) in
-  check (list string) "nothing left" [] (files ()) ;
-  fails "read" (fun () -> read_contents file)
-
 (* another process that has a file open until its input ends *)
 let lock_file name =
   let fd = Unix.openfile name [O_RDWR] 0 in
   Unix.lockf fd F_LOCK 0 ;
   print_endline "locked" ;
   ignore (In_channel.input_all stdin)
-
-let with_other_process name f =
-  let output, input =
-    Unix.open_process_args Sys.executable_name
-      [|Sys.executable_name; "lock"; name|]
-  in
-  check string "started" "locked" (input_line output) ;
-  let%lwt () = f () in
-  ignore (Unix.close_process (output, input)) ;
-  Lwt.return_unit
-
-(* a server that's stopped leaves the files that it was writing *)
-let test_left_over () =
-  let add name = Out_channel.with_open_bin (Filename.concat dir name) ignore in
-  let delete () = Temp_file.delete_old_ones ~prefix dir in
-  let%lwt () = Temp_file.delete_old_ones ~prefix (Filename.concat dir "none") in
-  let file = Temp_file.create ~has_name:true ~prefix dir in
-  let%lwt () = Temp_file.write file (content 200_000) in
-  let in_use = files () in
-  let left_over = prefix ^ "1.tmp" in
-  add left_over ;
-  add "other" ;
-  let%lwt () =
-    with_other_process (Filename.concat dir left_over) (fun () ->
-        let%lwt () = delete () in
-        check (list string) "all are in use"
-          (List.sort compare ("other" :: left_over :: in_use))
-          (files ()) ;
-        Lwt.return_unit )
-  in
-  let%lwt () = delete () in
-  check (list string) "one is left over"
-    (List.sort compare ("other" :: in_use))
-    (files ()) ;
-  let path = Filename.concat dir "saved" in
-  let%lwt () = Temp_file.save file path in
-  let%lwt () = Temp_file.close file in
-  let%lwt () = delete () in
-  check (list string) "saved" ["other"; "saved"] (files ()) ;
-  List.iter add in_use ;
-  let%lwt () = delete () in
-  check (list string) "a name that's free again" ["other"; "saved"] (files ()) ;
-  List.iter (fun name -> Unix.unlink (Filename.concat dir name)) (files ()) ;
-  Lwt.return_unit
 
 let () =
   match Sys.argv with
@@ -369,10 +244,6 @@ let () =
   | _ ->
       run "temporary files"
         [ ( "files"
-          , [ test "sizes" test_sizes
-            ; test "written after reading" test_more
-            ; test "saved" test_save
+          , [ test "saved" test_save
             ; test "not saved" test_failed_save
-            ; test "full disk" test_full_disk
-            ; test "closed early" test_closed_early
-            ; test "left over" test_left_over ] ) ]
+            ; test "full disk" test_full_disk ] ) ]

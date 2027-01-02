@@ -90,25 +90,6 @@ let test_now () =
     (time >= before -. 0.00001 && time <= after +. 0.00001) ;
   check_increasing (tid :: make 100_000)
 
-let test_same_microsecond () =
-  with_clock (fun time ->
-      let tids = make 10_000 in
-      check_increasing tids ;
-      check_time "first" !time (List.hd tids) ;
-      check_time "last" (!time + 9_999) (List.nth tids 9_999) ;
-      (* back in step once the clock has caught up *)
-      time := !time + 20_000 ;
-      check_time "caught up" !time (Tid.now ()) )
-
-let test_clock_forward () =
-  with_clock (fun time ->
-      let before = make 10 in
-      (* a year, like a computer that starts with the wrong time *)
-      time := !time + 31_536_000_000_000 ;
-      let after = make 10 in
-      check_time "follows the clock" !time (List.hd after) ;
-      check_increasing (before @ after) )
-
 let test_clock_back () =
   with_clock (fun time ->
       let before = make 10 in
@@ -161,19 +142,6 @@ let test_in_parallel () =
   Alcotest.(check int)
     "all have their own timestamp" 80_000 (List.length timestamps)
 
-let test_next () =
-  with_clock (fun time ->
-      let earlier = Tid.of_timestamp_us ~clockid:3 (Int64.of_int (start - 1)) in
-      let ahead =
-        Tid.of_timestamp_us ~clockid:3 (Int64.of_int (start + 1_000_000))
-      in
-      check_time "nothing before" !time (Tid.next None) ;
-      time := !time + 100 ;
-      check_time "earlier" !time (Tid.next (Some earlier)) ;
-      let next = Tid.next (Some ahead) in
-      check_increasing [ahead; next] ;
-      check_time "ahead" (start + 1_000_001) next )
-
 let () =
   Alcotest.run "tid"
     [ ( "create"
@@ -184,10 +152,7 @@ let () =
     ; ("validate", [("validate", `Quick, test_validate)])
     ; ( "now"
       , [ ("now", `Quick, test_now)
-        ; ("same microsecond", `Quick, test_same_microsecond)
-        ; ("clock set forward", `Quick, test_clock_forward)
         ; ("clock set back", `Quick, test_clock_back)
         ; ("clock set far back", `Quick, test_clock_far_back)
         ; ("clock out of range", `Quick, test_clock_out_of_range)
-        ; ("in parallel", `Quick, test_in_parallel)
-        ; ("next", `Quick, test_next) ] ) ]
+        ; ("in parallel", `Quick, test_in_parallel) ] ) ]

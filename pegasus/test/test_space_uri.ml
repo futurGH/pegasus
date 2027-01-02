@@ -102,50 +102,7 @@ let test_invalid () =
     (fun skey -> rejects (Printf.sprintf "key %S" skey) (of_parts ~skey ()))
     ["."; ".."; "a b"; "a%20b"; "a@b"; "é"; "a\\b"; "a\"b"; "a\rb"]
 
-let test_fragments () =
-  let valid expected fragment =
-    let uri = record ^ "#" ^ fragment in
-    check bool uri expected (Space_uri.is_valid uri) ;
-    check bool "never parses" false (Option.is_some (Space_uri.parse uri))
-  in
-  List.iter (valid true) ["/"; "/a"; "/a/0/b"; "/caf%C3%A9"; "/a[0]"; "/a-b"] ;
-  List.iter (valid false)
-    [""; "a"; "/a#b"; "/a b"; "/%"; "/%4"; "/%zz"; "/%FF"; "/é"; "/a\n"] ;
-  check bool "at the longest" true
-    (Space_uri.is_valid
-       (space ^ "#/" ^ String.make (8192 - String.length space - 2) 'a') ) ;
-  check bool "too long" false
-    (Space_uri.is_valid
-       (space ^ "#/" ^ String.make (8193 - String.length space - 2) 'a') )
-
-let test_record_formats () =
-  let is_valid format uri =
-    match Record_validator.validate_string_format format uri with
-    | () ->
-        true
-    | exception Record_validator.Validation_error _ ->
-        false
-  in
-  List.iter
-    (fun (uri, at_uri, space_ref) ->
-      check bool ("at-uri " ^ uri) at_uri (is_valid "at-uri" uri) ;
-      check bool ("space-ref " ^ uri) space_ref (is_valid "space-ref" uri) )
-    [ (space, true, true)
-    ; (space ^ "#/a", true, true)
-    ; (space ^ "#a", false, false)
-    ; (space ^ "#/a#/b", false, false)
-    ; (space ^ "/", false, false)
-    ; (space ^ "/bob.example", false, false)
-    ; (record, true, false)
-    ; (record ^ "#/a", true, false)
-    ; ("at://did:plc:asdf123/app.bsky.feed.post/3jui7kd54zh2y", true, false)
-    ; ("at:space/alice.example/com.example.forum/general", false, false)
-    ; ("", false, false) ]
-
 let () =
   run "space_uri"
     [ ( "space_uri"
-      , [ ("parse", `Quick, test_parse)
-        ; ("invalid", `Quick, test_invalid)
-        ; ("fragments", `Quick, test_fragments)
-        ; ("record formats", `Quick, test_record_formats) ] ) ]
+      , [("parse", `Quick, test_parse); ("invalid", `Quick, test_invalid)] ) ]

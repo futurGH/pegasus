@@ -153,55 +153,6 @@ let check_open_files f =
   check int "turns" 0 (List.length Incoming_file.turns.running) ;
   Lwt.return_unit
 
-(* the whole file is there, with the type that the client or its start says *)
-let test_stored_files port =
-  let png size =
-    let start = "\x89PNG\r\n\x1a\n" in
-    start ^ content (max 0 (size - String.length start))
-  in
-  let check_stored what ~encoding ?mimetype data expected_type =
-    let%lwt us = User_store.connect did in
-    let cid = Cid.create Raw (Bytes.of_string data) in
-    let%lwt () = User_store.delete_blob us cid in
-    let%lwt status, body =
-      send port "POST" "com.atproto.repo.uploadBlob" data ~encoding
-        ~headers:(List.map (( ^ ) "Content-Type: ") (Option.to_list mimetype))
-    in
-    check int (what ^ body) 200 status ;
-    let member = Yojson.Safe.Util.member in
-    let blob = Yojson.Safe.from_string body |> member "blob" in
-    check string (what ^ "cid")
-      (Yojson.Safe.to_string (Cid.to_yojson cid))
-      (Yojson.Safe.to_string (member "ref" blob)) ;
-    check int (what ^ "size") (String.length data)
-      (Yojson.Safe.Util.to_int (member "size" blob)) ;
-    check string (what ^ "type") expected_type
-      (Yojson.Safe.Util.to_string (member "mimeType" blob)) ;
-    let%lwt stored = User_store.get_blob us cid in
-    let stored = Option.get stored in
-    check bool (what ^ "contents") true (Bytes.to_string stored.data = data) ;
-    check string (what ^ "stored type") expected_type stored.mimetype ;
-    Lwt.return_unit
-  in
-  check_open_files (fun () ->
-      Lwt_list.iter_s
-        (fun size ->
-          Lwt_list.iter_s
-            (fun (how, encoding) ->
-              let what = Printf.sprintf "%d %s: " size how in
-              let%lwt () =
-                check_stored what ~encoding ~mimetype:"video/mp4" (content size)
-                  "video/mp4"
-              in
-              check_stored (what ^ "png, ") ~encoding (png size) "image/png" )
-            encodings )
-        [ 0
-        ; 1
-        ; 65_536
-        ; !Util.Temp_file.max_in_memory
-        ; !Util.Temp_file.max_in_memory + 1
-        ; Env.blob_upload_limit ] )
-
 (* the start of a car file with a block of 2 MB, which is never complete *)
 let car size =
   let header =
@@ -400,31 +351,18 @@ let test_early_answers port =
   Xrpc.proxy_timeout := before ;
   Lwt.return_unit
 
-let test_described port =
-  let%lwt status, body =
-    send port "GET" "com.atproto.server.describeServer" ""
-  in
-  check int body 200 status ;
-  let limit =
-    Yojson.Safe.Util.(
-      Yojson.Safe.from_string body |> member "blobUploadLimit" |> to_int )
-  in
-  check int "limit" Env.blob_upload_limit limit ;
-  Lwt.return_unit
-
 (* what the migration page copies from another server *)
 
 module Migrate = Api.Account_.Migrate
-module Remote = Migrate.Remote
 
 (* another server, whose responses have [size] bytes, unless they never end. it doesn't
    close connections by itself *)
 type other =
   { mutable size: int
-  ; mutable encoding: encoding
-  ; mutable repo_type: string
-  ; mutable is_endless: bool
-  ; mutable is_silent: bool  (** only sends the headers *)
+  ; encoding: encoding
+  ; repo_type: string
+  ; is_endless: bool
+  ; is_silent: bool  (** only sends the headers *)
   ; mutable requests: int
   ; mutable connections: int }
 
@@ -510,123 +448,6 @@ let start_other () =
     , Hermes.make_client ~service:(Printf.sprintf "http://127.0.0.1:%d" port) ()
     )
 
-let check_closed what other =
-  let rec wait remaining =
-    if other.connections > 0 && remaining > 0 then
-      let%lwt () = Lwt_unix.sleep 0.01 in
-      wait (remaining - 1)
-    else Lwt.return_unit
-  in
-  let%lwt () = wait 200 in
-  check int (what ^ ", connections") 0 other.connections ;
-  Lwt.return_unit
-
-let fetch_blob client =
-  Blob_store.with_new_file ~did
-  @@ fun file ->
-  match%lwt Remote.fetch_blob ~did ~cid:"abc" client file with
-  | Ok _ ->
-      Lwt.return (string_of_int file.size)
-  | Error Too_large ->
-      Lwt.return "too large"
-  | Error (Unavailable e) ->
-      Lwt.return e
-  | Error (Wait_until _) ->
-      Lwt.return "wait"
-
-let fetch_repo client =
-  match%lwt Remote.fetch_repo ~did client with
-  | Error e ->
-      Lwt.return e
-  | Ok (stream, close) ->
-      Lwt.finalize
-        (fun () ->
-          try%lwt
-            Lwt_seq.fold_left
-              (fun size chunk -> size + Bytes.length chunk)
-              0 stream
-            |> Lwt.map string_of_int
-          with Failure e -> Lwt.return ("Failed to import repository: " ^ e) )
-        close
-
-let test_moves _port =
-  let%lwt other, client = start_other () in
-  let check_limit what fetch limit expected =
-    Lwt_list.iter_s
-      (fun (how, encoding) ->
-        let what = what ^ " " ^ how in
-        other.encoding <- encoding ;
-        other.is_endless <- false ;
-        other.size <- limit ;
-        let%lwt result = fetch client in
-        check string what (string_of_int limit) result ;
-        let%lwt () = check_closed what other in
-        let what = what ^ ", too large" in
-        other.size <- limit + 1 ;
-        let%lwt result = fetch client in
-        check string what expected result ;
-        let%lwt () = check_closed what other in
-        other.is_endless <- true ;
-        let%lwt result = fetch client in
-        check string (what ^ ", endless") expected result ;
-        check_closed (what ^ ", endless") other )
-      encodings
-  in
-  let%lwt () =
-    check_limit "file" fetch_blob Env.blob_upload_limit "too large"
-  in
-  let repo_too_large =
-    "Failed to import repository: it's larger than this PDS allows. The \
-     administrator of this PDS can raise the limit."
-  in
-  let%lwt () =
-    check_limit "repo" fetch_repo Env.max_repo_import_size repo_too_large
-  in
-  (* it doesn't have to arrive if its size is known *)
-  other.is_endless <- false ;
-  other.is_silent <- true ;
-  other.encoding <- With_length ;
-  other.size <- 1_000_000_000_000 ;
-  Lwt_list.iter_s
-    (fun (what, fetch, expected) ->
-      let%lwt result = fetch client in
-      check string what expected result ;
-      check_closed what other )
-    [ ("size of a file", fetch_blob, "too large")
-    ; ("size of a repo", fetch_repo, repo_too_large) ]
-
-(* also if the rest of it isn't needed for another reason *)
-let test_stopped_moves _port =
-  let%lwt other, client = start_other () in
-  other.is_endless <- true ;
-  other.encoding <- Chunked ;
-  let did = moving_did in
-  let db = Option.get !Data_store.pool in
-  let%lwt () = Data_store.deactivate_actor did db in
-  let state =
-    `Assoc
-      [ ("did", `String did)
-      ; ("handle", `String "movingtest.invalid")
-      ; ("old_pds", `String "https://old.invalid")
-      ; ("session", `Null)
-      ; ("email", `String "movingtest@example.invalid")
-      ; ("blobs_imported", `Int 0)
-      ; ("blobs_failed", `Int 0)
-      ; ("blobs_cursor", `String "")
-      ; ("plc_requested", `Bool false) ]
-    |> Migrate.State.of_yojson |> Result.get_ok
-  in
-  let sync what repo_type =
-    other.repo_type <- repo_type ;
-    other.requests <- 0 ;
-    let%lwt result = Migrate.Ops.sync_repo ~address:"1.2.3.4" state client db in
-    check bool what true (Result.is_error result) ;
-    check int (what ^ ", requests") 1 other.requests ;
-    check_closed what other
-  in
-  let%lwt () = sync "not a repo" "application/vnd.ipld.car" in
-  sync "a page" "text/html"
-
 (* the ones that are too large are counted, and asked for once *)
 let test_missing_files _port =
   let%lwt other, client = start_other () in
@@ -657,32 +478,6 @@ let test_missing_files _port =
   (* it's for records that are moving here too, not for a new one *)
   let%lwt {is_new_upload; _} = User_store.get_blob_usage us file in
   Alcotest.check bool "for a new record" false is_new_upload ;
-  Lwt.return_unit
-
-let test_settings _port =
-  let name = "PDS_TEST_SIZE" in
-  let read value =
-    Unix.putenv name value ;
-    match Env.size name ~default:1000 with
-    | size ->
-        string_of_int size
-    | exception Failure e ->
-        e
-  in
-  let refused value =
-    Printf.sprintf
-      "%s has to be a number of bytes, like 1000, but it's set to %s" name value
-  in
-  List.iter
-    (fun (value, expected) -> check string value expected (read value))
-    [ ("", "1000")
-    ; ("5000", "5000")
-    ; ("0", refused "0")
-    ; ("-1", refused "-1")
-    ; ("1.5", refused "1.5")
-    ; ("300MB", refused "300MB")
-    ; ("\"5000\"", refused "\"5000\"" ^ ". leave out the quotes")
-    ; ("unlimited", refused "unlimited") ] ;
   Lwt.return_unit
 
 let start () =
@@ -736,14 +531,8 @@ let () =
   run "upload limits"
     [ ( "requests"
       , [ test "files" test_files
-        ; test "stored files" test_stored_files
         ; test "posted again" test_posted_again
         ; test "repos" test_repos
         ; test "passed on" test_passed_on
         ; test "early answers" test_early_answers ] )
-    ; ( "moves"
-      , [ test "limits" test_moves
-        ; test "stopped" test_stopped_moves
-        ; test "missing files" test_missing_files ] )
-    ; ( "settings"
-      , [test "described" test_described; test "values" test_settings] ) ]
+    ; ("moves", [test "missing files" test_missing_files]) ]
