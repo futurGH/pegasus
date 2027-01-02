@@ -16,8 +16,13 @@ let post_handler =
         Errors.invalid_request "only response_type=code supported"
       else if req.code_challenge_method <> "S256" then
         Errors.invalid_request "only code_challenge_method=S256 supported"
-      else if not (List.mem req.redirect_uri client.redirect_uris) then
-        Errors.invalid_request "invalid redirect_uri"
+      else if
+        not
+          (List.exists
+             (fun registered ->
+               Client.allows_redirect_uri ~registered req.redirect_uri )
+             client.redirect_uris )
+      then Errors.invalid_request "invalid redirect_uri"
       else
         let%lwt client_auth =
           Client_auth.authenticate ctx.db Nothing ~metadata:client
