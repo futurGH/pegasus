@@ -420,6 +420,22 @@ let with_repo f () =
       let%lwt () = Util.Sqlite.close db in
       remove () ; Lwt.return_unit )
 
+(* a client that only takes a little at a time *)
+let connect_slow () =
+  let socket = Lwt_unix.socket PF_INET SOCK_STREAM 0 in
+  Lwt_unix.setsockopt_int socket SO_RCVBUF 4096 ;
+  let%lwt () =
+    Lwt_unix.connect socket (ADDR_INET (Unix.inet_addr_loopback, port))
+  in
+  Lwt.return socket
+
+let rec wait_until_same ?last f =
+  let value = f () in
+  if last = Some value && value > 0 then Lwt.return value
+  else
+    let%lwt () = Lwt_unix.sleep 0.3 in
+    wait_until_same ~last:value f
+
 (* downloads need another database connection, which has to be closed too *)
 let test_repo =
   with_repo (fun () ->
@@ -447,6 +463,64 @@ let test_repo =
         (fun () ->
           Printf.sprintf "%d files open instead of %d" (open_files ()) files )
         (fun () -> open_files () <= files) )
+
+(* slow clients. what's read ahead for all of them together is limited, and they still get
+   the whole repo once they go on *)
+let test_waiting =
+  let default = !Util.Read_ahead.max_total_size in
+  with_repo (fun () ->
+      let is_done = ref false in
+      Lwt.finalize
+        (fun () ->
+          let max_size = 2 * !Repository.max_part_size in
+          Util.Read_ahead.max_total_size := max_size ;
+          let largest = ref 0 in
+          let rec watch () =
+            largest := max !largest !Util.Read_ahead.total_size ;
+            if !is_done then Lwt.return_unit
+            else
+              let%lwt () = Lwt_unix.sleep 0.001 in
+              watch ()
+          in
+          let watching = watch () in
+          let start () =
+            let%lwt socket = connect_slow () in
+            let%lwt () =
+              write socket
+                (request ~headers:["Connection: close"] ("/repo?did=" ^ did))
+            in
+            Lwt.return socket
+          in
+          let%lwt sockets = Lwt_list.map_p start (List.init clients ignore) in
+          let%lwt kept =
+            wait_until_same (fun () -> Hashtbl.length Util.Read_ahead.kept)
+          in
+          if kept = 0 || kept >= clients then
+            Alcotest.failf "something kept for %d of %d" kept clients ;
+          let finish socket =
+            Lwt_unix.setsockopt_int socket SO_RCVBUF 1_000_000 ;
+            let%lwt response = read_until_closed socket in
+            let%lwt () = close socket in
+            Lwt.return (body_of_chunks response)
+          in
+          let%lwt repos = Lwt_list.map_p finish sockets in
+          let%lwt repo = Repository.load did in
+          let%lwt expected = Car.collect_stream (Repository.export_car repo) in
+          List.iter
+            (fun repo ->
+              Alcotest.(check bool)
+                "same repo" true
+                (String.equal repo (Bytes.to_string expected)) )
+            repos ;
+          is_done := true ;
+          let%lwt () = watching in
+          if !largest > max_size then Alcotest.failf "%d bytes kept" !largest ;
+          Alcotest.(check int) "nothing left" 0 !Util.Read_ahead.total_size ;
+          Lwt.return_unit )
+        (fun () ->
+          is_done := true ;
+          Util.Read_ahead.max_total_size := default ;
+          Lwt.return_unit ) )
 
 (* an import that stops in the middle changes nothing, and doesn't leave anything
    behind *)
@@ -618,4 +692,5 @@ let () =
     ; ("files", [test_and_close "not read" test_unread_file])
     ; ( "simultaneous downloads"
       , [ test "take turns" test_turns
+        ; test "waiting clients" test_waiting
         ; test "repeated records" test_repeated_records ] ) ]

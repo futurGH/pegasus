@@ -436,6 +436,27 @@ let test_moved_blobs =
       let%lwt () = deleted "y" y in
       exists "z" z )
 
+(* accounts whose old records haven't been searched for blobs yet *)
+let test_unknown_refs =
+  with_repo (fun _ store ->
+      let marker = "schema_migrations WHERE name = 'backfill_blob_refs'" in
+      let%lwt x = upload store "x" in
+      let%lwt () = write_ [create "a" ~blobs:[x]; create "b" ~blobs:[x]] in
+      let%lwt () = execute store.db ("DELETE FROM " ^ marker) in
+      let%lwt () =
+        execute store.db
+          (Printf.sprintf "DELETE FROM blobs_records WHERE record_path = '%s/b'"
+             collection )
+      in
+      let%lwt () = write_ [delete "a"] in
+      let%lwt () = Lwt_unix.sleep 0.02 in
+      let%lwt blob = User_store.get_blob store x in
+      check bool "b's blob is kept" true (blob <> None) ;
+      let%lwt _ = User_store.backfill_blob_refs store.db in
+      let%lwt () = write_ [delete "b"] in
+      wait_until "deleted once it's known to be unused" (fun () ->
+          not (has_file x) ) )
+
 let fails name f =
   match%lwt f () with
   | _ ->
@@ -501,6 +522,136 @@ let test_failure_while_saving =
       let%lwt () = check_in_step "afterwards" store in
       check_events "afterwards" db store )
 
+(* the firehose is in another database, which can fail on its own, or the process
+   can stop before it gets there *)
+let test_late_events =
+  with_repo (fun db store ->
+      let pending () = User_store.list_pending_events store in
+      let count_events () = commit_events db |> Lwt.map List.length in
+      let break () = execute db (failing_trigger "firehose" "INSERT") in
+      let repair () = execute db "DROP TRIGGER fail" in
+      let%lwt () = write_ [create "one"] in
+      let%lwt sub = Sequencer.Bus.subscribe () in
+      let%lwt () = break () in
+      (* it's saved, so it's a success *)
+      let%lwt () = write_ [create "two"] in
+      let%lwt () = check_in_step "saved" store in
+      let%lwt events = pending () in
+      check int "saved: one is pending" 1 (List.length events) ;
+      check bool "saved: nothing is published" true (Queue.is_empty sub.q) ;
+      (* later events can't go first *)
+      let%lwt before = snapshot db store in
+      let%lwt () = fails "refused" (fun () -> write [create "three"]) in
+      let%lwt after = snapshot db store in
+      check (list (list string)) "refused: nothing changes" before after ;
+      let%lwt () = repair () in
+      let%lwt () = write_ [create "four"] in
+      let%lwt () = check_events "next write" db store in
+      let%lwt count = count_events () in
+      check int "next write: events" 3 count ;
+      check int "next write: published" 2 (Queue.length sub.q) ;
+      let%lwt events = pending () in
+      check int "next write: none are pending" 0 (List.length events) ;
+      (* it doesn't take another write *)
+      let%lwt () = break () in
+      let%lwt () = write_ [create "five"] in
+      let%lwt () = repair () in
+      let%lwt repo = Repository.load did in
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt () = check_events "retried" db store in
+      let%lwt count = count_events () in
+      check int "retried: events" 4 count ;
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt again = count_events () in
+      check int "only announced once" count again ;
+      (* one that can't be read isn't in the way *)
+      let%lwt () =
+        execute store.db "INSERT INTO pending_events VALUES ('3zzz', 'junk')"
+      in
+      let%lwt () = write_ [create "six"] in
+      let%lwt events = pending () in
+      check int "unreadable: none are pending" 0 (List.length events) ;
+      let%lwt () = check_events "unreadable" db store in
+      (* deleted accounts don't have commits anymore *)
+      let%lwt () = break () in
+      let%lwt () = write_ [create "seven"] in
+      let%lwt () = repair () in
+      let%lwt () =
+        execute db (Printf.sprintf "DELETE FROM actors WHERE did = '%s'" did)
+      in
+      let%lwt count = count_events () in
+      let%lwt () = Repository.retry_announcing ~delay:0. repo db in
+      let%lwt after = count_events () in
+      check int "deleted: not announced" count after ;
+      Sequencer.Bus.unsubscribe sub )
+
+(* the locks don't keep out other processes, like the rebuild-mst command *)
+let test_other_process =
+  with_repo (fun db store ->
+      let%lwt () = write_ [create "one"] in
+      (* takes no lock, because a lock in another process would be a different one *)
+      let written = ref 0 in
+      let write_from_elsewhere () =
+        incr written ;
+        let other = User_store.{store with did= did ^ "elsewhere"} in
+        let%lwt repo = Repository.load did in
+        Repository.apply_writes {repo with db= other}
+          [create (Printf.sprintf "elsewhere-%d" !written)]
+          None
+        |> Lwt.map ignore
+      in
+      let attempts = ref 0 in
+      let plan ~times writes ~current_commit:_ =
+        (* a plan is made before its writes are checked, and saved later, so writing
+           here comes between reading the commit and replacing it *)
+        incr attempts ;
+        let%lwt () =
+          if !attempts <= times then write_from_elsewhere ()
+          else Lwt.return_unit
+        in
+        Lwt.return (Ok writes : (_, unit) result)
+      in
+      let%lwt repo = Repository.load did in
+      let%lwt result =
+        Repository.apply_planned_writes repo
+          (plan ~times:2 [create "two"; delete "one"])
+          None
+      in
+      check bool "written" true (Result.is_ok result) ;
+      check int "started over" 3 !attempts ;
+      let%lwt records = User_store.get_all_record_cids store in
+      check (list string) "nothing is lost"
+        (List.map
+           (( ^ ) (collection ^ "/"))
+           ["elsewhere-1"; "elsewhere-2"; "two"] )
+        (List.map fst records |> List.sort compare) ;
+      let%lwt () = check_in_step "elsewhere" store in
+      let%lwt () = check_events "elsewhere" db store in
+      (* what was swapped has changed by then *)
+      attempts := 0 ;
+      let%lwt commit = User_store.get_commit store in
+      let%lwt () =
+        refuses "swapCommit" (fun () ->
+            Repository.apply_planned_writes repo
+              (plan ~times:1 [create "three"])
+              (Option.map fst commit) )
+      in
+      (* it can't go on forever *)
+      attempts := 0 ;
+      let%lwt () =
+        match%lwt
+          Repository.apply_planned_writes repo
+            (plan ~times:1000 [create "three"])
+            None
+        with
+        | _ ->
+            fail "should have given up"
+        | exception Failure _ ->
+            Lwt.return_unit
+      in
+      let%lwt () = check_in_step "given up" store in
+      check_events "given up" db store )
+
 let test_locks () =
   let locks = Util.Keyed_lock.create () in
   let running = ref 0 in
@@ -538,8 +689,11 @@ let () =
       , [ test_case "failed batches" `Quick test_failed_batches
         ; test_case "writes see each other" `Quick test_writes_see_each_other
         ; test_case "moved blobs" `Quick test_moved_blobs
-        ; test_case "failure while saving" `Quick test_failure_while_saving ] )
+        ; test_case "unknown refs" `Quick test_unknown_refs
+        ; test_case "failure while saving" `Quick test_failure_while_saving
+        ; test_case "late events" `Quick test_late_events ] )
     ; ( "simultaneous"
       , [ test_case "writes" `Quick test_simultaneous_writes
-        ; test_case "swaps" `Quick test_simultaneous_swaps ] )
+        ; test_case "swaps" `Quick test_simultaneous_swaps
+        ; test_case "another process" `Quick test_other_process ] )
     ; ("locks", [test_case "one at a time" `Quick test_locks]) ]

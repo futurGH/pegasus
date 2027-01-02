@@ -274,6 +274,57 @@ let test_backfill =
       let%lwt () = check_not_found db unused in
       Lwt.return_unit )
 
+(* a blob that's only linked to stays for as long as the link does *)
+let test_editing_linked_blobs =
+  with_repo ~backfilled:false (fun db store ->
+      let path = collection ^ "/old" in
+      let%lwt text = upload store "in text" in
+      let%lwt link = upload store "as a link" in
+      let%lwt typed_blob = upload store "blob" in
+      let value ?(title = "a") blobs =
+        `Assoc
+          [ ("$type", `String collection)
+          ; ("title", `String title)
+          ; ( "text"
+            , `String
+                (String.concat " "
+                   (List.map
+                      (fun cid -> "![](/getBlob?cid=" ^ Cid.to_string cid ^ ")")
+                      blobs ) ) )
+          ; ("links", `List (List.map Cid.to_yojson blobs)) ]
+      in
+      let edit value =
+        write
+          (Repository.Update
+             { type'= "com.atproto.repo.applyWrites#update"
+             ; collection
+             ; rkey= "old"
+             ; value=
+                 Repository.Lex.repo_record_of_yojson value |> Result.get_ok
+             ; swap_record= None } )
+      in
+      let%lwt () =
+        put_raw store path
+          (`Assoc
+             [ ("text", `String ("see " ^ Cid.to_string text))
+             ; ("link", Cid.to_yojson link)
+             ; ("blob", typed typed_blob) ] )
+      in
+      let%lwt () = backfill store in
+      let%lwt () = edit (value [text; link; typed_blob]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_served db typed_blob "blob" in
+      let%lwt () = edit (value ~title:"b" [text; link]) in
+      let%lwt () = check_served db text "in text" in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = check_not_found db typed_blob in
+      let%lwt () = edit (value [link]) in
+      let%lwt () = check_not_found db text in
+      let%lwt () = check_served db link "as a link" in
+      let%lwt () = delete "old" in
+      check_not_found db link )
+
 let () =
   run "public blobs"
     [ ( "sync"
@@ -286,5 +337,7 @@ let () =
             test_update_and_delete
         ; test_case "a blob used by two records" `Quick
             test_shared_blob_outlives_one_record ] )
-    ; ("backfill", [test_case "records from old imports" `Quick test_backfill])
+    ; ( "backfill"
+      , [ test_case "records from old imports" `Quick test_backfill
+        ; test_case "editing linked blobs" `Quick test_editing_linked_blobs ] )
     ]

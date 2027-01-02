@@ -352,6 +352,26 @@ let test_too_much_at_once =
          if kept () > 2_000 then Alcotest.failf "%d bytes kept" (kept ()) ;
          expect_replaced finish ) )
 
+(* the same record is replaced twice, and only the first reader needs the first time *)
+let test_replaced_twice () =
+  Fun.flip Lwt.finalize forget_kept
+  @@ fun () ->
+  let data = Bytes.of_string "the same" in
+  let record = (Cid.create Dcbor data, data) in
+  let find reader = Replaced_records.find reader (fst record) in
+  let first = Replaced_records.start_reading did in
+  Replaced_records.add did [record] ;
+  let second = Replaced_records.start_reading did in
+  Replaced_records.add did [record] ;
+  let both = kept () in
+  Alcotest.(check (option bytes)) "first" (Some data) (find first) ;
+  Replaced_records.stop_reading first ;
+  Alcotest.(check int) "one left" (both / 2) (kept ()) ;
+  Alcotest.(check (option bytes)) "second" (Some data) (find second) ;
+  Replaced_records.stop_reading second ;
+  check_nothing_kept () ;
+  Lwt.return_unit
+
 (* one repo can't push out what's kept for another one *)
 let test_too_much_in_total () =
   Fun.flip Lwt.finalize forget_kept
@@ -497,6 +517,12 @@ let check_same what expected received =
     (what ^ ", length") (Bytes.length expected) (Bytes.length received) ;
   Alcotest.(check bool) what true (Bytes.equal expected received)
 
+(* also has records that don't fit into a part *)
+let write_large () =
+  write
+    (List.init 5 (fun i ->
+         (rkey (i * 90), Some (String.make (1_000 * (i + 1)) 'x')) ) )
+
 (* a single node can have all records of a repo. unless it's dropped, it isn't read again
    for each part *)
 let test_large_node =
@@ -545,6 +571,207 @@ let test_large_node =
       | exception Repository.Commit_replaced ->
           Lwt.return_unit )
 
+(* parts have a certain number of bytes and blocks at most, but at least one block. what
+   follows is kept, with its size *)
+let test_parts =
+  with_repo (fun () ->
+      let%lwt t = load () in
+      let check name ~sizes ~expected =
+        let blocks =
+          List.mapi
+            (fun i size ->
+              let data = Bytes.make size (Char.chr i) in
+              (Cid.create Dcbor data, data) )
+            sizes
+        in
+        let read =
+          Repository.read_part t
+            ~in_turn:(fun f -> f ())
+            ~on_missing:(fun _ -> Alcotest.fail "missing")
+            ~items_after:(fun position ->
+              List.mapi
+                (fun i (cid, data) ->
+                  (Repository.Block (cid, data), i + 1, Fun.const (100 * i)) )
+                blocks
+              |> List.drop position |> Lwt_seq.of_list )
+        in
+        let rec go parts (place : int Repository.place) =
+          let start = place.position in
+          let%lwt {chunks; size; after} = read place in
+          let car = Bytes.concat Bytes.empty chunks in
+          Alcotest.(check int) "size" (Bytes.length car) size ;
+          let next =
+            Option.map
+              (fun (place : _ Repository.place) ->
+                (place.position, Repository.size_of_place place) )
+              after
+          in
+          let count =
+            Option.fold next ~none:(List.length blocks) ~some:fst - start
+          in
+          let root = fst (List.hd blocks) in
+          let%lwt expected =
+            List.drop start blocks |> List.take count |> Lwt_seq.of_list
+            |> Car.blocks_to_car root
+          in
+          let received = Bytes.cat (Car.header root) car in
+          Alcotest.(check bool) "blocks" true (Bytes.equal expected received) ;
+          let parts = (count, Option.map snd next) :: parts in
+          match after with
+          | None ->
+              Lwt.return (List.rev parts)
+          | Some place ->
+              go parts place
+        in
+        let%lwt parts = go [] {position= 0; next= None} in
+        Alcotest.(check (list (pair int (option int)))) name expected parts ;
+        Lwt.return_unit
+      in
+      let sizes n size = List.init n (Fun.const size) in
+      let%lwt () = check "one" ~sizes:[10] ~expected:[(1, None)] in
+      let%lwt () =
+        check "large ones"
+          ~sizes:[5000; 1; 5000; 5000; 1; 1]
+          ~expected:
+            [ (1, Some 6201)
+            ; (1, Some 6200)
+            ; (1, Some 6300)
+            ; (1, Some 1502)
+            ; (2, None) ]
+      in
+      let%lwt () =
+        check "as many as fit" ~sizes:(sizes 7 800)
+          ~expected:[(2, Some 2000); (2, Some 2200); (2, Some 2400); (1, None)]
+      in
+      check "small ones" ~sizes:(sizes 40 10)
+        ~expected:[(15, Some 5150); (15, Some 5000); (10, None)] )
+
+(* there's no empty piece if everything that follows gets lost *)
+let test_lost_end =
+  with_repo (fun () ->
+      let%lwt repo, close = Repository.open_for_export did in
+      let t = Car_response.create (Repository.export repo) in
+      let rec read_part () =
+        let%lwt _ = Car_response.next_piece t in
+        if Option.is_some !(t.part) then read_part () else Lwt.return_unit
+      in
+      let%lwt () = read_part () in
+      drop_read_ahead () ;
+      let%lwt {db; _} = load () in
+      let%lwt () = Util.Sqlite.use_pool db.db User_store.Queries.clear_mst in
+      let%lwt () =
+        Lwt_list.iter_s
+          (fun i ->
+            Util.Sqlite.use_pool db.db
+              (User_store.Queries.delete_record (collection ^ "/" ^ rkey i)) )
+          (List.init count Fun.id)
+      in
+      let%lwt piece = Car_response.next_piece t in
+      Alcotest.(check (option string)) "end" None piece ;
+      Car_response.forget t ;
+      close () )
+
+(* someone who asks for a lot at once doesn't keep others waiting *)
+let test_other_networks =
+  with_repo (fun () ->
+      let%lwt repo, close = Repository.load_for_reading did in
+      let check name ask =
+        let order = ref [] in
+        let start who ip =
+          let%lwt () = ask ip in
+          order := who :: !order ;
+          Lwt.return_unit
+        in
+        let many =
+          List.init 60 (fun i ->
+              start "many" (Printf.sprintf "2001:db8:1:%x::1" (i mod 20)) )
+        in
+        let others = List.map (start "other") ["2001:db8:2::1"; "10.0.0.1"] in
+        let%lwt () = Lwt.join (many @ others) in
+        let last =
+          List.rev !order
+          |> List.mapi (fun i who -> (i, who))
+          |> List.filter (fun (_, who) -> who = "other")
+          |> List.map fst |> List.fold_left max 0
+        in
+        if last > 15 then
+          Alcotest.failf "%s: had to wait for %d of 60" name last ;
+        Lwt.return_unit
+      in
+      let%lwt () =
+        check "proofs" (fun ip ->
+            let%lwt _ =
+              Repository.prove_record repo ~ip (collection ^ "/" ^ rkey 1)
+            in
+            Lwt.return_unit )
+      in
+      let%lwt () =
+        check "blocks" (fun ip ->
+            let data = (snd (Repository.commit_of repo)).data in
+            let%lwt _ = receive (Repository.blocks_car repo ~ip [data]) in
+            Lwt.return_unit )
+      in
+      let%lwt () =
+        check "repos" (fun ip ->
+            (* the first part of it *)
+            Lwt.map ignore (Repository.export_car repo ~ip ()) )
+      in
+      let%lwt () = close () in
+      (* also if what's asked for can't be read at the moment *)
+      let stuck, go_on = Lwt.wait () in
+      let check (in_turn : ip:string -> (unit -> unit Lwt.t) -> unit Lwt.t) =
+        let slow =
+          List.init 20 (fun _ -> in_turn ~ip:"10.0.0.1" (fun () -> stuck))
+        in
+        let same = in_turn ~ip:"10.0.0.1" Lwt.return in
+        let%lwt () =
+          Lwt_unix.with_timeout 0.1 (fun () ->
+              in_turn ~ip:"10.0.0.2" Lwt.return )
+        in
+        Alcotest.(check bool) "has to wait" true (Lwt.is_sleeping same) ;
+        let%lwt () = same in
+        Alcotest.(check bool)
+          "they go on" true
+          (List.for_all Lwt.is_sleeping slow) ;
+        Lwt.return slow
+      in
+      let%lwt lookups =
+        check (fun ~ip f -> Repository.with_lookup_turn ~ip f)
+      in
+      let%lwt exports =
+        check (fun ~ip f -> Repository.with_export_turn ~ip f)
+      in
+      Lwt.wakeup_later go_on () ;
+      let%lwt () = Lwt.join (lookups @ exports) in
+      Alcotest.(check int)
+        "no turns left" 0
+        (List.length
+           (Repository.export_turns.running @ Repository.lookup_turns.running) ) ;
+      Lwt.return_unit )
+
+(* what it had before was read from the database of an account that's gone *)
+let test_deleted_account =
+  with_repo (fun () ->
+      let between = function
+        | 20 ->
+            let {User_store.store; _} = Hashtbl.find User_store.readers did in
+            let%lwt () = Util.Closable.close_now store.db.closable in
+            User_store.with_closed did (fun () ->
+                Lwt.return (User_store.delete_files did) )
+        | _ ->
+            Lwt.return_unit
+      in
+      let%lwt () =
+        match%lwt receive_repo ~between () with
+        | _ ->
+            Alcotest.fail "should have been cut off"
+        | exception Errors.InvalidRequestError ("RepoNotFound", _) ->
+            Lwt.return_unit
+      in
+      let file = Util.Constants.user_db_filepath did in
+      Alcotest.(check bool) "still gone" false (Sys.file_exists file) ;
+      Lwt.return_unit )
+
 (* if records get lost, the rest of the part that had them would be shifted *)
 let test_dropped_and_damaged =
   with_repo (fun () ->
@@ -583,6 +810,66 @@ let test_dropped_and_damaged =
       if count < 3 then Alcotest.failf "%d of 5 cut off" count ;
       Lwt.return_unit )
 
+(* single blocks, and a record with what proves it, while everything is deleted *)
+let test_dropped_blocks =
+  with_repo (fun () ->
+      let%lwt () = write_large () in
+      let%lwt repo = load () in
+      let%lwt all_records = User_store.get_all_record_cids repo.db in
+      let%lwt _, blocks =
+        let%lwt car = export () in
+        Car.read_car_stream (Lwt_seq.return car)
+      in
+      let%lwt blocks = Lwt_seq.to_list blocks in
+      let path = collection ^ "/" ^ rkey 360 in
+      let request handler query =
+        let%lwt res = get handler (("did", did) :: query) in
+        body res
+      in
+      let cids = List.map fst (List.tl blocks) |> List.sort_uniq Cid.compare in
+      let query cids =
+        [("cids", String.concat "&cids=" (List.map Cid.to_string cids))]
+      in
+      let record = [("collection", collection); ("rkey", rkey 360)] in
+      let%lwt all_blocks = request Api.Sync.GetBlocks.handler (query cids) in
+      let%lwt proof = request Api.Sync.GetRecord.handler record in
+      let%lwt car_blocks =
+        let%lwt _, blocks = Car.read_car_stream (Lwt_seq.return all_blocks) in
+        Lwt_seq.to_list blocks
+      in
+      let to_strings blocks =
+        List.map (fun (cid, _) -> Cid.to_string cid) blocks
+      in
+      Alcotest.(check (slist string compare))
+        "blocks" (to_strings blocks) (to_strings car_blocks) ;
+      let%lwt for_blocks, close_blocks = Repository.load_for_reading did in
+      let%lwt for_proof, close_proof = Repository.load_for_reading did in
+      let%lwt car = Repository.prove_record for_proof path in
+      let between = function
+        | 10 ->
+            write (all (Fun.const None))
+        | _ ->
+            Lwt.return_unit
+      in
+      let%lwt received =
+        receive ~between (Repository.blocks_car for_blocks cids)
+      in
+      check_same "blocks" all_blocks received ;
+      let%lwt received = receive car in
+      check_same "proof" proof received ;
+      let%lwt missing = Repository.find_missing_blocks for_blocks cids in
+      Alcotest.(check int) "missing" 0 (List.length missing) ;
+      let%lwt () = close_blocks () in
+      let%lwt () = close_proof () in
+      check_nothing_kept () ;
+      (* they're really gone now *)
+      let%lwt res =
+        get Api.Sync.GetBlocks.handler
+          (("did", did) :: query [snd (List.hd all_records)])
+      in
+      Alcotest.(check int) "status" 400 (Dream.status_to_int (Dream.status res)) ;
+      Lwt.return_unit )
+
 let () =
   let test name f =
     Alcotest.test_case name `Quick (fun () ->
@@ -595,10 +882,16 @@ let () =
         ; test "records that are changed again and again" test_changed_often
         ; test "records that are created" test_created
         ; test "a write that's going on" test_wait_for_write
-        ; test "a write that fails" test_failed_write ] )
+        ; test "a write that fails" test_failed_write
+        ; test "the same record twice" test_replaced_twice ] )
     ; ( "slow clients"
-      , [ test "all records in a single node" test_large_node
-        ; test "a record that's lost" test_dropped_and_damaged ] )
+      , [ test "sizes of parts" test_parts
+        ; test "all records in a single node" test_large_node
+        ; test "other networks" test_other_networks
+        ; test "the account is deleted" test_deleted_account
+        ; test "a record that's lost" test_dropped_and_damaged
+        ; test "everything that follows is lost" test_lost_end
+        ; test "blocks" test_dropped_blocks ] )
     ; ( "limits"
       , [ test "too many at once" test_too_much_at_once
         ; test "too many of all accounts" test_too_much_in_total ] )
