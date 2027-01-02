@@ -4,6 +4,7 @@ open Lwt.Infix
 open Space_requests
 module Mac = Space.Mac
 module Token = Space.Token
+module Archive = Space.Archive
 
 let with_db f =
   with_db (fun db ->
@@ -1119,6 +1120,19 @@ let test_ops db =
     ; ("limit", `String "a")
     ; ("excludeValues", `String "x") ]
 
+let writes ?(collection = "com.example.post") ?(from = 0) count ~size =
+  List.init count (fun i : Store.write ->
+      let text = Printf.sprintf "%06d%s" i (String.make size 'x') in
+      Create
+        { collection
+        ; rkey= Printf.sprintf "%06d" (from + i)
+        ; value= Mist.Lex.String_map.singleton "text" (`String text) } )
+
+let fill ?(space = lobby) writes =
+  let%lwt store = User_store.connect did in
+  Store.transact store (fun tx -> Store.apply_writes tx (parsed space) writes)
+  >|= ignore
+
 (* archives *)
 
 let sync_port =
@@ -1314,6 +1328,170 @@ let test_small_archives db =
   check int "without a mac" 400 status ;
   Lwt.return_unit
 
+let open_files () = Array.length (Sys.readdir "/dev/fd")
+
+let rec eventually ?(tries = 200) what f =
+  if not (f ()) then
+    if tries = 0 then fail (what ())
+    else
+      let%lwt () = Lwt_unix.sleep 0.05 in
+      eventually ~tries:(tries - 1) what f
+  else Lwt.return_unit
+
+let being_read () =
+  Hashtbl.fold (fun _ l n -> List.length l + n) Archive.readers 0
+
+(* sqlite keeps a file open for each reader, [readers] of them at most, until the
+   account has other ones. it can also keep one for each of the two other connections,
+   which are replaced sometimes *)
+let nothing_left ?(readers = 1) ~files () =
+  let%lwt () =
+    eventually
+      (fun () -> Printf.sprintf "%d are still being read" (being_read ()))
+      (fun () -> being_read () = 0)
+  in
+  let files = files + readers + 2 in
+  eventually
+    (fun () -> Printf.sprintf "%d files instead of %d" (open_files ()) files)
+    (fun () -> open_files () <= files)
+
+(* starts a download but only reads the beginning. that's the account's own, or that of
+   someone at [address], or of whoever sends [headers] *)
+let start_download ?address ?headers ?(space = lobby) () =
+  let%lwt headers =
+    match (headers, address) with
+    | Some headers, _ ->
+        Lwt.return headers
+    | None, None ->
+        Lwt.return (my_headers ())
+    | None, Some address ->
+        let%lwt mac, _ = ask_for_mac (Option.get !Data_store.pool) Commit () in
+        Lwt.return
+          (("X-Forwarded-For", address) :: mac :: sign (get_credential space))
+  in
+  let%lwt connection = connect_to_server ~small:true () in
+  let%lwt () = send_request connection headers (in_repo space []) in
+  let%lwt status, headers = read_head connection in
+  Lwt.return (connection, status, headers)
+
+(* the response ends in the middle, so the reader can tell *)
+let check_cut_off what (connection, status, headers) =
+  check int what 200 status ;
+  let%lwt () =
+    match%lwt read_body connection headers with
+    | _ ->
+        fail (what ^ ": looks complete")
+    | exception (End_of_file | Unix.Unix_error (ECONNRESET, _, _)) ->
+        Lwt.return_unit
+  in
+  close connection
+
+let check_complete ?(space = lobby) what count (connection, status, headers) =
+  check int what 200 status ;
+  let%lwt body = read_body connection headers in
+  let%lwt _, pairs = check_archive space body in
+  check int what count (List.length pairs) ;
+  close connection
+
+let with_ref ref value f =
+  let before = !ref in
+  ref := value ;
+  Lwt.finalize f (fun () ->
+      ref := before ;
+      Lwt.return_unit )
+
+let sent did =
+  List.map (fun (r : Archive.reader) -> r.sent) (Archive.readers_of did)
+
+(* until nobody gets more, because they aren't reading *)
+let rec wait_until_stalled () =
+  let before = sent did in
+  let%lwt () = Lwt_unix.sleep 0.2 in
+  if sent did = before then Lwt.return_unit else wait_until_stalled ()
+
+(* as if everyone had been slow for a while *)
+let with_slow_readers f =
+  with_ref Archive.min_time 0. (fun () ->
+      with_ref Archive.min_speed Float.infinity f )
+
+let wal_size () =
+  match Unix.stat (Util.Constants.user_db_filepath did ^ "-wal") with
+  | {st_size; _} ->
+      st_size
+  | exception Unix.Unix_error _ ->
+      0
+
+let test_wal_limit _ =
+  let files = open_files () in
+  let more =
+    let n = ref 0 in
+    fun () ->
+      incr n ;
+      fill (writes 24 ~from:(1000 * !n) ~size:900_000)
+  in
+  let status (_, status, _) = status in
+  let close (connection, _, _) = close connection in
+  let emptied () =
+    eventually
+      (fun () -> Printf.sprintf "the wal still has %d bytes" (wal_size ()))
+      (fun () -> wal_size () < 1_000_000)
+  in
+  let start n = start_download ~address:(Printf.sprintf "192.0.2.%d" n) () in
+  let grow () =
+    let%lwt () = Lwt_list.iter_s more [(); ()] in
+    check bool "has grown" true (wal_size () > 40_000_000) ;
+    Lwt.return_unit
+  in
+  with_ref Archive.max_wal_size 40_000_000 (fun () ->
+      let%lwt () = more () in
+      let%lwt first = start 1 in
+      let%lwt () = more () in
+      let%lwt second = start 2 in
+      check int "before it's too large" 200 (status second) ;
+      let%lwt () = grow () in
+      let%lwt third = start 3 in
+      check int "too large" 429 (status third) ;
+      let%lwt own = start_download () in
+      check int "not for the account itself" 200 (status own) ;
+      let%lwt () = wait_until_stalled () in
+      (* also if the others are slow, since the account's own can't be ended *)
+      let%lwt fourth = with_slow_readers (fun () -> start 4) in
+      check int "still too large" 429 (status fourth) ;
+      (* it's emptied when the last one leaves *)
+      let%lwt () = Lwt_list.iter_s close [first; second; third; fourth; own] in
+      let%lwt () = emptied () in
+      let%lwt () = nothing_left ~readers:3 ~files () in
+      (* or if all of them were slow *)
+      let%lwt first = start 1 in
+      let%lwt second = start 2 in
+      let%lwt () = grow () in
+      let%lwt next =
+        with_slow_readers (fun () -> Lwt_list.map_p start [3; 4; 5])
+      in
+      check bool "has been emptied" true (wal_size () < 1_000_000) ;
+      let%lwt () = check_cut_off "the first" first in
+      let%lwt () = check_cut_off "the second" second in
+      List.iter (fun d -> check int "all of them" 200 (status d)) next ;
+      let%lwt () = check_complete "the next one" 144 (List.hd next) in
+      let%lwt () = Lwt_list.iter_s close (List.tl next) in
+      (* the account ends its own ones too *)
+      let%lwt first = start 1 in
+      let%lwt own = start_download () in
+      let%lwt () = grow () in
+      let%lwt next = with_slow_readers (fun () -> start_download ()) in
+      check bool "has been emptied" true (wal_size () < 1_000_000) ;
+      let%lwt () = check_cut_off "someone else's" first in
+      let%lwt () = check_cut_off "their own" own in
+      let%lwt () = check_complete "the new one" 192 next in
+      (* slow ones don't go on, even if nobody else wants to read *)
+      let%lwt own = start_download () in
+      let%lwt () = grow () in
+      let%lwt () =
+        with_slow_readers (fun () -> check_cut_off "a slow one" own)
+      in
+      let%lwt () = emptied () in
+      nothing_left ~readers:5 ~files () )
+
 let () =
   Dream.initialize_log ~enable:false () ;
   start_server () ;
@@ -1330,4 +1508,5 @@ let () =
         ; test "revoked credentials" test_revocation
         ; test "macs" test_macs ] )
     ; ("log", [test "operations" test_ops])
-    ; ("archives", [test "small" test_small_archives]) ]
+    ; ( "archives"
+      , [test "small" test_small_archives; test "wal size" test_wal_limit] ) ]
