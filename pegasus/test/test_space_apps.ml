@@ -6,6 +6,7 @@ open Pegasus
 open Lwt.Infix
 open Space_requests
 module Client_keys = Oauth.Client_keys
+module Lookups = Pegasus.Lookups
 
 let count_requests path =
   List.length (List.filter (fun req -> path_of req = path) !requests)
@@ -235,6 +236,229 @@ let test_attestations db origin =
   let%lwt () = expect ~who:None "public, no app" not_authorized in
   expect ~who:None "public" ok ~attestation:(attest app ~key)
 
+(* what apps publish *)
+let test_client_keys db origin =
+  let app = origin ^ "/app.json" in
+  let key = p256 (new_key ()) and other = p256 (new_key ()) in
+  let koblitz = k256 reader_key in
+  let%lwt space =
+    create_with_policy db (full_policy ~public_read:true ~allowed_apps:[app] ())
+  in
+  let expect ?(signing_key = key) ?(kid = Some "1") what expected =
+    Lookups.forget Client_keys.lookups app ;
+    expect ~who:None db space what expected
+      ~attestation:(attest app ~key:signing_key ~kid)
+  in
+  let keys_are ?signing_key ?kid what keys expected =
+    publish_app app [("jwks", jwks keys)] ;
+    expect ?signing_key ?kid what expected
+  in
+  let good = jwk key ~kid:"1" in
+  let%lwt () = keys_are "one" [good] ok in
+  let%lwt () =
+    keys_are "k-256" [jwk koblitz ~kid:"1"] ok ~signing_key:koblitz
+  in
+  let%lwt () =
+    keys_are "several" [jwk other ~kid:"2"; good; jwk koblitz ~kid:"3"] ok
+  in
+  let%lwt () = keys_are "nothing" [] bad_attestation in
+  let%lwt () = keys_are "one twice" [good; good] bad_attestation in
+  let%lwt () =
+    keys_are "two with one name" [good; jwk other ~kid:"1"] bad_attestation
+  in
+  let%lwt () =
+    keys_are "others" [jwk other ~kid:"1"; jwk key ~kid:"2"] bad_attestation
+  in
+  (* without a name, there can only be one *)
+  let%lwt () = keys_are "unnamed" [jwk key] ok ~kid:None in
+  let%lwt () = keys_are "named" [good] ok ~kid:None in
+  let%lwt () = keys_are "asked for by name" [jwk key] bad_attestation in
+  let%lwt () =
+    keys_are "which one" [good; jwk other ~kid:"2"] bad_attestation ~kid:None
+  in
+  (* or one for each algorithm, since the token says which one it's for *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (kid, listed) ->
+        let keys = [jwk key ?kid:listed; jwk koblitz ?kid:listed] in
+        let%lwt () = keys_are "the first" keys ok ~kid in
+        let%lwt () = keys_are "the second" keys ok ~kid ~signing_key:koblitz in
+        let%lwt () =
+          keys_are "a third" keys bad_attestation ~kid ~signing_key:other
+        in
+        keys_are "one more" (jwk other ?kid:listed :: keys) bad_attestation ~kid )
+      [(None, None); (None, Some "1"); (Some "1", Some "1")]
+  in
+  (* there can't be any number of them *)
+  let many ?(kid = string_of_int) n =
+    List.init (n - 1) (fun i -> jwk other ~kid:(kid (i + 2))) @ [good]
+  in
+  let%lwt () = keys_are "a hundred" (many 100) ok in
+  let%lwt () = keys_are "one too many" (many 101) bad_attestation in
+  let%lwt () =
+    keys_are "even if they can't be used"
+      (good :: List.init 100 (fun _ -> `Null))
+      bad_attestation
+  in
+  let with_fields fields = jwk key ~kid:"1" ~fields in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun fields ->
+        let key = with_fields fields in
+        (* next to one that can't be meant *)
+        keys_are (Json.to_string key) [key; jwk other ~kid:"2"] ok )
+      [ [("alg", `String "ES256"); ("use", `String "sig")]
+      ; [("key_ops", strings ["verify"])]
+      ; [("alg", `Null); ("use", `Null); ("key_ops", `Null); ("revoked", `Null)]
+      ; [("ext", `Bool true); ("x5c", strings ["a"])] ]
+  in
+  let zeros = `String (Jwt.b64_encode (String.make 32 '\000')) in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun fields ->
+        let key = with_fields fields in
+        keys_are (Json.to_string key) [key] bad_attestation )
+      ( List.map
+          (fun name -> [(name, `String "AA")])
+          ["d"; "p"; "q"; "dp"; "dq"; "qi"; "oth"; "k"; "priv"]
+      @ [ [("d", `Null)]
+        ; [("alg", `String "ES256K")]
+        ; [("alg", `String "ES384")]
+        ; [("alg", `Int 1)]
+        ; [("use", `String "enc")]
+        ; [("use", `List [])]
+        ; [("key_ops", strings ["sign"])]
+        ; [("key_ops", strings [])]
+        ; [("key_ops", `String "verify")]
+        ; [("revoked", `Assoc [("revoked_at", `Int 1)])]
+        ; [("kid", `Int 1)]
+        ; [("kid", strings ["1"])]
+        ; [("kty", `String "RSA")]
+        ; [("kty", `Null)]
+        ; [("crv", `String "P-384")]
+        ; [("crv", `String "secp256k1")]
+        ; [("x", `String "AA")]
+        ; [("x", `String "!")]
+        ; [("x", `Null)] (* not on the curve *)
+        ; [("y", zeros)]
+        ; [("x", zeros); ("y", zeros)] ] )
+  in
+  let%lwt () = keys_are "not objects" [`Null; `String "a"; `List []; good] ok in
+  (* somewhere else *)
+  let elsewhere ?(fields = []) () =
+    publish_app app (("jwks_uri", `String (origin ^ "/jwks.json")) :: fields)
+  in
+  let set path answer = Hashtbl.replace answers path answer in
+  elsewhere () ;
+  let%lwt () = expect "not there" bad_attestation in
+  let keys = Json.to_string (jwks [good]) in
+  (* the headers count too *)
+  let padded more =
+    keys ^ String.make ((64 * 1024) + more - String.length keys) ' '
+  in
+  let sources =
+    [ ("as it should be", respond keys, ok)
+    ; ( "with a charset"
+      , respond keys ~content_type:"Application/JSON ; charset=utf-8"
+      , ok )
+    ; ("not found", respond keys ~status:`Not_Found, bad_attestation)
+    ; ("created", respond keys ~status:`Created, bad_attestation)
+    ; ("redirect", redirect_to (origin ^ "/good.json"), bad_attestation)
+    ; ("text", respond keys ~content_type:"text/plain", bad_attestation)
+    ; ("empty type", respond keys ~content_type:"", bad_attestation)
+    ; ("no type", (fun _ -> Dream.respond keys), ok)
+    ; ("empty", respond "", bad_attestation)
+    ; ("not json", respond "<html>", bad_attestation)
+    ; ("not an object", respond "[]", bad_attestation)
+    ; ("no keys", respond "{}", bad_attestation)
+    ; ("other keys", respond {|{"keys":{}}|}, bad_attestation)
+    ; ( "deep"
+      , respond (String.make 200_000 '[' ^ String.make 200_000 ']')
+      , bad_attestation )
+    ; ("almost too large", respond (padded (-1024)), ok)
+    ; ("too large", respond (padded 1), bad_attestation) ]
+  in
+  set "/good.json" (respond keys) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, answer, expected) ->
+        set "/jwks.json" answer ;
+        expect ("keys: " ^ what) expected )
+      sources
+  in
+  check int "a redirect isn't followed" 0 (count_requests "/good.json") ;
+  set "/jwks.json" (respond keys) ;
+  elsewhere () ~fields:[("jwks", jwks [])] ;
+  let%lwt () = expect "its own list comes first" bad_attestation in
+  elsewhere () ~fields:[("jwks", `Null)] ;
+  let%lwt () = expect "which isn't one" ok in
+  (* the metadata *)
+  let of_app ?(client_id = app) () =
+    Json.to_string (metadata client_id [("jwks", jwks [good])])
+  in
+  set "/good.json" (respond (of_app ())) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, answer, expected) ->
+        set "/app.json" answer ;
+        expect ("metadata: " ^ what) expected )
+      [ ("as it should be", respond (of_app ()), ok)
+      ; ( "another app's"
+        , respond (of_app ~client_id:(app ^ "?") ())
+        , bad_attestation )
+      ; ("nobody's", respond (Json.to_string (jwks [good])), bad_attestation)
+      ; ("text", respond (of_app ()) ~content_type:"text/html", bad_attestation)
+      ; ("redirect", redirect_to (origin ^ "/good.json"), bad_attestation)
+      ; ( "an error"
+        , respond (of_app ()) ~status:`Internal_Server_Error
+        , bad_attestation )
+      ; ("not an object", respond "1", bad_attestation)
+      ; ( "large, with few keys"
+        , respond (of_app () ^ String.make (64 * 1024) ' ')
+        , ok )
+      ; ( "too large"
+        , respond (of_app () ^ String.make (512 * 1024) ' ')
+        , bad_attestation )
+      ; ( "too many keys"
+        , respond
+            (Json.to_string
+               (metadata app
+                  [("jwks", jwks [good; `String (String.make (64 * 1024) 'a')])] ) )
+        , bad_attestation )
+      ; ( "without keys"
+        , respond (Json.to_string (metadata app []))
+        , bad_attestation ) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun uri ->
+        publish_app app [("jwks_uri", `String uri)] ;
+        expect
+          ("keys at " ^ String.sub uri 0 (Int.min 50 (String.length uri)))
+          bad_attestation )
+      [ ""
+      ; "/jwks.json"
+      ; "https://"
+      ; "ftp://127.0.0.1/jwks.json"
+      ; "file:///etc/passwd"
+      ; origin ^ "/jwks.json?" ^ String.make 2048 'a' ]
+  in
+  check int "the last one wasn't asked for" 0
+    (List.length
+       (List.filter
+          (fun req -> String.length (Dream.target req) > 2000)
+          !requests ) ) ;
+  check int "none was followed" 0 (count_requests "/good.json") ;
+  (* slow *)
+  set "/app.json" (fun req ->
+      let%lwt () = Lwt_unix.sleep 2. in
+      respond (of_app ()) req ) ;
+  Client_keys.timeout := 0.2 ;
+  let%lwt () = expect "slow" bad_attestation in
+  Client_keys.timeout := 10. ;
+  check int "nothing is left" 0 (Hashtbl.length Client_keys.lookups.running) ;
+  Lwt.return_unit
+
 (* managing apps *)
 
 let manager = "did:web:manager.invalid"
@@ -343,5 +567,6 @@ let test name f = test_case name `Quick (with_db f)
 
 let () =
   run "space apps"
-    [ ("attestations", [test "which app" test_attestations])
+    [ ( "attestations"
+      , [test "which app" test_attestations; test "keys" test_client_keys] )
     ; ("managing apps", [test "asking" test_managing_app]) ]

@@ -147,6 +147,28 @@ let test_api_needs_a_token db =
         [[]; own_page; subdomain; other_page] )
     api
 
+(* what's wrong with it is in the response *)
+let test_invalid_import db =
+  let import car =
+    call db `POST "/xrpc/com.atproto.repo.importRepo" ~body:car
+      ~headers:own_page Api.Repo.ImportRepo.handler
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (commit, expected) ->
+        let block = Bytes.of_string commit in
+        let cid = Cid.create Dcbor block in
+        let%lwt car = Car.blocks_to_car cid (Lwt_seq.return (cid, block)) in
+        let%lwt status, body = import (Bytes.to_string car) in
+        check int body 400 status ;
+        check bool body true (Util.str_contains ~affix:expected body) ;
+        Lwt.return_unit )
+      [ ("\xa0", "invalid commit")
+      ; (String.make 5_001 '\x81' ^ "\x01", "nested more than 5000 levels")
+      ; ("\x81", "no more bytes") ]
+  in
+  Lwt.return_unit
+
 (* these come with everything except for what apps use *)
 let test_page_headers () =
   let headers ?(headers = []) ?(status = `OK) ?(method_ = `GET) ?(from = [])
@@ -527,8 +549,8 @@ let () =
   Mirage_crypto_rng_unix.use_default () ;
   run "page requests"
     [ ( "signed in"
-      , [test_case "api needs a token" `Quick (with_db test_api_needs_a_token)]
-      )
+      , [ test_case "api needs a token" `Quick (with_db test_api_needs_a_token)
+        ; test_case "invalid import" `Quick (with_db test_invalid_import) ] )
     ; ( "own pages"
       , [ test_case "requests" `Quick test_own_pages
         ; test_case "headers" `Quick test_page_headers ] )

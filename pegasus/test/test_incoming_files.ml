@@ -233,6 +233,51 @@ let test_clients_that_leave () =
       leave `Reset true size )
     [200; 100_000; mb; max_size - 1]
 
+let too_slow =
+  ( 400
+  , {|{"error":"InvalidRequest","message":"it took too long to get the file"}|}
+  )
+
+let test_slow_clients () =
+  let data = content mb in
+  let send_slowly pause =
+    let%lwt socket = connect () in
+    let whole = head (with_length mb) ^ data in
+    let parts = 10 in
+    let size = (String.length whole + parts - 1) / parts in
+    let%lwt () =
+      Lwt_list.iter_s
+        (fun i ->
+          let start = i * size in
+          let%lwt () = Lwt_unix.sleep pause in
+          (* it could have been refused already *)
+          try%lwt
+            write socket
+              (String.sub whole start (min size (String.length whole - start)))
+          with Unix.Unix_error _ -> Lwt.return_unit )
+        (List.init parts Fun.id)
+    in
+    let%lwt response = read_response socket in
+    let%lwt () = Lwt_unix.close socket in
+    Lwt.return response
+  in
+  let%lwt () =
+    set Incoming_file.max_stall 0.2 (fun () ->
+        let%lwt actual = send_slowly 0.05 in
+        check response "goes on" (200, hash data) actual ;
+        let%lwt _, finish = start ~sends:500_000 data in
+        let%lwt () = Lwt_unix.sleep 0.4 in
+        let%lwt status, body =
+          try%lwt finish () with Unix.Unix_error _ -> Lwt.return too_slow
+        in
+        check response "stops" too_slow (status, body) ;
+        check_nothing_left () )
+  in
+  set time_limit 0.3 (fun () ->
+      let%lwt actual = send_slowly 0.05 in
+      check response "takes too long" too_slow actual ;
+      check_nothing_left () )
+
 let large = content (2 * mb)
 
 let small = content mb
@@ -380,5 +425,6 @@ let () =
       , [ test "sizes" test_sizes
         ; test "too large" test_too_large
         ; test "clients that leave" test_clients_that_leave
+        ; test "slow clients" test_slow_clients
         ; test "many are waiting" test_many_waiting
         ; test "full disk" test_full_disk ] ) ]

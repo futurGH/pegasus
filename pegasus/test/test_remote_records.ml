@@ -6,6 +6,10 @@ open Pegasus
 
 let did = "did:web:records.invalid"
 
+let own_did = "did:plc:remoterecordstest"
+
+let lexicon_collection = "com.atproto.lexicon.schema"
+
 let nested levels = String.make levels '[' ^ String.make levels ']'
 
 (* the name of a record says what it's like *)
@@ -219,6 +223,136 @@ let test_other_server pds () =
   | _ ->
       fail "too large, but it isn't cut off"
 
+let create_account db ~did ~name =
+  let signing_key, _ = Kleidos.K256.generate_keypair () in
+  let%lwt () =
+    Data_store.create_actor db ~did ~handle:(name ^ ".invalid")
+      ~email:(name ^ "@example.invalid")
+      ~password:"test-only"
+      ~signing_key:(Kleidos.K256.privkey_to_multikey signing_key)
+      ~kem_key:Kleidos.P256.(generate_keypair () |> fst |> privkey_to_multikey)
+  in
+  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  let%lwt _ = User_store.connect ~create:true did in
+  Lwt.return_unit
+
+let test_own_account _ () =
+  let%lwt db = open_db () in
+  let%lwt () = create_account db ~did:own_did ~name:"records-test" in
+  cache_did own_did Env.host_endpoint ;
+  let%lwt repo = Repository.load own_did in
+  let%lwt _ = Repository.put_initial_commit repo in
+  let%lwt _ =
+    Repository.apply_writes repo
+      (List.map
+         (fun rkey : Repository.repo_write ->
+           Create
+             { type'= "com.atproto.repo.applyWrites#create"
+             ; collection= lexicon_collection
+             ; rkey= Some rkey
+             ; value=
+                 Yojson.Safe.from_string (value rkey)
+                 |> Repository.Lex.repo_record_of_yojson |> Result.get_ok } )
+         ["short"; "size-500000"; "size-600000"; "size-600001"] )
+      None
+  in
+  let%lwt () =
+    check_all "lexicon" (has_lexicon ~did:own_did)
+      [ ("short", true)
+      ; ("size-500000", true)
+      ; ("size-600000", false)
+      ; ("missing", false) ]
+  in
+  check_all "record"
+    (fetches ~max_size:600_048 ~pds:Env.host_endpoint ~did:own_did
+       ~collection:lexicon_collection )
+    [("short", true); ("size-600000", true); ("size-600001", false)]
+
+(* an app can ask for one of the accounts that someone is signed in with *)
+let test_login_hint endpoint () =
+  let first = "did:plc:loginhintfirst" and second = "did:plc:loginhintsecond" in
+  let%lwt db = open_db () in
+  let%lwt () = create_account db ~did:first ~name:"first" in
+  let%lwt () = create_account db ~did:second ~name:"second" in
+  let client_id = endpoint ^ client_path in
+  (* the account on the page, and the website's one after it *)
+  let authorize login_hint =
+    let request_id = "req-" ^ Option.value login_hint ~default:"none" in
+    let now = Util.Time.now_ms () in
+    let%lwt () =
+      Oauth.Queries.insert_par_request db
+        { request_id
+        ; client_id
+        ; request_data=
+            Yojson.Safe.to_string
+              (Oauth.Types.par_request_to_yojson
+                 { client_id
+                 ; response_type= "code"
+                 ; response_mode= None
+                 ; redirect_uri= "https://app.invalid/"
+                 ; scope= "atproto"
+                 ; state= "state"
+                 ; code_challenge= "challenge"
+                 ; code_challenge_method= "S256"
+                 ; login_hint
+                 ; dpop_jkt= None
+                 ; client_assertion_type= None
+                 ; client_assertion= None } )
+        ; dpop_jkt= None
+        ; client_auth= None
+        ; expires_at= now + Util.Time.hour
+        ; created_at= now }
+    in
+    let target =
+      Uri.with_query'
+        (Uri.of_string "/oauth/authorize")
+        [ ("client_id", client_id)
+        ; ("request_uri", Oauth.Constants.request_uri_prefix ^ request_id) ]
+      |> Uri.to_string
+    in
+    let current = ref None in
+    let%lwt response =
+      Dream.set_secret "test-only"
+        (Dream.memory_sessions (fun req ->
+             let%lwt () = Session.log_in_did req first in
+             let%lwt () = Session.log_in_did req second in
+             let%lwt response =
+               Api.Oauth_.Authorize.get_handler ({req; db} : Xrpc.init)
+             in
+             let%lwt () =
+               Lwt.map (( := ) current) (Session.Raw.get_current_did req)
+             in
+             Lwt.return response ) )
+        (Dream.request ~target "")
+    in
+    let%lwt body = Dream.body response in
+    check int "status" 200 (Dream.status_to_int (Dream.status response)) ;
+    let is_for did =
+      Util.str_contains body
+        ~affix:(Printf.sprintf {|name="did" value="%s"|} did)
+    in
+    Lwt.return
+      ( ( match (is_for first, is_for second) with
+        | true, false ->
+            "first"
+        | false, true ->
+            "second"
+        | _ ->
+            body )
+      , !current = Some second )
+  in
+  Lwt_list.iter_s
+    (fun (hint, expected) ->
+      let%lwt result = authorize hint in
+      check (pair string bool)
+        (Option.value hint ~default:"no hint")
+        (expected, true) result ;
+      Lwt.return_unit )
+    [ (None, "second")
+    ; (Some first, "first")
+    ; (Some second, "second")
+    ; (Some "did:plc:someoneelse", "second") ]
+
 let () =
   Dream.initialize_log ~enable:false () ;
   let endpoint = Lwt_main.run (serve ()) in
@@ -227,4 +361,8 @@ let () =
     test_case name `Quick (fun () ->
         Lwt_main.run (Lwt_unix.with_timeout 20. (f endpoint)) )
   in
-  run "remote records" [("limits", [test "another server" test_other_server])]
+  run "remote records"
+    [ ( "limits"
+      , [ test "another server" test_other_server
+        ; test "an account on this one" test_own_account ] )
+    ; ("apps", [test "login hint" test_login_hint]) ]

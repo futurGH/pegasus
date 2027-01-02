@@ -31,6 +31,13 @@ let with_account f () =
          let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
          Lwt.return_unit ) )
 
+let with_ref reference value f =
+  let previous = !reference in
+  reference := value ;
+  Lwt.finalize f (fun () ->
+      reference := previous ;
+      Lwt.return_unit )
+
 (* making repos *)
 
 let block value : Cid.t * bytes =
@@ -262,6 +269,252 @@ let test_any_order repo =
     ; ("everything twice", shuffle (blocks @ blocks))
     ; ("with others", shuffle (unrelated @ blocks)) ]
 
+(* a tree that isn't the one with these keys was never refused, and it's signed by its
+   owner. the record that comes last is the one that counts *)
+let test_unusual_trees repo =
+  let a = record "a" and b = record "b" in
+  let low = node [entry (path "a") a; entry ~shared:17 "b" b] in
+  let check_records name expected blocks root =
+    let%lwt () = import_exn repo (car repo root blocks) in
+    let%lwt {records; _} = saved repo in
+    check
+      (list (pair string string))
+      name
+      (List.map
+         (fun (rkey, (cid, _)) -> (path rkey, Cid.to_string cid))
+         expected )
+      (List.map (fun (path, cid, _) -> (path, cid)) records) ;
+    check_nothing_left () ;
+    Lwt.return_unit
+  in
+  (* the second one is relative to the key before it *)
+  let after = node [entry ~shared:17 "c" a; entry ~shared:17 "d" b] in
+  let both = node ~left:(fst low) [entry ~right:(fst after) (path "bb") a] in
+  let%lwt () =
+    check_records "keys that continue the one before"
+      [("a", a); ("b", b); ("bb", a); ("c", a); ("d", b)]
+      [a; b; low; after; both] (fst both)
+  in
+  let twice = node ~left:(fst low) [entry ~right:(fst low) (path "c") a] in
+  let%lwt () =
+    check_records "a node that's there twice"
+      [("a", a); ("b", b); ("c", a)]
+      [a; b; low; twice] (fst twice)
+  in
+  let nothing = node [] in
+  let%lwt () = check_records "nothing" [] [nothing] (fst nothing) in
+  let rec chain blocks length =
+    if length = 0 then blocks
+    else chain (node ~left:(fst (List.hd blocks)) [] :: blocks) (length - 1)
+  in
+  let deep = chain [low; a; b] Incoming_repo.max_depth in
+  check_records "as deep as it can be"
+    [("a", a); ("b", b)]
+    deep
+    (fst (List.hd deep))
+
+let test_refused repo =
+  let%lwt () = write repo [create "here" "here"] in
+  let%lwt before = saved repo in
+  let a = record "a" and b = record "b" in
+  let root = node [entry (path "a") a; entry ~shared:17 "b" b] in
+  let blocks = [root; a; b] in
+  let without block = List.filter (fun other -> other != block) blocks in
+  let one_record block = (node [entry (path "a") block], block) in
+  let with_record block =
+    let root, block = one_record block in
+    car repo (fst root) [root; block]
+  in
+  let raw data =
+    let data = Bytes.of_string data in
+    (Cid.create Dcbor data, data)
+  in
+  let rec chain blocks length =
+    if length = 0 then blocks
+    else chain (node ~left:(fst (List.hd blocks)) [] :: blocks) (length - 1)
+  in
+  let deep = chain blocks (Incoming_repo.max_depth + 1) in
+  let wide =
+    node (List.init 25_000 (fun i -> entry (path (string_of_int i)) a))
+  in
+  let with_key key =
+    let root = node [entry key a] in
+    car repo (fst root) [root; a]
+  in
+  let commit change = car ~commit:change repo (fst root) blocks in
+  let set name value = Dag_cbor.String_map.add name value in
+  let roots roots =
+    let header =
+      Dag_cbor.encode
+        (map
+           [ ("version", `Integer 1L)
+           ; ("roots", `Array (Array.map (fun cid -> `Link cid) roots)) ] )
+    in
+    Lwt_seq.of_list (Car.Varint.encode (Bytes.length header) :: [header])
+  in
+  let cases =
+    [ ( "without a node"
+      , (fun () -> car repo (fst root) (without root))
+      , "missing mst node block: " ^ Cid.to_string (fst root) )
+    ; ( "without a record"
+      , (fun () -> car repo (fst root) (without b))
+      , "missing record block: " ^ Cid.to_string (fst b) )
+    ; ( "a block that doesn't match its cid"
+      , (fun () -> car repo (fst root) [root; (fst a, snd b); b])
+      , "CAR block does not match cid " ^ Cid.to_string (fst a) )
+    ; ( "without the commit"
+      , (fun () -> Car.blocks_to_stream (fst a) (Lwt_seq.of_list [b]))
+      , "commit block not found in CAR" )
+    ; ("no roots", (fun () -> roots [||]), "invalid number of roots")
+    ; ( "two roots"
+      , (fun () -> roots [|fst a; fst b|])
+      , "invalid number of roots" )
+    ; ( "a commit of someone else"
+      , (fun () -> commit (set "did" (`String "did:example:other")))
+      , "did does not match commit did" )
+    ; ( "another signature"
+      , (fun () -> commit (set "sig" (`Bytes (Bytes.make 64 'a'))))
+      , "repository commit signature is invalid" )
+    ; ( "a commit that's too large"
+      , (fun () ->
+          commit (set "more" (`String (String.make (64 * kilobyte) 'a'))) )
+      , "invalid commit: it's too large" )
+    ; ( "a record instead of a node"
+      , (fun () -> car repo (fst a) [a])
+      , "mst node" )
+    ; ( "an empty block instead of a node"
+      , (fun () -> car repo (fst (raw "")) [raw ""])
+      , "no more bytes" )
+    ; ( "a record that isn't a map"
+      , (fun () -> with_record (block (`Array [||])))
+      , path "a" ^ ": Decoded non-record value" )
+    ; ( "a record that ends too early"
+      , (fun () -> with_record (raw "\xa1\x61a"))
+      , path "a" ^ ": " )
+    ; ( "a record that's nested too deep"
+      , (fun () ->
+          with_record (raw ("\xa1\x61a" ^ String.make 100_000 '\x81' ^ "\x00")) )
+      , path "a" ^ ": nested more than" )
+    ; ( "a tree that's too deep"
+      , (fun () -> car repo (fst (List.hd deep)) deep)
+      , "the mst is too deep" )
+    ; ( "a node that's too large"
+      , (fun () -> car repo (fst wide) [wide; a])
+      , "an mst node is too large" )
+    ; ( "a path without a collection"
+      , (fun () -> with_key "a")
+      , {|invalid mst key: "a"|} )
+    ; ( "a path with a space"
+      , (fun () -> with_key (path "a b"))
+      , Printf.sprintf {|invalid mst key: "%s"|} (path "a b") )
+    ; ( "a path that's too long"
+      , (fun () -> with_key (path (String.make 1024 'a')))
+      , {|aaaa..."|} )
+    ; ( "a record that's too large"
+      , (fun () ->
+          with_record
+            (record (String.make (Incoming_repo.max_block_size + 1) 'a')) )
+      , "CAR section exceeds" )
+    ; ( "the end is missing"
+      , (fun () () ->
+          let%lwt data = Car.collect_stream (car repo (fst root) blocks) in
+          let data = Bytes.sub data 0 (Bytes.length data - 1) in
+          Lwt.return (Lwt_seq.Cons (data, Lwt_seq.empty)) )
+      , "unexpected end of car stream" )
+    ; ( "a sender that fails"
+      , (fun () ->
+          Lwt_seq.append
+            (car repo (fst root) blocks)
+            (fun () -> Lwt.fail_with "gone") )
+      , "gone" ) ]
+  in
+  let contains text part =
+    match Str.search_forward (Str.regexp_string part) text 0 with
+    | _ ->
+        true
+    | exception Not_found ->
+        false
+  in
+  let refuses ?before_replacing name stream expected =
+    let%lwt () =
+      match%lwt import ?before_replacing repo stream with
+      | Ok _ ->
+          fail (name ^ ": was imported")
+      | Error (Failure reason | Invalid_argument reason) ->
+          if not (contains reason expected) then
+            failf "%s: %S instead of %S" name reason expected ;
+          Lwt.return_unit
+      | Error exn ->
+          Lwt.reraise exn
+    in
+    let%lwt after = saved repo in
+    check_same name before after ;
+    check_nothing_left () ;
+    Lwt.return_unit
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, stream, expected) -> refuses name (stream ()) expected)
+      cases
+  in
+  let%lwt () =
+    refuses "refused in the end"
+      (car repo (fst root) blocks)
+      "not this one: 2"
+      ~before_replacing:(fun ~record_count _ ->
+        failwith (Printf.sprintf "not this one: %d" record_count) )
+  in
+  (* all of it, or what would be saved *)
+  let large = record (String.make (100 * kilobyte) 'a') in
+  let shared =
+    node (List.init 30 (fun i -> entry (path (string_of_int i)) large))
+  in
+  let%lwt () =
+    with_ref Incoming_repo.max_size megabyte (fun () ->
+        let%lwt () =
+          refuses "larger than the limit"
+            (make_car repo (fst root)
+               (Lwt_seq.append (Lwt_seq.of_list blocks)
+                  ( Lwt_seq.unfold (fun i -> Some (i, i + 1)) 0
+                  |> Lwt_seq.map (fun i ->
+                      record (String.make (10 * kilobyte) 'a' ^ string_of_int i) )
+                  ) ) )
+            "larger than the 1 MB that"
+        in
+        refuses "many records that are the same"
+          (car repo (fst shared) [shared; large])
+          "larger than the 1 MB that" )
+  in
+  (* what's saved about the blobs of a record has its path, too *)
+  let blobs =
+    record "blobs"
+      ~fields:
+        [ ( "images"
+          , `Array
+              (Array.init 100 (fun i ->
+                   map
+                     [ ("$type", `String "blob")
+                     ; ("ref", `Link (blob_cid (string_of_int i))) ] ) ) ) ]
+  in
+  let long i = path (String.make 900 'a' ^ Printf.sprintf "%03d" i) in
+  let with_blobs count =
+    let root = node (List.init count (fun i -> entry (long i) blobs)) in
+    car repo (fst root) [root; blobs]
+  in
+  let%lwt () =
+    with_ref Incoming_repo.max_size megabyte (fun () ->
+        let%lwt () =
+          refuses "many blobs" (with_blobs 11) "larger than the 1 MB that"
+        in
+        import_exn repo (with_blobs 10) )
+  in
+  (* it's fine otherwise *)
+  let%lwt () = import_exn repo (car repo (fst shared) [shared; large]) in
+  let%lwt {records; _} = saved repo in
+  check int "records" 30 (List.length records) ;
+  check_nothing_left () ;
+  Lwt.return_unit
+
 (* looking up a block doesn't take longer if there are many copies of it, or of others
    whose cids start in the same way *)
 let test_copies repo =
@@ -325,9 +578,55 @@ let test_large repo =
   check_nothing_left () ;
   Lwt.return_unit
 
+let test_links_to_blobs () =
+  let cids = List.init 40 (fun i -> blob_cid (string_of_int i)) in
+  let wanted = List.filteri (fun i _ -> i mod 2 = 0) cids in
+  let find = User_store.find_links_to wanted in
+  let random = Random.State.make [|1|] in
+  let texts = Hashtbl.create 16 in
+  for _ = 1 to 2000 do
+    let pieces =
+      List.init (Random.State.int random 6) (fun _ ->
+          let cid = List.nth cids (Random.State.int random 40) in
+          let link = Bytes.to_string (Cid.to_bytes cid) in
+          let text = Cid.to_string cid in
+          match Random.State.int random 8 with
+          | 0 | 1 ->
+              link
+          | 2 ->
+              text
+          | 3 ->
+              String.sub text 0 58
+              ^ String.make 1 (Char.chr (97 + Random.State.int random 26))
+          | 4 ->
+              String.sub text 0 (Random.State.int random 59)
+          | 5 ->
+              String.sub link 0 (Random.State.int random 37)
+          | 6 ->
+              "bafkrei"
+          | _ ->
+              "\x00\x01\x55\x12\x20" )
+    in
+    let data = Bytes.of_string (String.concat "" pieces) in
+    let to_strings cids =
+      List.map Cid.to_string cids |> List.sort String.compare
+    in
+    let expected =
+      User_store.find_raw_cids data
+      |> Cid.Set.elements
+      |> List.filter (fun cid -> List.exists (Cid.equal cid) wanted)
+    in
+    List.iter (fun cid -> Hashtbl.replace texts cid ()) (to_strings expected) ;
+    check (list string) "found" (to_strings expected) (to_strings (find data))
+  done ;
+  check int "all of them at least once" 20 (Hashtbl.length texts)
+
 let () =
   run "repo imports"
     [ ( "import"
       , [ ("blocks in any order", `Quick, with_account test_any_order)
+        ; ("unusual trees", `Quick, with_account test_unusual_trees)
+        ; ("refused", `Quick, with_account test_refused)
         ; ("many copies", `Quick, with_account test_copies)
-        ; ("large", `Quick, with_account test_large) ] ) ]
+        ; ("large", `Quick, with_account test_large) ] )
+    ; ("blobs", [("links", `Quick, test_links_to_blobs)]) ]

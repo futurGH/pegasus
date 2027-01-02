@@ -39,6 +39,26 @@ let test_max_size () =
   Cache.clear cache ;
   check int "after removing all" 0 cache.size
 
+(* one that's used all the time stays, however many others there are *)
+let test_many_others () =
+  let cache =
+    Cache.create ~max_size:(100 * kb) ~max_entry_size:(5 * kb) hour ()
+  in
+  Cache.set cache "used" ~ttl_ms:(hour / 2) (value kb) ;
+  for i = 1 to 1000 do
+    Cache.set cache (string_of_int i) (value (4 * kb)) ;
+    check bool "still there" true (Cache.mem cache "used") ;
+    (* too large for one entry *)
+    Cache.set cache ("large" ^ string_of_int i) (value (6 * kb)) ;
+    check bool "not kept" false (Cache.mem cache ("large" ^ string_of_int i)) ;
+    check bool "within the limit" true (cache.size <= 100 * kb)
+  done ;
+  let cache =
+    Cache.create ~max_size:(100 * kb) ~max_entry_size:(50 * kb) hour ()
+  in
+  Cache.set cache "a" (value (30 * kb)) ;
+  check bool "never more than a quarter" false (Cache.mem cache "a")
+
 let test_too_large () =
   let cache = Cache.create ~max_size:(100 * kb) hour () in
   Cache.set cache "a" "one" ;
@@ -53,4 +73,5 @@ let () =
   run "ttl cache"
     [ ( "size"
       , [ ("max size", `Quick, test_max_size)
+        ; ("many others", `Quick, test_many_others)
         ; ("too large", `Quick, test_too_large) ] ) ]

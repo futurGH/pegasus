@@ -358,6 +358,58 @@ let test_handles =
       check int "no locks are left" 0 (Hashtbl.length Plc.updating) ;
       Lwt.return_unit )
 
+let respond status body = Cohttp_lwt_unix.Server.respond_string ~status ~body ()
+
+(* the directory has the change, but doesn't say so *)
+let test_saved_despite_errors =
+  with_handles
+    (fun ~update ~check_names ~operations ~on_read ~on_submit ~delay:_ ->
+      let as_usual answer = answer () in
+      let save_and status answer =
+        let%lwt _ = answer () in
+        respond status ""
+      in
+      let%lwt () =
+        Lwt_list.iteri_s
+          (fun i status ->
+            let name = Printf.sprintf "name%d" i in
+            let before = operations did in
+            on_submit := save_and status ;
+            let%lwt result = update name in
+            check string name "ok" result ;
+            check int (name ^ " is saved once") (before + 1) (operations did) ;
+            check_names name name )
+          [`Bad_gateway; `Bad_request; `Conflict; `Precondition_failed]
+      in
+      (* and can't be asked about it either. nobody can know then *)
+      let is_down = ref false in
+      (on_read :=
+         fun answer -> if !is_down then respond `Bad_gateway "" else answer ()
+      ) ;
+      (on_submit :=
+         fun answer ->
+           is_down := true ;
+           save_and `Bad_gateway answer ) ;
+      let%lwt result = update "unclear" in
+      check string "unclear"
+        "the handle wasn't changed: the PLC directory returned HTTP 502" result ;
+      let%lwt () = check_names "unclear" "name3" ~in_directory:"unclear" in
+      is_down := false ;
+      let before = operations did in
+      let%lwt result = update "unclear" in
+      check string "tried again" "ok" result ;
+      check int "it's there already" before (operations did) ;
+      let%lwt () = check_names "tried again" "unclear" in
+      (* they'd rather keep the one from before *)
+      is_down := false ;
+      let%lwt _ = update "unclear2" in
+      is_down := false ;
+      on_submit := as_usual ;
+      let%lwt () = check_names "again" "unclear" ~in_directory:"unclear2" in
+      let%lwt result = update "unclear" in
+      check string "the one from before" "ok" result ;
+      check_names "the one from before" "unclear" )
+
 let () =
   Mirage_crypto_rng_unix.use_default () ;
   run "identity update"
@@ -368,4 +420,6 @@ let () =
         ; ("only when the directory accepts it", `Quick, test_can_sign_next) ]
       )
     ; ("repo", [("importing an older copy", `Quick, test_import)])
-    ; ("handles", [("changing", `Quick, test_handles)]) ]
+    ; ( "handles"
+      , [ ("changing", `Quick, test_handles)
+        ; ("saved despite errors", `Quick, test_saved_despite_errors) ] ) ]

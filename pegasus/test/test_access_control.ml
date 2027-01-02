@@ -141,6 +141,14 @@ let deactivate db auth =
     ~headers:[("Content-Type", "application/json")]
     Api.Server.DeactivateAccount.handler
 
+let upload ?(body = "blob") ?(mimetype = Some "text/plain") db auth =
+  call db auth `POST "com.atproto.repo.uploadBlob" ~body
+    ~headers:
+      (List.map
+         (fun mimetype -> ("Content-Type", mimetype))
+         (Option.to_list mimetype) )
+    Api.Repo.UploadBlob.handler
+
 let get_service_auth db auth query =
   call db auth `GET
     ("com.atproto.server.getServiceAuth?aud=" ^ Env.did ^ query)
@@ -206,6 +214,30 @@ let test_protected_methods db =
     ; "com.atproto.space.notifyRepoUpdate"
     ; "com.atproto.space.notifyCredentialsRevoked"
     ; "com.atproto.space.NOTIFYREPOUPDATE" ]
+
+(* what an app can upload depends on the type that it says, or on what's in the file *)
+let test_upload_scopes db =
+  Util.mkfile_p (Util.Constants.user_db_filepath did) ~perm:0o644 ;
+  let%lwt us = User_store.connect ~create:true did in
+  let png = "\x89PNG\r\n\x1a\n" in
+  Lwt_list.iteri_s
+    (fun i (what, mimetype, start, expected) ->
+      let body = Printf.sprintf "%s%d" start i in
+      let%lwt status, answer =
+        upload db (App "atproto blob:image/*") ~body ~mimetype
+      in
+      check int (what ^ answer) expected status ;
+      check bool what (expected <> 200)
+        (Util.str_contains ~affix:"InsufficientScope" answer) ;
+      let%lwt stored =
+        User_store.get_blob us (Cid.create Raw (Bytes.of_string body))
+      in
+      check bool (what ^ "stored") (expected = 200) (Option.is_some stored) ;
+      Lwt.return_unit )
+    [ ("image: ", Some "image/png", png, 200)
+    ; ("something else: ", Some "video/mp4", png, 401)
+    ; ("no type, image: ", None, png, 200)
+    ; ("no type, something else: ", None, "text", 401) ]
 
 let test_deactivate_scope db =
   let%lwt () =
@@ -892,6 +924,7 @@ let () =
           , with_db test_protected_methods ) ] )
     ; ( "scopes"
       , [ ("deactivateAccount", `Quick, with_db test_deactivate_scope)
+        ; ("uploadBlob", `Quick, with_db test_upload_scopes)
         ; ("preferences", `Quick, with_db test_preferences_scope)
         ; ( "account actions aren't available to apps"
           , `Quick

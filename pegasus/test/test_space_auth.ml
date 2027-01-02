@@ -329,6 +329,19 @@ let verify_attestation ?(key = p256 app_key) ?(space = space)
        ~get_signing_key:(fun ~skip_cache:_ ~kid:_ ~alg:_ _ ->
          Lwt.return_ok (multikey key) ) )
 
+(* whether a token is accepted as each kind, whoever signed it *)
+let is_accepted (kind : Token.kind) token =
+  let signed_by key =
+    match kind with
+    | Credential ->
+        Result.is_ok (verify_credential ~key token)
+    | Delegation ->
+        Result.is_ok (verify_delegation ~key token)
+    | Client_attestation ->
+        Result.is_ok (verify_attestation ~key token)
+  in
+  List.exists signed_by [signing_key; account_key; p256 app_key]
+
 let delegation () =
   Token.create_delegation ~did:alice ~space ~signing_key:account_key
   |> Result.get_ok
@@ -517,6 +530,65 @@ let split token =
   | _ ->
       fail "malformed token"
 
+(* each signature has a second form that's just as valid. this gives the one that
+   isn't used by atproto, whichever it was given *)
+let with_high_s order token =
+  let header, payload, signature = split token in
+  let raw = Bytes.of_string (Jwt.b64_decode signature) in
+  let s =
+    Bytes.fold_left
+      (fun acc c -> Z.((acc * ~$256) + ~$(Char.code c)))
+      Z.zero (Bytes.sub raw 32 32)
+  in
+  let s = Z.max s (Z.sub order s) in
+  let high_s =
+    Bytes.sub_string raw 0 32
+    ^ String.init 32 (fun i ->
+        Char.chr
+          Z.(to_int (logand (shift_right s (Int.mul 8 (Int.sub 31 i))) ~$255)) )
+  in
+  String.concat "." [header; payload; Jwt.b64_encode high_s]
+
+let p256_order =
+  Z.of_string
+    "0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551"
+
+let k256_order =
+  Z.of_string
+    "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141"
+
+(* accounts sign with a low s, but apps may use a library that doesn't *)
+let test_signature_forms () =
+  let p256_token kind = sign ~kind (claims_for kind) in
+  let attestation = p256_token Client_attestation in
+  check bool "attestation" true (is_accepted Client_attestation attestation) ;
+  check bool "attestation with a high s" true
+    (is_accepted Client_attestation (with_high_s p256_order attestation)) ;
+  let k256_attestation =
+    let typ = Token.typ Client_attestation in
+    Jwt.sign_jwt ~typ ~kid:"1" ~signing_key
+      (`Assoc (claims_for Client_attestation))
+  in
+  check bool "k256 attestation" true
+    (is_accepted Client_attestation k256_attestation) ;
+  check bool "k256 attestation with a high s" true
+    (is_accepted Client_attestation (with_high_s k256_order k256_attestation)) ;
+  check bool "others with a high s" false
+    (Result.is_ok
+       (Jwt.verify_jwt
+          (with_high_s k256_order k256_attestation)
+          ~pubkey:(Kleidos.derive_pubkey signing_key) ) ) ;
+  let delegation = p256_token Delegation in
+  check bool "delegation" true (is_accepted Delegation delegation) ;
+  check bool "delegation with a high s" false
+    (is_accepted Delegation (with_high_s p256_order delegation)) ;
+  check bool "credential with a high s" false
+    (is_accepted Credential (with_high_s k256_order (credential ()))) ;
+  let p256_credential = credential ~signing_key:account_key () in
+  check bool "p256 credential" true (is_accepted Credential p256_credential) ;
+  check bool "p256 credential with a high s" false
+    (is_accepted Credential (with_high_s p256_order p256_credential))
+
 let test_token_forgery () =
   let token = credential () in
   let header, payload, signature = split token in
@@ -571,4 +643,5 @@ let () =
     ; ( "tokens"
       , [ ("round trip", `Quick, test_tokens)
         ; ("reuse", `Quick, test_token_reuse)
+        ; ("signature forms", `Quick, test_signature_forms)
         ; ("forgery", `Quick, test_token_forgery) ] ) ]

@@ -140,6 +140,26 @@ let test_tokens db =
   check answer "new refresh" (200, "") result ;
   Lwt.return_unit
 
+(* the account seems to have been created later than now *)
+let test_tokens_after_clock_change db =
+  let set_created_at ms =
+    execute db (Printf.sprintf "UPDATE actors SET created_at = %d" ms)
+  in
+  let%lwt () = set_created_at (Util.Time.now_ms () + Util.Time.hour) in
+  let access, refresh_token = Jwt.generate_jwt did in
+  let%lwt result = get_session db access in
+  check answer "access" (200, "") result ;
+  let%lwt result = refresh db refresh_token in
+  check answer "refresh" (200, "") result ;
+  (* an account that's as old as the token *)
+  let now = Util.Time.now_s () in
+  let%lwt () = set_created_at ((now * 1000) + 999) in
+  let%lwt result = get_session db (fst (tokens_from now)) in
+  check answer "same second" (200, "") result ;
+  let%lwt result = get_session db (fst (tokens_from (now - 1))) in
+  check answer "second before" expired result ;
+  Lwt.return_unit
+
 (* keeps its cookie like a browser. copies of it are separate *)
 type browser = {mutable cookie: string option}
 
@@ -336,6 +356,53 @@ let status_and_location response =
   ( get_status response
   , Option.value ~default:"" (Dream.header response "Location") )
 
+let forms =
+  let open Api.Account_ in
+  [ ("account form", Index.post_handler)
+  ; ("security form", Security.Index.post_handler)
+  ; ("permissions form", Permissions.post_handler)
+  ; ("identity form", Identity.post_handler) ]
+
+(* what the scripts of the security page ask for, with what they send *)
+let scripts =
+  let open Api.Account_ in
+  let open Security in
+  [ ("passkeys", `GET, Passkeys.list_handler, "")
+  ; ("new passkey", `GET, Passkeys.register_options_handler, "")
+  ; ( "add passkey"
+    , `POST
+    , Passkeys.register_verify_handler
+    , {|{"challenge":"","response":"","name":""}|} )
+  ; ("rename passkey", `POST, Passkeys.rename_handler, {|{"name":"a"}|})
+  ; ("delete passkey", `DELETE, Passkeys.delete_handler, "")
+  ; ("backup codes", `GET, Security_backup_codes.count_handler, "")
+  ; ("new backup codes", `POST, Security_backup_codes.regenerate_handler, "")
+  ; ("new code", `GET, Security_totp.setup_handler, "")
+  ; ("add code", `POST, Security_totp.verify_handler, {|{"code":"000000"}|})
+  ; ("delete code", `POST, Security_totp.disable_handler, "")
+  ; ("keys", `GET, Security_keys.list_handler, "")
+  ; ("new key", `POST, Security_keys.setup_handler, {|{"name":"a"}|})
+  ; ("add key", `POST, Security_keys.verify_handler, {|{"code":"000000"}|})
+  ; ( "resync key"
+    , `POST
+    , Security_keys.resync_handler
+    , {|{"code1":"000000","code2":"000000"}|} )
+  ; ("delete key", `DELETE, Security_keys.delete_handler, "") ]
+
+(* the page that a script is on is for this account *)
+let run_script ?page_did ?meanwhile db (_, method_, handler, body) browser =
+  let target =
+    "/7"
+    ^ Option.fold ~none:""
+        ~some:(fun did -> "?did=" ^ Uri.pct_encode did)
+        page_did
+  in
+  visit db browser ~method_ ~target ~content_type:"application/json" ~body
+    ?meanwhile (fun {req; db} ->
+      Dream.router
+        [Dream.any "/:id" (fun req -> handler ({req; db} : Xrpc.init))]
+        req )
+
 (* the token in a page's forms *)
 let get_form_token db browser =
   let token = ref "" in
@@ -345,6 +412,263 @@ let get_form_token db browser =
         Dream.empty `OK )
   in
   Lwt.return !token
+
+let is_deactivated db did =
+  Data_store.get_actor_by_identifier did db
+  |> Lwt.map (fun actor -> (Option.get actor).Data_store.Types.deactivated_at)
+  |> Lwt.map Option.is_some
+
+let check_shows_error name response =
+  let%lwt body = Dream.body response in
+  check bool (name ^ " says why") true
+    (Util.str_contains ~affix:Session.wrong_page_error body) ;
+  Lwt.return_unit
+
+(* pages that are still open while the browser goes on with another account, because
+   theirs is gone or someone switched in another tab *)
+let test_pages_of_other_accounts db =
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser other_did in
+  let%lwt () = sign_in db browser did in
+  let%lwt token = get_form_token db browser in
+  let switched = copy browser in
+  let%lwt () = sign_in db switched other_did in
+  let send browser ?page_did ?(fields = []) handler =
+    let page_did =
+      Option.fold ~none:[] ~some:(fun did -> [("did", did)]) page_did
+    in
+    visit db browser ~method_:`POST handler
+      ~fields:((("dream.csrf", token) :: page_did) @ fields)
+  in
+  let check_refused name browser =
+    Lwt_list.iter_s
+      (fun (page, page_did) ->
+        let name = name ^ ", " ^ page ^ ": " in
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun (form, handler) ->
+              let%lwt response =
+                send (copy browser) handler ?page_did
+                  ~fields:
+                    [("action", "deactivate"); ("action", "enable_email_2fa")]
+              in
+              check (pair int string) (name ^ form)
+                ( match form with
+                | "security form" ->
+                    (303, "/account/security?wrong_page=1")
+                | "permissions form" ->
+                    (303, "/account/permissions?wrong_page=1")
+                | _ ->
+                    (409, "") )
+                (status_and_location response) ;
+              if form = "account form" then
+                check_shows_error (name ^ form) response
+              else Lwt.return_unit )
+            forms
+        in
+        Lwt_list.iter_s
+          (fun ((script, _, _, _) as request) ->
+            let%lwt response = run_script db request (copy browser) ?page_did in
+            check int (name ^ script) 401 (get_status response) ;
+            Lwt.return_unit )
+          scripts )
+      [("page of the first", Some did); ("older page", None)]
+  in
+  let%lwt () = check_refused "switched" switched in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, handler) ->
+        let%lwt response =
+          visit db switched ~target:"/account?wrong_page=1" handler
+        in
+        check_shows_error name response )
+      Api.Account_.
+        [ ("account", Index.get_handler)
+        ; ("security", Security.Index.get_handler)
+        ; ("permissions", Permissions.get_handler) ]
+  in
+  let%lwt () = Data_store.delete_actor did db in
+  let%lwt () = check_refused "deleted" browser in
+  let%lwt () = check_accounts db browser "page" (Some other_did, [other_did]) in
+  let%lwt () = check_refused "deleted, after another page" browser in
+  let%lwt result = is_deactivated db other_did in
+  check bool "nothing has changed" false result ;
+  let%lwt result = Two_factor.is_2fa_enabled ~did:other_did db in
+  check bool "here either" false result ;
+  (* and with a page of its own *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun ((name, _, _, _) as script) ->
+        let%lwt response = run_script db script browser ~page_did:other_did in
+        let status = get_status response in
+        check bool name true (status <> 401 && status < 500) ;
+        Lwt.return_unit )
+      scripts
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, action, expected) ->
+        let%lwt response =
+          send browser (List.assoc name forms) ~page_did:other_did
+            ~fields:[("action", action)]
+        in
+        check (pair int string) name expected (status_and_location response) ;
+        Lwt.return_unit )
+      [ ("permissions form", "", (303, "/account/permissions"))
+      ; ("identity form", "", (400, ""))
+      ; ( "security form"
+        , "enable_email_2fa"
+        , (303, "/account/security?success=Email+2FA+enabled%21") )
+      ; ("account form", "deactivate", (303, "/account/login")) ]
+  in
+  let%lwt result = is_deactivated db other_did in
+  check bool "deactivated" true result ;
+  Lwt.return_unit
+
+(* signs out only of the account that's deleted *)
+let test_deleting_on_the_page db =
+  let browser = new_browser () in
+  let%lwt () = sign_in db browser other_did in
+  let%lwt () = sign_in db browser did in
+  let%lwt form_token = get_form_token db browser in
+  let%lwt code =
+    Auth_code.create ~purpose:Delete_account ~did ~ttl_ms:Util.Time.hour db
+  in
+  let delete browser token =
+    visit db browser ~method_:`POST Api.Account_.Index.post_handler
+      ~fields:
+        [ ("dream.csrf", form_token)
+        ; ("did", did)
+        ; ("action", "confirm_delete")
+        ; ("token", token) ]
+  in
+  let%lwt _ = delete browser "wrong" in
+  let%lwt () =
+    check_accounts db browser "wrong code" (Some did, [did; other_did])
+  in
+  let%lwt response = delete browser code in
+  check (pair int string) "deleted" (303, "/account/login")
+    (status_and_location response) ;
+  check_accounts db browser "the other one" (Some other_did, [other_did])
+
+(* the same for apps. a body can take as long as it wants to arrive *)
+let test_late_api_requests db =
+  let service = "did:web:service.invalid" in
+  Ttl_cache.String_cache.set Id_resolver.Did.cache service
+    ( Id_resolver.Did.Document.of_yojson
+        (`Assoc
+           [ ("id", `String service)
+           ; ( "service"
+             , `List
+                 [ `Assoc
+                     [ ("id", `String "#service")
+                     ; ("type", `String "Service")
+                     ; ("serviceEndpoint", `String "https://service.invalid") ]
+                 ] ) ] )
+    |> Result.get_ok ) ;
+  let send ~token ?(headers = []) ~meanwhile (nsid, content_type, body, handler)
+      =
+    let req =
+      Dream.request ~method_:`POST ~target:("/xrpc/" ^ nsid)
+        ~headers:
+          ( [ ("Authorization", "Bearer " ^ token)
+            ; ("Content-Type", content_type) ]
+          @ headers )
+        ""
+    in
+    set_late_body req body meanwhile ;
+    let%lwt response = handler ({req; db} : Xrpc.init) in
+    read response
+  in
+  let json = "application/json" in
+  let requests =
+    [ ( "app.bsky.actor.putPreferences"
+      , json
+      , {|{"preferences": []}|}
+      , Api.Proxy.AppBskyActorPutPreferences.handler )
+    ; ( "com.atproto.repo.uploadBlob"
+      , "text/plain"
+      , "a file"
+      , Api.Repo.UploadBlob.handler )
+    ; ( "com.atproto.server.createInviteCode"
+      , json
+      , {|{"useCount": 1}|}
+      , Xrpc.handler ~auth:Authorization (fun {req; _} ->
+            let%lwt _ = Xrpc.parse_body req Result.ok in
+            Dream.empty `OK ) ) ]
+  in
+  let passed_on =
+    ( "com.example.call"
+    , json
+    , "{}"
+    , fun ({req; db} : Xrpc.init) -> Xrpc.service_proxy_handler db req )
+  in
+  let headers = [("atproto-proxy", service ^ "#service")] in
+  let token () = fst (Jwt.generate_jwt did) in
+  let name (nsid, _, _, _) = nsid in
+  let nothing () = Lwt.return_unit in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun request ->
+        let%lwt result = send ~token:(token ()) request ~meanwhile:nothing in
+        check answer (name request) (200, "") result ;
+        Lwt.return_unit )
+      requests
+  in
+  (* the service isn't there, but was asked *)
+  let%lwt result =
+    send ~token:(token ()) ~headers passed_on ~meanwhile:nothing
+  in
+  check bool "passed on" true (result <> expired) ;
+  let check_refused what what_happens =
+    Lwt_list.iter_s
+      (fun (request, headers) ->
+        let token = token () in
+        let%lwt works = get_session db token in
+        check answer "signed in" (200, "") works ;
+        let%lwt result = send ~token ~headers request ~meanwhile:what_happens in
+        check answer (what ^ ": " ^ name request) expired result ;
+        Lwt.return_unit )
+      ((passed_on, headers) :: List.map (fun request -> (request, [])) requests)
+  in
+  let%lwt () =
+    check_refused "created again" (fun () ->
+        let%lwt () = Data_store.delete_actor did db in
+        create_again db )
+  in
+  let%lwt () =
+    check_refused "signed out everywhere" (fun () ->
+        Data_store.end_sessions ~did db )
+  in
+  let%lwt () =
+    let request = List.hd requests in
+    let%lwt result =
+      send ~token:(token ()) request ~meanwhile:(fun () ->
+          Data_store.delete_actor did db )
+    in
+    check answer "deleted" expired result ;
+    create_again db
+  in
+  (* from the website *)
+  let%lwt () =
+    let browser = new_browser () in
+    let%lwt () = sign_in db browser did in
+    let%lwt response =
+      visit db browser ~method_:`POST ~content_type:json ~body:"{}"
+        ~meanwhile:(fun () -> Data_store.end_sessions ~did db)
+        (Xrpc.handler ~auth:Session (fun {req; _} ->
+             let%lwt _ = Xrpc.parse_body req Result.ok in
+             Dream.empty `OK ) )
+    in
+    let%lwt result = read response in
+    check answer "from the website" expired result ;
+    Lwt.return_unit
+  in
+  (* nothing of it was saved *)
+  let%lwt us = User_store.connect did in
+  let%lwt blobs = User_store.count_blobs us in
+  check int "only the first file" 1 blobs ;
+  Lwt.return_unit
 
 (* the database *)
 
@@ -508,6 +832,8 @@ let changed =
   page_message "success"
     "Password updated. All other browsers and apps were signed out."
 
+let incorrect = page_message "error" "Incorrect current password."
+
 let test_password_on_the_page ~forget db =
   check_password_change ~forget db
     ~stays:(Some did, [did; other_did])
@@ -590,17 +916,404 @@ let test_refused_passwords db =
   check counts "apps and codes" [1; 1; 1; 1] result ;
   check_accounts db browser "browser" (Some did, [did])
 
+(* only one of two can be right about the current password *)
+let test_passwords_at_once db =
+  let sign_in () =
+    let browser = new_browser () in
+    let%lwt () = sign_in db browser did in
+    let%lwt token = get_form_token db browser in
+    Lwt.return (browser, token)
+  in
+  let%lwt first, first_token = sign_in () in
+  let%lwt second, second_token = sign_in () in
+  let%lwt results =
+    Lwt.both
+      (send_password db ~token:first_token first "the first one")
+      (send_password db ~token:second_token second "the second one")
+  in
+  let winner, loser, password, other_result =
+    if fst results = changed then (first, second, "the first one", snd results)
+    else (second, first, "the second one", fst results)
+  in
+  (* it depends on how far the other one was *)
+  check bool "only one" true
+    (List.mem other_result [incorrect; (303, "/account/login")]) ;
+  let%lwt result = can_log_in db password in
+  check bool "has the password" true result ;
+  let%lwt () = check_accounts db winner "stays" (Some did, [did]) in
+  let%lwt () = check_accounts db loser "is signed out" (None, []) in
+  let%lwt {password_hash= current_hash; _} = get_actor db in
+  let%lwt results =
+    Lwt_list.map_p
+      (fun password ->
+        Data_store.change_password ~did ~current_hash ~password db )
+      ["the third one"; "the fourth one"]
+  in
+  check (list bool) "both were right at first" [true; false]
+    (List.map Option.is_some results) ;
+  let%lwt result = can_log_in db "the third one" in
+  check bool "the one that worked" true result ;
+  let%lwt {sessions_since; _} = get_actor db in
+  check (option int) "what new sign-ins need" (Some sessions_since)
+    (List.hd results) ;
+  Lwt.return_unit
+
+(* what was started with the old password can't be finished *)
+let test_unfinished_sign_ins db =
+  let browser = new_browser () in
+  let%lwt csrf_token = get_form_token db browser in
+  let%lwt pending = Two_factor.create_pending_session ~did db in
+  let%lwt actor = get_actor db in
+  let%lwt () = add_sessions db did in
+  let%lwt () = add_sessions db other_did in
+  let use_code did =
+    let now = Util.Time.now_ms () in
+    Oauth.Queries.insert_oauth_token_for_code db ~code:did
+      { session_id= did ^ "new"
+      ; refresh_token= did ^ "new"
+      ; client_id= "client"
+      ; did
+      ; dpop_jkt= "jkt"
+      ; client_auth= None
+      ; scope= "atproto"
+      ; created_at= now
+      ; last_refreshed_at= now
+      ; session_expires_at= now + Util.Time.hour
+      ; expires_at= now + Util.Time.hour
+      ; last_ip= ""
+      ; last_user_agent= None }
+  in
+  let%lwt () = Data_store.update_password ~did ~password:"a new password" db in
+  let%lwt response =
+    visit db browser ~method_:`POST Api.Account_.Login.post_handler
+      ~fields:
+        [ ("dream.csrf", csrf_token)
+        ; ("pending_2fa_token", pending)
+        ; ("two_fa_code", "000000") ]
+  in
+  check int "second factor" 401 (get_status response) ;
+  let%lwt result =
+    Two_factor.delete_pending_session ~session_token:pending db
+  in
+  check bool "nothing is pending" false result ;
+  let%lwt result = Auth.is_up_to_date actor db in
+  check bool "was looked up before" false result ;
+  let%lwt _ =
+    visit db browser ~method_:`POST (fun {req; _} ->
+        let%lwt () = Session.log_in_did req did ~since:actor.sessions_since in
+        Dream.empty `OK )
+  in
+  let%lwt () = check_accounts db browser "too late" (None, []) in
+  let%lwt result = use_code did in
+  check bool "an app's code" false result ;
+  let%lwt result = use_code other_did in
+  check bool "for another account" true result ;
+  let%lwt result = get_counts db did in
+  check counts "nothing is saved" [0; 0; 0; 0] result ;
+  let%lwt result = get_counts db other_did in
+  check counts "but it is there" [2; 1; 1; 1] result ;
+  Lwt.return_unit
+
+(* like [did], with its password *)
+let copy_account ~did:copy ~password_hash db =
+  execute db
+    (Printf.sprintf
+       {|CREATE TABLE copied AS SELECT * FROM actors WHERE did = '%s';
+         UPDATE copied SET id = NULL, did = '%s', handle = '%s', email = '%s',
+           password_hash = '%s';
+         INSERT INTO actors SELECT * FROM copied;
+         DROP TABLE copied|}
+       did copy
+       (List.nth (String.split_on_char ':' copy) 2 ^ ".invalid")
+       (List.nth (String.split_on_char ':' copy) 2 ^ "@example.invalid")
+       password_hash )
+
+(* what an app wants, shown to the owner of the account *)
+let add_app_request ~did db id =
+  let now = Util.Time.now_ms () in
+  let expires_at = now + Util.Time.hour in
+  let%lwt () =
+    Oauth.Queries.insert_par_request db
+      { request_id= id
+      ; client_id= "client"
+      ; request_data=
+          Yojson.Safe.to_string
+            (`Assoc
+               (List.map
+                  (fun (key, value) -> (key, `String value))
+                  [ ("client_id", "client")
+                  ; ("response_type", "code")
+                  ; ("redirect_uri", "https://client.invalid/callback")
+                  ; ("scope", "atproto")
+                  ; ("state", "test")
+                  ; ("code_challenge", "")
+                  ; ("code_challenge_method", "S256") ] ) )
+      ; dpop_jkt= None
+      ; client_auth= None
+      ; expires_at
+      ; created_at= now }
+  in
+  Oauth.Queries.insert_auth_code db
+    { code= id
+    ; request_id= id
+    ; authorized_by= None
+    ; authorized_at= None
+    ; authorized_ip= None
+    ; authorized_user_agent= None
+    ; scope= Some "atproto"
+    ; shown_to= Some did
+    ; expires_at
+    ; used= false }
+
+(* a new password at every point of requests that someone started with the old one, or
+   while they were still signed in. in the end they aren't signed in *)
+let test_new_password_meanwhile db =
+  let hash password = Bcrypt.(hash ~count:4 password |> string_of_hash) in
+  let password_hash = hash "test-only" in
+  let count = ref 0 in
+  let create_account ?secret () =
+    incr count ;
+    let did = Printf.sprintf "did:plc:meanwhile%d" !count in
+    let%lwt () = copy_account ~did ~password_hash db in
+    let%lwt () =
+      match secret with
+      | Some secret ->
+          let%lwt () = Totp.create_secret ~did ~secret db in
+          Totp.verify_and_enable ~did ~code:(Totp.generate_code ~secret) db
+          |> Lwt.map Result.get_ok
+      | None ->
+          Lwt.return_unit
+    in
+    Lwt.return did
+  in
+  (* returns what's left to do after the change *)
+  let try_ ?secret name ~prepare ~check:check_result =
+    let dids = Hashtbl.create 10 in
+    let%lwt requests =
+      Meanwhile.start_all !db_path ~prepare:(fun uses ->
+          let%lwt did = create_account ?secret () in
+          Hashtbl.replace dids uses did ;
+          prepare did )
+    in
+    check bool (name ^ " was stopped") true (List.length requests > 3) ;
+    let finish ({uses; is_answered; go_on} : _ Meanwhile.stopped) =
+      let did = Hashtbl.find dids uses in
+      let name = Printf.sprintf "%s, %d" name uses in
+      let%lwt result = go_on () in
+      if is_answered then check bool (name ^ " works") true (result <> None) ;
+      let%lwt () =
+        match result with
+        | Some result ->
+            check_result name result
+        | None ->
+            Lwt.return_unit
+      in
+      let%lwt result = get_counts db did in
+      check counts (name ^ ": nothing is left") [0; 0; 0; 0] result ;
+      Lwt.return_unit
+    in
+    Lwt.return (fun () -> Lwt_list.iter_s finish requests)
+  in
+  let post ?token ?(body = "") handler db =
+    let headers =
+      ("Content-Type", "application/json")
+      :: Option.fold token ~none:[] ~some:(fun token ->
+          [("Authorization", "Bearer " ^ token)] )
+    in
+    let%lwt response =
+      handler ({req= Dream.request ~method_:`POST ~headers body; db} : Xrpc.init)
+    in
+    let%lwt body = Dream.body response in
+    Lwt.return
+      ( match get_status response with
+      | 200 ->
+          Some
+            Yojson.Safe.(
+              from_string body |> Util.member "accessJwt" |> Util.to_string )
+      | _ ->
+          None )
+  in
+  let check_token name token =
+    let%lwt result = get_session db token in
+    check answer (name ^ ": token") expired result ;
+    Lwt.return_unit
+  in
+  let check_browser name browser =
+    check_accounts db browser (name ^ ": browser") (None, [])
+  in
+  let create_session ?code did =
+    let fields =
+      [("identifier", `String did); ("password", `String "test-only")]
+      @ Option.fold code ~none:[] ~some:(fun code ->
+          [("authFactorToken", `String code)] )
+    in
+    post Api.Server.CreateSession.handler
+      ~body:(Yojson.Safe.to_string (`Assoc fields))
+  in
+  let log_in fields =
+    let browser = new_browser () in
+    let%lwt token = get_form_token db browser in
+    Lwt.return (fun db ->
+        let%lwt response =
+          visit db browser ~method_:`POST Api.Account_.Login.post_handler
+            ~fields:(("dream.csrf", token) :: fields)
+        in
+        Lwt.return
+          ( if List.mem (get_status response) [200; 303] then Some browser
+            else None ) )
+  in
+  let allow_app did =
+    let browser = new_browser () in
+    let%lwt () = sign_in db browser did in
+    let%lwt token = get_form_token db browser in
+    let%lwt () = add_app_request ~did db did in
+    Lwt.return (fun db ->
+        let%lwt response =
+          visit db browser ~method_:`POST Api.Oauth_.Authorize.post_handler
+            ~fields:
+              [ ("dream.csrf", token)
+              ; ("action", "allow")
+              ; ("code", did)
+              ; ("request_uri", Oauth.Constants.request_uri_prefix ^ did)
+              ; ("did", did) ]
+        in
+        let is_allowed =
+          Dream.header response "Location"
+          |> Option.fold ~none:false
+               ~some:(String.starts_with ~prefix:"https://client.invalid/")
+        in
+        Lwt.return (if is_allowed then Some () else None) )
+  in
+  let secret = Totp.generate_secret () in
+  let%lwt finish =
+    Lwt_list.map_s
+      (fun start -> start ())
+      [ (fun () ->
+          try_ "password session" ~check:check_token ~prepare:(fun did ->
+              Lwt.return (create_session did) ) )
+      ; (fun () ->
+          try_ "password session with a code" ~secret ~check:check_token
+            ~prepare:(fun did ->
+              Lwt.return (create_session did ~code:(Totp.generate_code ~secret)) ) )
+      ; (fun () ->
+          try_ "refreshing" ~check:check_token ~prepare:(fun did ->
+              let _, token = Jwt.generate_jwt did in
+              Lwt.return (post ~token Api.Server.RefreshSession.handler) ) )
+      ; (fun () ->
+          try_ "website" ~check:check_browser ~prepare:(fun did ->
+              log_in [("identifier", did); ("password", "test-only")] ) )
+      ; (fun () ->
+          try_ "website, first step" ~secret ~check:check_browser
+            ~prepare:(fun did ->
+              log_in [("identifier", did); ("password", "test-only")] ) )
+      ; (fun () ->
+          try_ "website, second step" ~secret ~check:check_browser
+            ~prepare:(fun did ->
+              let%lwt token = Two_factor.create_pending_session ~did db in
+              log_in
+                [ ("pending_2fa_token", token)
+                ; ("two_fa_code", Totp.generate_code ~secret) ] ) )
+      ; (fun () ->
+          try_ "allowing an app" ~prepare:allow_app ~check:(fun _ () ->
+              Lwt.return_unit ) ) ]
+  in
+  (* what they get from now on would work, if they weren't stopped from getting it *)
+  let%lwt since = Meanwhile.wait_for_second () in
+  let%lwt () =
+    execute db
+      (Printf.sprintf
+         "UPDATE actors SET password_hash = '%s', signed_out_at = %d"
+         (hash "a new password") since )
+  in
+  Lwt_list.iter_s (fun finish -> finish ()) finish
+
+(* a database from before this migration *)
+let test_migration () =
+  let path = Filename.temp_file "pegasus-sessions-test" ".db" in
+  Lwt_main.run
+    (let%lwt db =
+       Util.Sqlite.connect ~create:true (Uri.of_string ("sqlite3://" ^ path))
+     in
+     let%lwt () = Migrations.run_migrations Data_store db in
+     (* like it was before *)
+     let%lwt () =
+       execute db
+         {|DROP TRIGGER delete_sessions;
+           DROP TRIGGER delete_earlier_sessions;
+           ALTER TABLE actors DROP COLUMN has_older_cookies;
+           DELETE FROM schema_migrations WHERE name = 'account_sessions';|}
+     in
+     let created_at = Util.Time.now_ms () - Util.Time.day in
+     let add_account ?(created_at = created_at) did =
+       execute db
+         (Printf.sprintf
+            {|INSERT INTO actors
+                (did, handle, email, password_hash, signing_key, preferences, created_at)
+              VALUES ('%s', '%s.invalid', '%s@example.invalid', '', '', '[]', %d)|}
+            did did did created_at )
+     in
+     let%lwt () = add_account "old" in
+     let%lwt () = add_account "returned" in
+     (* the clock was wrong when it was created *)
+     let%lwt () =
+       add_account "future" ~created_at:(created_at + (2 * Util.Time.day))
+     in
+     let%lwt () = add_sessions db "old" ~created_at in
+     let%lwt () =
+       add_sessions db "old" ~created_at:(created_at + 1) ~name:"2"
+     in
+     let%lwt () = add_sessions db "returned" ~created_at:(created_at - 1) in
+     let%lwt () = add_sessions db "deleted" ~created_at in
+     let%lwt () = add_sessions db "future" ~created_at in
+     let%lwt () = Migrations.run_migrations Data_store db in
+     let count did = get_counts db did |> Lwt.map List.hd in
+     let%lwt result = count "old" in
+     check int "sessions that go on" 2 result ;
+     let%lwt result = count "returned" in
+     check int "from before the account was created" 0 result ;
+     let%lwt result = count "deleted" in
+     check int "of a deleted account" 0 result ;
+     let%lwt result = count "future" in
+     check int "from before a wrong clock was set" 1 result ;
+     let%lwt () = create_account db in
+     (* the server went back to an older version for a while *)
+     let%lwt () = add_account "new" in
+     let%lwt result =
+       Data_store.get_session_starts ["old"; did; "nobody"; "new"] db
+     in
+     check
+       (list (pair string bool))
+       "accounts that can have older cookies"
+       [(did, false); ("new", true); ("old", true)]
+       ( List.map (fun (did, (_, has_older)) -> (did, has_older)) result
+       |> List.sort compare ) ;
+     let%lwt result = Data_store.get_session_starts [] db in
+     check int "no accounts" 0 (List.length result) ;
+     let%lwt () = Util.Sqlite.close db in
+     List.iter
+       (fun suffix -> try Sys.remove (path ^ suffix) with Sys_error _ -> ())
+       [""; "-wal"; "-shm"] ;
+     Lwt.return_unit )
+
 let () =
   Mirage_crypto_rng_unix.use_default () ;
   let case name f = test_case name `Quick (with_db f) in
   run "account sessions"
-    [ ("tokens", [case "deleted account" test_tokens])
+    [ ( "tokens"
+      , [ case "deleted account" test_tokens
+        ; case "clock" test_tokens_after_clock_change ] )
     ; ( "website"
       , [ case "deleted account" (with_and_without_memory test_cookie)
         ; case "older cookie" (with_and_without_memory test_older_cookie)
         ; case "ending sessions" (with_and_without_memory test_ending_sessions)
-        ] )
+        ; case "pages of other accounts" test_pages_of_other_accounts
+        ; case "deleting on the page" test_deleting_on_the_page
+        ; case "late requests of apps" test_late_api_requests ] )
     ; ( "new password"
       , [ case "on the page" (test_password_on_the_page ~forget:ignore)
         ; case "with a code" test_password_reset
-        ; case "refused" test_refused_passwords ] ) ]
+        ; case "refused" test_refused_passwords
+        ; case "two at once" test_passwords_at_once
+        ; case "unfinished sign-ins" test_unfinished_sign_ins
+        ; case "at every step of a request" test_new_password_meanwhile ] )
+    ; ("database", [test_case "migration" `Quick test_migration]) ]

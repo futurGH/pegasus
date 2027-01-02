@@ -136,6 +136,23 @@ let test_files port =
       Lwt.return_unit )
     encodings
 
+let open_files () = Array.length (Sys.readdir "/dev/fd")
+
+(* nothing stays open after [f] *)
+let check_open_files f =
+  let before = open_files () in
+  let%lwt () = f () in
+  let rec wait remaining =
+    if open_files () > before && remaining > 0 then
+      let%lwt () = Lwt_unix.sleep 0.01 in
+      wait (remaining - 1)
+    else Lwt.return_unit
+  in
+  let%lwt () = wait 200 in
+  check int "files left open" 0 (max 0 (open_files () - before)) ;
+  check int "turns" 0 (List.length Incoming_file.turns.running) ;
+  Lwt.return_unit
+
 (* the start of a car file with a block of 2 MB, which is never complete *)
 let car size =
   let header =
@@ -255,6 +272,214 @@ let test_passed_on port =
       Lwt.return_unit )
     encodings
 
+(* a service that answers before it has all of the body, or not at all. [after] is what it
+   does once it has read the headers *)
+let with_impatient_service after f =
+  let port = free_port () in
+  let%lwt server =
+    Lwt_io.establish_server_with_client_socket
+      (ADDR_INET (Unix.inet_addr_loopback, port))
+      (fun _ socket ->
+        let input = Lwt_io.of_fd ~mode:Input ~close:Lwt.return socket in
+        let rec read_head () =
+          match%lwt Lwt_io.read_line input with
+          | "" ->
+              Lwt.return_unit
+          | _ ->
+              read_head ()
+        in
+        let%lwt () = read_head () in
+        try%lwt after socket with Unix.Unix_error _ -> Lwt.return_unit )
+  in
+  let name = "did:web:impatient.invalid" in
+  add_service name port ;
+  let%lwt () = f name in
+  Lwt_io.shutdown_server server
+
+let test_early_answers port =
+  let limit = 5 * 1024 * 1024 in
+  let answer =
+    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nlate"
+  in
+  let write socket =
+    Lwt_unix.write_string socket answer 0 (String.length answer)
+    |> Lwt.map ignore
+  in
+  let buffer = Bytes.create 65_536 in
+  let rec read_rest socket =
+    match%lwt Lwt_unix.read socket buffer 0 65_536 with
+    | 0 ->
+        Lwt.return_unit
+    | _ ->
+        read_rest socket
+  in
+  let check_answer name expected after =
+    check_open_files (fun () ->
+        with_impatient_service after (fun service ->
+            let%lwt response =
+              send port "POST" "app.example.upload" (content limit)
+                ~headers:["atproto-proxy: " ^ service ^ "#test_service"]
+            in
+            check (pair int string) name expected response ;
+            Lwt.return_unit ) )
+  in
+  let answered = (429, "late") in
+  let%lwt () =
+    check_answer "reads the rest" answered (fun socket ->
+        let%lwt () = write socket in
+        read_rest socket )
+  in
+  let%lwt () =
+    check_answer "stops reading" answered (fun socket ->
+        let%lwt () = write socket in
+        Lwt_unix.sleep 0.5 )
+  in
+  let before = !Xrpc.proxy_timeout in
+  Xrpc.proxy_timeout := 0.5 ;
+  let timed_out =
+    ( 500
+    , {|{"error":"InternalServerError","message":"proxy request timed out"}|} )
+  in
+  let%lwt () =
+    check_answer "never answers" timed_out (fun socket ->
+        let%lwt () = read_rest socket in
+        Lwt_unix.sleep 1. )
+  in
+  let%lwt () =
+    check_answer "never reads it" timed_out (fun _ -> Lwt_unix.sleep 1.)
+  in
+  Xrpc.proxy_timeout := before ;
+  Lwt.return_unit
+
+(* what the migration page copies from another server *)
+
+module Migrate = Api.Account_.Migrate
+
+(* another server, whose responses have [size] bytes, unless they never end. it doesn't
+   close connections by itself *)
+type other =
+  { mutable size: int
+  ; encoding: encoding
+  ; repo_type: string
+  ; is_endless: bool
+  ; is_silent: bool  (** only sends the headers *)
+  ; mutable requests: int
+  ; mutable connections: int }
+
+let answer other socket =
+  let input = Lwt_io.of_fd ~mode:Input ~close:Lwt.return socket in
+  let output = Lwt_io.of_fd ~mode:Output ~close:Lwt.return socket in
+  let rec read_head lines =
+    match%lwt Lwt_io.read_line input with
+    | "" ->
+        Lwt.return (List.rev lines)
+    | line ->
+        read_head (line :: lines)
+  in
+  let%lwt head = read_head [] in
+  other.requests <- other.requests + 1 ;
+  let is_repo =
+    String.starts_with ~prefix:"GET /xrpc/com.atproto.sync.getRepo"
+      (List.hd head)
+  in
+  let%lwt () =
+    Lwt_io.write output
+      (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n%s\r\n\r\n"
+         (if is_repo then other.repo_type else "video/mp4")
+         ( match other.encoding with
+         | With_length ->
+             Printf.sprintf "Content-Length: %d" other.size
+         | Chunked ->
+             "Transfer-Encoding: chunked" ) )
+  in
+  let send data =
+    let%lwt () =
+      Lwt_io.write output
+        ( match other.encoding with
+        | With_length ->
+            data
+        | Chunked ->
+            Printf.sprintf "%x\r\n%s\r\n" (String.length data) data )
+    in
+    Lwt_io.flush output
+  in
+  let whole = if other.is_silent then "" else content other.size in
+  let rec go pos =
+    let size = min 10_000 (other.size - pos) in
+    if other.is_endless then
+      let%lwt () = send (String.make 1000 'a') in
+      let%lwt () = Lwt_unix.sleep 0.001 in
+      go 0
+    else if size > 0 then
+      let%lwt () = send (String.sub whole pos size) in
+      go (pos + size)
+    else if other.encoding = Chunked then send ""
+    else Lwt.return_unit
+  in
+  let%lwt () = if other.is_silent then Lwt_io.flush output else go 0 in
+  Lwt_io.read input |> Lwt.map ignore
+
+let start_other () =
+  let other =
+    { size= 0
+    ; encoding= With_length
+    ; repo_type= "application/vnd.ipld.car"
+    ; is_endless= false
+    ; is_silent= false
+    ; requests= 0
+    ; connections= 0 }
+  in
+  let port = free_port () in
+  let%lwt _ =
+    Lwt_io.establish_server_with_client_socket
+      (ADDR_INET (Unix.inet_addr_loopback, port))
+      (fun _ socket ->
+        other.connections <- other.connections + 1 ;
+        Lwt.finalize
+          (fun () ->
+            try%lwt answer other socket
+            with Unix.Unix_error _ | End_of_file -> Lwt.return_unit )
+          (fun () ->
+            other.connections <- other.connections - 1 ;
+            Lwt.return_unit ) )
+  in
+  Lwt.return
+    ( other
+    , Hermes.make_client ~service:(Printf.sprintf "http://127.0.0.1:%d" port) ()
+    )
+
+(* the ones that are too large are counted, and asked for once *)
+let test_missing_files _port =
+  let%lwt other, client = start_other () in
+  let cid data = Cid.create Raw (Bytes.of_string data) in
+  let file = cid (content Env.blob_upload_limit) in
+  (* it's still here if the tests have run before *)
+  let%lwt us = User_store.connect moving_did in
+  let%lwt () = User_store.delete_blob us file in
+  (* another tool can have activated it already *)
+  let%lwt db = Data_store.connect () in
+  let%lwt () = Data_store.activate_actor moving_did db in
+  let import size =
+    other.size <- size ;
+    other.requests <- 0 ;
+    let%lwt {imported; too_large; problem; _} =
+      Migrate.Ops.import_blobs_batch ~address:"1.2.3.4" ~did:moving_did
+        ~cids:(List.map Cid.to_string [file; cid "not here"])
+        client
+    in
+    check bool "no other problem" true (problem = None) ;
+    Lwt.return (imported, too_large, other.requests)
+  in
+  let check = check (triple int int int) in
+  let%lwt result = import (Env.blob_upload_limit + 1) in
+  check "too large" (0, 2, 2) result ;
+  let%lwt result = import Env.blob_upload_limit in
+  check "not too large" (1, 0, 2) result ;
+  (* it's for records that are moving here too, not for a new one *)
+  let%lwt {is_new_upload; _} = User_store.get_blob_usage us file in
+  Alcotest.check bool "for a new record" false is_new_upload ;
+  Lwt.return_unit
+
 let start () =
   let path = Filename.temp_file "pegasus-upload-test" ".db" in
   at_exit (fun () ->
@@ -308,4 +533,6 @@ let () =
       , [ test "files" test_files
         ; test "posted again" test_posted_again
         ; test "repos" test_repos
-        ; test "passed on" test_passed_on ] ) ]
+        ; test "passed on" test_passed_on
+        ; test "early answers" test_early_answers ] )
+    ; ("moves", [test "missing files" test_missing_files]) ]

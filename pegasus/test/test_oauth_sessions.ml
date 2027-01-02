@@ -281,6 +281,43 @@ let test_ended_sessions db =
     (status, body |> member "error" |> to_string) ;
   Lwt.return_unit
 
+(* if the clock was wrong when the account was created, tokens can look older than it.
+   that's fine for the ones with a session in the database *)
+let test_clock_change db =
+  let execute sql =
+    Util.Sqlite.use_pool db (fun conn -> Migrations.execute_raw conn sql)
+  in
+  let scope = "atproto repo:app.example.allowed?action=create" in
+  let%lwt response = issue db scope in
+  let get name = response |> member name |> to_string in
+  let earlier = [("iat", `Int (Util.Time.now_s () - 10))] in
+  let refresh_token =
+    rewrite (get "refresh_token") earlier ~typ:"refresh+jwt"
+  in
+  let%lwt () =
+    execute
+      (Printf.sprintf "UPDATE oauth_tokens SET refresh_token = '%s'"
+         refresh_token )
+  in
+  let check_access name token =
+    let%lwt status = access db token in
+    check int name 200 status ; Lwt.return_unit
+  in
+  let%lwt () =
+    check_access "access token" (rewrite (get "access_token") earlier)
+  in
+  (* without what changing this later does *)
+  let%lwt () = execute "DROP TRIGGER end_sessions" in
+  let%lwt () =
+    execute
+      (Printf.sprintf "UPDATE actors SET created_at = %d"
+         (Util.Time.now_ms () + Util.Time.hour) )
+  in
+  let%lwt () = check_access "wrong clock" (get "access_token") in
+  let%lwt status, response = refresh db refresh_token in
+  check int "refresh token" 200 status ;
+  check_access "refreshed" (response |> member "access_token" |> to_string)
+
 let test_compatibility_and_binding db =
   let%lwt response =
     issue db "atproto repo:app.example.allowed?action=create"
@@ -408,4 +445,5 @@ let () =
           , `Quick
           , with_db test_compatibility_and_binding )
         ; ("deleted account", `Quick, with_db test_deleted_account)
-        ; ("ended sessions", `Quick, with_db test_ended_sessions) ] ) ]
+        ; ("ended sessions", `Quick, with_db test_ended_sessions)
+        ; ("clock", `Quick, with_db test_clock_change) ] ) ]

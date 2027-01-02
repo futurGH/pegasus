@@ -173,6 +173,24 @@ let test_unfinished_upload () =
     ; (put_file, large_file)
     ; (put_file, String.make 1_000_000 'x') ]
 
+(* it doesn't have to be sent if the answer doesn't depend on it either *)
+let test_early_answer () =
+  List.iter
+    (fun put ->
+      with_server ~answer:"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+        ~wait:(Lwt_unix.sleep 0.05)
+        (fun endpoint connections ->
+          let%lwt actual =
+            put ~timeout:5. endpoint large_file () |> error_to_string
+          in
+          check result "refused" (Error "forbidden") actual ;
+          let%lwt received = next connections in
+          check bool "incomplete" true
+            (String.length received < String.length large_file) ;
+          Lwt.return_unit )
+        () )
+    [put; put_file]
+
 (* for a body that's sent somewhere else *)
 let test_streams () =
   let read ?size data =
@@ -233,6 +251,50 @@ let test_refusals () =
     ; answer "504 Gateway Timeout"
     ; answer ~body:"<html>" "502 Bad Gateway"
     ; answer ~body:"<html>" "504 Gateway Timeout" ]
+
+(* s3 always says which version of a file it has now *)
+let test_upload_answers () =
+  List.iter
+    (fun (answer, expected, is_refusal) ->
+      with_server ~answer
+        (fun endpoint _ ->
+          let%lwt actual = put_file ~timeout:5. endpoint "hello" () in
+          ( match actual with
+          | Error e ->
+              check bool "refused" is_refusal (S3.is_refusal e)
+          | Ok () ->
+              () ) ;
+          let%lwt actual = error_to_string (Lwt.return actual) in
+          check result (String.escaped answer) expected actual ;
+          Lwt.return_unit )
+        () )
+    [ ( "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nContent-Length: 0\r\n\r\n"
+      , Ok ()
+      , false )
+    ; ( answer ~body:"" "200 OK"
+      , Error {|failed: Failure("didn't say that it has the file")|}
+      , false )
+    ; (answer "403 Forbidden", Error "forbidden", true)
+    ; (answer "400 Bad Request", Error "unknown error 400: Some", true)
+    ; ( answer ~body:"" "301 Moved Permanently"
+      , Error "unknown error 301: Moved Permanently"
+      , true )
+    ; ( answer ~body:"<html>" "502 Bad Gateway"
+      , Error "unknown error 502: Bad Gateway"
+      , false ) ]
+
+(* looking up the host and connecting can take longer than the timeout *)
+let test_connected_too_late =
+  with_server (fun endpoint connections ->
+      let request = S3.{is_abandoned= true; abort= ignore} in
+      let%lwt actual =
+        Lwt.with_value S3.Io.current (Some request) (delete endpoint)
+        |> error_to_string
+      in
+      check result "fails" (Error "timed out") actual ;
+      let%lwt received = next connections in
+      check string "nothing is sent" "" received ;
+      Lwt.return_unit )
 
 (* s3 calculates the signature from what it received *)
 let check_signature request =
@@ -518,7 +580,10 @@ let () =
       , [ test_case "answer" `Quick test_answer
         ; test_case "no answer" `Quick test_no_answer
         ; test_case "unfinished upload" `Quick test_unfinished_upload
-        ; test_case "refusals" `Quick test_refusals ] )
+        ; test_case "early answer" `Quick test_early_answer
+        ; test_case "refusals" `Quick test_refusals
+        ; test_case "answers to uploads" `Quick test_upload_answers
+        ; test_case "connected too late" `Quick test_connected_too_late ] )
     ; ( "files"
       , [ test_case "sent" `Quick test_streams
         ; test_case "whole files" `Quick test_file ] )

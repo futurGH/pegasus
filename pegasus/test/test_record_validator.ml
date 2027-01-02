@@ -584,6 +584,27 @@ let test_large_ones () =
     (blob_lexicon ~accept:[text 500_000; "a/b"])
     (`Assoc [("list", `List (List.init 5_000 (fun _ -> blob "a/b")))])
 
+(* only one of them counts *)
+let test_repeated_property () =
+  let nsid = "com.test.large" in
+  let property max =
+    ("a", `Assoc [("type", `String "string"); ("maxGraphemes", `Int max)])
+  in
+  let validate properties record =
+    setup_schema_cache nsid (object_lexicon nsid ~properties) ;
+    let start = Unix.gettimeofday () in
+    let result, _ = validate_with_others ~nsid record in
+    if Unix.gettimeofday () -. start > 10. then fail "took too long" ;
+    result
+  in
+  check_ok "many times"
+    (validate
+       (List.init 1_000 (fun _ -> property 1_000_000))
+       (`Assoc [("a", `String (text 1_000_000))]) ) ;
+  let record = `Assoc [("a", `String "ab")] in
+  check_ok "the last one" (validate [property 1; property 2] record) ;
+  check_err "maxGraphemes" (validate [property 2; property 1] record)
+
 (* all records in a request together *)
 let test_budget () =
   let nsid = "com.test.large" in
@@ -696,5 +717,6 @@ let () =
           , test_union_open_known_still_validated ) ] )
     ; ( "size"
       , [ ("large ones", `Quick, test_large_ones)
+        ; ("repeated property", `Quick, test_repeated_property)
         ; ("several records", `Quick, test_budget)
         ; ("many lookups", `Quick, test_many_lookups) ] ) ]
