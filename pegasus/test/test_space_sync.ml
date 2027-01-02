@@ -684,6 +684,36 @@ let test_revocation db =
   let%lwt () = revoke lobby [get_credential lobby] in
   check_reads ~reader db "still revoked" lobby revoked
 
+let count_rows db table =
+  Util.Sqlite.use_pool db (fun conn ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      C.find
+        Caqti_request.Infix.(
+          Caqti_type.(unit ->! int)
+            ~oneshot:true
+            ("SELECT count(*) FROM " ^ table) )
+        () )
+
+(* what's remembered about tokens goes away again *)
+let test_forgetting db =
+  let now = Util.Time.now_s () in
+  let use key until = Data_store.use_space_token ~key ~until db in
+  let%lwt first = use "a" (now + 60) in
+  let%lwt again = use "a" (now + 60) in
+  let%lwt other = use "b" (now - 10) in
+  check (list bool) "only once" [true; false; true] [first; again; other] ;
+  let%lwt _ = use "c" (now + 60) in
+  let%lwt left = count_rows db "space_used_token" in
+  check int "without the expired one" 2 left ;
+  let revoke jti until =
+    Data_store.revoke_space_credentials ~space:lobby ~until [jti] db
+  in
+  let%lwt () = revoke "a" (now - 10) in
+  let%lwt () = revoke "b" (now + 60) in
+  let%lwt left = count_rows db "space_revoked_credential" in
+  check int "without the expired one" 1 left ;
+  Lwt.return_unit
+
 (* macs *)
 
 let kem_key_of did db =
@@ -1292,7 +1322,8 @@ let () =
     [ ( "tokens"
       , [ test "delegation tokens" test_delegation
         ; test "credentials" test_authorize
-        ; test "refusals" test_authorize_refusals ] )
+        ; test "refusals" test_authorize_refusals
+        ; test "forgetting old ones" test_forgetting ] )
     ; ( "reading"
       , [ test "access" test_access
         ; test "blobs" test_blobs

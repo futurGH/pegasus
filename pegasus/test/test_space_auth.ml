@@ -634,6 +634,111 @@ let test_token_forgery () =
   check (result_t unit) "the right alg" (Ok ())
     (verify_credential (signed (with_header [("alg", `String "ES256K")])))
 
+let test_key_rotation () =
+  let calls = ref [] in
+  let verify ?(token = credential ()) cached fresh =
+    calls := [] ;
+    run_lwt
+      (Token.verify_credential ~space ~audience:alice ~is_revoked:not_revoked
+         ~headers:(headers_of (request token))
+         ~get_signing_key:(fun ~skip_cache iss ->
+           calls := skip_cache :: !calls ;
+           check string "asks for the issuer's key" authority iss ;
+           Lwt.return (if skip_cache then fresh else cached) ) )
+  in
+  let right = Ok (multikey signing_key) in
+  let wrong = Ok (multikey (p256 app_key)) in
+  check (result_t unit) "cached key" (Ok ()) (verify right wrong) ;
+  check (list bool) "doesn't refresh" [false] !calls ;
+  check (result_t unit) "rotated key" (Ok ()) (verify wrong right) ;
+  check (list bool) "refreshes once" [true; false] !calls ;
+  check (result_t unit) "new key" (Ok ()) (verify (Error "x") right) ;
+  let is_bad_signature name result =
+    check (result_t unit) name (Error Token.Bad_signature) result
+  in
+  is_bad_signature "still wrong" (verify wrong wrong) ;
+  is_bad_signature "can't refresh" (verify wrong (Error "x")) ;
+  is_bad_signature "malformed key" (verify (Ok "nonsense") (Ok "")) ;
+  is_bad_signature "private key"
+    (verify (Ok (Kleidos.privkey_to_multikey signing_key)) wrong) ;
+  check (result_t unit) "no key" (Error (No_signing_key "y"))
+    (verify (Error "x") (Error "y")) ;
+  check string "the reason isn't shown"
+    (Token.error_message (No_signing_key "x"))
+    (Token.error_message (No_signing_key "connection refused")) ;
+  (* nobody has a key for another algorithm *)
+  let _, payload, signature = split (credential ()) in
+  let kind_of_error = function
+    | Error Token.Bad_signature ->
+        "bad signature"
+    | Error (Token.Malformed _) ->
+        "malformed"
+    | Error _ ->
+        "another"
+    | Ok _ ->
+        "none"
+  in
+  List.iter
+    (fun (alg, expected) ->
+      let header =
+        encode
+          (`Assoc
+             ( alg
+             @ [ ("typ", `String (Token.typ Credential))
+               ; ("kid", `String "#atproto") ] ) )
+      in
+      let token = String.concat "." [header; payload; signature] in
+      check string "error" expected (kind_of_error (verify right right ~token)) ;
+      check (list bool) "isn't looked up" [] !calls )
+    [ ([("alg", `String "none")], "bad signature")
+    ; ([("alg", `String "HS256")], "bad signature")
+    ; ([("alg", `String "es256k")], "bad signature")
+    ; ([("alg", `String "RS256")], "bad signature")
+    ; ([("alg", `Null)], "malformed")
+    ; ([("alg", `List [`String "ES256K"])], "malformed")
+    ; ([], "malformed") ] ;
+  (* which of an app's keys is used is up to the kid *)
+  let attestation kid =
+    let token =
+      match kid with
+      | Some kid ->
+          sign ~kind:Client_attestation ~kid (claims_for Client_attestation)
+      | None ->
+          Jwt.sign_jwt
+            ~typ:(Token.typ Client_attestation)
+            ~signing_key:(p256 app_key)
+            (`Assoc (claims_for Client_attestation))
+    in
+    let asked = ref None in
+    let result =
+      run_lwt
+        (Token.verify_client_attestation ~space ~use_jti:unused token
+           ~get_signing_key:(fun ~skip_cache:_ ~kid ~alg client ->
+             asked := Some ((kid, alg), client) ;
+             Lwt.return
+               ( match kid with
+               | Some "key-1" | None ->
+                   Ok (multikey (p256 app_key))
+               | Some "key-2" ->
+                   Ok (multikey account_key)
+               | Some kid ->
+                   Error ("no key " ^ kid) ) ) )
+    in
+    check
+      (option (pair (pair (option string) string) string))
+      "asks for the key it was signed with"
+      (Some ((kid, "ES256"), client_id))
+      !asked ;
+    result
+  in
+  let ok = Ok client_id in
+  check (result_t string) "the right kid" ok (attestation (Some "key-1")) ;
+  check (result_t string) "no kid" ok (attestation None) ;
+  check (result_t string) "another key's kid" (Error Bad_signature)
+    (attestation (Some "key-2")) ;
+  check (result_t string) "an unknown kid" (Error (No_signing_key "no key a"))
+    (attestation (Some "a"))
+
 let () =
   run "space_auth"
     [ ( "mac"
@@ -644,4 +749,5 @@ let () =
       , [ ("round trip", `Quick, test_tokens)
         ; ("reuse", `Quick, test_token_reuse)
         ; ("signature forms", `Quick, test_signature_forms)
-        ; ("forgery", `Quick, test_token_forgery) ] ) ]
+        ; ("forgery", `Quick, test_token_forgery)
+        ; ("key rotation", `Quick, test_key_rotation) ] ) ]

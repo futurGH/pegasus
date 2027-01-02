@@ -459,6 +459,90 @@ let test_client_keys db origin =
   check int "nothing is left" 0 (Hashtbl.length Client_keys.lookups.running) ;
   Lwt.return_unit
 
+(* a new key works at once, but nobody can make this server ask for it all the time *)
+let test_changed_keys db origin =
+  let app = origin ^ "/app.json" in
+  let key = p256 (new_key ()) and next = p256 (new_key ()) in
+  let%lwt space = create_with_policy db (full_policy ~public_read:true ()) in
+  let count () = count_requests "/app.json" in
+  let expect ?(key = key) ?(kid = "1") what expected lookups =
+    let%lwt () =
+      expect ~who:None db space what expected
+        ~attestation:(attest app ~key ~kid:(Some kid))
+    in
+    check int (what ^ ": lookups") lookups (count ()) ;
+    Lwt.return_unit
+  in
+  publish_app app [("jwks", jwks [jwk key ~kid:"1"])] ;
+  let%lwt () = expect "first" ok 1 in
+  publish_app app [("jwks", jwks [jwk key ~kid:"1"; jwk next ~kid:"2"])] ;
+  let%lwt () = expect "still known" ok 1 in
+  (* these are what was there a moment ago *)
+  let%lwt () = expect "someone else's" ~key:next bad_attestation 1 in
+  let%lwt () = expect "just looked up" ~key:next ~kid:"2" bad_attestation 1 in
+  Ttl_cache.String_cache.clear Client_keys.lookups.settled ;
+  let%lwt () = expect "added" ~key:next ~kid:"2" ok 2 in
+  let%lwt () = expect "the old one" ok 2 in
+  publish_app app [("jwks", jwks [jwk next ~kid:"1"])] ;
+  let%lwt () = expect "too soon" ~key:next bad_attestation 2 in
+  let%lwt () =
+    Lwt_list.iter_p
+      (fun _ -> expect "garbage" ~kid:"3" bad_attestation 2)
+      (List.init 20 ignore)
+  in
+  Ttl_cache.String_cache.clear Client_keys.lookups.settled ;
+  let%lwt () = expect "replaced" ~key:next ok 3 in
+  let%lwt () = expect "the old one is gone" bad_attestation 3 in
+  (* at once *)
+  Lookups.forget Client_keys.lookups app ;
+  let%lwt () =
+    Lwt_list.iter_p
+      (fun _ -> expect "many" ~key:next ok 4)
+      (List.init 20 ignore)
+  in
+  (* it isn't asked again right away if that didn't work *)
+  Lookups.forget Client_keys.lookups app ;
+  Hashtbl.remove answers "/app.json" ;
+  let%lwt () = expect "down" ~key:next bad_attestation 5 in
+  let%lwt () = expect "still down" ~key:next bad_attestation 5 in
+  publish_app app [("jwks", jwks [jwk next ~kid:"1"])] ;
+  let%lwt () = expect "not known yet" ~key:next bad_attestation 5 in
+  Ttl_cache.String_cache.clear Client_keys.lookups.settled ;
+  let%lwt () = expect "back" ~key:next ok 6 in
+  (* one request for something forged, not two *)
+  Lookups.forget Client_keys.lookups app ;
+  let%lwt () = expect "forged" bad_attestation 7 in
+  (* what's as large as it can be is kept, and an answer that's refused isn't asked for
+     again *)
+  let kid i = String.make 550 (Char.chr (Char.code 'a' + (i mod 26))) in
+  Lwt_list.iteri_s
+    (fun i (what, answer, expected) ->
+      Lookups.forget Client_keys.lookups app ;
+      Hashtbl.replace answers "/app.json" answer ;
+      let%lwt () = expect what ~key:next expected (8 + i) in
+      expect (what ^ ", again") ~key:next expected (8 + i) )
+    [ ( "many large ones"
+      , (fun req ->
+          let json =
+            Json.to_string
+              (metadata app
+                 [ ( "jwks"
+                   , jwks
+                       ( jwk next ~kid:"1"
+                       :: List.init 90 (fun i -> jwk key ~kid:(kid i)) ) ) ] )
+          in
+          check bool "almost too large" true
+            (String.length json > 60_000 && String.length json <= 65_536) ;
+          respond json req )
+      , ok )
+    ; ( "too many"
+      , respond_json
+          (metadata app
+             [("jwks", jwks (List.init 101 (fun _ -> jwk next ~kid:"1")))] )
+      , bad_attestation )
+    ; ("too large", respond (String.make 70_000 ' '), bad_attestation)
+    ; ("not json", respond "a", bad_attestation) ]
+
 (* managing apps *)
 
 let manager = "did:web:manager.invalid"
@@ -484,10 +568,15 @@ let publish_manager_at ?(did = manager) ?(id = "#forum") endpoint =
 let publish_manager ?did ?id endpoint =
   publish_manager_at ?did ?id (`String endpoint)
 
+let forget_failures () =
+  Ttl_cache.String_cache.clear Id_resolver.Did.lookups.settled
+
 let answer ?(status = `OK) read write =
   Hashtbl.replace answers check_access
     (respond ~status
        (Json.to_string (`Assoc [("read", `Bool read); ("write", `Bool write)])) )
+
+let unavailable = (502, "UpstreamFailure")
 
 let test_managing_app db origin =
   publish_manager origin ;
@@ -563,10 +652,165 @@ let test_managing_app db origin =
   check int "nothing to ask" before (asked ()) ;
   Lwt.return_unit
 
+(* an app that doesn't answer hasn't refused anyone *)
+let test_managing_app_failures db origin =
+  publish_manager origin ;
+  let%lwt space = create_with_policy db (managed_policy []) in
+  let expect ?who what expected = expect ?who db space what expected in
+  let good = {|{"read":true,"write":true}|} in
+  Hashtbl.replace answers "/good" (respond good) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, answer) ->
+        Hashtbl.replace answers check_access answer ;
+        forget_failures () ;
+        let%lwt () = expect what unavailable in
+        expect ~who:(Some did) (what ^ ", for the owner") ok )
+      [ ("an error", respond good ~status:`Internal_Server_Error)
+      ; ("not allowed", respond good ~status:`Unauthorized)
+      ; ("not found", respond good ~status:`Not_Found)
+      ; ("redirect", redirect_to (origin ^ "/good"))
+      ; ("empty", respond "")
+      ; ("not json", respond "true")
+      ; ("html", respond "<html>")
+      ; ("served as text", respond good ~content_type:"text/plain")
+      ; ("no type", fun _ -> Dream.respond good)
+      ; ("null", respond "null")
+      ; ("a list", respond "[true,true]")
+      ; ("only read", respond {|{"read":true}|})
+      ; ("only write", respond {|{"write":true}|})
+      ; ("text", respond {|{"read":"true","write":"true"}|})
+      ; ("numbers", respond {|{"read":1,"write":1}|})
+      ; ("nulls", respond {|{"read":null,"write":null}|})
+      ; ("large", respond (good ^ String.make (100 * 1024) ' '))
+      ; ("deep", respond (String.make 30_000 '[')) ]
+  in
+  check int "a redirect isn't followed" 0 (count_requests "/good") ;
+  (* slow *)
+  Hashtbl.replace answers check_access (fun req ->
+      let%lwt () = Lwt_unix.sleep 2. in
+      respond good req ) ;
+  Space.Managing_app.timeout := 0.2 ;
+  let%lwt () = expect "slow" unavailable in
+  Space.Managing_app.timeout := 20. ;
+  (* not found *)
+  Hashtbl.replace answers check_access (respond good) ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (what, endpoint, expected) ->
+        publish_manager endpoint ; forget_failures () ; expect what expected )
+      [ ("a path", origin ^ "/a/b?c#d", ok)
+      ; ("nothing", "", unavailable)
+      ; ("another scheme", "ftp://127.0.0.1", unavailable)
+      ; ("no scheme", "127.0.0.1", unavailable)
+      ; ("nobody listens", "http://127.0.0.1:1", unavailable) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (endpoint, expected) ->
+        publish_manager_at endpoint ;
+        forget_failures () ;
+        expect (Json.to_string endpoint) expected )
+      [ (`List [], unavailable)
+      ; (`Assoc [], unavailable)
+      ; (`List [`Assoc []], unavailable)
+      ; (`List [`Int 1], unavailable)
+      ; (`Assoc [("a", `Int 1)], unavailable)
+      ; (`Assoc [("a", `String "")], unavailable)
+      ; (`List [`String origin], ok)
+      ; (`Assoc [("a", `String origin)], ok) ]
+  in
+  publish_manager origin ~id:"#other" ;
+  let%lwt () = expect "another service" unavailable in
+  publish_manager origin ~id:(manager ^ "#forum") ;
+  let%lwt () = expect "with the whole id" ok in
+  publish_manager origin ~id:"did:web:other.invalid#forum" ;
+  let%lwt () = expect "someone else's id" unavailable in
+  Id_resolver.Did.forget manager ;
+  let%lwt () = expect "nowhere" unavailable in
+  (* it has moved *)
+  publish_manager origin ;
+  let moves = ref 0 in
+  Hashtbl.replace answers check_access (fun req ->
+      incr moves ;
+      if !moves = 1 then (
+        (* as if this was the did document from now on *)
+        let host = Option.get (Dream.header req "Host") in
+        let port = List.nth (String.split_on_char ':' host) 1 in
+        publish_manager ("http://localhost:" ^ port) ;
+        Ttl_cache.String_cache.set Id_resolver.Did.lookups.settled manager None ;
+        Dream.empty `Not_Found )
+      else respond good req ) ;
+  forget_failures () ;
+  let%lwt () = expect "moved" ok in
+  check int "asked again" 2 !moves ;
+  Lwt.return_unit
+
+(* the answer can take a while *)
+let test_changes_meanwhile db origin =
+  publish_manager origin ;
+  publish_manager origin ~did:"did:web:new.invalid" ;
+  let managed = managed_policy [] in
+  let%lwt space = create_with_policy db managed in
+  Lwt_list.iter_s
+    (fun (what, (read, change), expected) ->
+      let%lwt () = update db space managed in
+      let is_first = ref true in
+      Hashtbl.replace answers check_access (fun req ->
+          let%lwt () =
+            if !is_first then (
+              is_first := false ;
+              change () )
+            else Lwt.return_unit
+          in
+          respond (Printf.sprintf {|{"read":%b,"write":true}|} read) req ) ;
+      expect db space what expected )
+    [ ("nothing", (true, Lwt.return), ok)
+    ; ( "settings that don't matter"
+      , ( true
+        , fun () ->
+            update db space (managed_policy [("publishPolicy", `Bool true)]) )
+      , ok )
+    ; ("personal", (true, fun () -> update db space personal), not_found)
+    ; ( "public"
+      , (false, fun () -> update db space (full_policy ~public_read:true ()))
+      , ok )
+    ; ( "a list without them"
+      , (true, fun () -> update db space (full_policy ()))
+      , not_found )
+    ; ( "a list with them"
+      , ( false
+        , fun () ->
+            let%lwt () = update db space (full_policy ()) in
+            put_members db space [(reader_did, true, false)] )
+      , ok )
+    ; ( "only some apps"
+      , ( true
+        , fun () ->
+            update db space
+              (full_policy ~public_read:true ~allowed_apps:["a:b"] ()) )
+      , not_authorized )
+    ; ( "another app"
+      , ( true
+        , fun () ->
+            update db space (managed_policy ~app:"did:web:new.invalid#forum" [])
+        )
+      , unavailable )
+    ; ( "deleted"
+      , ( true
+        , fun () ->
+            succeed db "deleteSpace" [("space", `String space)] >|= ignore )
+      , (400, "SpaceDeleted") ) ]
+
 let test name f = test_case name `Quick (with_db f)
 
 let () =
   run "space apps"
     [ ( "attestations"
-      , [test "which app" test_attestations; test "keys" test_client_keys] )
-    ; ("managing apps", [test "asking" test_managing_app]) ]
+      , [ test "which app" test_attestations
+        ; test "keys" test_client_keys
+        ; test "changed keys" test_changed_keys ] )
+    ; ( "managing apps"
+      , [ test "asking" test_managing_app
+        ; test "no answer" test_managing_app_failures
+        ; test "changes meanwhile" test_changes_meanwhile ] ) ]

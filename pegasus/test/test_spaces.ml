@@ -207,6 +207,111 @@ let test_apply_writes db =
   check int "all of them" 200 (List.length uris) ;
   Lwt.return_unit
 
+let test_clear db =
+  let%lwt own = create_space db "own" in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun space ->
+        let%lwt () = put db space "com.example.post/a" >|= ignore in
+        let%lwt () = put db space "com.example.like/a" >|= ignore in
+        (* as if the server had published them *)
+        let%lwt store = User_store.connect did in
+        Store.transact store (fun tx ->
+            Store.apply_writes tx
+              (Option.get (Util.Space_uri.parse_space space))
+              (List.map
+                 (fun collection ->
+                   Store.Create
+                     { collection
+                     ; rkey= "self"
+                     ; value=
+                         Mist.Lex.repo_record_of_yojson (record "a")
+                         |> Result.get_ok } )
+                 Space.Policy.published_collections ) )
+        >|= ignore )
+      [own; foreign]
+  in
+  (* what the server published isn't theirs to change, in any space *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (space, collection) ->
+        let path = collection ^ "/self" in
+        let value = [("record", record "a")] in
+        let%lwt () = refuse db "createRecord" (at space path value) invalid in
+        let%lwt () = refuse db "putRecord" (at space path value) invalid in
+        let%lwt () = refuse db "deleteRecord" (at space path []) invalid in
+        Lwt_list.iter_s
+          (fun write ->
+            refuse db "applyWrites" (in_repo space (apply [write])) invalid )
+          [create_ path; update_ path; delete_ path] )
+      (List.concat_map
+         (fun space ->
+           List.map
+             (fun collection -> (space, collection))
+             Space.Policy.published_collections )
+         [own; foreign] )
+  in
+  let clear ?auth space = succeed ?auth db "clearRecords" (in_repo space []) in
+  let app =
+    App
+      "space:com.example.forum?authority=*&action=delete&collection=com.example.post"
+  in
+  let%lwt _, body = call db "clearRecords" (in_repo own []) ~auth:app in
+  check string "why it's refused"
+    {|{"error":"InsufficientScope","message":"scope doesn't allow delete on all collections in this repo"}|}
+    (Json.to_string body) ;
+  let%lwt () =
+    succeed db "deleteRecord" (at own "com.example.like/a" []) >|= ignore
+  in
+  let%lwt body = clear own ~auth:app in
+  check string "an empty object" "{}" (Json.to_string body) ;
+  let kept =
+    List.map (fun name -> name ^ "/self") Space.Policy.published_collections
+  in
+  let%lwt () = check_paths db own kept in
+  let%lwt () = clear own >|= ignore in
+  let%lwt () = check_paths db own kept in
+  (* here they're not from the server that has the space *)
+  let%lwt () = clear foreign >|= ignore in
+  let%lwt () = check_paths db foreign [] in
+  let empty = uri ~authority:other_did "never" in
+  let%lwt () = clear empty ~auth:app >|= ignore in
+  (* a record that's added after the app's access was checked *)
+  let%lwt () = put db empty "com.example.post/a" >|= ignore in
+  let%lwt store = User_store.connect did in
+  let%lwt cleared =
+    User_store.with_write_lock store (fun () ->
+        let cleared = call db "clearRecords" (in_repo empty []) ~auth:app in
+        let%lwt () = Lwt_unix.sleep 0.2 in
+        let%lwt _ =
+          Store.read store (fun conn ->
+              Store.apply_writes (Store.new_tx store conn)
+                (Option.get (Util.Space_uri.parse_space empty))
+                [ Create
+                    { collection= "com.example.like"
+                    ; rkey= "a"
+                    ; value= Mist.Lex.String_map.empty } ] )
+        in
+        Lwt.return cleared )
+  in
+  let%lwt status, body = cleared in
+  check (pair int string) "it looks again" insufficient_scope
+    (status, text "error" body) ;
+  let%lwt () =
+    check_paths db empty ["com.example.post/a"; "com.example.like/a"]
+  in
+  let%lwt () = clear empty >|= ignore in
+  (* an app without access can't even find out that there's nothing *)
+  Lwt_list.iter_s
+    (fun scope ->
+      refuse db "clearRecords" (in_repo empty []) insufficient_scope
+        ~auth:(App scope) ~why:scope )
+    [ "transition:generic"
+    ; "space:com.example.forum?authority=*&action=read"
+    ; "space:com.example.forum?authority=*&action=create&collection=*"
+    ; "space:com.example.other?authority=*&collection=*"
+    ; Printf.sprintf "space:com.example.forum?authority=%s&collection=*" did ]
+
 let test_own_repo_only db =
   let%lwt space = create_space db "own" in
   let%lwt () = put db space "com.example.post/a" >|= ignore in
@@ -450,6 +555,323 @@ let test_manage_scopes db =
       , true )
     ; (Printf.sprintf "space:*?authority=%s&action=read_self" did, [], false) ]
 
+let declare ?(collections = ["com.example.post"]) nsid =
+  `Assoc
+    [ ("lexicon", `Int 1)
+    ; ("id", `String nsid)
+    ; ( "defs"
+      , `Assoc
+          [ ( "main"
+            , `Assoc
+                [ ("type", `String "space")
+                ; ("key", `String "any")
+                ; ( "collections"
+                  , `List (List.map (fun c -> `String c) collections) ) ] ) ] )
+    ]
+  |> Hermes_cli.Parser.parse_lexicon_doc
+  |> Ttl_cache.String_cache.set Lexicon_resolver.schema_cache nsid
+
+let forget nsid =
+  Lexicon_resolver.clear_schema_cache nsid ;
+  Ttl_cache.String_cache.remove Lexicon_resolver.last_declarations nsid ;
+  Ttl_cache.String_cache.remove Lexicon_resolver.failed_declarations nsid
+
+(* as if it had just been tried *)
+let fail_lookup nsid =
+  Lexicon_resolver.clear_schema_cache nsid ;
+  Ttl_cache.String_cache.set Lexicon_resolver.failed_declarations nsid "down"
+
+(* an app that doesn't say which collections it needs gets the ones that the space
+   type declares when they're used *)
+let test_declared_collections db =
+  let%lwt space = create_space db "own" in
+  let app ?(more = "") () =
+    App (Printf.sprintf "space:%s?authority=%s%s" space_type did more)
+  in
+  let auth = app () in
+  let fields collection =
+    at space (collection ^ "/a") [("record", record "a")]
+  in
+  let refuse_ ?why ?(auth = auth) collection expected =
+    Lwt_list.iter_s
+      (fun name -> refuse ?why ~auth db name (fields collection) expected)
+      ["createRecord"; "putRecord"]
+  in
+  let unavailable = (500, "LexiconUnavailable") in
+  forget space_type ;
+  fail_lookup space_type ;
+  let%lwt () = refuse_ "com.example.post" unavailable in
+  let%lwt () =
+    refuse db "applyWrites" ~auth
+      (in_repo space
+         (apply [create_ "com.example.post/a"; create_ "com.example.like/a"]) )
+      unavailable
+  in
+  (* only for what the write turns out to be *)
+  let may_update =
+    App
+      (Printf.sprintf
+         "space:%s?authority=%s&action=create \
+          space:%s?authority=%s&action=update&collection=com.example.post"
+         space_type did space_type did )
+  in
+  let%lwt () = refuse_ "com.example.post" unavailable ~auth:may_update in
+  let%lwt () = put db space "com.example.post/a" >|= ignore in
+  let%lwt () = put db space "com.example.post/a" ~auth:may_update >|= ignore in
+  let%lwt () =
+    succeed db "deleteRecord" (at space "com.example.post/a" []) >|= ignore
+  in
+  (* it doesn't matter for anything else *)
+  let%lwt () = check_paths ~auth db space [] in
+  let%lwt () = succeed ~auth db "clearRecords" (in_repo space []) >|= ignore in
+  let%lwt () =
+    refuse db "deleteRecord"
+      (fields "com.example.post")
+      insufficient_scope
+      ~auth:(app () ~more:"&action=create")
+  in
+  let%lwt () =
+    succeed db "createRecord"
+      (fields "com.example.like")
+      ~auth:
+        ( match app () with
+        | App scope ->
+            App (scope ^ " " ^ scope ^ "&collection=com.example.like")
+        | auth ->
+            auth )
+    >|= ignore
+  in
+  let%lwt () =
+    refuse db "clearRecords" (in_repo space []) unavailable ~auth
+      ~why:"there's a like, which could be declared"
+  in
+  forget space_type ;
+  declare space_type ;
+  let%lwt () = put db space ~auth "com.example.post/a" >|= ignore in
+  let%lwt () = refuse_ "com.example.like" insufficient_scope in
+  let%lwt () =
+    refuse db "clearRecords" (in_repo space []) insufficient_scope ~auth
+  in
+  let%lwt () =
+    refuse db "applyWrites" ~auth
+      (in_repo space
+         (apply [create_ "com.example.post/b"; create_ "com.example.like/b"]) )
+      insufficient_scope
+  in
+  let%lwt () =
+    refuse_ "com.example.post" insufficient_scope
+      ~auth:(app () ~more:"&action=delete")
+  in
+  (* a declaration can change *)
+  declare space_type ~collections:["com.example.post"; "com.example.like"] ;
+  let%lwt () = put db space ~auth "com.example.like/a" >|= ignore in
+  let%lwt () = succeed ~auth db "clearRecords" (in_repo space []) >|= ignore in
+  (* one that can't be looked up anymore still counts *)
+  fail_lookup space_type ;
+  let%lwt () = put db space ~auth "com.example.like/a" >|= ignore in
+  let%lwt () = refuse_ "com.example.other" insufficient_scope in
+  forget space_type ; Lwt.return_unit
+
+let test_declaration_lookups () =
+  let nsid = "com.example.lookups" in
+  let spec collections : Hermes_cli.Lexicon_types.space_spec =
+    {key= "any"; title= None; title_lang= None; collections; description= None}
+  in
+  let calls = ref 0 in
+  let answer = ref (Lwt.return_error "not set") in
+  let look_up ?(wanted = ["com.example.a"]) () =
+    Lexicon_resolver.declared_collections nsid ~wanted ~resolve:(fun _ ->
+        incr calls ; !answer )
+  in
+  let result = Alcotest.(result (list string) string) in
+  forget nsid ;
+  Lwt_main.run
+    ( answer := Lwt.return_error "down" ;
+      let%lwt () = look_up () >|= check result "fails" (Error "down") in
+      let%lwt () = look_up () >|= check result "fails" (Error "down") in
+      check int "not tried again right away" 1 !calls ;
+      forget nsid ;
+      answer := Lwt.fail_with "broken" ;
+      let%lwt () =
+        look_up () >|= check result "fails" (Error {|Failure("broken")|})
+      in
+      forget nsid ;
+      calls := 0 ;
+      let waiting, waker = Lwt.wait () in
+      answer := waiting ;
+      let lookups = List.init 10 (fun _ -> look_up ()) in
+      Lwt.wakeup waker (Ok (spec ["com.example.a"])) ;
+      let%lwt results = Lwt.all lookups in
+      List.iter (check result "all get it" (Ok ["com.example.a"])) results ;
+      check int "only asked once" 1 !calls ;
+      answer := Lwt.return_error "down" ;
+      let%lwt () =
+        look_up () >|= check result "the last one" (Ok ["com.example.a"])
+      in
+      Ttl_cache.String_cache.remove Lexicon_resolver.failed_declarations nsid ;
+      Lexicon_resolver.declaration_timeout := 0.05 ;
+      let waiting, waker = Lwt.wait () in
+      answer := waiting ;
+      let known = look_up () in
+      check bool "doesn't wait for a new one" false (Lwt.is_sleeping known) ;
+      let%lwt () =
+        known >|= check result "the last one" (Ok ["com.example.a"])
+      in
+      let other = look_up () ~wanted:["com.example.a"; "com.example.b"] in
+      check bool "unless it needs more" true (Lwt.is_sleeping other) ;
+      let changed = ["com.example.b"; "com.example.a"] in
+      Lwt.wakeup waker (Ok (spec changed)) ;
+      let%lwt () = other >|= check result "the new one" (Ok changed) in
+      answer := Lwt.return_ok (spec ["com.example.b"]) ;
+      let%lwt () =
+        look_up () >|= check result "at once" (Ok ["com.example.b"])
+      in
+      answer := fst (Lwt.wait ()) ;
+      let%lwt () =
+        Lwt_unix.with_timeout 5. look_up
+        >|= check result "the last one, after a while" (Ok ["com.example.b"])
+      in
+      forget nsid ;
+      let%lwt () =
+        Lwt_unix.with_timeout 5. look_up
+        >|= check result "gives up" (Error "timed out")
+      in
+      forget nsid ;
+      let name i = Printf.sprintf "com.example.%026d" i in
+      answer := Lwt.return_ok (spec (List.init 2000 name)) ;
+      let%lwt () =
+        look_up ()
+        >|= check result "too many" (Error "it declares too many collections")
+      in
+      Lexicon_resolver.declaration_timeout := 10. ;
+      check int "nothing is left" 0
+        (Hashtbl.length Lexicon_resolver.declaration_lookups) ;
+      forget nsid ;
+      Lwt.return_unit )
+
+let rec nest depth inner =
+  if depth = 0 then inner else `List [nest (depth - 1) inner]
+
+let test_record_values db =
+  let space = foreign in
+  let cid = Cid.to_string (Cid.create Raw (Bytes.of_string "a")) in
+  let blob =
+    [ ("$type", `String "blob")
+    ; ("ref", `Assoc [("$link", `String cid)])
+    ; ("mimeType", `String "text/plain")
+    ; ("size", `Int 1) ]
+  in
+  let without key fields = List.remove_assoc key fields in
+  let raw json = Json.from_string json in
+  let field value = `Assoc [("a", value)] in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (why, value) ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun name ->
+              refuse db name
+                (at space "com.example.post/a" [("record", value)])
+                invalid ~why )
+            ["createRecord"; "putRecord"]
+        in
+        refuse db "applyWrites"
+          (in_repo space
+             (apply [write "create" "com.example.post/a" [("value", value)]]) )
+          invalid ~why )
+      [ ("null", `Null)
+      ; ("array", `List [])
+      ; ("string", `String "a")
+      ; ("bytes", raw {|{"$bytes": "AAAA"}|})
+      ; ("link", `Assoc [("$link", `String cid)])
+      ; ("blob", `Assoc blob)
+      ; ("another type", raw {|{"$type": "com.example.like"}|})
+      ; ("empty type", raw {|{"$type": ""}|})
+      ; ("null type", raw {|{"$type": null}|})
+      ; ("number type", raw {|{"$type": 1}|})
+      ; ("nested type", field (raw {|{"$type": 1}|}))
+      ; ("nested empty type", field (raw {|[{"$type": ""}]|}))
+      ; ("float", field (`Float 1.5))
+      ; ("nested float", field (raw {|[{"b": [0.1]}]|}))
+      ; ("large integer", field (raw "9007199254740992"))
+      ; ("larger integer", field (raw "-99999999999999999999999"))
+      ; ("invalid utf-8", field (`String "\xff"))
+      ; ("invalid utf-8 in a key", `Assoc [("\xff", `Int 1)])
+      ; ("__proto__", field (raw {|{"__proto__": {}}|}))
+      ; ("long key", `Assoc [(String.make 8193 'a', `Int 1)])
+      ; ("bad base64", field (raw {|{"$bytes": "A"}|}))
+      ; ("bytes with more", field (raw {|{"$bytes": "AAAA", "b": 1}|}))
+      ; ("bytes that aren't text", field (raw {|{"$bytes": 1}|}))
+      ; ("bad link", field (raw {|{"$link": "a"}|}))
+      ; ( "link with more"
+        , field (`Assoc [("$link", `String cid); ("b", `Int 1)]) )
+      ; ("empty link", field (raw {|{"$link": "bafkqaaa"}|}))
+      ; ( "old blob"
+        , field (`Assoc [("cid", `String cid); ("mimeType", `String "a/b")]) )
+      ; ("blob without ref", field (`Assoc (without "ref" blob)))
+      ; ("blob without size", field (`Assoc (without "size" blob)))
+      ; ("blob without mimeType", field (`Assoc (without "mimeType" blob)))
+      ; ("blob with more", field (`Assoc (("b", `Int 1) :: blob)))
+      ; ( "blob with negative size"
+        , field (`Assoc (("size", `Int (-1)) :: without "size" blob)) )
+      ; ( "blob with bad mimeType"
+        , field (`Assoc (("mimeType", `String "a") :: without "mimeType" blob))
+        )
+      ; ("deep", field (nest 257 (`Int 1)))
+      ; ("very deep", field (nest 100_000 (`Int 1)))
+      ; ("too many items", field (`List (List.init 131_073 (fun _ -> `Int 1))))
+      ; ( "too large"
+        , field
+            (`List (List.init 5 (fun _ -> `String (String.make 220_000 'a'))))
+        ) ]
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun value ->
+        let%lwt response =
+          request ~auth:me db "putRecord"
+            ~body:
+              (Printf.sprintf
+                 {|{"space": "%s", "repo": "%s", "collection": "com.example.post", "rkey": "a", "record": {"a": %s}}|}
+                 space did value )
+        in
+        check int value 400 (Dream.status_to_int (Dream.status response)) ;
+        Lwt.return_unit )
+      ["1e400"; "NaN"; "Infinity"; "-Infinity"; {|"\ud83d"|}; "\"\xff\""; "{"]
+  in
+  let%lwt () =
+    refuse db "putRecord"
+      (at space "com.example.post/a" [("record", field (`Assoc blob))])
+      (400, "BlobNotFound")
+  in
+  let%lwt () = check_paths db space [] in
+  Lwt_list.iteri_s
+    (fun i value ->
+      let path = Printf.sprintf "com.example.post/%d" i in
+      let%lwt written = put db space path ~value in
+      let%lwt found = succeed db "getRecord" (at space path []) in
+      check string "same cid" (text "cid" written) (text "cid" found) ;
+      check bool "same value" true
+        (Json.equal
+           (Json.sort
+              (`Assoc
+                 ( ("$type", `String "com.example.post")
+                 :: without "$type" (Json.Util.to_assoc value) ) ) )
+           (Json.sort (member "value" found)) ) ;
+      Lwt.return_unit )
+    [ `Assoc []
+    ; raw {|{"$type": "com.example.post"}|}
+    ; raw {|{"a": null, "b": [null, {}], "": "empty"}|}
+    ; raw {|{"a": {"$type": "com.example.whatever", "b": true}}|}
+    ; raw {|{"a": 9007199254740991, "b": -9007199254740991, "c": 0}|}
+    ; raw {|{"a": {"$bytes": "AAECAw"}, "b": {"$bytes": ""}}|}
+    ; field (`Assoc [("$link", `String cid)])
+    ; field (`String "\xf0\x9f\x91\x8b \000")
+    ; field (nest 256 (`Int 1))
+    ; field (`List (List.init 131_072 (fun _ -> `Int 1)))
+    ; `Assoc [(String.make 8192 'a', `Int 1)]
+    ; field (`Assoc [("cid", `String "a"); ("mimeType", `String "a/b")]) ]
+
 let test_list_spaces db =
   let names = List.init 5 (fun i -> Printf.sprintf "space-%d" i) in
   let%lwt own = Lwt_list.map_s (create_space db) names in
@@ -647,6 +1069,71 @@ let test_blobs db =
   caching used_twice
   >|= check (option string) "public" (Some "private, max-age=31536000")
 
+(* what putRecord does isn't decided by what it finds first *)
+let test_put_race db =
+  let%lwt space = create_space db "own" in
+  let path = "com.example.post/a" in
+  let app action =
+    App
+      (Printf.sprintf "space:%s?authority=%s&collection=*&action=%s" space_type
+         did action )
+  in
+  let%lwt store = User_store.connect did in
+  let parsed = Option.get (Util.Space_uri.parse_space space) in
+  let during ~auth (write : Store.write) =
+    let%lwt result =
+      User_store.with_write_lock store (fun () ->
+          let result =
+            call db "putRecord" (at space path [("record", record "new")]) ~auth
+          in
+          (* long enough for it to look and wait for the lock *)
+          let%lwt () = Lwt_unix.sleep 0.2 in
+          let%lwt _ =
+            Store.read store (fun conn ->
+                Store.apply_writes (Store.new_tx store conn) parsed [write] )
+          in
+          Lwt.return result )
+    in
+    result
+  in
+  let collection = "com.example.post" and rkey = "a" in
+  let create : Store.write =
+    Create {collection; rkey; value= Mist.Lex.String_map.empty}
+  in
+  let delete : Store.write = Delete {collection; rkey} in
+  let check_result what expected (status, body) =
+    check (pair int string) what expected
+      (status, if status = 200 then "" else text "error" body)
+  in
+  let%lwt () =
+    during create ~auth:me >|= check_result "created meanwhile" (200, "")
+  in
+  let%lwt () = get_text db space path >|= check string "text" "new" in
+  let%lwt () =
+    during delete ~auth:me >|= check_result "deleted meanwhile" (200, "")
+  in
+  let%lwt () = get_text db space path >|= check string "text" "new" in
+  let%lwt () =
+    during delete ~auth:(app "update")
+    >|= check_result "would create" insufficient_scope
+  in
+  let%lwt () = check_paths db space [] in
+  let%lwt () =
+    during create ~auth:(app "create")
+    >|= check_result "would update" insufficient_scope
+  in
+  let%lwt found = succeed db "getRecord" (at space path []) in
+  check bool "not changed" true (member "text" (member "value" found) = `Null) ;
+  (* an app that can do neither doesn't find out if there's a record *)
+  let fields path = at space path [("record", record "new")] in
+  let%lwt existing = call db "putRecord" (fields path) ~auth:(app "delete") in
+  let%lwt missing =
+    call db "putRecord" (fields "com.example.post/b") ~auth:(app "delete")
+  in
+  check_result "neither" insufficient_scope missing ;
+  check bool "the same answer" true (existing = missing) ;
+  Lwt.return_unit
+
 (* accounts from before spaces get their second key when they first use one *)
 let test_key_publication db =
   let is_requested expected why =
@@ -743,11 +1230,17 @@ let () =
     ; ( "records"
       , [ test "one at a time" test_records
         ; test "batches" test_apply_writes
+        ; test "clearing" test_clear
+        ; test "values" test_record_values
         ; test "blobs" test_blobs ] )
     ; ( "access"
       , [ test "authentication" test_authentication
         ; test "only the account's own repo" test_own_repo_only
-        ; test "scopes for spaces" test_manage_scopes ] )
+        ; test "scopes for spaces" test_manage_scopes
+        ; test "declared collections" test_declared_collections
+        ; test_case "looking up declarations" `Quick test_declaration_lookups ]
+      )
     ; ( "requests"
-      , [ test "key publication" test_key_publication
+      , [ test "record changes meanwhile" test_put_race
+        ; test "key publication" test_key_publication
         ; test "account that isn't ready" test_not_ready ] ) ]

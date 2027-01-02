@@ -5,6 +5,7 @@ open Alcotest
 open Pegasus
 open Lwt.Infix
 open Space_requests
+module Outbox = Space.Outbox
 module Notifier = Space.Notifier
 module Updates = Space.Updates
 module Room = Space.Room
@@ -99,6 +100,11 @@ let publish ?(key = k256 forum_key) ~endpoint did =
 (* what's in the cache is what a new lookup finds *)
 let make_known did =
   Ttl_cache.String_cache.set Id_resolver.Did.lookups.settled did None
+
+(* nor can a new lookup find it. no test may ask a real server *)
+let make_unknown did =
+  Ttl_cache.String_cache.set Id_resolver.Did.lookups.settled did
+    (Some "can't be looked up")
 
 (* what's still there to be sent *)
 
@@ -669,6 +675,179 @@ let test_who_can_write db origin =
       respond_json (`Assoc [("read", `Bool true); ("write", `Bool true)]) () ) ;
   tell_as managed reader_did ~expected:not_found
 
+let test_limits db _ =
+  let%lwt space = create_public db in
+  let refuse_all what expected =
+    refuse_notice db (notice space) ~why:what expected
+  in
+  let limited = (429, "RateLimitExceeded") in
+  let reset () = Hashtbl.reset Rate_limiter.Route.limiters in
+  let fill name ~key ~max_points =
+    Hashtbl.iter
+      (fun limiter ({buckets; _} : Rate_limiter.t) ->
+        if limiter = "com.atproto.space.notifyRepoUpdate-" ^ name then (
+          let bucket = Hashtbl.find buckets key in
+          check int (name ^ " used") (max_points - 1) bucket.points ;
+          bucket.points <- 0 ) )
+      Rate_limiter.Route.limiters
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, max_points) ->
+        reset () ;
+        let%lwt () = tell db (notice space) in
+        fill name ~key:reader_did ~max_points ;
+        (* someone else's request with this account's name doesn't use it up *)
+        let%lwt () = refuse_all name limited in
+        let auth = bearer (service_token ~iss:forum ~key:(k256 forum_key) ()) in
+        tell db (notice space ~repo:forum) ~auth )
+      [("hour", 1500); ("day", 10_000)]
+  in
+  reset () ;
+  let%lwt () =
+    refuse_notice db (notice space) (400, "InvalidToken")
+      ~auth:(bearer (service_token ~key:(k256 forum_key) ()))
+  in
+  check bool "only counts once it's clear who sent it" false
+    (Hashtbl.mem Rate_limiter.Route.limiters
+       "com.atproto.space.notifyRepoUpdate-hour" ) ;
+  (* new writers in a space where everyone can write *)
+  let%lwt () = advance 1 in
+  let%lwt () = tell db (notice space) in
+  check bool "known already" false
+    (Hashtbl.mem Rate_limiter.Route.limiters
+       "com.atproto.space.notifyRepoUpdate-writers" ) ;
+  let%lwt other = create_public db ~skey:"other" in
+  let%lwt () = tell db (notice other) in
+  let limiter =
+    Hashtbl.find Rate_limiter.Route.limiters
+      "com.atproto.space.notifyRepoUpdate-writers"
+  in
+  Hashtbl.iter
+    (fun _ (bucket : Rate_limiter.bucket) ->
+      check int "one" 9999 bucket.points ;
+      bucket.points <- 0 )
+    limiter.buckets ;
+  let auth = bearer (service_token ~iss:forum ~key:(k256 forum_key) ()) in
+  let%lwt () = refuse_notice db (notice other ~repo:forum) limited ~auth in
+  let%lwt () = tell db (notice other ~rev:(rev_at (!time + 1))) in
+  (* someone on the list always can *)
+  let%lwt () = put_members db other [(forum, true, true)] in
+  let%lwt () = tell db (notice other ~repo:forum) ~auth in
+  check_writers "both" other
+    [(reader_did, Some (rev_at (!time + 1))); (forum, Some (rev_at !time))]
+
+(* the authority's account is deactivated while it moves *)
+let test_deactivated_authority db origin =
+  let%lwt space = create_public db in
+  let%lwt () = Data_store.deactivate_actor did db in
+  make_known did ;
+  let%lwt () = tell db (notice space) in
+  let%lwt () =
+    check_writers "written down" space [(reader_did, Some (rev_at !time))]
+  in
+  let%lwt () = advance 1 in
+  publish did ~endpoint:origin ;
+  let failed = (502, "UpstreamFailure") in
+  let%lwt () = refuse_notice db (notice space) failed in
+  make_unknown did ;
+  let%lwt () = refuse_notice db (notice space) failed in
+  let%lwt () =
+    check_writers "not anymore" space [(reader_did, Some (rev_at (!time - 1)))]
+  in
+  (* accounts on this server tell the new one, once that's certain *)
+  publish did ~endpoint:Env.host_endpoint ;
+  make_unknown did ;
+  answer_status notify_repo_update 200 ;
+  let%lwt _ =
+    succeed db "putRecord" ~auth:(Session other_did)
+      (at ~repo:other_did space path [("record", record "hi")])
+  in
+  let%lwt () = run db in
+  let%lwt () = check_outbox db "can't be looked up" [("repo", space, "")] in
+  publish did ~endpoint:origin ;
+  make_known did ;
+  let%lwt () = advance minute in
+  let%lwt () = run db in
+  let%lwt () = check_outbox db "told" [] in
+  check int "over there" 1 (count_received notify_repo_update ()) ;
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt () = tell db (notice space) in
+  check_writers "it's back" space [(reader_did, Some (rev_at !time))]
+
+(* accounts on this server *)
+let test_same_server db _ =
+  answer_status notify_repo_update 500 ;
+  let auth = Session other_did in
+  let write space =
+    let%lwt _ =
+      succeed db "putRecord" ~auth
+        (at ~repo:other_did space path [("record", record "hi")])
+    in
+    let%lwt {rev; _} = get_latest ~repo:other_did space in
+    let%lwt () = run db in
+    Lwt.return rev
+  in
+  let%lwt space = create_public db in
+  let%lwt rev = write space in
+  let%lwt () = check_writers "known" space [(other_did, Some rev)] in
+  (* the clock was ahead. that's the rev that they have now, so it's right *)
+  let later = rev_at (!time + day) in
+  let%lwt store = User_store.connect other_did in
+  let%lwt () =
+    execute store.db
+      (Printf.sprintf "UPDATE space_repo SET rev = '%s' WHERE space = '%s'"
+         later space )
+  in
+  let%lwt () = Outbox.put_repo_notices ~did:other_did [parsed space] db in
+  let%lwt () = run db in
+  let%lwt () = check_writers "ahead" space [(other_did, Some later)] in
+  let%lwt () =
+    refuse_notice db
+      (notice space ~rev:(rev_at (!time + day)))
+      (400, "FutureRev")
+  in
+  let%lwt () = write space >|= ignore in
+  let%lwt {hash; rev} = get_latest ~repo:other_did space in
+  let%lwt () = check_writers "goes on" space [(other_did, Some rev)] in
+  check bool "later" true (rev > later) ;
+  let%lwt () =
+    get_writers space
+    >|= function
+    | [{state= Written {data; _}; _}] ->
+        check bool "data" true (data = Lthash.digest hash)
+    | _ ->
+        fail "no writer"
+  in
+  let%lwt () = check_outbox db "nothing left" [] in
+  (* someone who was here at that time, and has lower revs on another server now *)
+  let%lwt () = tell db (notice space) in
+  let%lwt authority = User_store.connect did in
+  let%lwt () =
+    execute authority.db
+      (Printf.sprintf "UPDATE space_writer SET repo_rev = '%s' WHERE did = '%s'"
+         later reader_did )
+  in
+  let now = rev_at !time in
+  let%lwt () = tell db (notice space ~rev:now) in
+  let expected = [(other_did, Some rev); (reader_did, Some now)] in
+  let%lwt () = check_writers "the right one" space expected in
+  let%lwt () = tell db (notice space ~rev:(rev_at (!time - hour))) in
+  let%lwt () = check_writers "an old one" space expected in
+  let%lwt own = create_space db "own2" in
+  let%lwt _ = write own in
+  let%lwt () = check_writers "not allowed" own [] in
+  let%lwt () = check_outbox db "isn't tried again" [] in
+  let%lwt _ = write (uri "never") in
+  let%lwt () = check_outbox db "no such space" [] in
+  (* an app decides, but it can't be asked now *)
+  let%lwt managed = create_with_policy db ~skey:"managed" (managed_policy []) in
+  let%lwt _ = write managed in
+  let%lwt () = check_writers "not known" managed [] in
+  let%lwt () = check_outbox db "tried again" [("repo", managed, "")] in
+  check int "no requests" 0 (count_received notify_repo_update ()) ;
+  Lwt.return_unit
+
 (* taking people out of a space *)
 
 let test_removing_writers db _ =
@@ -748,6 +927,224 @@ let test_removing_writers db _ =
   let%lwt () = remove reader_did in
   let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
   refuse db "removeWriter" (in_repo ~repo:reader_did space []) not_found
+
+let test_members_who_wrote db _ =
+  let%lwt space =
+    create_with_policy db (full_policy ~publish_members:true ())
+  in
+  let auth = bearer (service_token ~iss:forum ~key:(k256 forum_key) ()) in
+  let%lwt () =
+    put_members db space
+      [ (reader_did, true, true)
+      ; (forum, true, true)
+      ; (did, true, true)
+      ; ("did:plc:neverwrote", true, true) ]
+  in
+  let rev = rev_at !time in
+  let%lwt () = tell db (notice space) in
+  let%lwt () = tell db (notice space ~repo:forum) ~auth in
+  let get_own_rev () = get_latest space >|= fun {rev; _} -> Some rev in
+  let%lwt own = get_own_rev () in
+  let everyone = [(did, own); (reader_did, Some rev); (forum, Some rev)] in
+  let%lwt () = check_writers "everyone" space everyone in
+  (* what they can read doesn't matter *)
+  let%lwt () = put_members db space [(reader_did, false, true)] in
+  let%lwt own = get_own_rev () in
+  let%lwt () =
+    check_writers "still" space
+      [(reader_did, Some rev); (forum, Some rev); (did, own)]
+  in
+  let%lwt () =
+    put_members db space [(reader_did, true, false); (did, false, false)]
+  in
+  let%lwt own = get_own_rev () in
+  let%lwt () =
+    check_writers "can't write anymore" space
+      [(forum, Some rev); (reader_did, None); (did, own)]
+  in
+  let%lwt () =
+    remove_members db space [forum; did; reader_did; "did:plc:nobody"]
+  in
+  let%lwt own = get_own_rev () in
+  let%lwt () =
+    get_writers space
+    >|= fun writers ->
+    check
+      (slist (pair string (option string)) compare)
+      "removed"
+      [(did, own); (forum, None); (reader_did, None)]
+      (List.map describe writers)
+  in
+  let%lwt () =
+    refuse_notice db (notice space ~rev:(rev_at (!time + 1))) not_found
+  in
+  (* a list that says something about those who aren't members isn't enough *)
+  let%lwt opened = create_public db ~skey:"open" in
+  let%lwt () = tell db (notice opened) in
+  let%lwt () = remove_members db opened [reader_did] in
+  let%lwt () = check_writers "never a member" opened [(reader_did, Some rev)] in
+  (* a new policy leaves what's there *)
+  let%lwt () = update db opened (full_policy ()) in
+  let%lwt () = check_writers "closed" opened [(reader_did, Some rev)] in
+  let%lwt () =
+    refuse_notice db (notice opened ~rev:(rev_at (!time + 1))) not_found
+  in
+  (* if a change fails, nobody is removed *)
+  let%lwt () = put_members db opened [(reader_did, true, true)] in
+  let limit = !Space.Settings.max_published_members in
+  let%lwt () = update db opened (full_policy ~publish_members:true ()) in
+  Space.Settings.max_published_members := 1 ;
+  let%lwt () =
+    refuse db "putMembers"
+      (put_fields opened [(reader_did, true, false); (forum, true, true)])
+      invalid
+  in
+  Space.Settings.max_published_members := limit ;
+  get_writers opened
+  >|= fun writers ->
+  check bool "nothing happened" true
+    (List.mem (reader_did, Some rev) (List.map describe writers))
+
+(* the list of writers *)
+
+let list_writers ?(signing_key = Env.jwt_key) ?(repo = did) db space fields =
+  let reader = get_credential space ~signing_key in
+  let%lwt response =
+    request db "listWriters"
+      ~auth:(Headers (sign ~repo reader))
+      ~query:(query_of (("space", `String space) :: fields))
+  in
+  let%lwt body = Dream.body response in
+  Lwt.return (Dream.status_to_int (Dream.status response), parse body)
+
+let test_listing db _ =
+  let%lwt space = create_public db in
+  let%lwt () =
+    let%lwt status, body = list_writers db space [] in
+    check int "status" 200 status ;
+    check json "empty" (`Assoc [("repos", `List [])]) body ;
+    Lwt.return_unit
+  in
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    Store.transact store (fun tx ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun i ->
+              Store.put_writer tx (parsed space)
+                ~did:(Printf.sprintf "did:plc:writer%04d" (9999 - i))
+                ~rev:(rev_at (!time + i))
+                ~data:(some_data (string_of_int i)) )
+            (List.init 1100 Fun.id)
+        in
+        Store.remove_writers tx (parsed space) ["did:plc:writer9990"] )
+  in
+  let page fields =
+    let%lwt status, body = list_writers db space fields in
+    check int "status" 200 status ;
+    Lwt.return
+      ( Json.Util.(member "repos" body |> to_list)
+      , Json.Util.(member "cursor" body |> to_string_option) )
+  in
+  let limit n = ("limit", `Int n) in
+  let rec all ?cursor fields =
+    let%lwt items, next =
+      page
+        ( Option.fold cursor ~none:[] ~some:(fun c -> [("cursor", `String c)])
+        @ fields )
+    in
+    match next with
+    | None ->
+        Lwt.return [items]
+    | cursor ->
+        let%lwt others = all ?cursor fields in
+        Lwt.return (items :: others)
+  in
+  let sizes = List.map List.length in
+  let%lwt whole = all [limit 1000] in
+  check (list int) "pages" [1000; 100; 0] (sizes whole) ;
+  let whole = List.concat whole in
+  let%lwt pages = all [] in
+  check (list int) "by default"
+    (List.init 11 (Fun.const 100) @ [0])
+    (sizes pages) ;
+  check bool "the same" true (List.concat pages = whole) ;
+  let revs = List.map (text "spaceRev") whole in
+  check bool "in order" true (List.sort_uniq compare revs = revs) ;
+  check json "a writer"
+    (`Assoc
+       [ ("$type", `String "com.atproto.space.defs#repoWrite")
+       ; ("repo", `String "did:plc:writer9999")
+       ; ("repoRev", `String (rev_at !time))
+       ; ("data", Hermes.lex_bytes_to_yojson (some_data "0"))
+       ; ("spaceRev", `String (List.hd revs)) ] )
+    (let item = List.hd whole in
+     (* the clock id of a rev is random *)
+     check bool "rev" true (Tid.is_valid (text "repoRev" item)) ;
+     item ) ;
+  check json "a removed one is last"
+    (`Assoc
+       [ ("$type", `String "com.atproto.space.defs#repoRemoved")
+       ; ("repo", `String "did:plc:writer9990")
+       ; ("spaceRev", `String (List.nth revs 1099)) ] )
+    (List.nth whole 1099) ;
+  (* only what changed since *)
+  let%lwt items, _ = page [("cursor", `String (List.nth revs 1097))] in
+  check bool "since" true (items = List.drop 1098 whole) ;
+  let%lwt items, cursor = page [("cursor", `String (List.nth revs 1098))] in
+  check (option string) "where to go on, even on the last page"
+    (Some (List.nth revs 1099))
+    cursor ;
+  check int "one" 1 (List.length items) ;
+  let%lwt items, cursor = page [("cursor", `String (List.nth revs 1099))] in
+  check int "up to date" 0 (List.length items) ;
+  check (option string) "nothing new" None cursor ;
+  let refuse ?signing_key ?repo ?(space = space) what fields expected =
+    let%lwt status, body = list_writers ?signing_key ?repo db space fields in
+    Lwt.return
+      (check (pair int string) what expected (status, text "error" body))
+  in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (field, expected) -> refuse "bad field" [field] expected)
+      [ (limit 0, invalid)
+      ; (limit 1001, invalid)
+      ; (limit (-1), invalid)
+      ; (("limit", `String "a"), invalid)
+      ; (("cursor", `String "a"), (400, "InvalidCursor"))
+      ; (("cursor", `String "zzzzzzzzzzzzz"), (400, "InvalidCursor")) ]
+  in
+  let%lwt () =
+    refuse "someone else's signature" [] (401, "BadJwtSignature")
+      ~signing_key:(k256 forum_key)
+  in
+  let%lwt () =
+    refuse "signed for another server" [] (401, "BadSpaceAudience")
+      ~repo:other_did
+  in
+  let%lwt () =
+    refuse "for a repo" [("repo", `String other_did)] (401, "BadSpaceAudience")
+  in
+  let%lwt () = refuse "no such space" [] not_found ~space:(uri "never") in
+  let%lwt () =
+    refuse "someone else's space" [] not_found ~space:lobby ~repo:forum
+      ~signing_key:(k256 forum_key)
+  in
+  (* not even the owner can without a credential *)
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun auth ->
+        let%lwt status, _ =
+          call ~auth db "listWriters" [("space", `String space)]
+        in
+        Lwt.return (check int "without a credential" 401 status) )
+      [Anonymous; me; Website did; App "space:*?authority=*&action=read"]
+  in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = refuse "deactivated" [] (400, "RepoDeactivated") in
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  refuse "deleted" [] not_found
 
 (* apps that register *)
 
@@ -859,6 +1256,107 @@ let test_registering db origin =
   let%lwt _ = register db space (origin ^ "/some/path") ~token:"path" in
   check_registrations "all" space
     ["secret"; "another"; "path"; String.make 512 'a']
+
+let test_registration_limits db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let max_registrations = !Store.max_registrations in
+  Store.max_registrations := 3 ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun token -> register db space origin ~token >|= ignore)
+      ["1"; "2"; "3"]
+  in
+  let refuse_token token expected =
+    refuse_authorization db
+      (authorization space [notify origin ~token])
+      expected
+  in
+  let%lwt () = refuse_token "4" not_confirmed in
+  let%lwt _ = register db space origin ~token:"3" in
+  (* other spaces have their own *)
+  let%lwt other = create_public db ~skey:"two" in
+  let%lwt _ = register db other origin ~token:"4" in
+  (* expired ones make room *)
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    execute store.db
+      (Printf.sprintf
+         "UPDATE space_registration SET expires_at = %d WHERE token IN ('1', \
+          '2')"
+         !time )
+  in
+  let%lwt _ = register db space origin ~token:"4" in
+  let%lwt () = check_registrations "made room" space ["3"; "4"] in
+  Store.max_registrations := max_registrations ;
+  (* attempts from each address *)
+  let limited = (429, "RateLimitExceeded") in
+  Hashtbl.reset Rate_limiter.Route.limiters ;
+  answer_status confirm_registration 400 ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun i -> refuse_token (string_of_int (100 + i)) not_confirmed)
+      (List.init 50 Fun.id)
+  in
+  let%lwt () = refuse_token "5" limited in
+  let%lwt _ = register db space origin ~token:"3" in
+  answer_with confirm_registration confirm ;
+  let%lwt _ = register db other origin ~token:"5" in
+  (* one that was confirmed before can try more often, if it can't be reached now *)
+  let again space token expected =
+    refuse_authorization db
+      (authorization space [notify origin ~token])
+      expected
+  in
+  Hashtbl.reset Rate_limiter.Route.limiters ;
+  let%lwt () =
+    execute store.db "DELETE FROM space_registration WHERE token IN ('4', '5')"
+  in
+  answer_status confirm_registration 503 ;
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun _ -> again other "5" not_confirmed)
+      (List.init 495 Fun.id)
+  in
+  let%lwt () = again other "6" limited in
+  let%lwt () = again other "5" not_confirmed in
+  (* only for that space *)
+  let%lwt () = again space "5" not_confirmed in
+  let used space =
+    Hashtbl.fold
+      (fun _ ({buckets; _} : Rate_limiter.t) used ->
+        Hashtbl.fold
+          (fun key (bucket : Rate_limiter.bucket) used ->
+            if String.ends_with ~suffix:(" " ^ space) key then
+              Api.Space_.AuthorizeSpaceSync.max_points - bucket.points
+            else used )
+          buckets used )
+      Rate_limiter.Route.limiters 0
+  in
+  check (pair int int) "points" (496, 10) (used other, used space) ;
+  answer_with confirm_registration confirm ;
+  (* at the same time *)
+  Hashtbl.reset Rate_limiter.Route.limiters ;
+  let released, release = Lwt.wait () in
+  answer_with confirm_registration (fun request ->
+      let%lwt () = released in
+      confirm request ) ;
+  let asked = count_received confirm_registration in
+  let before = asked () in
+  let waiting =
+    List.init 10 (fun i ->
+        register db space origin ~token:("wait" ^ string_of_int i) )
+  in
+  let%lwt () = wait_until "all wait" (fun () -> asked () = before + 10) in
+  let%lwt () = refuse_token "too many" limited in
+  check int "that's free" 100 (used space) ;
+  let%lwt _ = register db space origin ~token:"3" in
+  Lwt.wakeup_later release () ;
+  let%lwt () = Lwt_list.iter_p (Lwt.map ignore) waiting in
+  let%lwt _ = register db space origin ~token:"later" in
+  Lwt.return
+    (check int "none are left" 0
+       (Hashtbl.length Api.Space_.AuthorizeSpaceSync.confirming) )
 
 (* those who can't read a space anymore don't hear of it anymore either *)
 let test_losing_access db origin =
@@ -1168,6 +1666,103 @@ let test_deletion db origin =
   check int "not told" 0 (count_received notify_space_update ()) ;
   check_outbox db "nothing left" []
 
+(* an app that doesn't hear that a space was deleted before it's created again. it only
+   has the list from before *)
+let test_created_again db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let%lwt store = User_store.connect did in
+  let writers = List.init 600 (Printf.sprintf "did:plc:writer%03d") in
+  let%lwt () =
+    Store.transact store (fun tx ->
+        let%lwt () =
+          Lwt_list.iter_s
+            (fun did ->
+              Store.put_writer tx (parsed space) ~did ~rev:(rev_at !time)
+                ~data:(some_data "a") )
+            writers
+        in
+        Store.remove_writers tx (parsed space) ["did:plc:writer300"] )
+  in
+  let%lwt _ = put db space path in
+  let list_after ?(cursor = "") () =
+    Store.read store (fun conn ->
+        Store.list_writers conn (parsed space) ~cursor ~limit:1000 )
+  in
+  let%lwt before = list_after () in
+  let last writers : Store.writer =
+    List.nth writers (List.length writers - 1)
+  in
+  let known = (last before).space_rev in
+  let%lwt _ = register db space origin in
+  let%lwt () = settle () in
+  forget_received () ;
+  let%lwt _ = succeed db "deleteSpace" [("space", `String space)] in
+  check int "nobody is told about each of them" 0
+    (count_received notify_space_update ()) ;
+  let%lwt _ = create_public db in
+  let%lwt () = run db in
+  let%lwt body = register db space origin in
+  let%lwt removed = list_after ~cursor:known () in
+  check bool "something is new" true (text "spaceRev" body > known) ;
+  check string "the space's rev" (last removed).space_rev (text "spaceRev" body) ;
+  check (slist string compare) "everyone who was there"
+    (did :: List.filter (( <> ) "did:plc:writer300") writers)
+    (List.map
+       (fun ({did; state; _} : Store.writer) ->
+         check bool "removed" true (state = Removed) ;
+         did )
+       removed ) ;
+  let revs = List.map (fun ({space_rev; _} : Store.writer) -> space_rev) in
+  check int "each with a rev of its own" 600
+    (List.length (List.sort_uniq compare (revs removed))) ;
+  (* they can come back *)
+  let%lwt () = tell db (notice space) in
+  let%lwt _ = put db space path in
+  let%lwt now = list_after ~cursor:(text "spaceRev" body) () in
+  check (list string) "new ones" [reader_did; did]
+    (List.map
+       (fun ({did; state; _} : Store.writer) ->
+         check bool "there" true (state <> Removed) ;
+         did )
+       now ) ;
+  let%lwt () = settle () in
+  check_chain ~start:(Some (text "spaceRev" body)) (get_updates ()) ;
+  Lwt.return_unit
+
+let test_deactivated_authority_and_apps db origin =
+  set_up_app () ;
+  let%lwt space = create_public db in
+  let%lwt _ = register db space origin in
+  let%lwt _ = register db space origin ~token:"expired" in
+  let%lwt store = User_store.connect did in
+  let%lwt () =
+    execute store.db
+      (Printf.sprintf
+         "UPDATE space_registration SET expires_at = %d WHERE token = 'expired'"
+         !time )
+  in
+  let%lwt () = Data_store.deactivate_actor did db in
+  make_known did ;
+  let%lwt () = tell db (notice space) in
+  let%lwt () = settle () in
+  let%lwt () = run db in
+  check int "nobody is told" 0 (count_received notify_space_update ()) ;
+  let%lwt () = check_outbox db "nor later" [] in
+  let%lwt () = Data_store.activate_actor did db in
+  let%lwt () = advance 1 in
+  let%lwt () = tell db (notice space) in
+  let%lwt () = settle () in
+  let%lwt () = run db in
+  ( match get_updates () with
+  | [update] ->
+      check bool "it has missed one" true (member "prevSpaceRev" update <> `Null)
+  | _ ->
+      fail "not told once" ) ;
+  Lwt.return
+    (check (list string) "expired" ["registrationExpired"]
+       (List.map type_of (get_updates ~token:"expired" ())) )
+
 (* credentials that aren't good anymore *)
 
 let notify_revoked = "notifyCredentialsRevoked"
@@ -1308,11 +1903,21 @@ let () =
     ; ( "from other servers"
       , [ test "new writers" test_receiving
         ; test "wrong ones" test_wrong_notices
-        ; test "who can write" test_who_can_write ] )
-    ; ("writers", [test "removing" test_removing_writers])
+        ; test "who can write" test_who_can_write
+        ; test "limits" test_limits
+        ; test "deactivated authority" test_deactivated_authority
+        ; test "the same server" test_same_server ] )
+    ; ( "writers"
+      , [ test "removing" test_removing_writers
+        ; test "members" test_members_who_wrote
+        ; test "listing" test_listing ] )
     ; ( "registrations"
       , [ test "confirming" test_registering
+        ; test "limits" test_registration_limits
         ; test "losing access" test_losing_access ] )
     ; ( "to apps"
-      , [test "updates" test_telling_apps; test "deletion" test_deletion] )
+      , [ test "updates" test_telling_apps
+        ; test "deletion" test_deletion
+        ; test "a space that's created again" test_created_again
+        ; test "deactivated authority" test_deactivated_authority_and_apps ] )
     ; ("revoked credentials", [test "rejected" test_revoking]) ]

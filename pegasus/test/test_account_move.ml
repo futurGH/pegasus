@@ -536,6 +536,8 @@ let continue_account ?(password = "from the old PDS") ?(handle = handle)
        (fun ({handle; new_password_hash; renewed} : Ops.continued) ->
          (handle, new_password_hash, renewed) )
 
+let continued = function Ok result -> result | Error e -> fail e
+
 let refused = function Ok _ -> fail "expected an error" | Error e -> e
 
 let yes () = Lwt.return_ok true
@@ -543,6 +545,115 @@ let yes () = Lwt.return_ok true
 let no () = Lwt.return_ok false
 
 let unneeded () = fail "didn't have to look this up"
+
+(* an account that isn't active, with a record, a file, and people signed in *)
+let with_signed_in f db =
+  let%lwt () = create_account db in
+  let%lwt () = write [create "one"] in
+  let%lwt us = User_store.connect did in
+  let blob = Bytes.of_string "a file" in
+  let%lwt _ =
+    User_store.put_blob us (Cid.create Raw blob) "application/octet-stream" blob
+  in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt () = add_logins db in
+  let%lwt () = check_counts "before" db 1 (logins @ sessions) in
+  let access, _ = Jwt.generate_jwt did in
+  let%lwt works = gets_in db access in
+  check bool "signed in" true works ;
+  let%lwt () = f db in
+  let%lwt works = gets_in db access in
+  check bool "not signed in anymore" false works ;
+  let%lwt () = check_counts "nobody else either" db 0 sessions in
+  let access, _ = Jwt.generate_jwt did in
+  let%lwt works = gets_in db access in
+  check bool "can sign in again" true works ;
+  Lwt.return_unit
+
+let count_blobs () =
+  let%lwt us = User_store.connect did in
+  User_store.count_blobs us
+
+let test_lived_here db =
+  let%lwt before = actor db in
+  let%lwt state = new_state db in
+  let%lwt result = continue_account db ~has_lived_here:yes in
+  let _, new_password_hash, renewed = continued result in
+  let password_hash = Option.get new_password_hash in
+  check bool "remembers the new password" true
+    (Bcrypt.hash_of_string password_hash |> Bcrypt.verify "from the old PDS") ;
+  let%lwt after = actor db in
+  check bool "is the same" true
+    ( after
+    = { before with
+        sessions_since= after.sessions_since
+      ; deactivated_at= after.deactivated_at
+      ; password_hash= after.password_hash
+      ; email= "new@example.invalid"
+      ; email_confirmed_at= None
+      ; pending_email= None
+      ; email_2fa_enabled= 0
+      ; totp_secret= None
+      ; totp_verified_at= None } ) ;
+  check bool "says since when it isn't active" true
+    ( renewed
+    = Some
+        { before= Option.get before.deactivated_at
+        ; now= Option.get after.deactivated_at } ) ;
+  let%lwt () = check_password "from before" db "test-only" false in
+  (* the account's identity isn't here yet *)
+  let%lwt () = check_password "too early" db "from the old PDS" false in
+  let%lwt () = check_counts "gone" db 0 logins in
+  let%lwt () = check_records "still there" ["one"] in
+  let%lwt blobs = count_blobs () in
+  check int "files" 1 blobs ;
+  (* another page that was in the middle of a move *)
+  let%lwt other = State.check_unfinished state db in
+  check bool "has to start over" true (Result.is_error other) ;
+  (* the end of the move, which replaces everything once more *)
+  let%lwt () = add_logins db in
+  let%lwt {password_updated; email_in_use} =
+    Ops.update_login ~did ~email:"new@example.invalid" ~new_password_hash db
+  in
+  check bool "has a new password" true (password_updated && email_in_use = None) ;
+  let%lwt () = check_password "now" db "from the old PDS" true in
+  check_counts "at the end" db 0
+    (List.filter (fun (what, _) -> what <> "confirmed") logins)
+
+let test_never_lived_here db =
+  let%lwt before = actor db in
+  let%lwt () = Data_store.put_preferences ~did ~prefs:(`List [`Null]) db in
+  let%lwt _ = Data_store.reserve_key ~did ~purpose:Signing db in
+  let%lwt result =
+    continue_account db ~handle:"New.invalid" ~has_lived_here:no
+  in
+  let new_handle, new_password_hash, renewed = continued result in
+  check bool "nothing is left of what was copied" true (renewed = None) ;
+  check string "handle" "new.invalid" new_handle ;
+  check bool "the new password is saved at the end too" true
+    (Option.is_some new_password_hash) ;
+  let%lwt after = actor db in
+  check (list string) "a new account"
+    ["new.invalid"; "new@example.invalid"; "[]"]
+    [after.handle; after.email; Yojson.Safe.to_string after.preferences] ;
+  check bool "with its own keys" true
+    ( after.signing_key <> before.signing_key
+    && after.kem_key <> before.kem_key
+    && Option.is_some after.kem_key ) ;
+  check bool "that isn't active" true (Option.is_some after.deactivated_at) ;
+  let%lwt () = check_password "from before" db "test-only" false in
+  let%lwt () = check_password "new" db "from the old PDS" true in
+  let%lwt () = check_counts "gone" db 0 logins in
+  let%lwt is_confirmed = Data_store.is_identity_confirmed ~did db in
+  check bool "nobody has seen its identity here" false is_confirmed ;
+  check bool "the data is gone" false (Sys.file_exists database) ;
+  check bool "files too" false
+    (Sys.file_exists (Util.Constants.user_blobs_location did)) ;
+  (* the page goes on like with an account that it has just created *)
+  let%lwt state = new_state db in
+  let%lwt found = Ops.check_unfinished state db in
+  check bool "the move can go on" true (Result.is_ok found) ;
+  Lwt.return_unit
 
 let another_browser =
   "Your account is also being migrated in another tab or browser. Close this \
@@ -591,6 +702,75 @@ let test_continue_meanwhile db =
   let%lwt () = Data_store.deactivate_actor did db in
   let%lwt errors = continue_while (fun () -> Data_store.delete_actor did db) in
   check (list string) "deleted" [State.not_here] errors ;
+  Lwt.return_unit
+
+let test_continue_email db =
+  let other = "did:example:accountmoveother" in
+  let%lwt () =
+    create_actor db ~did:other ~handle:"taken.invalid"
+      ~email:"other@example.invalid"
+  in
+  let no_email = Ops.no_email ~did in
+  let%lwt () =
+    Lwt_list.iter_s
+      (fun (name, email, expected) ->
+        Lwt_list.iter_s
+          (fun has_lived_here ->
+            let%lwt _ = Api.Server.DeleteAccount.delete_account ~did db in
+            let%lwt () = create_account db in
+            let%lwt () = Data_store.deactivate_actor did db in
+            let%lwt result = continue_account db ~email ~has_lived_here in
+            let _ = continued result in
+            let%lwt {email= stored; _} = actor db in
+            check string name expected stored ;
+            Lwt.return_unit )
+          [yes; no] )
+      [ ("of someone else", "Other@example.invalid", no_email)
+      ; ("not told", no_email, no_email)
+      ; ("not an address", "<script>", no_email)
+      ; ("the same", String.uppercase_ascii email, email)
+      ; ("a new one", "New@example.invalid", "new@example.invalid") ]
+  in
+  let%lwt _ = Api.Server.DeleteAccount.delete_account ~did:other db in
+  Lwt.return_unit
+
+(* the account's keys are only published by moving it here *)
+let test_has_lived_here db =
+  let%lwt () = create_actor db in
+  let ask ?(did = did) () =
+    let%lwt actor = actor db in
+    let actor : Data_store.Types.actor = {actor with did} in
+    Ops.has_lived_here actor db
+  in
+  let check_answer name expected found =
+    check (result bool string) name expected found
+  in
+  let%lwt found = ask () in
+  check_answer "created here, or before this was known" (Ok true) found ;
+  let%lwt () = Data_store.delete_actor did db in
+  let%lwt _ =
+    Data_store.create_migrating_actor ~did ~handle ~email ~password:"test-only"
+      db
+  in
+  let%lwt found = ask () in
+  check_answer "on its way" (Ok false) found ;
+  let activate ?is_confirmed () =
+    let%lwt _ = Api.Server.CreateAccount.create_repo did in
+    let%lwt result =
+      Api.Server.ActivateAccount.activate_account ?is_confirmed ~did db
+    in
+    check bool "activated" true (result = Ok ()) ;
+    Lwt.return_unit
+  in
+  let%lwt () = activate () in
+  let%lwt found = ask () in
+  check_answer "active without having looked" (Ok false) found ;
+  let%lwt () = activate ~is_confirmed:true () in
+  let%lwt () = Data_store.deactivate_actor did db in
+  let%lwt found = ask () in
+  check_answer "was here" (Ok true) found ;
+  let%lwt found = ask ~did:"did:web:nobody.invalid" () in
+  check_answer "isn't here" (Ok false) found ;
   Lwt.return_unit
 
 (* an account that another tool made and activated here, before its identity points here *)
@@ -1021,9 +1201,17 @@ let () =
         ; ("after being deleted here", `Quick, with_db test_deleted_account) ]
       )
     ; ( "continuing"
-      , [ ( "while something else happens"
+      , [ ( "an account that was here before"
+          , `Quick
+          , with_db (with_signed_in test_lived_here) )
+        ; ( "an account that never was"
+          , `Quick
+          , with_db (with_signed_in test_never_lived_here) )
+        ; ( "while something else happens"
           , `Quick
           , with_db test_continue_meanwhile )
+        ; ("with other addresses", `Quick, with_db test_continue_email)
+        ; ("knows who was here", `Quick, with_db test_has_lived_here)
         ; ("activated too early", `Quick, with_db test_activated_early)
         ; ("signs everyone out", `Quick, with_db test_end_sessions) ] )
     ; ( "arriving"
